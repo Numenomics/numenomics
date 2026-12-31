@@ -182,6 +182,88 @@ impl DiagnosticWorkspace {
         self.compute_view(&view)
     }
 
+    /// Compute rank-normalized split-`Rhat` and bulk ESS for one parameter stored contiguously as
+    /// `n_chains` back-to-back chains of length `n_draws`, skipping the two tail-ESS FFT passes
+    /// and MCSE computation while preserving bit-exact parity with
+    /// [`rank_split_rhat_and_bulk_ess`](crate::rhat::rank_split_rhat_and_bulk_ess).
+    #[must_use]
+    pub fn compute_rhat_and_bulk_ess_contiguous(
+        &mut self,
+        draws: &[f64],
+        n_chains: usize,
+        n_draws: usize,
+    ) -> (RhatResult, f64) {
+        if n_chains == 0 || n_draws < 4 || draws.len() != n_chains.saturating_mul(n_draws) {
+            return (undefined(RhatStatus::InsufficientDraws), 0.0);
+        }
+        let view = ContiguousChains {
+            draws,
+            n_chains,
+            n_draws,
+        };
+        self.compute_rhat_and_bulk_ess_view(&view)
+    }
+
+    /// Compute uncapped rank-normalized split-`Rhat` only for one parameter stored contiguously,
+    /// skipping all FFT passes while preserving bit-exact parity with
+    /// [`rank_split_rhat`](crate::rhat::rank_split_rhat).
+    #[must_use]
+    pub fn compute_rhat_contiguous(
+        &mut self,
+        draws: &[f64],
+        n_chains: usize,
+        n_draws: usize,
+    ) -> RhatResult {
+        if n_chains == 0 || n_draws < 4 || draws.len() != n_chains.saturating_mul(n_draws) {
+            return undefined(RhatStatus::InsufficientDraws);
+        }
+        let view = ContiguousChains {
+            draws,
+            n_chains,
+            n_draws,
+        };
+        self.compute_rhat_view(&view)
+    }
+
+    fn compute_rhat_view<C: ChainView>(&mut self, chains: &C) -> RhatResult {
+        let len = match validate_chains(chains) {
+            Ok(len) => len,
+            Err(status) => return undefined(status),
+        };
+        let n_chains = chains.n_chains();
+        let half = len / 2;
+        let m = 2 * n_chains;
+        let n = half;
+
+        self.sort_split_draws(chains, half, len);
+        self.fill_bulk_scores();
+        let rhat_bulk = split_rhat_raw_with_scratch(&self.scores, m, n, &mut self.ess.means);
+        let (lo, hi, _, _) = self.median_and_tail_quantiles(chains, half, len);
+        self.fill_folded_scores(lo, hi);
+        let rhat_folded = split_rhat_raw_with_scratch(&self.scores, m, n, &mut self.ess.means);
+        combine_rhat(rhat_bulk, rhat_folded)
+    }
+
+    fn compute_rhat_and_bulk_ess_view<C: ChainView>(&mut self, chains: &C) -> (RhatResult, f64) {
+        let len = match validate_chains(chains) {
+            Ok(len) => len,
+            Err(status) => return (undefined(status), 0.0),
+        };
+        let n_chains = chains.n_chains();
+        let half = len / 2;
+        let m = 2 * n_chains;
+        let n = half;
+
+        self.sort_split_draws(chains, half, len);
+        self.fill_bulk_scores();
+        let rhat_bulk = split_rhat_raw_with_scratch(&self.scores, m, n, &mut self.ess.means);
+        let ess_bulk = self.ess.split_chain_ess(&self.scores, m, n);
+        let (lo, hi, _, _) = self.median_and_tail_quantiles(chains, half, len);
+        self.fill_folded_scores(lo, hi);
+        let rhat_folded = split_rhat_raw_with_scratch(&self.scores, m, n, &mut self.ess.means);
+        (combine_rhat(rhat_bulk, rhat_folded), ess_bulk)
+    }
+
     fn compute_view<C: ChainView>(&mut self, chains: &C) -> ParamDiagnostics {
         let len = match validate_chains(chains) {
             Ok(len) => len,

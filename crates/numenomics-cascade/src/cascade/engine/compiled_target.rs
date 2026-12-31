@@ -39,7 +39,7 @@ use numenomics_ir::{AffinePeel, CompiledDensity, DensityScratch};
 use numenomics_kernels::v06_density_gate::{v06_audit_index, v06_audit_releases};
 
 use crate::sampling::{self, StreamTag};
-use crate::target::Target;
+use crate::target::{LocalTargetEval, Target};
 
 /// Standard deviations of the probe points around the origin.
 const PROBE_SCALES: [f64; 8] = [0.1, 0.1, 0.3, 0.3, 1.0, 1.0, 2.0, 2.0];
@@ -949,6 +949,13 @@ impl Target for CompiledTarget<'_> {
     fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
         SCRATCH.with_borrow_mut(|s| self.density.log_density_grad(x, grad, s)) + self.offset
     }
+    fn spawn_local_eval(&self) -> Option<Box<dyn LocalTargetEval + '_>> {
+        Some(Box::new(CompiledLocalEval {
+            density: &self.density,
+            offset: self.offset,
+            scratch: DensityScratch::default(),
+        }))
+    }
     fn log_density_hvp(&self, x: &[f64], v: &[f64], hvp_out: &mut [f64]) -> Option<f64> {
         if let Some(peel) = &self.peel {
             let d = peel.dim;
@@ -990,6 +997,29 @@ impl Target for CompiledTarget<'_> {
     }
     fn param_names(&self) -> Vec<String> {
         self.oracle.param_names()
+    }
+}
+
+struct CompiledLocalEval<'a> {
+    density: &'a CompiledDensity,
+    offset: f64,
+    scratch: DensityScratch,
+}
+
+impl LocalTargetEval for CompiledLocalEval<'_> {
+    #[inline]
+    fn dim(&self) -> usize {
+        self.density.dim()
+    }
+
+    #[inline]
+    fn log_density(&mut self, x: &[f64]) -> f64 {
+        self.density.log_density(x, &mut self.scratch) + self.offset
+    }
+
+    #[inline]
+    fn log_density_grad(&mut self, x: &[f64], grad: &mut [f64]) -> f64 {
+        self.density.log_density_grad(x, grad, &mut self.scratch) + self.offset
     }
 }
 

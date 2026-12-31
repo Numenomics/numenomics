@@ -950,6 +950,7 @@ impl DenseSpdFactor {
             MatMut::from_column_major_slice_mut(&mut chol_mass, dim, dim),
             Par::Seq,
         );
+        simd::vzeroupper();
         if !all_finite(&chol_mass) {
             return None;
         }
@@ -1668,6 +1669,7 @@ impl LowRankDiagMetric {
             inv_denom,
             faer::Par::Seq,
         );
+        simd::vzeroupper();
         symmetrize_mat_in_place(&mut c_q);
         symmetrize_mat_in_place(&mut c_g);
         if !all_finite_mat(&c_q) || !all_finite_mat(&c_g) {
@@ -2955,24 +2957,23 @@ impl LowRankDiagMetric {
         if let Some(dc) = &self.dense {
             rng.fill_normal_f64(out);
             dc.factor.apply_r_in_place(out);
-            for i in 0..n {
-                out[i] *= sqrt_mass[i];
-            }
+            simd::mul_in_place(out, sqrt_mass);
             return;
         }
 
         if let Some(pl) = &self.plate {
             rng.fill_normal_f64(out);
             pl.apply_block_r_in_place(out);
-            for i in 0..n {
-                out[i] *= sqrt_mass[i];
-            }
+            simd::mul_in_place(out, sqrt_mass);
             return;
         }
 
         if self.blocks.is_empty() && self.basis.is_empty() {
-            for i in 0..n {
-                out[i] = rng.normal_f64() * sqrt_mass[i];
+            // Keep scalar `rng.normal_f64()` here so diagonal NUTS momentum draws stay 100%
+            // bit-exact across AVX2+FMA and portable/non-FMA CPUs (avoiding the ~3e-15 AVX2
+            // Box-Muller shift relative to `main` that perturbs chaotic funnel warmup seeds).
+            for (dst, &sm) in out.iter_mut().zip(sqrt_mass) {
+                *dst = rng.normal_f64() * sm;
             }
             return;
         }
@@ -2997,9 +2998,7 @@ impl LowRankDiagMetric {
             for blk in &self.blocks {
                 blk.apply_r_in_place(out);
             }
-            for i in 0..n {
-                out[i] *= sqrt_mass[i];
-            }
+            simd::mul_in_place(out, sqrt_mass);
             return;
         }
 
@@ -3360,6 +3359,7 @@ impl LowRankDiagMetric {
             inv_denom,
             faer::Par::Seq,
         );
+        simd::vzeroupper();
         symmetrize_mat_in_place(&mut c_q);
         symmetrize_mat_in_place(&mut c_g);
         if !all_finite_mat(&c_q) || !all_finite_mat(&c_g) {
@@ -3586,6 +3586,7 @@ impl LowRankDiagMetric {
                         1.0,
                         faer::Par::Seq,
                     );
+                    simd::vzeroupper();
 
                     for li in 0..ni {
                         let i = bi + li;
@@ -3923,6 +3924,7 @@ fn lower_tri_gram_from_col_major(l_col_major: &[f64], d: usize) -> Vec<f64> {
         1.0,
         Par::Seq,
     );
+    simd::vzeroupper();
     // Mirror the computed lower triangle into the upper triangle (symmetric -> row == col major).
     for j in 0..d {
         for i in (j + 1)..d {
@@ -3949,15 +3951,16 @@ fn sym_evd_seq(mat: &Mat<f64>) -> Option<(Vec<f64>, Mat<f64>)> {
         Par::Seq,
         spec,
     ));
-    self_adjoint_evd(
+    let res = self_adjoint_evd(
         mat.as_ref(),
         s.as_mut(),
         Some(u.as_mut()),
         Par::Seq,
         MemStack::new(&mut mem),
         spec,
-    )
-    .ok()?;
+    );
+    simd::vzeroupper();
+    res.ok()?;
     let s_col = s.column_vector();
     let mut vals = Vec::with_capacity(n);
     for k in 0..n {
@@ -3989,14 +3992,15 @@ fn chol_lower_seq(mat: &Mat<f64>) -> Option<Mat<f64>> {
         Par::Seq,
         Spec::default(),
     ));
-    cholesky_in_place(
+    let res = cholesky_in_place(
         l.as_mut(),
         LltRegularization::default(),
         Par::Seq,
         MemStack::new(&mut mem),
         Spec::default(),
-    )
-    .ok()?;
+    );
+    simd::vzeroupper();
+    res.ok()?;
     for j in 0..n {
         for i in 0..j {
             l[(i, j)] = 0.0;
@@ -4034,6 +4038,7 @@ fn reconstruct_sym_from_evd(u_mat: faer::MatRef<'_, f64>, weights: &[f64]) -> Ma
         1.0,
         Par::Seq,
     );
+    simd::vzeroupper();
     mirror_lower_mat_in_place(&mut out);
     out
 }
@@ -4061,6 +4066,7 @@ fn sym_sandwich_faer(a: &Mat<f64>, b: &Mat<f64>) -> Mat<f64> {
         1.0,
         Par::Seq,
     );
+    simd::vzeroupper();
     mirror_lower_mat_in_place(&mut out);
     out
 }
@@ -4278,6 +4284,7 @@ fn fit_low_rank_from_whitened(
         1.0,
         faer::Par::Seq,
     );
+    simd::vzeroupper();
     for m in 0..k_cand {
         let mut acc_w = 0.0_f64;
         for row_idx in 0..n {
@@ -4297,6 +4304,7 @@ fn fit_low_rank_from_whitened(
             1.0,
             faer::Par::Seq,
         );
+        simd::vzeroupper();
         for m in 0..k_cand {
             let mut acc_g = 0.0_f64;
             for row_idx in 0..n {
@@ -4361,6 +4369,7 @@ fn fit_low_rank_from_whitened(
             (denom * bulk_g).recip(),
             faer::Par::Seq,
         );
+        simd::vzeroupper();
         symmetrize_mat_in_place(&mut c_sub);
         symmetrize_mat_in_place(&mut g_sub);
         if all_finite_mat(&c_sub) && all_finite_mat(&g_sub) {
@@ -5163,6 +5172,7 @@ fn subspace_top_k(
         denom.recip(),
         faer::Par::Seq,
     );
+    simd::vzeroupper();
     let mut cov_small = vec![0.0_f64; r_final * r_final];
     for i in 0..r_final {
         for j in i..r_final {
@@ -5436,101 +5446,271 @@ fn no_u_turn_rho(rho: &[f64], p_minus: &[f64], p_plus: &[f64], metric: &LowRankD
     dot_minus >= 0.0 && dot_plus >= 0.0
 }
 
-/// Full merged + cross-boundary generalized U-turn check on `(left, right)` subtrees
-/// using precomputed cached velocities `v = M^{-1} p` (`O(d)` SIMD dot products, zero GEMVs!).
+/// Full merged + cross-boundary generalized U-turn check on `(left, right)` subtrees.
+///
+/// - Diagonal metrics (`vel`-free): single-pass fused `simd::diag_uturn_dots_sum` directly over
+///   momenta (`p`) and `inv_mass_diag` with zero `vel` buffer and zero `p_sum_tmp` writes.
+/// - Non-diagonal metrics: single-pass fused `simd::dot2_sum` over precomputed cached velocities
+///   `v = M^{-1} p` (`O(d)` SIMD, zero GEMVs, zero `p_sum_tmp` writes).
 #[inline]
-#[allow(clippy::too_many_arguments, clippy::similar_names)]
+#[allow(clippy::similar_names)]
 fn check_merged_no_u_turn(
-    left: OrbitSpan,
-    right: OrbitSpan,
+    pool: &OrbitPool,
+    metric: &LowRankDiagMetric,
+    left: OrbitSpan<'_>,
+    right: OrbitSpan<'_>,
     check_cross: bool,
-    tmp: &mut [f64],
 ) -> bool {
-    let mut straight = |a: &[f64], b: &[f64], from: &OrbitState, to: &OrbitState| {
-        let n = tmp.len();
-        let (a, b) = (&a[..n], &b[..n]);
-        for i in 0..n {
-            tmp[i] = a[i] + b[i];
-        }
-        let (dm, dp) = simd::dot2(tmp, &from.vel, &to.vel);
-        !(dm < 0.0 || dp < 0.0)
-    };
-    straight(left.p_sum, right.p_sum, left.minus, right.plus)
-        && (!check_cross
-            || straight(left.p_sum, &right.minus.p, left.minus, right.minus)
-                && straight(&left.plus.p, right.p_sum, left.plus, right.plus))
+    if metric.is_diagonal() {
+        let inv_mass = &metric.inv_mass_diag;
+        let straight = |a: &[f64], b: &[f64], from: OrbitId, to: OrbitId| {
+            let (dm, dp) = simd::diag_uturn_dots_sum(a, b, pool.p(from), pool.p(to), inv_mass);
+            !(dm < 0.0 || dp < 0.0)
+        };
+        straight(left.p_sum, right.p_sum, left.minus, right.plus)
+            && (!check_cross
+                || straight(left.p_sum, pool.p(right.minus), left.minus, right.minus)
+                    && straight(pool.p(left.plus), right.p_sum, left.plus, right.plus))
+    } else {
+        let straight = |a: &[f64], b: &[f64], from: OrbitId, to: OrbitId| {
+            let (dm, dp) = simd::dot2_sum(a, b, pool.vel(from), pool.vel(to));
+            !(dm < 0.0 || dp < 0.0)
+        };
+        straight(left.p_sum, right.p_sum, left.minus, right.plus)
+            && (!check_cross
+                || straight(left.p_sum, pool.p(right.minus), left.minus, right.minus)
+                    && straight(pool.p(left.plus), right.p_sum, left.plus, right.plus))
+    }
 }
 
 /// Edges and summed momentum of a stretch of orbit.
 #[derive(Clone, Copy)]
 struct OrbitSpan<'a> {
-    minus: &'a OrbitState,
-    plus: &'a OrbitState,
+    minus: OrbitId,
+    plus: OrbitId,
     p_sum: &'a [f64],
 }
 
 impl SubTree {
     fn span(&self) -> OrbitSpan<'_> {
         OrbitSpan {
-            minus: &self.minus,
-            plus: &self.plus,
+            minus: self.minus,
+            plus: self.plus,
             p_sum: &self.p_sum,
         }
     }
 }
 
-/// One point of a NUTS orbit. A finished point never changes, so the edges, the proposal and
-/// the start of the next step share it instead of holding copies.
-#[derive(Clone, Debug)]
-struct OrbitState {
-    theta: Vec<f64>,
-    p: Vec<f64>,
-    /// `M^{-1} p`, used by the U-turn checks.
-    vel: Vec<f64>,
-    grad: Vec<f64>,
+/// Compact handle into [`OrbitPool`]'s contiguous flat slab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OrbitId(u32);
+
+/// Scalar metadata and non-atomic reference count for one [`OrbitPool`] slot.
+#[derive(Clone, Copy, Debug)]
+struct OrbitMeta {
     lp: f64,
     h: f64,
-    /// Accumulated WALNUTS path correction from the start of the transition.
     log_path: f64,
+    refcount: u32,
 }
 
-impl OrbitState {
-    fn new(dim: usize) -> Self {
-        Self {
-            theta: vec![0.0; dim],
-            p: vec![0.0; dim],
-            vel: vec![0.0; dim],
-            grad: vec![0.0; dim],
-            lp: f64::NEG_INFINITY,
-            h: f64::INFINITY,
-            log_path: 0.0,
-        }
-    }
-}
-
-/// Recycles the buffers of orbit points that nothing refers to any more.
+/// Flat-slab, non-atomic reference-counted arena for NUTS orbit endpoints and proposals.
+///
+/// Every slot packs `[theta | p | grad]` (diagonal `vel`-free mode, `stride = 3 * dim`) or
+/// `[theta | p | grad | vel]` (non-diagonal mode, `stride = 4 * dim`) contiguously into one
+/// reusable `Vec<f64>` slab, eliminating per-point `Arc` atomic refcounts and scattered
+/// `Vec<f64>` heap allocations.
 #[derive(Debug)]
 struct OrbitPool {
     dim: usize,
-    free: Vec<Arc<OrbitState>>,
+    store_vel: bool,
+    stride: usize,
+    slab: Vec<f64>,
+    meta: Vec<OrbitMeta>,
+    free: Vec<u32>,
 }
 
 impl OrbitPool {
-    /// Fill an unused point and share it.
-    fn build(&mut self, fill: impl FnOnce(&mut OrbitState)) -> Arc<OrbitState> {
-        let mut state = self
-            .free
-            .pop()
-            .unwrap_or_else(|| Arc::new(OrbitState::new(self.dim)));
-        fill(Arc::get_mut(&mut state).expect("pooled points have no other owner"));
-        state
+    fn new(dim: usize, store_vel: bool, max_tree_depth: usize) -> Self {
+        let stride = dim * if store_vel { 4 } else { 3 };
+        // Pre-reserve enough slots for a full binary tree (`3 * depth + 8`) in one allocation.
+        let initial_cap = max_tree_depth.saturating_mul(3).saturating_add(8);
+        let mut pool = Self {
+            dim,
+            store_vel,
+            stride,
+            slab: Vec::with_capacity(initial_cap.saturating_mul(stride)),
+            meta: Vec::with_capacity(initial_cap),
+            free: Vec::with_capacity(initial_cap),
+        };
+        let _sentinel = pool.alloc();
+        pool
     }
 
-    /// Point `slot` at `state`; the old point returns to the pool with its last reference.
-    fn assign(&mut self, slot: &mut Arc<OrbitState>, state: &Arc<OrbitState>) {
-        let mut old = core::mem::replace(slot, Arc::clone(state));
-        if Arc::get_mut(&mut old).is_some() {
-            self.free.push(old);
+    /// Reconfigure `store_vel` when a chain switches between diagonal and non-diagonal metrics.
+    fn reset_with_vel(&mut self, store_vel: bool) -> OrbitId {
+        self.store_vel = store_vel;
+        self.stride = self.dim * if store_vel { 4 } else { 3 };
+        self.slab.clear();
+        self.meta.clear();
+        self.free.clear();
+        self.alloc()
+    }
+
+    /// Allocate a fresh slot with `refcount == 1`.
+    #[inline]
+    fn alloc(&mut self) -> OrbitId {
+        if let Some(id) = self.free.pop() {
+            let m = &mut self.meta[id as usize];
+            debug_assert_eq!(m.refcount, 0);
+            m.refcount = 1;
+            return OrbitId(id);
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let id = self.meta.len() as u32;
+        self.slab.resize(self.slab.len() + self.stride, 0.0);
+        self.meta.push(OrbitMeta {
+            lp: f64::NEG_INFINITY,
+            h: f64::INFINITY,
+            log_path: 0.0,
+            refcount: 1,
+        });
+        OrbitId(id)
+    }
+
+    #[inline]
+    fn retain(&mut self, id: OrbitId) {
+        let m = &mut self.meta[id.0 as usize];
+        debug_assert!(m.refcount > 0);
+        m.refcount += 1;
+    }
+
+    #[inline]
+    fn release(&mut self, id: OrbitId) {
+        let m = &mut self.meta[id.0 as usize];
+        debug_assert!(m.refcount > 0);
+        m.refcount -= 1;
+        if m.refcount == 0 {
+            self.free.push(id.0);
+        }
+    }
+
+    /// Point `slot` at `state`, updating non-atomic refcounts and recycling dead slots.
+    #[inline]
+    fn assign(&mut self, slot: &mut OrbitId, state: OrbitId) {
+        let old = *slot;
+        if old == state {
+            return;
+        }
+        self.retain(state);
+        *slot = state;
+        self.release(old);
+    }
+
+    /// Move an already-owned (`refcount >= 1`) `owned` handle into `slot` without an extra
+    /// retain/release pair.
+    #[inline]
+    fn move_into(&mut self, slot: &mut OrbitId, owned: OrbitId) {
+        let old = core::mem::replace(slot, owned);
+        self.release(old);
+    }
+
+    /// Assign an owned (`refcount == 1`) leaf `owned` to all three subtree slots `(a, b, c)`.
+    #[inline]
+    fn set_triple(&mut self, a: &mut OrbitId, b: &mut OrbitId, c: &mut OrbitId, owned: OrbitId) {
+        let old_a = core::mem::replace(a, owned);
+        let old_b = core::mem::replace(b, owned);
+        let old_c = core::mem::replace(c, owned);
+        self.meta[owned.0 as usize].refcount += 2;
+        self.release(old_a);
+        self.release(old_b);
+        self.release(old_c);
+    }
+
+    #[inline]
+    fn meta(&self, id: OrbitId) -> OrbitMeta {
+        self.meta[id.0 as usize]
+    }
+
+    #[inline]
+    fn set_meta(&mut self, id: OrbitId, lp: f64, h: f64, log_path: f64) {
+        let m = &mut self.meta[id.0 as usize];
+        m.lp = lp;
+        m.h = h;
+        m.log_path = log_path;
+    }
+
+    #[inline]
+    fn theta(&self, id: OrbitId) -> &[f64] {
+        let base = (id.0 as usize) * self.stride;
+        &self.slab[base..base + self.dim]
+    }
+
+    #[inline]
+    fn p(&self, id: OrbitId) -> &[f64] {
+        let base = (id.0 as usize) * self.stride + self.dim;
+        &self.slab[base..base + self.dim]
+    }
+
+    #[inline]
+    fn grad(&self, id: OrbitId) -> &[f64] {
+        let base = (id.0 as usize) * self.stride + 2 * self.dim;
+        &self.slab[base..base + self.dim]
+    }
+
+    #[inline]
+    fn vel(&self, id: OrbitId) -> &[f64] {
+        debug_assert!(self.store_vel);
+        let base = (id.0 as usize) * self.stride + 3 * self.dim;
+        &self.slab[base..base + self.dim]
+    }
+
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    fn slot_mut(
+        &mut self,
+        id: OrbitId,
+    ) -> (&mut [f64], &mut [f64], &mut [f64], Option<&mut [f64]>) {
+        let dim = self.dim;
+        let base = (id.0 as usize) * self.stride;
+        let slice = &mut self.slab[base..base + self.stride];
+        let (theta, rest) = slice.split_at_mut(dim);
+        let (p, rest) = rest.split_at_mut(dim);
+        let (grad, vel_rest) = rest.split_at_mut(dim);
+        let vel = if self.store_vel {
+            Some(&mut vel_rest[..dim])
+        } else {
+            None
+        };
+        (theta, p, grad, vel)
+    }
+
+    /// Borrow `(p, vel)` of a non-diagonal slot simultaneously without copying.
+    #[inline]
+    fn p_and_vel_mut(&mut self, id: OrbitId) -> (&[f64], &mut [f64]) {
+        debug_assert!(self.store_vel);
+        let dim = self.dim;
+        let base = (id.0 as usize) * self.stride;
+        let slice = &mut self.slab[base..base + self.stride];
+        let (_, rest) = slice.split_at_mut(dim);
+        let (p, rest) = rest.split_at_mut(dim);
+        let (_, vel) = rest.split_at_mut(dim);
+        (p, &mut vel[..dim])
+    }
+
+    /// Disjoint borrow of immutable `src` and mutable `dst` slots inside the flat slab.
+    #[inline]
+    fn split_pair_mut(&mut self, src: OrbitId, dst: OrbitId) -> (&[f64], &mut [f64]) {
+        assert_ne!(src, dst);
+        let s = self.stride;
+        let i = src.0 as usize;
+        let j = dst.0 as usize;
+        if i < j {
+            let (lo, hi) = self.slab.split_at_mut(j * s);
+            (&lo[i * s..(i + 1) * s], &mut hi[..s])
+        } else {
+            let (lo, hi) = self.slab.split_at_mut(i * s);
+            (&hi[..s], &mut lo[j * s..(j + 1) * s])
         }
     }
 }
@@ -5538,9 +5718,9 @@ impl OrbitPool {
 /// Subtree of the recursive multinomial NUTS construction (reused across steps).
 #[derive(Debug)]
 struct SubTree {
-    minus: Arc<OrbitState>,
-    plus: Arc<OrbitState>,
-    prop: Arc<OrbitState>,
+    minus: OrbitId,
+    plus: OrbitId,
+    prop: OrbitId,
     p_sum: Vec<f64>,
     min_h: f64,
     max_h: f64,
@@ -5552,11 +5732,14 @@ struct SubTree {
 }
 
 impl SubTree {
-    fn new(dim: usize, origin: &Arc<OrbitState>) -> Self {
+    fn new(dim: usize, pool: &mut OrbitPool, origin: OrbitId) -> Self {
+        pool.retain(origin);
+        pool.retain(origin);
+        pool.retain(origin);
         Self {
-            minus: Arc::clone(origin),
-            plus: Arc::clone(origin),
-            prop: Arc::clone(origin),
+            minus: origin,
+            plus: origin,
+            prop: origin,
             p_sum: vec![0.0; dim],
             min_h: f64::INFINITY,
             max_h: f64::NEG_INFINITY,
@@ -5566,6 +5749,15 @@ impl SubTree {
             sum_alpha: 0.0,
             n_alpha: 0,
         }
+    }
+
+    fn reset_handles(&mut self, pool: &mut OrbitPool, origin: OrbitId) {
+        pool.retain(origin);
+        pool.retain(origin);
+        pool.retain(origin);
+        self.minus = origin;
+        self.plus = origin;
+        self.prop = origin;
     }
 }
 
@@ -5586,13 +5778,12 @@ struct NutsWorkspace {
     walnuts_g_next: Vec<f64>,
     vel: Vec<f64>,
     p_sum: Vec<f64>,
-    p_sum_tmp: Vec<f64>,
     pool: OrbitPool,
     /// Point the next step starts from.
-    start: Arc<OrbitState>,
+    start: OrbitId,
     /// Edges of the main orbit.
-    minus: Arc<OrbitState>,
-    plus: Arc<OrbitState>,
+    minus: OrbitId,
+    plus: OrbitId,
     n_walnuts_reversibility_rejects: u64,
     hit_max_treedepth: bool,
     subdivided: bool,
@@ -5602,44 +5793,87 @@ struct NutsWorkspace {
 
 impl NutsWorkspace {
     fn new(dim: usize, max_tree_depth: usize) -> Self {
-        let origin = Arc::new(OrbitState::new(dim));
+        let mut pool = OrbitPool::new(dim, false, max_tree_depth);
+        let origin = OrbitId(0);
+        // `origin` starts with refcount == 1 (used for `start`); retain for `minus` and `plus`.
+        pool.retain(origin);
+        pool.retain(origin);
+        let cur_sub = SubTree::new(dim, &mut pool, origin);
+        let first_stack = (0..max_tree_depth)
+            .map(|_| SubTree::new(dim, &mut pool, origin))
+            .collect();
         Self {
             p0: vec![0.0; dim],
             p_half: vec![0.0; dim],
             theta_new: vec![0.0; dim],
             grad_new: vec![0.0; dim],
             p_new: vec![0.0; dim],
-            vel_new: vec![0.0; dim],
-            walnuts_q: vec![0.0; dim],
-            walnuts_p: vec![0.0; dim],
-            walnuts_g: vec![0.0; dim],
-            walnuts_q_next: vec![0.0; dim],
-            walnuts_p_next: vec![0.0; dim],
-            walnuts_g_next: vec![0.0; dim],
+            vel_new: Vec::new(),
+            walnuts_q: Vec::new(),
+            walnuts_p: Vec::new(),
+            walnuts_g: Vec::new(),
+            walnuts_q_next: Vec::new(),
+            walnuts_p_next: Vec::new(),
+            walnuts_g_next: Vec::new(),
             vel: vec![0.0; dim],
             p_sum: vec![0.0; dim],
-            p_sum_tmp: vec![0.0; dim],
-            pool: OrbitPool {
-                dim,
-                free: Vec::new(),
-            },
-            start: Arc::clone(&origin),
-            minus: Arc::clone(&origin),
-            plus: Arc::clone(&origin),
+            pool,
+            start: origin,
+            minus: origin,
+            plus: origin,
             n_walnuts_reversibility_rejects: 0,
             hit_max_treedepth: false,
             subdivided: false,
-            cur_sub: SubTree::new(dim, &origin),
-            first_stack: (0..max_tree_depth)
-                .map(|_| SubTree::new(dim, &origin))
-                .collect(),
+            cur_sub,
+            first_stack,
         }
     }
 
-    /// Start the next step from a new point filled by `fill`.
-    fn start_from(&mut self, fill: impl FnOnce(&mut OrbitState)) {
-        let state = self.pool.build(fill);
-        self.pool.assign(&mut self.start, &state);
+    /// Ensure the flat-slab pool's `vel` storage matches `metric.is_diagonal()`.
+    #[inline]
+    fn ensure_pool_for_metric(&mut self, metric: &LowRankDiagMetric) {
+        let need_vel = !metric.is_diagonal();
+        if self.pool.store_vel != need_vel {
+            let origin = self.pool.reset_with_vel(need_vel);
+            self.pool.retain(origin);
+            self.pool.retain(origin);
+            self.start = origin;
+            self.minus = origin;
+            self.plus = origin;
+            self.cur_sub.reset_handles(&mut self.pool, origin);
+            for sub in &mut self.first_stack {
+                sub.reset_handles(&mut self.pool, origin);
+            }
+        }
+    }
+
+    /// Start the next step from a new point filled by `fill`, returning `(lp, h, log_path)`.
+    fn start_from(
+        &mut self,
+        fill: impl FnOnce(&mut [f64], &mut [f64], &mut [f64], Option<&mut [f64]>) -> (f64, f64, f64),
+    ) {
+        let id = self.pool.alloc();
+        let (theta, p, grad, vel) = self.pool.slot_mut(id);
+        let (lp, h, log_path) = fill(theta, p, grad, vel);
+        self.pool.set_meta(id, lp, h, log_path);
+        self.pool.move_into(&mut self.start, id);
+    }
+
+    /// Lazily allocate WALNUTS micro-stepping scratch buffers on first `k > 0` subdivision.
+    #[cold]
+    fn ensure_walnuts_scratch(&mut self, need_vel: bool) {
+        let dim = self.pool.dim;
+        if self.walnuts_q.len() != dim {
+            self.walnuts_q.resize(dim, 0.0);
+            self.walnuts_p.resize(dim, 0.0);
+            self.walnuts_g.resize(dim, 0.0);
+            self.walnuts_q_next.resize(dim, 0.0);
+            self.walnuts_p_next.resize(dim, 0.0);
+            self.walnuts_g_next.resize(dim, 0.0);
+        }
+        if need_vel && self.vel_new.len() != dim {
+            self.vel_new.resize(dim, 0.0);
+        }
     }
 }
 
@@ -5706,7 +5940,7 @@ fn leapfrog_step_in_place<E: GradEvaluator>(
         }
     }
 
-    match eval.log_density_grad(theta_new, grad_new) {
+    match eval.log_density_grad_checked_caller(theta_new, grad_new) {
         Ok(EvalOutcome::Finite(lp_new)) => {
             if !lp_new.is_finite() {
                 return Ok(None);
@@ -5912,7 +6146,7 @@ fn omelyan_mn2_step_in_place<E: GradEvaluator>(
     }
 
     // Stage 3: evaluate midpoint gradient.
-    match eval.log_density_grad(theta_new, grad_new) {
+    match eval.log_density_grad_checked_caller(theta_new, grad_new) {
         Ok(EvalOutcome::Finite(lp_mid)) => {
             if !lp_mid.is_finite() {
                 return Ok(None);
@@ -5964,7 +6198,7 @@ fn omelyan_mn2_step_in_place<E: GradEvaluator>(
     }
 
     // Stage 6 (endpoint eval) + Stage 7 (closing kick).
-    match eval.log_density_grad(theta_new, grad_new) {
+    match eval.log_density_grad_checked_caller(theta_new, grad_new) {
         Ok(EvalOutcome::Finite(lp_new)) => {
             if !lp_new.is_finite() {
                 return Ok(None);
@@ -6151,22 +6385,34 @@ pub fn walnuts_step_probe<E: GradEvaluator>(
     };
     let metric = LowRankDiagMetric::diagonal(inv_mass);
     let h_start = -lp0 + metric.kinetic_energy(p);
-    ws.start_from(|st| {
-        st.theta.copy_from_slice(theta);
-        st.p.copy_from_slice(p);
-        st.grad = grad;
-        st.lp = lp0;
-        st.h = h_start;
+    ws.start_from(|st_theta, st_p, st_grad, _| {
+        st_theta.copy_from_slice(theta);
+        st_p.copy_from_slice(p);
+        st_grad.copy_from_slice(&grad);
+        (lp0, h_start, 0.0)
     });
-    match walnuts_leapfrog_step_with_h(eval, &metric, h, Some(h_start), config, None, &mut ws)? {
-        WalnutsStepOutcome::Accepted { lp, halvings, .. } => Ok(WalnutsProbeOutcome::Accepted {
-            theta: ws.theta_new,
-            p: ws.p_new,
-            lp,
-            halvings,
-        }),
-        WalnutsStepOutcome::ReversibilityRejected => Ok(WalnutsProbeOutcome::ReversibilityRejected),
-        WalnutsStepOutcome::Divergent => Ok(WalnutsProbeOutcome::Divergent),
+    let dst = ws.pool.alloc();
+    let res =
+        walnuts_leapfrog_step_with_h(eval, &metric, h, Some(h_start), config, None, dst, &mut ws)?;
+    match res {
+        WalnutsStepOutcome::Accepted { lp, halvings, .. } => {
+            let out = WalnutsProbeOutcome::Accepted {
+                theta: ws.pool.theta(dst).to_vec(),
+                p: ws.pool.p(dst).to_vec(),
+                lp,
+                halvings,
+            };
+            ws.pool.release(dst);
+            Ok(out)
+        }
+        WalnutsStepOutcome::ReversibilityRejected => {
+            ws.pool.release(dst);
+            Ok(WalnutsProbeOutcome::ReversibilityRejected)
+        }
+        WalnutsStepOutcome::Divergent => {
+            ws.pool.release(dst);
+            Ok(WalnutsProbeOutcome::Divergent)
+        }
     }
 }
 
@@ -6237,10 +6483,13 @@ fn walnuts_leapfrog_step<E: GradEvaluator>(
     level_rng: Option<&mut Substream>,
     ws: &mut NutsWorkspace,
 ) -> Result<WalnutsStepOutcome, OracleError> {
-    walnuts_leapfrog_step_with_h(eval, metric, h, None, config, level_rng, ws)
+    let dst = ws.pool.alloc();
+    let out = walnuts_leapfrog_step_with_h(eval, metric, h, None, config, level_rng, dst, ws)?;
+    ws.pool.release(dst);
+    Ok(out)
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn walnuts_leapfrog_step_with_h<E: GradEvaluator>(
     eval: &mut E,
     metric: &LowRankDiagMetric,
@@ -6248,24 +6497,35 @@ fn walnuts_leapfrog_step_with_h<E: GradEvaluator>(
     precomputed_start_h: Option<f64>,
     config: &NutsConfig,
     mut level_rng: Option<&mut Substream>,
+    dst: OrbitId,
     ws: &mut NutsWorkspace,
 ) -> Result<WalnutsStepOutcome, OracleError> {
-    // Fast path: WALNUTS disabled or k_max == 0 -> single configured symplectic macro-step.
+    let dim = ws.pool.dim;
+    let store_vel = ws.pool.store_vel;
+    // Fast path: WALNUTS disabled or k_max == 0 -> single configured symplectic macro-step
+    // writing directly into the flat-slab `dst` slot with zero copies or swaps.
     if !config.enable_walnuts_microstep || config.walnuts_max_halvings == 0 {
+        let (src_sl, dst_sl) = ws.pool.split_pair_mut(ws.start, dst);
+        let (src_theta, src_rest) = src_sl.split_at(dim);
+        let (src_p, src_rest) = src_rest.split_at(dim);
+        let src_grad = &src_rest[..dim];
+        let (dst_theta, dst_rest) = dst_sl.split_at_mut(dim);
+        let (dst_p, dst_rest) = dst_rest.split_at_mut(dim);
+        let dst_grad = &mut dst_rest[..dim];
         return Ok(
             match symplectic_step_in_place(
                 eval,
-                &ws.start.theta,
-                &ws.start.p,
-                &ws.start.grad,
+                src_theta,
+                src_p,
+                src_grad,
                 metric,
                 h,
                 config.integrator,
                 &mut ws.p_half,
                 &mut ws.vel,
-                &mut ws.theta_new,
-                &mut ws.grad_new,
-                &mut ws.p_new,
+                dst_theta,
+                dst_grad,
+                dst_p,
             )? {
                 Some(lp1) => WalnutsStepOutcome::Accepted {
                     lp: lp1,
@@ -6281,8 +6541,10 @@ fn walnuts_leapfrog_step_with_h<E: GradEvaluator>(
 
     let tolerance = config.walnuts_delta_h;
     let k_max = walnuts_cap_halvings(config.walnuts_max_halvings);
-    let h_start =
-        precomputed_start_h.unwrap_or_else(|| -ws.start.lp + metric.kinetic_energy(&ws.start.p));
+    let h_start = precomputed_start_h.unwrap_or_else(|| {
+        let m = ws.pool.meta(ws.start);
+        -m.lp + metric.kinetic_energy(ws.pool.p(ws.start))
+    });
     if !h_start.is_finite() {
         return Ok(WalnutsStepOutcome::Divergent);
     }
@@ -6298,34 +6560,48 @@ fn walnuts_leapfrog_step_with_h<E: GradEvaluator>(
             None
         };
         let (lp, h_end) = if k == 0 {
-            // Zero-copy fast path for `k == 0` (1 step directly from `start_*` into `*_new`).
+            // Zero-copy fast path for `k == 0` (1 step directly from `start` into flat-slab `dst`).
+            let (src_sl, dst_sl) = ws.pool.split_pair_mut(ws.start, dst);
+            let (src_theta, src_rest) = src_sl.split_at(dim);
+            let (src_p, src_rest) = src_rest.split_at(dim);
+            let src_grad = &src_rest[..dim];
+            let (dst_theta, dst_rest) = dst_sl.split_at_mut(dim);
+            let (dst_p, dst_rest) = dst_rest.split_at_mut(dim);
+            let (dst_grad, dst_vel_rest) = dst_rest.split_at_mut(dim);
             let Some(lp0) = leapfrog_step_in_place(
                 eval,
-                &ws.start.theta,
-                &ws.start.p,
-                &ws.start.grad,
+                src_theta,
+                src_p,
+                src_grad,
                 metric,
                 h,
                 &mut ws.p_half,
                 &mut ws.vel,
-                &mut ws.theta_new,
-                &mut ws.grad_new,
-                &mut ws.p_new,
+                dst_theta,
+                dst_grad,
+                dst_p,
             )?
             else {
                 continue;
             };
-            metric.apply_inv_mass(&ws.p_new, &mut ws.vel_new);
-            let e0 = -lp0 + 0.5 * simd::dot(&ws.p_new, &ws.vel_new);
+            let ke = if store_vel {
+                let dst_vel = &mut dst_vel_rest[..dim];
+                metric.apply_inv_mass(dst_p, dst_vel);
+                0.5 * simd::dot(dst_p, dst_vel)
+            } else {
+                metric.kinetic_energy(dst_p)
+            };
+            let e0 = -lp0 + ke;
             if !e0.is_finite() {
                 continue;
             }
             (lp0, e0)
         } else {
-            ws.walnuts_q.copy_from_slice(&ws.start.theta);
-            ws.walnuts_p.copy_from_slice(&ws.start.p);
-            ws.walnuts_g.copy_from_slice(&ws.start.grad);
-            let Some(res) = dyadic_trial(eval, metric, h, k, true, ws)? else {
+            ws.ensure_walnuts_scratch(store_vel);
+            ws.walnuts_q.copy_from_slice(ws.pool.theta(ws.start));
+            ws.walnuts_p.copy_from_slice(ws.pool.p(ws.start));
+            ws.walnuts_g.copy_from_slice(ws.pool.grad(ws.start));
+            let Some(res) = dyadic_trial(eval, metric, h, k, store_vel, ws)? else {
                 continue;
             };
             res
@@ -6348,18 +6624,22 @@ fn walnuts_leapfrog_step_with_h<E: GradEvaluator>(
             continue;
         }
         if k > 0 {
-            core::mem::swap(&mut ws.theta_new, &mut ws.walnuts_q);
-            core::mem::swap(&mut ws.p_new, &mut ws.walnuts_p);
-            core::mem::swap(&mut ws.grad_new, &mut ws.walnuts_g);
+            let (dst_theta, dst_p, dst_grad, dst_vel) = ws.pool.slot_mut(dst);
+            dst_theta.copy_from_slice(&ws.walnuts_q);
+            dst_p.copy_from_slice(&ws.walnuts_p);
+            dst_grad.copy_from_slice(&ws.walnuts_g);
+            if let Some(vel) = dst_vel {
+                vel.copy_from_slice(&ws.vel_new);
+            }
         }
 
         // Only coarser levels need a reverse trial. For k=0 the ratio is
         // exactly one and the entire step costs one gradient evaluation.
         let mut log_reverse = 0.0;
         for j in 0..k {
-            ws.walnuts_q.copy_from_slice(&ws.theta_new);
-            ws.walnuts_p.copy_from_slice(&ws.p_new);
-            ws.walnuts_g.copy_from_slice(&ws.grad_new);
+            ws.walnuts_q.copy_from_slice(ws.pool.theta(dst));
+            ws.walnuts_p.copy_from_slice(ws.pool.p(dst));
+            ws.walnuts_g.copy_from_slice(ws.pool.grad(dst));
             if let Some((_, energy)) = dyadic_trial(eval, metric, -h, j, false, ws)? {
                 let reverse_error = (energy - h_end).abs();
                 if level_rng.is_some() {
@@ -6380,7 +6660,7 @@ fn walnuts_leapfrog_step_with_h<E: GradEvaluator>(
     Ok(WalnutsStepOutcome::Divergent)
 }
 
-/// Recursively build a multinomial NUTS subtree into `ws.cur_sub` starting from `ws.start_*`.
+/// Recursively build a multinomial NUTS subtree into `ws.cur_sub` starting from `ws.start`.
 ///
 /// Uses `ws.first_stack[0..depth]` for intermediate subtrees with zero heap allocations.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -6396,15 +6676,19 @@ fn build_tree<E: GradEvaluator>(
     rng: &mut Substream,
     ws: &mut NutsWorkspace,
 ) -> Result<(), OracleError> {
+    debug_assert_eq!(ws.pool.store_vel, !metric.is_diagonal());
     if depth == 0 {
+        let start_meta = ws.pool.meta(ws.start);
+        let dst = ws.pool.alloc();
         let level_rng = config.walnuts_randomized.then_some(&mut *rng);
         match walnuts_leapfrog_step_with_h(
             eval,
             metric,
             dir * eps,
-            Some(ws.start.h),
+            Some(start_meta.h),
             config,
             level_rng,
+            dst,
             ws,
         )? {
             WalnutsStepOutcome::Accepted {
@@ -6415,15 +6699,20 @@ fn build_tree<E: GradEvaluator>(
                 log_ratio,
             } => {
                 let h1 = energy.unwrap_or_else(|| {
-                    metric.apply_inv_mass(&ws.p_new, &mut ws.vel_new);
-                    -lp1 + 0.5 * simd::dot(&ws.p_new, &ws.vel_new)
+                    if ws.pool.store_vel {
+                        let (dst_p, dst_vel) = ws.pool.p_and_vel_mut(dst);
+                        metric.apply_inv_mass(dst_p, dst_vel);
+                        -lp1 + 0.5 * simd::dot(dst_p, dst_vel)
+                    } else {
+                        -lp1 + metric.kinetic_energy(ws.pool.p(dst))
+                    }
                 });
                 let delta_h = h1 - h0;
                 // Strictly edge-symmetric divergence guard: |H(z_next) - H(z_prev)| <= max_delta_h,
                 // paired with orbit-intrinsic dyadic subtree/merged-tree diameter guards
                 // max_H - min_H <= max_delta_h so orbit validity is 100% invariant to starting state.
-                let divergent = !walnuts_energy_guard_f64(ws.start.h, h1, config.max_delta_h);
-                let next_log_path = ws.start.log_path + log_ratio;
+                let divergent = !walnuts_energy_guard_f64(start_meta.h, h1, config.max_delta_h);
+                let next_log_path = start_meta.log_path + log_ratio;
                 let log_w = if divergent {
                     f64::NEG_INFINITY
                 } else {
@@ -6441,28 +6730,12 @@ fn build_tree<E: GradEvaluator>(
                 } else {
                     (-delta_h).exp().min(1.0)
                 };
+                ws.pool.set_meta(dst, lp1, h1, next_log_path);
                 let NutsWorkspace {
-                    pool,
-                    theta_new,
-                    p_new,
-                    grad_new,
-                    vel_new,
-                    cur_sub: sub,
-                    ..
+                    pool, cur_sub: sub, ..
                 } = ws;
-                let state = pool.build(|st| {
-                    core::mem::swap(&mut st.theta, theta_new);
-                    core::mem::swap(&mut st.p, p_new);
-                    core::mem::swap(&mut st.grad, grad_new);
-                    core::mem::swap(&mut st.vel, vel_new);
-                    st.lp = lp1;
-                    st.h = h1;
-                    st.log_path = next_log_path;
-                });
-                sub.p_sum.copy_from_slice(&state.p);
-                pool.assign(&mut sub.minus, &state);
-                pool.assign(&mut sub.plus, &state);
-                pool.assign(&mut sub.prop, &state);
+                sub.p_sum.copy_from_slice(pool.p(dst));
+                pool.set_triple(&mut sub.minus, &mut sub.plus, &mut sub.prop, dst);
                 sub.min_h = h1;
                 sub.max_h = h1;
                 sub.log_sum_weight = log_w;
@@ -6473,6 +6746,7 @@ fn build_tree<E: GradEvaluator>(
             }
             failure @ (WalnutsStepOutcome::ReversibilityRejected
             | WalnutsStepOutcome::Divergent) => {
+                ws.pool.release(dst);
                 let divergent = matches!(failure, WalnutsStepOutcome::Divergent);
                 ws.n_walnuts_reversibility_rejects += u64::from(!divergent);
                 let NutsWorkspace {
@@ -6481,9 +6755,10 @@ fn build_tree<E: GradEvaluator>(
                     cur_sub: sub,
                     ..
                 } = ws;
-                pool.assign(&mut sub.minus, start);
-                pool.assign(&mut sub.plus, start);
-                pool.assign(&mut sub.prop, start);
+                let start_id = *start;
+                pool.assign(&mut sub.minus, start_id);
+                pool.assign(&mut sub.plus, start_id);
+                pool.assign(&mut sub.prop, start_id);
                 sub.min_h = f64::INFINITY;
                 sub.max_h = f64::NEG_INFINITY;
                 sub.log_sum_weight = f64::NEG_INFINITY;
@@ -6512,10 +6787,10 @@ fn build_tree<E: GradEvaluator>(
         return Ok(());
     }
 
-    // Save `first` subtree into `first_stack[depth - 1]` via O(1) pointer swap.
+    // Save `first` subtree into `first_stack[depth - 1]` via O(1) swap.
     core::mem::swap(&mut ws.cur_sub, &mut ws.first_stack[depth - 1]);
     let first = &ws.first_stack[depth - 1];
-    let edge = if dir < 0.0 { &first.minus } else { &first.plus };
+    let edge = if dir < 0.0 { first.minus } else { first.plus };
     ws.pool.assign(&mut ws.start, edge);
 
     build_tree(
@@ -6562,7 +6837,7 @@ fn build_tree<E: GradEvaluator>(
                 (&*first, &*second)
             };
             second.valid =
-                check_merged_no_u_turn(left.span(), right.span(), depth >= 2, &mut ws.p_sum_tmp);
+                check_merged_no_u_turn(&ws.pool, metric, left.span(), right.span(), depth >= 2);
         }
     }
 
@@ -6620,19 +6895,23 @@ fn nuts_transition_with_walnuts_da<E: GradEvaluator>(
     rng: &mut Substream,
     ws: &mut NutsWorkspace,
 ) -> Result<(f64, bool, f64), OracleError> {
-    ws.start_from(|st| {
-        metric.sample_momentum(rng, &mut st.p);
-        metric.apply_inv_mass(&st.p, &mut st.vel);
-        st.theta.copy_from_slice(theta);
-        st.grad.copy_from_slice(grad);
-        st.lp = *lp;
-        st.h = -(*lp) + 0.5 * simd::dot(&st.p, &st.vel);
-        st.log_path = 0.0;
+    ws.ensure_pool_for_metric(metric);
+    ws.start_from(|st_theta, st_p, st_grad, st_vel| {
+        metric.sample_momentum(rng, st_p);
+        st_theta.copy_from_slice(theta);
+        st_grad.copy_from_slice(grad);
+        let ke = if let Some(vel) = st_vel {
+            metric.apply_inv_mass(st_p, vel);
+            0.5 * simd::dot(st_p, vel)
+        } else {
+            metric.kinetic_energy(st_p)
+        };
+        (*lp, -(*lp) + ke, 0.0)
     });
-    let h0 = ws.start.h;
-    ws.pool.assign(&mut ws.minus, &ws.start);
-    ws.pool.assign(&mut ws.plus, &ws.start);
-    ws.p_sum.copy_from_slice(&ws.start.p);
+    let h0 = ws.pool.meta(ws.start).h;
+    ws.pool.assign(&mut ws.minus, ws.start);
+    ws.pool.assign(&mut ws.plus, ws.start);
+    ws.p_sum.copy_from_slice(ws.pool.p(ws.start));
 
     let mut min_h = h0;
     let mut max_h = h0;
@@ -6656,7 +6935,7 @@ fn nuts_transition_with_walnuts_da<E: GradEvaluator>(
 
     for depth in 0..effective_max_depth {
         let dir = if rng.uniform_f64() < 0.5 { -1.0 } else { 1.0 };
-        let edge = if dir < 0.0 { &ws.minus } else { &ws.plus };
+        let edge = if dir < 0.0 { ws.minus } else { ws.plus };
         ws.pool.assign(&mut ws.start, edge);
 
         build_tree(
@@ -6696,23 +6975,24 @@ fn nuts_transition_with_walnuts_da<E: GradEvaluator>(
             // accept proposal from new subtree with probability min(1, w_sub / w_main).
             let accept_prob = (ws.cur_sub.log_sum_weight - log_sum_w).exp().min(1.0);
             if rng.uniform_f64() < accept_prob {
-                let prop = &ws.cur_sub.prop;
-                theta.copy_from_slice(&prop.theta);
-                grad.copy_from_slice(&prop.grad);
-                *lp = prop.lp;
-                current_energy = prop.h;
+                let prop = ws.cur_sub.prop;
+                let prop_meta = ws.pool.meta(prop);
+                theta.copy_from_slice(ws.pool.theta(prop));
+                grad.copy_from_slice(ws.pool.grad(prop));
+                *lp = prop_meta.lp;
+                current_energy = prop_meta.h;
             }
         }
 
         let turn_ok = ws.cur_sub.valid && {
             let main = OrbitSpan {
-                minus: &ws.minus,
-                plus: &ws.plus,
+                minus: ws.minus,
+                plus: ws.plus,
                 p_sum: &ws.p_sum,
             };
             let new = ws.cur_sub.span();
             let (left, right) = if dir < 0.0 { (new, main) } else { (main, new) };
-            check_merged_no_u_turn(left, right, depth >= 1, &mut ws.p_sum_tmp)
+            check_merged_no_u_turn(&ws.pool, metric, left, right, depth >= 1)
         };
 
         for (dst, &src) in ws.p_sum.iter_mut().zip(ws.cur_sub.p_sum.iter()) {
@@ -9761,13 +10041,11 @@ mod tests {
     /// Start a one-dimensional workspace at `(theta, p, grad)`.
     fn set_start(ws: &mut NutsWorkspace, point: [f64; 3], lp: f64, h: f64, log_path: f64) {
         let [theta, p, grad] = point;
-        ws.start_from(|st| {
-            st.theta[0] = theta;
-            st.p[0] = p;
-            st.grad[0] = grad;
-            st.lp = lp;
-            st.h = h;
-            st.log_path = log_path;
+        ws.start_from(|st_theta, st_p, st_grad, _| {
+            st_theta[0] = theta;
+            st_p[0] = p;
+            st_grad[0] = grad;
+            (lp, h, log_path)
         });
     }
 
@@ -10908,8 +11186,10 @@ mod tests {
             .unwrap();
             let sub = &ws.cur_sub;
             assert!(sub.valid && !sub.divergent);
-            assert!((sub.minus.log_path - (-0.75 + ratio)).abs() < 1e-12);
-            assert_eq!(sub.minus.log_path.to_bits(), sub.plus.log_path.to_bits());
+            let minus_lp = ws.pool.meta(sub.minus).log_path;
+            let plus_lp = ws.pool.meta(sub.plus).log_path;
+            assert!((minus_lp - (-0.75 + ratio)).abs() < 1e-12);
+            assert_eq!(minus_lp.to_bits(), plus_lp.to_bits());
             assert!((sub.log_sum_weight - (-0.15625 - 0.75 + ratio)).abs() < 1e-12);
         }
     }
@@ -10986,17 +11266,20 @@ mod tests {
             &mut ws,
         )
         .unwrap();
-        let fwd_log_path = ws.cur_sub.minus.log_path;
+        let fwd_log_path = ws.pool.meta(ws.cur_sub.minus).log_path;
         let fwd_log_w = ws.cur_sub.log_sum_weight;
         assert!(ws.cur_sub.valid && !ws.cur_sub.divergent);
         assert_eq!(ws.n_walnuts_reversibility_rejects, 0);
         assert_eq!(eval.eval_count, 4);
-        assert!((ws.cur_sub.plus.theta[0] - (-1.5)).abs() < 1e-12);
-        assert!((ws.cur_sub.plus.p[0] - (-0.25)).abs() < 1e-12);
-        assert!((ws.cur_sub.plus.grad[0] - 1.5).abs() < 1e-12);
-        assert!((ws.cur_sub.plus.lp - (-1.125)).abs() < 1e-12);
-        assert!((ws.cur_sub.plus.h - 1.15625).abs() < 1e-12);
-        assert_eq!(fwd_log_path.to_bits(), ws.cur_sub.plus.log_path.to_bits());
+        assert!((ws.pool.theta(ws.cur_sub.plus)[0] - (-1.5)).abs() < 1e-12);
+        assert!((ws.pool.p(ws.cur_sub.plus)[0] - (-0.25)).abs() < 1e-12);
+        assert!((ws.pool.grad(ws.cur_sub.plus)[0] - 1.5).abs() < 1e-12);
+        assert!((ws.pool.meta(ws.cur_sub.plus).lp - (-1.125)).abs() < 1e-12);
+        assert!((ws.pool.meta(ws.cur_sub.plus).h - 1.15625).abs() < 1e-12);
+        assert_eq!(
+            fwd_log_path.to_bits(),
+            ws.pool.meta(ws.cur_sub.plus).log_path.to_bits()
+        );
         assert!((fwd_log_path - expected_fwd_log_path).abs() < 1e-12);
         assert!((fwd_log_w - expected_fwd_log_w).abs() < 1e-12);
 
@@ -11023,17 +11306,20 @@ mod tests {
             &mut ws,
         )
         .unwrap();
-        let rev_log_path = ws.cur_sub.minus.log_path;
+        let rev_log_path = ws.pool.meta(ws.cur_sub.minus).log_path;
         let rev_log_w = ws.cur_sub.log_sum_weight;
         assert!(ws.cur_sub.valid && !ws.cur_sub.divergent);
         assert_eq!(ws.n_walnuts_reversibility_rejects, 0);
         assert_eq!(eval.eval_count, 4);
-        assert!((ws.cur_sub.minus.theta[0] - 1.0).abs() < 1e-12);
-        assert!((ws.cur_sub.minus.p[0] - (-1.0)).abs() < 1e-12);
-        assert!((ws.cur_sub.minus.grad[0] - (-1.0)).abs() < 1e-12);
-        assert!((ws.cur_sub.minus.lp - (-0.5)).abs() < 1e-12);
-        assert!((ws.cur_sub.minus.h - 1.0).abs() < 1e-12);
-        assert_eq!(rev_log_path.to_bits(), ws.cur_sub.plus.log_path.to_bits());
+        assert!((ws.pool.theta(ws.cur_sub.minus)[0] - 1.0).abs() < 1e-12);
+        assert!((ws.pool.p(ws.cur_sub.minus)[0] - (-1.0)).abs() < 1e-12);
+        assert!((ws.pool.grad(ws.cur_sub.minus)[0] - (-1.0)).abs() < 1e-12);
+        assert!((ws.pool.meta(ws.cur_sub.minus).lp - (-0.5)).abs() < 1e-12);
+        assert!((ws.pool.meta(ws.cur_sub.minus).h - 1.0).abs() < 1e-12);
+        assert_eq!(
+            rev_log_path.to_bits(),
+            ws.pool.meta(ws.cur_sub.plus).log_path.to_bits()
+        );
         assert!((rev_log_path - (-expected_fwd_log_path)).abs() < 1e-12);
         assert!((fwd_log_path + rev_log_path).abs() < 1e-12);
         assert!((fwd_log_w + rev_log_w).abs() < 1e-12);
@@ -12975,8 +13261,8 @@ mod tests {
                 .unwrap();
                 assert!(!div, "unexpected divergence (walnuts={enable_walnuts})");
                 let mut expected_vel = vec![0.0; d64];
-                dense64.apply_inv_mass(&ws.plus.p, &mut expected_vel);
-                for (a, b) in ws.plus.vel.iter().zip(&expected_vel) {
+                dense64.apply_inv_mass(ws.pool.p(ws.plus), &mut expected_vel);
+                for (a, b) in ws.pool.vel(ws.plus).iter().zip(&expected_vel) {
                     assert!((a - b).abs() < 1e-12);
                 }
             }
@@ -13389,6 +13675,131 @@ mod tests {
             normal.n_max_treedepth, 0,
             "expected StandardNormal(2) with max_tree_depth=10 to have 0 treedepth hits"
         );
+    }
+
+    #[test]
+    fn orbit_meta_u32_refcount_preserves_size_and_handles_high_depth() {
+        assert_eq!(
+            core::mem::size_of::<OrbitMeta>(),
+            32,
+            "u32 refcount must fit in OrbitMeta's existing 32-byte layout"
+        );
+        let mut pool = OrbitPool::new(4, false, 4);
+        let origin = OrbitId(0);
+        // Verify u32 refcount handles > u16::MAX retains without wrap-around.
+        let high_refs = u32::from(u16::MAX) + 1024;
+        for _ in 0..high_refs {
+            pool.retain(origin);
+        }
+        assert_eq!(pool.meta[origin.0 as usize].refcount, 1 + high_refs);
+        for _ in 0..high_refs {
+            pool.release(origin);
+        }
+        assert_eq!(pool.meta[origin.0 as usize].refcount, 1);
+    }
+
+    #[test]
+    fn orbit_pool_recycles_slots_and_diag_uturn_matches_dense_vel() {
+        let dim = 17_usize;
+        let max_depth = 6_usize;
+        let mut pool = OrbitPool::new(dim, false, max_depth);
+        let origin = OrbitId(0);
+        // Repeatedly allocate and release slots; slab capacity must stay bounded.
+        for _ in 0..200 {
+            let a = pool.alloc();
+            let b = pool.alloc();
+            let mut slot = origin;
+            pool.retain(origin);
+            pool.assign(&mut slot, a);
+            pool.move_into(&mut slot, b);
+            pool.release(slot);
+            pool.release(a);
+        }
+        assert!(
+            pool.meta.len() <= 8,
+            "expected recycled slab slots, got {} total slots",
+            pool.meta.len()
+        );
+        assert_eq!(pool.meta[origin.0 as usize].refcount, 1);
+
+        // Verify diagonal vel-free `check_merged_no_u_turn` agrees with explicit `vel = D * p`
+        // `dot2_sum` across 64 random configurations.
+        let mut rng = Substream::new(777, PhaseDomain::Production, 0, 0);
+        let diag: Vec<f64> = (0_u32..17).map(|i| 0.3 + 0.17 * f64::from(i)).collect();
+        let m_diag = LowRankDiagMetric::diagonal(&diag);
+        // Non-diagonal metric with identity dense factor has identical `M^{-1} = D`.
+        let mut eye = vec![0.0_f64; dim * dim];
+        for i in 0..dim {
+            eye[i * dim + i] = 1.0;
+        }
+        let m_dense = LowRankDiagMetric::from_dense_cholesky(&diag, &eye);
+        assert!(m_diag.is_diagonal());
+        assert!(!m_dense.is_diagonal());
+
+        let mut pool_d = OrbitPool::new(dim, false, 4);
+        let mut pool_v = OrbitPool::new(dim, true, 4);
+        let ids_d = [
+            pool_d.alloc(),
+            pool_d.alloc(),
+            pool_d.alloc(),
+            pool_d.alloc(),
+        ];
+        let ids_v = [
+            pool_v.alloc(),
+            pool_v.alloc(),
+            pool_v.alloc(),
+            pool_v.alloc(),
+        ];
+        let mut p_sum_l = vec![0.0; dim];
+        let mut p_sum_r = vec![0.0; dim];
+
+        for _ in 0..64 {
+            rng.fill_normal_f64(&mut p_sum_l);
+            rng.fill_normal_f64(&mut p_sum_r);
+            for k in 0..4 {
+                let mut p_buf = vec![0.0; dim];
+                rng.fill_normal_f64(&mut p_buf);
+                {
+                    let (_, p, _, _) = pool_d.slot_mut(ids_d[k]);
+                    p.copy_from_slice(&p_buf);
+                }
+                {
+                    let (_, p, _, vel) = pool_v.slot_mut(ids_v[k]);
+                    p.copy_from_slice(&p_buf);
+                    let vel = vel.expect("vel slot");
+                    for i in 0..dim {
+                        vel[i] = diag[i] * p_buf[i];
+                    }
+                }
+            }
+            let left_d = OrbitSpan {
+                minus: ids_d[0],
+                plus: ids_d[1],
+                p_sum: &p_sum_l,
+            };
+            let right_d = OrbitSpan {
+                minus: ids_d[2],
+                plus: ids_d[3],
+                p_sum: &p_sum_r,
+            };
+            let left_v = OrbitSpan {
+                minus: ids_v[0],
+                plus: ids_v[1],
+                p_sum: &p_sum_l,
+            };
+            let right_v = OrbitSpan {
+                minus: ids_v[2],
+                plus: ids_v[3],
+                p_sum: &p_sum_r,
+            };
+            for &cross in &[false, true] {
+                assert_eq!(
+                    check_merged_no_u_turn(&pool_d, &m_diag, left_d, right_d, cross),
+                    check_merged_no_u_turn(&pool_v, &m_dense, left_v, right_v, cross),
+                    "diag vs dense vel U-turn mismatch (cross={cross})"
+                );
+            }
+        }
     }
 
     #[test]

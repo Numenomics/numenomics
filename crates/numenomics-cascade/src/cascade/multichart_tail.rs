@@ -978,10 +978,12 @@ impl StudentTComponent {
         (lp, grad)
     }
 
-    /// Exact draw `x = center + (L z) / sqrt(chi2(nu) / nu)` together with `log t_nu(x)`
-    /// computed directly from `r^2 = ||z||^2 / w` with zero triangular solves.
-    pub fn sample_with_log_density(&self, rng: &mut Substream) -> (Vec<f64>, f64) {
+    /// Exact draw `x = center + (L z) / sqrt(chi2(nu) / nu)` written into `x_out`, returning
+    /// `log t_nu(x)` directly from `r^2 = ||z||^2 / w` with zero heap allocations and zero
+    /// triangular solves.
+    pub fn sample_with_log_density_into(&self, rng: &mut Substream, x_out: &mut [f64]) -> f64 {
         let d = self.center.len();
+        debug_assert_eq!(x_out.len(), d);
         with_scratch(&SCRATCH_A, d, |z| {
             rng.fill_normal_f64(z);
             // Reject exact-zero or non-finite chi2/nu underflow draws instead of clamping to an
@@ -995,20 +997,28 @@ impl StudentTComponent {
             let r2 = dot(z, z) / w;
             let lp = self.norm_const - 0.5 * (self.nu + d as f64) * (r2 / self.nu).ln_1p();
             let inv_sqrt_w = w.sqrt().recip();
-            let mut x = vec![0.0_f64; d];
             if let Some((scale, _)) = &self.diag {
-                for (((xi, &s), &zi), &c) in x.iter_mut().zip(scale).zip(z.iter()).zip(&self.center)
+                for (((xi, &s), &zi), &c) in
+                    x_out.iter_mut().zip(scale).zip(z.iter()).zip(&self.center)
                 {
                     *xi = c + s * zi * inv_sqrt_w;
                 }
             } else {
-                linalg::mul_lower_into(&self.chol, d, z, &mut x);
-                for (xi, &c) in x.iter_mut().zip(&self.center) {
+                linalg::mul_lower_into(&self.chol, d, z, x_out);
+                for (xi, &c) in x_out.iter_mut().zip(&self.center) {
                     *xi = c + *xi * inv_sqrt_w;
                 }
             }
-            (x, lp)
+            lp
         })
+    }
+
+    /// Exact draw `x = center + (L z) / sqrt(chi2(nu) / nu)` together with `log t_nu(x)`
+    /// computed directly from `r^2 = ||z||^2 / w` with zero triangular solves.
+    pub fn sample_with_log_density(&self, rng: &mut Substream) -> (Vec<f64>, f64) {
+        let mut x = vec![0.0_f64; self.center.len()];
+        let lp = self.sample_with_log_density_into(rng, &mut x);
+        (x, lp)
     }
 
     /// Exact draw `x = center + (L z) / sqrt(chi2(nu) / nu)`.
@@ -1134,16 +1144,17 @@ impl StudentTMixture {
         (lse, grad)
     }
 
-    /// Exact draw from the mixture together with its mixture log density `log q(x)`,
-    /// skipping the triangular solve for the generating component.
-    pub fn sample_with_log_density(&self, rng: &mut Substream) -> (Vec<f64>, f64) {
+    /// Exact draw from the mixture written into `x_out` with zero heap allocations, returning
+    /// its mixture log density `log q(x)` while skipping the triangular solve for the generating
+    /// component.
+    pub fn sample_with_log_density_into(&self, rng: &mut Substream, x_out: &mut [f64]) -> f64 {
         if self.components.len() == 1 {
-            return self.components[0].sample_with_log_density(rng);
+            return self.components[0].sample_with_log_density_into(rng, x_out);
         }
         let k = sampling::categorical(rng, &self.weights);
-        let (x, lp_k) = self.components[k].sample_with_log_density(rng);
+        let lp_k = self.components[k].sample_with_log_density_into(rng, x_out);
         let n = self.components.len();
-        let lq = with_scratch(&SCRATCH_B, n, |terms| {
+        with_scratch(&SCRATCH_B, n, |terms| {
             for (j, ((slot, c), &lw)) in terms
                 .iter_mut()
                 .zip(&self.components)
@@ -1153,11 +1164,18 @@ impl StudentTMixture {
                 *slot = if j == k {
                     lw + lp_k
                 } else {
-                    lw + c.log_density(&x)
+                    lw + c.log_density(x_out)
                 };
             }
             log_sum_exp(terms)
-        });
+        })
+    }
+
+    /// Exact draw from the mixture together with its mixture log density `log q(x)`,
+    /// skipping the triangular solve for the generating component.
+    pub fn sample_with_log_density(&self, rng: &mut Substream) -> (Vec<f64>, f64) {
+        let mut x = vec![0.0_f64; self.components[0].center.len()];
+        let lq = self.sample_with_log_density_into(rng, &mut x);
         (x, lq)
     }
 
@@ -3343,6 +3361,44 @@ mod tests {
                 rc, ru,
                 "cached DEO must be bit-identical to uncached at sep={sep}"
             );
+        }
+    }
+
+    #[test]
+    fn student_t_mixture_sample_into_matches_allocating_bit_exactly() {
+        let d = 5;
+        let mut diag_chol = vec![0.0_f64; d * d];
+        for (i, &s) in [1.2, 0.7, 1.5, 0.9, 1.1].iter().enumerate() {
+            diag_chol[i * d + i] = s;
+        }
+        let c1 = StudentTComponent::new(vec![0.5, -0.3, 1.1, 0.0, -0.8], diag_chol, 5.0)
+            .expect("diag component");
+        let mut chol = vec![0.0_f64; d * d];
+        for i in 0..d {
+            chol[i * d + i] = 0.8 + 0.1 * (i as f64);
+            if i > 0 {
+                chol[i * d + i - 1] = 0.15;
+            }
+        }
+        let c2 = StudentTComponent::new(vec![-0.4, 0.9, -0.2, 0.6, 0.3], chol, 7.0)
+            .expect("dense component");
+
+        // Single-component and multi-component mixtures.
+        let single = StudentTMixture::new(vec![c1.clone()], &[1.0]).expect("single mix");
+        let multi = StudentTMixture::new(vec![c1, c2], &[0.35, 0.65]).expect("multi mix");
+
+        for mix in [&single, &multi] {
+            let mut rng_a = Substream::new(42, PhaseDomain::Production, 0, 0);
+            let mut rng_b = Substream::new(42, PhaseDomain::Production, 0, 0);
+            let mut buf = vec![0.0_f64; d];
+            for _ in 0..32 {
+                let (want_x, want_lq) = mix.sample_with_log_density(&mut rng_a);
+                let got_lq = mix.sample_with_log_density_into(&mut rng_b, &mut buf);
+                assert_eq!(got_lq.to_bits(), want_lq.to_bits());
+                for (g, w) in buf.iter().zip(&want_x) {
+                    assert_eq!(g.to_bits(), w.to_bits());
+                }
+            }
         }
     }
 }

@@ -947,16 +947,17 @@ impl Target for BudgetedTarget<'_> {
 }
 
 /// Dedicated per-chain non-`Sync` budget guard (`Send + !Sync`) with **zero per-evaluation
-/// atomic operations** on the fast path.
+/// atomic operations** on the fast path and static dispatch when `T` is concrete.
 ///
 /// Holds a plain `u64` lease/countdown (`Cell<u64>`, zero `unsafe`), refilling from the shared
 /// [`EvalBudget`] via a single adaptive-chunk CAS (`min(256, max(1, remaining / 16))`) and
 /// polling [`Deadline`] via a separate non-refundable countdown (`1` eval for targets
 /// `> 20 µs/eval` or near expiry, up to `16` for fast targets). Unspent leased evaluations are
 /// refunded accurately on [`Self::flush`] and [`Drop`], guaranteeing
-/// `total_evals <= stop_at <= budget.cap()` across all concurrent chains.
-pub struct ChainBudgetGuard<'a> {
-    inner: &'a dyn Target,
+/// `total_evals <= stop_at <= budget.cap()` across all concurrent chains and respecting the
+/// fail-closed [`EvalBudget::abort`] latch.
+pub struct LocalBudgetGuard<'a, T: Target + ?Sized> {
+    inner: &'a T,
     budget: &'a EvalBudget,
     stop_at: u64,
     local_cap: u64,
@@ -978,15 +979,18 @@ pub struct ChainBudgetGuard<'a> {
     exhausted: Cell<bool>,
 }
 
-impl Drop for ChainBudgetGuard<'_> {
+/// Type-erased [`LocalBudgetGuard`] over `&dyn Target` (preserved for backwards compatibility).
+pub type ChainBudgetGuard<'a> = LocalBudgetGuard<'a, dyn Target + 'a>;
+
+impl<T: Target + ?Sized> Drop for LocalBudgetGuard<'_, T> {
     fn drop(&mut self) {
         self.flush();
     }
 }
 
-impl core::fmt::Debug for ChainBudgetGuard<'_> {
+impl<T: Target + ?Sized> core::fmt::Debug for LocalBudgetGuard<'_, T> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("ChainBudgetGuard")
+        f.debug_struct("LocalBudgetGuard")
             .field("dim", &self.inner.dim())
             .field("stop_at", &self.stop_at)
             .field("local_cap", &self.local_cap)
@@ -995,11 +999,11 @@ impl core::fmt::Debug for ChainBudgetGuard<'_> {
     }
 }
 
-impl<'a> ChainBudgetGuard<'a> {
+impl<'a, T: Target + ?Sized> LocalBudgetGuard<'a, T> {
     /// Construct a per-chain guard sharing `budget`, never exceeding `stop_at`, `budget.cap()`,
     /// `local_cap`, or `deadline`.
     pub fn new(
-        inner: &'a dyn Target,
+        inner: &'a T,
         budget: &'a EvalBudget,
         stop_at: u64,
         local_cap: u64,
@@ -1022,6 +1026,12 @@ impl<'a> ChainBudgetGuard<'a> {
         }
     }
 
+    /// Borrow the underlying [`Target`] directly (zero vtable indirection when `T` is concrete).
+    #[inline]
+    pub const fn inner(&self) -> &'a T {
+        self.inner
+    }
+
     /// Flush batched uncapped evaluations into, or refund unspent capped lease back to, `budget`.
     pub fn flush(&self) {
         let rem = self.fast_rem.replace(0);
@@ -1040,10 +1050,10 @@ impl<'a> ChainBudgetGuard<'a> {
         }
     }
 
-    /// Whether a call was refused by cap, local allowance, or deadline.
+    /// Whether a call was refused by cap, local allowance, deadline, or fail-closed abort.
     #[inline]
     pub fn exhausted(&self) -> bool {
-        self.exhausted.get()
+        self.exhausted.get() || self.budget.is_aborted()
     }
 
     /// Exact evaluations consumed through this guard.
@@ -1092,12 +1102,18 @@ impl<'a> ChainBudgetGuard<'a> {
         true
     }
 
+    /// Reserve one evaluation from this guard's thread-local chunk lease.
+    #[inline]
+    pub fn take(&self) -> bool {
+        self.take_n(1)
+    }
+
     #[inline]
     fn take_n(&self, n: u64) -> bool {
         if n == 0 {
-            return !self.exhausted.get();
+            return !self.exhausted();
         }
-        if self.exhausted.get() {
+        if self.exhausted.get() || self.budget.is_aborted() {
             return false;
         }
         if !self.check_deadline(n) {
