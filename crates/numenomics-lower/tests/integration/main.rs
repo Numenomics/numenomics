@@ -12,6 +12,7 @@ mod numfit_contract;
 mod pass4_dense_gp_audit;
 mod pass4_dynamic_block_audit;
 mod pass4_multi_obs_audit;
+mod pass4_v010_wave1a_audit;
 mod pass5_hygiene_end_to_end;
 mod posterior_sbc;
 mod prior_sbc;

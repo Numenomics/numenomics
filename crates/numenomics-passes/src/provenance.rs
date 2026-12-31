@@ -203,7 +203,10 @@ const fn is_provenance_normalized_family(family: DistFamily) -> bool {
             | DistFamily::PoissonLog
             | DistFamily::Binomial
             | DistFamily::BinomialLogit
+            | DistFamily::BetaBinomial
             | DistFamily::NegBinomial2
+            | DistFamily::Multinomial
+            | DistFamily::DirichletMultinomial
             | DistFamily::CategoricalLogit
             | DistFamily::OrderedLogistic
     )

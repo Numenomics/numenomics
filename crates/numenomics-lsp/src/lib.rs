@@ -873,6 +873,17 @@ fn format_var_hover(
                 out,
                 "\n\n⚡ Automatically eliminated by Pass 4 (Dense RBF GP, Proved@{short_hash})\n- Non-deduplicating Matheron reconstruction enabled"
             );
+        } else if let Some(conj) = plan
+            .conjugate_eliminations
+            .iter()
+            .find(|e| e.eliminated_var == var.id)
+        {
+            let short_hash = &conj.certificate.digest.to_hex()[..6];
+            let _ = write!(
+                out,
+                "\n\n⚡ Automatically eliminated by Pass 4 ({:?} conjugacy, Proved@{short_hash})\n- Exact conditional reconstruction enabled",
+                conj.family
+            );
         } else if let Some(bij) = plan.bijectors.iter().find(|b| b.var == var.id) {
             let _ = write!(
                 out,

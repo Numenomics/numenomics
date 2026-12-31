@@ -1,7 +1,7 @@
 //! Certified measure-level rewrites (`Rewrite<A, B>`, `Kernel<B, A>`, `Evidence`, `Decision`).
 
 use crate::expr::LinOp;
-use crate::factor::BijectorTerm;
+use crate::factor::{BijectorTerm, DistFamily};
 use crate::hash::ContentHash;
 use crate::model::{Density, Frame};
 use crate::span::SourceSpan;
@@ -90,6 +90,19 @@ pub enum KernelKind {
         /// Eliminated latent GP variable `f`.
         eliminated: VarId,
         /// Certified expression calling `dense_gp.rbf_matheron_reconstruct` in `post.exprs`.
+        spec: ExprId,
+    },
+    /// Exact non-Gaussian conjugate conditional reconstruction
+    /// (`NumenomicsPPL.V010StructuralPasses` Section 1):
+    /// - Beta–Binomial: `p | θ, y ~ Beta(α(θ) + y, β(θ) + (n - y))`
+    /// - Gamma–Poisson: `λ | θ, y ~ Gamma(α(θ) + ∑ y_i, β(θ) + ∑ e_i)`
+    /// - Dirichlet–Multinomial: `p | θ, y ~ Dirichlet(α(θ) + y)`
+    ConjugateConditional {
+        /// Eliminated conjugate latent variable.
+        eliminated: VarId,
+        /// Posterior conditional distribution family (`Beta`, `Gamma`, or `Dirichlet`).
+        family: DistFamily,
+        /// Certified expression calling the conjugate reconstruction kernel in `post.exprs`.
         spec: ExprId,
     },
     /// Uniform random permutation over a `DimKind::Set` symmetry group.
