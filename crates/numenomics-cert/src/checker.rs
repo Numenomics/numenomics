@@ -8323,6 +8323,63 @@ fn is_matvec_contract(
     check_pair(&inputs[0], &inputs[1]) || check_pair(&inputs[1], &inputs[0])
 }
 
+/// Returns `true` iff `expr` is provably scalar (0-dimensional) so `Gather { source: X, axis: 0, index: expr }`
+/// selects a single 1D row of `X` (`real[P]`) rather than a 2D batch slice (`real[M, P]`).
+fn is_scalar_gather_index(d: &Density<Constrained>, expr: ExprId, depth: usize) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    let Some(node) = d.exprs.get(expr) else {
+        return false;
+    };
+    match &node.kind {
+        ExprKind::Atom {
+            atom: Atom::Const(_) | Atom::PlateIndex(_) | Atom::Fill { .. },
+            dims,
+        } => dims.is_empty(),
+        ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            dims,
+        } => {
+            dims.is_empty()
+                && d.state_vars
+                    .iter()
+                    .chain(&d.data_vars)
+                    .chain(&d.deterministic_vars)
+                    .find(|v| v.id == *vid)
+                    .is_some_and(|v| v.ty.dims.is_empty())
+        }
+        ExprKind::Gather {
+            source,
+            dim,
+            axis: 0,
+            index,
+        } => {
+            let source_is_1d_dim = matches!(
+                d.exprs.get(*source).map(|n| &n.kind),
+                Some(ExprKind::Atom {
+                    atom: Atom::Ref(vid),
+                    dims,
+                }) if dims.is_empty()
+                    && d.state_vars
+                        .iter()
+                        .chain(&d.data_vars)
+                        .chain(&d.deterministic_vars)
+                        .find(|v| v.id == *vid)
+                        .is_some_and(|v| v.ty.dims.as_slice() == [*dim])
+            );
+            source_is_1d_dim && is_scalar_gather_index(d, *index, depth + 1)
+        }
+        ExprKind::Map { op, args } if !matches!(op, MapOp::Expand(_)) => {
+            !args.is_empty()
+                && args
+                    .iter()
+                    .all(|&a| is_scalar_gather_index(d, a, depth + 1))
+        }
+        _ => false,
+    }
+}
+
 fn is_row_dot_contract(
     d: &Density<Constrained>,
     expr: ExprId,
@@ -8349,7 +8406,9 @@ fn is_row_dot_contract(
                 dim,
                 axis: 0,
                 index,
-            } if *source == mat_expr && *dim == obs_dim => Some(*index),
+            } if *source == mat_expr && *dim == obs_dim && is_scalar_gather_index(d, *index, 0) => {
+                Some(*index)
+            }
             _ => None,
         }
     };
@@ -8427,7 +8486,12 @@ fn is_row_sum_mul_var(
                 dim,
                 axis: 0,
                 index,
-            } if is_direct_var_ref(d, *source, design_var) && *dim == obs_dim => Some(*index),
+            } if is_direct_var_ref(d, *source, design_var)
+                && *dim == obs_dim
+                && is_scalar_gather_index(d, *index, 0) =>
+            {
+                Some(*index)
+            }
             _ => None,
         }
     };
@@ -8712,11 +8776,9 @@ fn verify_thin_qr(
                 "rewritten site ({pre_e:?} -> {post_e:?}) is not a valid X @ beta -> Q_ast @ theta rewrite"
             )));
         }
-        if let Some(prev) = subst.insert(pre_e, post_e)
-            && prev != post_e
-        {
+        if subst.insert(pre_e, post_e).is_some() {
             return Err(invalid(format!(
-                "conflicting duplicate rewritten_sites entry for {pre_e:?}"
+                "duplicate rewritten_sites entry for {pre_e:?}"
             )));
         }
     }

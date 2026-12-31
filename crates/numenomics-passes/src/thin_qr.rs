@@ -678,8 +678,16 @@ fn expr_reaches_var(
                 }
             }
             ExprKind::Atom { .. } => {}
-            ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
+            ExprKind::Map { args, .. } => {
                 stack.extend(args.iter().copied());
+            }
+            ExprKind::Call { kernel, args } => {
+                stack.extend(args.iter().copied());
+                if let Some((_, ode_id)) = numenomics_model::parse_user_ode_kernel(&kernel.0)
+                    && let Some(ode) = pre.user_ode(ode_id)
+                {
+                    stack.push(ode.rhs);
+                }
             }
             ExprKind::Reduce { arg, .. } => stack.push(*arg),
             ExprKind::Gather { source, index, .. } => {
@@ -1006,10 +1014,10 @@ fn match_design_beta_site(
                 source,
                 dim,
                 axis: 0,
-                ..
+                index,
             }) => {
                 let (dv, obs_dim) = match_design_ref(*source)?;
-                (*dim == obs_dim).then_some((dv, obs_dim))
+                (*dim == obs_dim && is_scalar_gather_index(d, *index, 0)).then_some((dv, obs_dim))
             }
             _ => None,
         }
@@ -1078,6 +1086,63 @@ fn match_design_beta_site(
             check(args[0], args[1]).or_else(|| check(args[1], args[0]))
         }
         _ => None,
+    }
+}
+
+/// Returns `true` iff `expr` is provably scalar (0-dimensional) so `Gather { source: X, axis: 0, index: expr }`
+/// selects a single 1D row of `X` (`real[P]`) rather than a 2D batch slice (`real[M, P]`).
+fn is_scalar_gather_index(d: &Density<Constrained>, expr: ExprId, depth: usize) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    let Some(node) = d.exprs.get(expr) else {
+        return false;
+    };
+    match &node.kind {
+        ExprKind::Atom {
+            atom: Atom::Const(_) | Atom::PlateIndex(_) | Atom::Fill { .. },
+            dims,
+        } => dims.is_empty(),
+        ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            dims,
+        } => {
+            dims.is_empty()
+                && d.state_vars
+                    .iter()
+                    .chain(&d.data_vars)
+                    .chain(&d.deterministic_vars)
+                    .find(|v| v.id == *vid)
+                    .is_some_and(|v| v.ty.dims.is_empty())
+        }
+        ExprKind::Gather {
+            source,
+            dim,
+            axis: 0,
+            index,
+        } => {
+            let source_is_1d_dim = matches!(
+                d.exprs.get(*source).map(|n| &n.kind),
+                Some(ExprKind::Atom {
+                    atom: Atom::Ref(vid),
+                    dims,
+                }) if dims.is_empty()
+                    && d.state_vars
+                        .iter()
+                        .chain(&d.data_vars)
+                        .chain(&d.deterministic_vars)
+                        .find(|v| v.id == *vid)
+                        .is_some_and(|v| v.ty.dims.as_slice() == [*dim])
+            );
+            source_is_1d_dim && is_scalar_gather_index(d, *index, depth + 1)
+        }
+        ExprKind::Map { op, args } if !matches!(op, MapOp::Expand(_)) => {
+            !args.is_empty()
+                && args
+                    .iter()
+                    .all(|&a| is_scalar_gather_index(d, a, depth + 1))
+        }
+        _ => false,
     }
 }
 

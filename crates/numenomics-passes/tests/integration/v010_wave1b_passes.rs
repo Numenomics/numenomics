@@ -1994,4 +1994,272 @@ model pot_rank[N, P](X: real[N, P], y: real[N]) {
         numenomics_cert::verify_certificate(&pre, &bad_jac_scope, &bad_jac_cert).is_err(),
         "tampering Jacobian Potential scope MUST fail verify_thin_qr"
     );
+
+    //    (d) [R1 P2 #2] Appending a duplicate identical `rewritten_sites[0]` entry to the witness
+    //        MUST be rejected by `verify_certificate`!
+    let mut dup_witness = qr.certificate.witness.clone();
+    if let numenomics_cert::CertWitness::ThinQr(ref mut w) = dup_witness {
+        let first = w.rewritten_sites[0];
+        w.rewritten_sites.push(first);
+    }
+    let dup_cert = numenomics_cert::RewriteCertificate::seal(
+        RULE_THIN_QR,
+        THEOREM_THIN_QR,
+        pre.model_hash,
+        pre.content_hash(),
+        qr.rewrite.post.content_hash(),
+        dup_witness,
+    );
+    assert!(
+        numenomics_cert::verify_certificate(&pre, &qr.rewrite.post, &dup_cert).is_err(),
+        "duplicate identical rewritten_sites entry MUST fail verify_thin_qr"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn thin_qr_wave1c_r1_regressions_vector_gather_ode_captured_param_and_dup_witness() {
+    // 1. [R1 P1] Vector-valued gather `X[g]` (`g: index[N][M]`) produces shape `[M, P]`, NOT a
+    //    scalar-indexed 1D row `[P]`. Thin-QR MUST decline cleanly (and trusted `verify_thin_qr`
+    //    MUST reject any forged rewrite of `sum(X[g] * beta, P)` to `dot(Q_ast[g], theta)`), while
+    //    the model compiles, binds, and evaluates identically!
+    let vec_gather_src = r#"
+module test.qr_r1_vec_gather
+
+model probe[N, P, M](X: real[N, P], g: index[N][M], y: real[M]) {
+    beta: real[P] ~ normal(0.0, 1.0)
+    potential(beta) += normal_lpdf(y, sum(X[g] * beta, P), 1.0)
+}
+"#;
+    let vg_model = parse_model(vec_gather_src, "probe");
+    let n = 24usize;
+    let p = 4usize;
+    let m = 10usize;
+    let x_corr = make_correlated_design(n, p, 0.98);
+    let g_idx: Vec<usize> = (0..m).map(|i| (i * 3) % n).collect();
+    let y_vals: Vec<f64> = (0..m).map(|i| (i as f64) * 0.2 - 0.5).collect();
+    let vg_bound = BoundData::new()
+        .with_dim("N", n)
+        .with_dim("P", p)
+        .with_dim("M", m)
+        .with_reals("X", x_corr.clone())
+        .with_indices("g", &g_idx)
+        .with_reals("y", y_vals);
+
+    let vg_plan = compile_plan_with_data(&vg_model, CompileOptions::default(), &vg_bound)
+        .expect("compile vector-gather probe");
+    assert!(
+        vg_plan.thin_qr_rewrites.is_empty(),
+        "vector-valued gather X[g] MUST decline Thin-QR"
+    );
+    let vg_raw_plan =
+        compile_plan(&vg_model, CompileOptions::default().with_thin_qr(false)).expect("raw probe");
+    let vg_post = ReducedPosterior::bind(vg_plan, &vg_bound).expect("bind default probe");
+    let vg_raw_post = ReducedPosterior::bind(vg_raw_plan, &vg_bound).expect("bind raw probe");
+    let q = vec![0.3, -0.4, 0.2, -0.1];
+    let (lp1, g1) = eval_val_grad(&vg_post, &q);
+    let (lp2, g2) = eval_val_grad(&vg_raw_post, &q);
+    assert!(lp1.is_finite() && (lp1 - lp2).abs() < 1e-12);
+    for j in 0..p {
+        assert!((g1[j] - g2[j]).abs() < 1e-12);
+    }
+
+    // Trusted checker defense-in-depth: forging a ThinQrWitness that rewrites vector-valued
+    // `sum(X[g] * beta, P)` to `dot(Q_ast[g], theta)` MUST be rejected by `verify_certificate`!
+    let pre = vg_model.to_constrained_density();
+    let beta_decl = pre.state_vars[0].clone();
+    let design_var = pre
+        .data_vars
+        .iter()
+        .find(|v| v.name == "X")
+        .expect("X data var")
+        .id;
+    let obs_dim = pre.dims.iter().find(|d| d.name == "N").expect("N dim").id;
+    let pred_dim = pre.dims.iter().find(|d| d.name == "P").expect("P dim").id;
+    let (pre_site, gather_idx) = pre
+        .exprs
+        .nodes()
+        .iter()
+        .enumerate()
+        .find_map(|(idx, node)| {
+            if let numenomics_model::ExprKind::Reduce {
+                op: numenomics_model::ReduceOp::Sum,
+                dims,
+                arg,
+            } = &node.kind
+                && dims.as_slice() == [pred_dim]
+                && let Some(numenomics_model::ExprKind::Map {
+                    op: numenomics_model::MapOp::Mul,
+                    args,
+                }) = pre.exprs.get(*arg).map(|n| &n.kind)
+            {
+                let g_idx_e = args.iter().find_map(|&a| {
+                    if let Some(numenomics_model::ExprKind::Gather { index, .. }) =
+                        pre.exprs.get(a).map(|n| &n.kind)
+                    {
+                        Some(*index)
+                    } else {
+                        None
+                    }
+                })?;
+                #[allow(clippy::cast_possible_truncation)]
+                return Some((numenomics_model::ExprId(idx as u32), g_idx_e));
+            }
+            None
+        })
+        .expect("find vector-gather sum(X[g] * beta, P) site");
+    let theta_var = numenomics_model::VarId(99);
+    let jac_fid = numenomics_model::FactorId(99);
+    let sp = beta_decl.span;
+    let mut forged_post = pre.clone();
+    forged_post.state_vars[0] = numenomics_model::VarDecl {
+        id: theta_var,
+        name: "beta_theta".to_owned(),
+        ..beta_decl.clone()
+    };
+    let design_ref = forged_post.exprs.push(
+        numenomics_model::ExprKind::Atom {
+            atom: numenomics_model::Atom::Ref(design_var),
+            dims: Vec::new(),
+        },
+        sp,
+    );
+    let q_ast_expr = forged_post.exprs.push(
+        numenomics_model::ExprKind::Call {
+            kernel: numenomics_model::KernelId::new(numenomics_model::THIN_QR_Q_AST_KERNEL),
+            args: vec![design_ref],
+        },
+        sp,
+    );
+    let r_ast_inv_expr = forged_post.exprs.push(
+        numenomics_model::ExprKind::Call {
+            kernel: numenomics_model::KernelId::new(numenomics_model::THIN_QR_R_AST_INV_KERNEL),
+            args: vec![design_ref],
+        },
+        sp,
+    );
+    let log_jac_expr = forged_post.exprs.push(
+        numenomics_model::ExprKind::Call {
+            kernel: numenomics_model::KernelId::new(
+                numenomics_model::THIN_QR_LOG_ABS_DET_INV_KERNEL,
+            ),
+            args: vec![design_ref],
+        },
+        sp,
+    );
+    let theta_ref = forged_post.exprs.push(
+        numenomics_model::ExprKind::Atom {
+            atom: numenomics_model::Atom::Ref(theta_var),
+            dims: Vec::new(),
+        },
+        sp,
+    );
+    let q_slice = forged_post.exprs.push(
+        numenomics_model::ExprKind::Gather {
+            source: q_ast_expr,
+            dim: obs_dim,
+            axis: 0,
+            index: gather_idx,
+        },
+        sp,
+    );
+    let forged_site = forged_post.exprs.push(
+        numenomics_model::ExprKind::Contract {
+            inputs: vec![(q_slice, vec![0]), (theta_ref, vec![0])],
+            output: Vec::new(),
+        },
+        sp,
+    );
+    let beta_init = forged_post.exprs.push(
+        numenomics_model::ExprKind::Contract {
+            inputs: vec![(r_ast_inv_expr, vec![0, 1]), (theta_ref, vec![1])],
+            output: vec![0],
+        },
+        sp,
+    );
+    let mut beta_det = beta_decl;
+    beta_det.kind = numenomics_model::VarKind::Deterministic;
+    beta_det.init = Some(beta_init);
+    forged_post.deterministic_vars.push(beta_det);
+    forged_post.factors.push(numenomics_model::Factor {
+        id: jac_fid,
+        plates: Vec::new(),
+        kind: numenomics_model::FactorKind::Potential {
+            expr: log_jac_expr,
+            scope: vec![design_var],
+            role: numenomics_model::PotentialRole::Raw,
+        },
+        modifier: None,
+        span: sp,
+    });
+    let forged_cert = numenomics_cert::RewriteCertificate::seal(
+        RULE_THIN_QR,
+        THEOREM_THIN_QR,
+        pre.model_hash,
+        pre.content_hash(),
+        forged_post.content_hash(),
+        numenomics_cert::CertWitness::ThinQr(numenomics_cert::ThinQrWitness {
+            beta_var: pre.state_vars[0].id,
+            theta_var,
+            design_var,
+            obs_dim,
+            pred_dim,
+            q_ast_expr,
+            r_ast_inv_expr,
+            jacobian_factor_id: jac_fid,
+            rewritten_sites: vec![(pre_site, forged_site)],
+        }),
+    );
+    assert!(
+        numenomics_cert::verify_certificate(&pre, &forged_post, &forged_cert).is_err(),
+        "verify_thin_qr MUST reject vector-valued gather index in rewritten_sites"
+    );
+
+    // 2. [R1 P2 #1] Captured parameter inside `ode_rk45` RHS driving `beta`'s prior scale in
+    //    `potential(beta, tau) += normal_lpdf(beta, 0.0, sol[0, 0])` MUST trigger
+    //    `ThinQrDeclineReason::HierarchicalPrior`!
+    let ode_hier_src = r#"
+module test.qr_r1_ode_hier
+
+model ode_hier[N, P, seq Time, seq State = 1](
+    X: real[N, P],
+    y: real[N],
+    y0: real[State],
+    ts: real[Time]
+) {
+    tau: positive ~ half_normal(1.0)
+    beta: real[P] ~ flat()
+    sigma: positive ~ exponential(1.0)
+    sol = ode_rk45(y0, 0.0, ts) with |t, z| {
+        vec_like(z, tau * z[0])
+    }
+    potential(beta, tau) += normal_lpdf(beta, 0.0, sol[0, 0])
+    potential(beta, sigma) += normal_lpdf(y, X @ beta, sigma)
+}
+"#;
+    let ode_model = parse_model(ode_hier_src, "ode_hier");
+    let ode_bound = BoundData::new()
+        .with_dim("N", n)
+        .with_dim("P", p)
+        .with_dim("Time", 2)
+        .with_reals("X", x_corr)
+        .with_reals("y", vec![0.1; n])
+        .with_reals("y0", vec![1.0])
+        .with_reals("ts", vec![0.5, 1.0]);
+    let ode_plan = compile_plan_with_data(&ode_model, CompileOptions::default(), &ode_bound)
+        .expect("compile ode_hier");
+    assert!(
+        ode_plan.thin_qr_rewrites.is_empty(),
+        "ODE-captured hierarchical prior parameter `tau` MUST decline Thin-QR"
+    );
+    let declined_hier = ode_plan.decisions.iter().any(|d| {
+        d.rule.0 == RULE_THIN_QR
+            && d.status == numenomics_model::DecisionStatus::Skipped
+            && d.reason.contains("hierarchical")
+    });
+    assert!(
+        declined_hier,
+        "expected ThinQrDeclineReason::HierarchicalPrior decision for ODE-captured tau, got: {:?}",
+        ode_plan.decisions
+    );
 }
