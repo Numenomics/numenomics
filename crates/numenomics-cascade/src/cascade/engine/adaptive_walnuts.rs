@@ -4470,6 +4470,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
     };
     let mut min_len = usize::MAX;
     let mut total_divs = 0_u64;
+    let mut total_max_treedepth = 0_u64;
     let mut total_rev_rejects = 0_u64;
 
     for res in prod_outputs {
@@ -4488,6 +4489,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             };
         };
         total_divs += ch.n_divergent;
+        total_max_treedepth = total_max_treedepth.saturating_add(ch.n_max_treedepth);
         total_rev_rejects += ch.n_walnuts_reversibility_rejects;
         let got = ch.draws.len() / d;
         min_len = min_len.min(got);
@@ -4548,6 +4550,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
     diag.draws_per_chain = min_len;
     diag.requested_draws_per_chain = n;
     diag.n_divergent = total_divs;
+    diag.n_max_treedepth = total_max_treedepth;
     diag.n_walnuts_reversibility_rejects = total_rev_rejects;
     diag.total_evals = inner_counter.map_or_else(|| budget.used(), EvalCounter::total);
     diag.sampling_evals = diag.total_evals.saturating_sub(diag.warmup_evals);
@@ -5679,6 +5682,82 @@ mod tests {
                 && out_capped.diagnostics.warmup_draws_per_chain < 80,
             "budget-truncated warmup must report executed transitions in (0, 80) (got {})",
             out_capped.diagnostics.warmup_draws_per_chain
+        );
+    }
+
+    #[test]
+    fn adaptive_walnuts_propagates_real_max_treedepth_hits_and_zero_on_clean_gaussian() {
+        struct StdNormal2D;
+        impl Target for StdNormal2D {
+            fn dim(&self) -> usize {
+                2
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                -0.5 * (x[0] * x[0] + x[1] * x[1])
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                grad[0] = -x[0];
+                grad[1] = -x[1];
+                self.log_density(x)
+            }
+        }
+
+        // Monotone narrow cubic valley: cannot be globally whitened by affine or quadratic-shear
+        // transport, and its tiny perpendicular width relative to its arc length forces
+        // Adaptive-WALNUTS production transitions to hit `max_tree_depth`.
+        struct TightCubic2D;
+        impl Target for TightCubic2D {
+            fn dim(&self) -> usize {
+                2
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                let s0 = 50.0;
+                let s1 = 0.001;
+                let diff = x[1] - 0.01 * x[0] * x[0] * x[0];
+                -0.5 * (x[0] / s0).powi(2) - 0.5 * (diff / s1).powi(2)
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                let s0 = 50.0;
+                let s1 = 0.001;
+                let diff = x[1] - 0.01 * x[0] * x[0] * x[0];
+                let inv_s1_sq = 1.0 / (s1 * s1);
+                grad[0] = -x[0] / (s0 * s0) + diff * inv_s1_sq * (0.03 * x[0] * x[0]);
+                grad[1] = -diff * inv_s1_sq;
+                self.log_density(x)
+            }
+        }
+
+        let clean_cfg = CascadeConfig {
+            n_chains: 2,
+            draws_per_chain: 40,
+            seed: 7,
+            parallel_chains: false,
+            ..CascadeConfig::default()
+        };
+        let clean_out = crate::run_cascade(&StdNormal2D, &clean_cfg);
+        assert!(!clean_out.abstained);
+        assert_eq!(
+            clean_out.diagnostics.n_max_treedepth, 0,
+            "clean 2D standard normal should have 0 treedepth hits"
+        );
+
+        let cubic_cfg = CascadeConfig {
+            n_chains: 2,
+            draws_per_chain: 15,
+            seed: 19,
+            parallel_chains: false,
+            ..CascadeConfig::default()
+        };
+        let cubic_out = crate::run_cascade(&TightCubic2D, &cubic_cfg);
+        assert!(
+            !cubic_out.abstained,
+            "tight cubic abstained: {:?}",
+            cubic_out.abstain_reason
+        );
+        assert!(
+            cubic_out.diagnostics.n_max_treedepth > 0,
+            "expected Adaptive-WALNUTS on tight cubic valley to propagate real n_max_treedepth > 0, got 0 (diag={:?})",
+            cubic_out.diagnostics
         );
     }
 }

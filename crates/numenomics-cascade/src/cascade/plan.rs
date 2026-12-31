@@ -328,6 +328,9 @@ pub struct CascadeDiagnostics {
     pub thin: usize,
     /// Production divergences.
     pub n_divergent: u64,
+    /// Production transitions that hit `max_tree_depth` without U-turning.
+    #[serde(default)]
+    pub n_max_treedepth: u64,
     /// Production transitions stopped by deterministic WALNUTS backward coarsening.
     #[serde(default)]
     pub n_walnuts_reversibility_rejects: u64,
@@ -4253,6 +4256,7 @@ pub fn certify_uncensored_coupled_burnin(
 struct ChainRun {
     draws: Vec<Vec<f64>>,
     n_divergent: u64,
+    n_max_treedepth: u64,
     n_walnuts_reversibility_rejects: u64,
     swap_accept: Vec<f64>,
     jump_accept: f64,
@@ -4413,6 +4417,9 @@ fn sample_plan(
                     last[k] = seg.final_theta;
                     let run = &mut runs[k];
                     run.n_divergent += seg.chain.n_divergent;
+                    run.n_max_treedepth = run
+                        .n_max_treedepth
+                        .saturating_add(seg.chain.n_max_treedepth);
                     run.n_walnuts_reversibility_rejects +=
                         seg.chain.n_walnuts_reversibility_rejects;
                     for (i, q) in seg.chain.draws.chunks_exact(ctx.d()).enumerate() {
@@ -4696,6 +4703,10 @@ fn run_fitted(
     diag.total_evals = budget.used();
     diag.total_seconds = clock.elapsed();
     diag.n_divergent = runs.iter().map(|r| r.n_divergent).sum();
+    diag.n_max_treedepth = runs
+        .iter()
+        .map(|r| r.n_max_treedepth)
+        .fold(0_u64, u64::saturating_add);
     diag.n_walnuts_reversibility_rejects =
         runs.iter().map(|r| r.n_walnuts_reversibility_rejects).sum();
     if let PlanKernel::Bridge { charts, .. } = &plan.kernel {
@@ -5400,5 +5411,60 @@ mod tests {
         assert_eq!(accepted, 17);
         assert!(guard.exhausted());
         assert_eq!(capped_budget.used(), 17);
+    }
+
+    #[test]
+    fn plan_nuts_propagates_real_max_treedepth_hits() {
+        let target = FnTarget::new(
+            2,
+            |q: &[f64]| -0.5 * (q[0] * q[0] + q[1] * q[1]),
+            |q: &[f64], g: &mut [f64]| {
+                g[0] = -q[0];
+                g[1] = -q[1];
+                -0.5 * (q[0] * q[0] + q[1] * q[1])
+            },
+        );
+        let plan = CascadePlan {
+            geometry: LatentGeometry::dense(
+                None,
+                MultiDriverCgtt::identity(2),
+                vec![0.0, 0.0],
+                vec![1.0, 0.0, 0.0, 1.0],
+            ),
+            kernel: PlanKernel::Nuts {
+                metric: LowRankDiagMetric::diagonal(&[1.0, 1.0]),
+                step_sizes: vec![0.1, 0.1],
+                config: NutsConfig {
+                    max_tree_depth: 1,
+                    ..NutsConfig::default()
+                },
+                cost_per_draw: 2.0,
+            },
+            inits: vec![vec![0.0, 0.0]; 2],
+            diagnostics: CascadeDiagnostics::default(),
+        };
+        let cfg = CascadeRunConfig {
+            n_chains: 2,
+            draws_per_chain: 25,
+            seed: 42,
+            parallel_chains: false,
+            ..CascadeRunConfig::default()
+        };
+        let out = run_fitted(
+            &target,
+            &cfg,
+            &EvalBudget::new(u64::MAX),
+            &Stopwatch::start(),
+            &plan,
+        );
+        assert!(!out.abstained);
+        let max_transitions =
+            (cfg.n_chains * cfg.draws_per_chain * out.diagnostics.thin.max(1)) as u64;
+        assert!(
+            out.diagnostics.n_max_treedepth > 0
+                && out.diagnostics.n_max_treedepth <= max_transitions,
+            "expected n_max_treedepth in 1..={max_transitions} for max_tree_depth=1, got {}",
+            out.diagnostics.n_max_treedepth
+        );
     }
 }
