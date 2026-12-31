@@ -15,7 +15,6 @@ import json
 import os
 import pathlib
 import subprocess
-import sys
 
 ALL_JOBS = (
     "lint",
@@ -52,6 +51,21 @@ ROOT_TRIGGER_FILES = frozenset(
         ".github/workflows/ci.yml",
         ".github/scripts/ci_changes.py",
         ".github/scripts/math_routines.py",
+    }
+)
+
+LINT_ONLY_FILES = frozenset(
+    {
+        "CHANGELOG.md",
+        "scripts/extract_release_notes.py",
+        "scripts/test_extract_release_notes.py",
+    }
+)
+
+WASM_SCRIPT_FILES = frozenset(
+    {
+        "scripts/install_wasm_pack.sh",
+        "scripts/wasm_smoke_test.mjs",
     }
 )
 
@@ -113,7 +127,9 @@ def all_true() -> dict[str, bool]:
     return {k: True for k in ALL_JOBS}
 
 
-def compute_flags(root: pathlib.Path, base_sha: str, event_name: str) -> dict[str, bool]:
+def compute_flags(
+    root: pathlib.Path, base_sha: str, event_name: str
+) -> dict[str, bool]:
     if event_name != "pull_request" or not base_sha:
         return all_true()
 
@@ -121,6 +137,7 @@ def compute_flags(root: pathlib.Path, base_sha: str, event_name: str) -> dict[st
         ["git", "-C", str(root), "diff", "--name-only", f"{base_sha}...HEAD"],
         capture_output=True,
         text=True,
+        check=False,
     )
     if diff.returncode != 0:
         return all_true()
@@ -138,6 +155,7 @@ def compute_flags(root: pathlib.Path, base_sha: str, event_name: str) -> dict[st
         cwd=str(root),
         capture_output=True,
         text=True,
+        check=False,
     )
     if meta_proc.returncode != 0:
         return all_true()
@@ -159,10 +177,19 @@ def compute_flags(root: pathlib.Path, base_sha: str, event_name: str) -> dict[st
 
     direct_crates: set[str] = set()
     bindings_direct = False
+    lint_direct = False
+    wasm_direct = False
     unknown_rust_path = False
 
     for path in changed:
-        if path.startswith("bindings/numenomics-py/") or path.startswith("bindings/numenomics-r/"):
+        if path in LINT_ONLY_FILES:
+            lint_direct = True
+            continue
+        if path in WASM_SCRIPT_FILES:
+            lint_direct = True
+            wasm_direct = True
+            continue
+        if path.startswith(("bindings/numenomics-py/", "bindings/numenomics-r/")):
             bindings_direct = True
             continue
         matched = False
@@ -171,7 +198,7 @@ def compute_flags(root: pathlib.Path, base_sha: str, event_name: str) -> dict[st
                 direct_crates.add(crate_name)
                 matched = True
                 break
-        if not matched and (path.endswith(".rs") or path.endswith("Cargo.toml")):
+        if not matched and path.endswith((".rs", "Cargo.toml")):
             unknown_rust_path = True
 
     if unknown_rust_path:
@@ -188,16 +215,18 @@ def compute_flags(root: pathlib.Path, base_sha: str, event_name: str) -> dict[st
                 stack.append(nxt)
 
     has_workspace_rust = bool(affected)
-    workspace_non_algo_cascade = affected - {"numenomics-algo", "numenomics-cascade"} - PPL_CRATES
+    workspace_non_algo_cascade = (
+        affected - {"numenomics-algo", "numenomics-cascade"} - PPL_CRATES
+    )
 
     return {
-        "lint": has_workspace_rust,
+        "lint": has_workspace_rust or lint_direct,
         "msrv": has_workspace_rust,
         "test_workspace": bool(workspace_non_algo_cascade),
         "test_ppl": bool(affected & PPL_CRATES),
         "test_cascade": "numenomics-cascade" in affected,
         "test_algo": "numenomics-algo" in affected,
-        "wasm": bool(affected & WASM_CRATES),
+        "wasm": wasm_direct or bool(affected & WASM_CRATES),
         "bindings": bindings_direct or bool(affected & BINDINGS_DEPS),
         "miri": bool(affected & MIRI_CRATES),
     }

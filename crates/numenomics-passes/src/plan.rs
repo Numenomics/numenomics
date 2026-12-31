@@ -7,7 +7,9 @@ use crate::dense_gp::{
 };
 use crate::dynamic_block::{DynamicBlockElimination, eliminate_dynamic_block_with_options};
 use crate::fp_stabilize::{FpStabilizeRewrite, stabilize_fp_expressions};
-use crate::helmert_collapse::{HelmertCollapseRewrite, helmert_collapse_one_with_options};
+use crate::helmert_collapse::{
+    HelmertCollapseRewrite, helmert_collapse_one_with_data_and_centering,
+};
 use crate::hmm_marginal::{HmmEmissionArgSpec, HmmMarginalElimination, eliminate_hmm_marginal};
 use crate::kronecker_gp::{
     KroneckerGpDecline, KroneckerGpElimination, collect_kronecker_gp_referenced_vars,
@@ -288,18 +290,18 @@ pub struct CompileOptions {
     /// (`Numenomics/pudding#153`, `Cascade.Transforms.DynamicBlock` + Takahashi VJP).
     pub enable_dynamic_block: bool,
     /// Enables certified Pass 4 separable Kronecker 2D GP spectral marginalization
-    /// (`pudding@7693f8fb`, `NumenomicsPPL.KroneckerGpV010`).
+    /// (`pudding@8c71b251`, `NumenomicsPPL.KroneckerGpV010`).
     pub enable_kronecker_gp: bool,
     /// Enables certified Pass 5 automatic Stan-scaled thin-QR orthogonalization when concrete
-    /// design-matrix data is supplied via [`compile_plan_with_data`] (`pudding@7693f8fb`,
+    /// design-matrix data is supplied via [`compile_plan_with_data`] (`pudding@8c71b251`,
     /// `NumenomicsPPL.thinQR_soundRewrite`).
     pub enable_thin_qr: bool,
-    /// Enables certified Pass 5 Helmert intercept-mean collapse (`pudding@7693f8fb`,
+    /// Enables certified Pass 5 Helmert intercept-mean collapse (`pudding@8c71b251`,
     /// `NumenomicsPPL.helmert_interceptMean_collapse_fiberwise`).
     pub enable_helmert_collapse: bool,
     /// Enables certified Pass 5 data-informed continuous per-group partial centering
     /// (`alpha_g in [0, 1]`) when concrete data is supplied via [`compile_plan_with_data`]
-    /// (`pudding@7693f8fb`, `NumenomicsPPL.partialCenter_hierarchical_sound`).
+    /// (`pudding@8c71b251`, `NumenomicsPPL.partialCenter_hierarchical_sound`).
     pub enable_partial_centering: bool,
     /// Individual compiler passes disabled via `--ablate-pass`.
     pub ablated: AblatedPasses,
@@ -458,7 +460,7 @@ pub struct CompiledPlan {
     /// (`Cascade.Transforms.DynamicBlock.dynamicBlock_logMarginal_deriv`) applied in order.
     pub dynamic_block_eliminations: Vec<DynamicBlockElimination>,
     /// Certified Pass 4 non-Gaussian conjugate eliminations
-    /// (`NumenomicsPPL.V010StructuralPasses` Section 1, `pudding@7693f8fb`) applied in order.
+    /// (`NumenomicsPPL.V010StructuralPasses` Section 1, `pudding@8c71b251`) applied in order.
     pub conjugate_eliminations: Vec<NonGaussianConjugateElimination>,
     /// Read-only Pass 4 dense GP structural discovery & decline diagnostics for uneliminated
     /// candidate GP blocks (`#186`).
@@ -1502,15 +1504,12 @@ fn compile_with_passes(
                     hc_done.push(vid);
                 }
             }
-            while let Some(hc) = helmert_collapse_one_with_options(
+            while let Some(hc) = helmert_collapse_one_with_data_and_centering(
                 &current,
                 &hc_done,
                 &reserved_names,
-                if opts.is_pass_enabled(AblatablePass::PartialCenter) {
-                    data
-                } else {
-                    None
-                },
+                data,
+                opts.is_pass_enabled(AblatablePass::PartialCenter),
                 &mut decisions,
             )? {
                 opts.admit(&hc.rewrite, &hc.certificate)?;

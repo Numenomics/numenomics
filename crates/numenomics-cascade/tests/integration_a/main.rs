@@ -6,7 +6,6 @@ mod cascade_bijections;
 mod cascade_bridge;
 mod cascade_discovery;
 mod cascade_harmonic;
-mod cascade_plan;
 mod funnel_pullback_perf;
 mod multichart_and_integral;
 mod multimodal_basin_discovery;

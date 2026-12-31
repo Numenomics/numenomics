@@ -189,28 +189,28 @@ pub const KERNEL_DYNAMIC_BLOCK_MARGINAL: &str = "dynamic_block.sparse_marginal";
 pub const KERNEL_DYNAMIC_BLOCK_RECONSTRUCT: &str = "dynamic_block.sparse_reconstruct";
 
 /// Canonical rule identifier for Pass 5 automatic Stan-scaled thin-QR orthogonalization
-/// (`X = Q_ast R_ast`, `beta = R_ast^{-1} theta`, `pudding@7693f8fb`).
+/// (`X = Q_ast R_ast`, `beta = R_ast^{-1} theta`, `pudding@8c71b251`).
 pub const RULE_THIN_QR: &str = "pass5.thin_qr";
 
 /// Canonical Lean 4 theorem proved in `pudding/lean/src/NumenomicsPPL/V010StructuralPasses.lean`.
 pub const THEOREM_THIN_QR: &str = "NumenomicsPPL.thinQR_soundRewrite";
 
 /// Canonical rule identifier for Pass 5 Helmert intercept-mean collapse
-/// (`mu + u = mu_eff + H v`, `m | mu_eff` exact redraw, `pudding@7693f8fb`).
+/// (`mu + u = mu_eff + H v`, `m | mu_eff` exact redraw, `pudding@8c71b251`).
 pub const RULE_HELMERT_COLLAPSE: &str = "pass5.helmert_intercept_collapse";
 
 /// Canonical Lean 4 theorem proved in `pudding/lean/src/NumenomicsPPL/V010StructuralPasses.lean`.
 pub const THEOREM_HELMERT_COLLAPSE: &str = "NumenomicsPPL.helmert_interceptMean_collapse_fiberwise";
 
 /// Canonical rule identifier for Pass 5 data-informed partial centering (`alpha_g in [0, 1]`,
-/// `theta[g] = mu + sigma^(alpha_g) z[g]`, `pudding@7693f8fb`).
+/// `theta[g] = mu + sigma^(alpha_g) z[g]`, `pudding@8c71b251`).
 pub const RULE_PARTIAL_CENTER: &str = "pass5.partial_center";
 
 /// Canonical Lean 4 theorem proved in `pudding/lean/src/NumenomicsPPL/V010StructuralPasses.lean`.
 pub const THEOREM_PARTIAL_CENTER: &str = "NumenomicsPPL.partialCenter_hierarchical_sound";
 
 /// Canonical rule identifier for Pass 4 separable Kronecker 2D GP spectral marginalization
-/// (`K_1 ⊗ K_2 + sigma^2 I`, `pudding@7693f8fb`).
+/// (`K_1 ⊗ K_2 + sigma^2 I`, `pudding@8c71b251`).
 pub const RULE_KRONECKER_GP_MARGINAL: &str = "pass4.kronecker_gp_marginal";
 
 /// Canonical Lean 4 theorem proved in `pudding/lean/src/NumenomicsPPL/KroneckerGpV010.lean`.
@@ -223,7 +223,7 @@ pub const KERNEL_KRONECKER_GP_MARGINAL: &str = "kronecker_gp.marginal";
 pub const KERNEL_KRONECKER_GP_RECONSTRUCT: &str = "kronecker_gp.reconstruct";
 
 /// Canonical rule identifier for Pass 4 exact Beta–Binomial conjugate marginalization
-/// (`pudding@7693f8fb`: `NumenomicsPPL/V010StructuralPasses.lean` Section 1.1).
+/// (`pudding@8c71b251`: `NumenomicsPPL/V010StructuralPasses.lean` Section 1.1).
 pub const RULE_CONJUGATE_BETA_BINOMIAL: &str = "pass4.conjugate_beta_binomial";
 
 /// Canonical Lean 4 theorem proved in `pudding/lean/src/NumenomicsPPL/V010StructuralPasses.lean`
@@ -232,7 +232,7 @@ pub const RULE_CONJUGATE_BETA_BINOMIAL: &str = "pass4.conjugate_beta_binomial";
 pub const THEOREM_CONJUGATE_BETA_BINOMIAL: &str = "NumenomicsPPL.betaBinom_plate_fiberwise_sound";
 
 /// Honest receipt theorem tag for multi-observation / shared / indexed Beta–Binomial elimination:
-/// cites `NumenomicsPPL.betaBinom_plate_fiberwise_sound` (`pudding@7693f8fb`) together with an
+/// cites `NumenomicsPPL.betaBinom_plate_fiberwise_sound` (`pudding@8c71b251`) together with an
 /// explicit trusted composition tag for the product-of-choose-constants sufficient-statistic
 /// aggregation across multiple Binomial observations sharing a Beta coordinate.
 pub const THEOREM_CONJUGATE_BETA_BINOMIAL_AGGREGATED: &str =
@@ -246,7 +246,7 @@ pub const KERNEL_CONJUGATE_BETA_BINOMIAL_MARGINAL: &str = "conjugate.beta_binomi
 pub const KERNEL_CONJUGATE_BETA_BINOMIAL_RECONSTRUCT: &str = "conjugate.beta_binomial_reconstruct";
 
 /// Canonical rule identifier for Pass 4 exact Gamma–Poisson (`NegBin`) conjugate marginalization
-/// (`pudding@7693f8fb`: `NumenomicsPPL/V010StructuralPasses.lean` Section 1.2).
+/// (`pudding@8c71b251`: `NumenomicsPPL/V010StructuralPasses.lean` Section 1.2).
 pub const RULE_CONJUGATE_GAMMA_POISSON: &str = "pass4.conjugate_gamma_poisson";
 
 /// Canonical Lean 4 theorem proved in `pudding/lean/src/NumenomicsPPL/V010StructuralPasses.lean`
@@ -255,7 +255,7 @@ pub const RULE_CONJUGATE_GAMMA_POISSON: &str = "pass4.conjugate_gamma_poisson";
 pub const THEOREM_CONJUGATE_GAMMA_POISSON: &str = "NumenomicsPPL.gammaPoisson_prod_fiberwise_sound";
 
 /// Honest receipt theorem tag for plated Gamma–Poisson elimination (`plate_dim.is_some()`):
-/// cites scalar `NumenomicsPPL.gammaPoisson_prod_fiberwise_sound` (`pudding@7693f8fb`) together
+/// cites scalar `NumenomicsPPL.gammaPoisson_prod_fiberwise_sound` (`pudding@8c71b251`) together
 /// with an explicit trusted composition tag for independent-coordinate plate fiberwise lifting.
 pub const THEOREM_CONJUGATE_GAMMA_POISSON_PLATED: &str =
     "NumenomicsPPL.gammaPoisson_prod_fiberwise_sound+trusted:plate_fiberwise_composition";
@@ -268,7 +268,7 @@ pub const KERNEL_CONJUGATE_GAMMA_POISSON_MARGINAL: &str = "conjugate.gamma_poiss
 pub const KERNEL_CONJUGATE_GAMMA_POISSON_RECONSTRUCT: &str = "conjugate.gamma_poisson_reconstruct";
 
 /// Canonical rule identifier for Pass 4 exact Dirichlet–Multinomial conjugate marginalization
-/// (`pudding@7693f8fb`: `NumenomicsPPL/V010StructuralPasses.lean` Section 1.3).
+/// (`pudding@8c71b251`: `NumenomicsPPL/V010StructuralPasses.lean` Section 1.3).
 pub const RULE_CONJUGATE_DIRICHLET_MULTINOMIAL: &str = "pass4.conjugate_dirichlet_multinomial";
 
 /// Lean 4 theorem proved in `pudding/lean/src/NumenomicsPPL/V010StructuralPasses.lean`
@@ -279,7 +279,7 @@ pub const THEOREM_CONJUGATE_DIRICHLET_MULTINOMIAL_IDENTITY: &str =
 
 /// Honest receipt theorem tag for Pass 4 Dirichlet–Multinomial elimination: cites the verified
 /// Lean 4 pointwise log-density identity `NumenomicsPPL.dirichletMultinom_logDensity_factorization`
-/// (`pudding@7693f8fb`) together with an explicit trusted composition tag for simplex fiberwise
+/// (`pudding@8c71b251`) together with an explicit trusted composition tag for simplex fiberwise
 /// kernel normalization and multi-observation/plate lifting.
 pub const THEOREM_CONJUGATE_DIRICHLET_MULTINOMIAL: &str = "NumenomicsPPL.dirichletMultinom_logDensity_factorization+trusted:simplex_fiberwise_composition";
 
@@ -1369,7 +1369,7 @@ const fn gp_kernel_tag(k: numenomics_model::GpKernel) -> u8 {
 }
 
 /// Non-Gaussian conjugate pair family certified by `NumenomicsPPL.V010StructuralPasses`
-/// (`pudding@7693f8fb`, Section 1).
+/// (`pudding@8c71b251`, Section 1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConjugateFamily {
     /// `p ~ Beta(α, β)`, `y ~ Binomial(n, p)` → exact `BetaBinomial` marginal + `Beta` redraw.
@@ -1384,11 +1384,11 @@ pub enum ConjugateFamily {
 /// Lean 4 algebraic identity composed with an explicit trusted aggregation/lifting step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConjugateProofScope {
-    /// Proved 1-for-1 as a `FiberwiseSoundRewrite` in `pudding@7693f8fb`
+    /// Proved 1-for-1 as a `FiberwiseSoundRewrite` in `pudding@8c71b251`
     /// (`betaBinom_plate_fiberwise_sound` for 1 Binomial obs per independent Beta coordinate, or
     /// `gammaPoisson_prod_fiberwise_sound` for scalar `λ` Gamma–Poisson with `plate_dim.is_none()`).
     FiberwiseProved,
-    /// Backed by a verified Lean 4 theorem in `pudding@7693f8fb` plus an explicit trusted
+    /// Backed by a verified Lean 4 theorem in `pudding@8c71b251` plus an explicit trusted
     /// composition step (multi-observation Binomial product-of-choose-constants aggregation,
     /// plated Gamma–Poisson independent-coordinate lifting, or Dirichlet–Multinomial simplex
     /// fiberwise kernel normalization / plate lifting).
@@ -1406,7 +1406,7 @@ impl ConjugateFamily {
         }
     }
 
-    /// Underlying Lean 4 theorem name in `pudding@7693f8fb` (`V010StructuralPasses.lean`).
+    /// Underlying Lean 4 theorem name in `pudding@8c71b251` (`V010StructuralPasses.lean`).
     ///
     /// Callers sealing or verifying a certificate MUST use
     /// [`NonGaussianConjugateWitness::expected_theorem`] rather than this base name so that
@@ -1533,7 +1533,7 @@ impl ConjugateObsWitness {
 }
 
 /// Witness payload for certified Pass 4 non-Gaussian conjugate marginalization
-/// (`NumenomicsPPL.V010StructuralPasses` Section 1, `pudding@7693f8fb`).
+/// (`NumenomicsPPL.V010StructuralPasses` Section 1, `pudding@8c71b251`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NonGaussianConjugateWitness {
     /// Conjugate pair family (`BetaBinomial`, `GammaPoisson`, or `DirichletMultinomial`).

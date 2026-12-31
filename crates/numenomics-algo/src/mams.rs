@@ -1412,7 +1412,7 @@ fn mams_transition<E: GradEvaluator>(
             let log_alpha = (lp_prop - *lp_cur) + log_jac;
             let delta_e = -log_alpha;
             // Symmetric divergence guard `|Delta H| <= B`
-            // (`pudding@7693f8fb` `V010MamsGuard.symGuardAccept_mams_detailed_balance`):
+            // (`pudding@8c71b251` `V010MamsGuard.symGuardAccept_mams_detailed_balance`):
             // a one-sided `Delta H <= B` guard breaks detailed balance whenever `Delta H < -B`.
             if !log_alpha.is_finite() || delta_e.abs() > MAX_DELTA_E {
                 (0.0, false, true)
@@ -4110,7 +4110,7 @@ mod tests {
     }
 
     /// Verify symmetric `|Delta H| <= MAX_DELTA_E` divergence guard
-    /// (`pudding@7693f8fb` `V010MamsGuard.symGuardAccept_mams_detailed_balance`):
+    /// (`pudding@8c71b251` `V010MamsGuard.symGuardAccept_mams_detailed_balance`):
     /// on an exact time-reversed pair `(x0, u0) <-> (x1, -u1)` with `|Delta H| > MAX_DELTA_E`,
     /// BOTH `Delta H < -MAX_DELTA_E` and `Delta H > +MAX_DELTA_E` must be rejected as divergent.
     #[test]

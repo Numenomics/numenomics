@@ -336,10 +336,26 @@ fn collect_expr_var_refs(model: &Model, root: ExprId, out: &mut BTreeSet<VarId>)
     }
 }
 
+fn map_support_kind_for_plan(var: &VarDecl, conjugate_ids: &BTreeSet<VarId>) -> PlanVarSupport {
+    // Locked `pudding@8c71b251` `NumenomicsPlan/Core.lean` defines only `ElimPass = {LogQuad,
+    // DenseGp, Hmm, Schur}` and requires `VarSupport::Real` on eliminated coordinates of every
+    // non-`Hmm` pass (`elimVarsSupportValid` / `DRIFT_D_BOUNDED_ELIM_SUPPORT`).
+    // Certified Pass 4 non-Gaussian conjugate eliminations (natural constrained supports `Unit`,
+    // `Positive`, `Simplex(K)`) enter `inference-plan/v3` via their Pass 6 unconstrained sampling
+    // coordinate lengths and are projected onto `Eliminate(LogQuad)` with `VarSupport::Real`
+    // while recording this projection explicitly in `schedule.assumed`; non-conjugate bounded
+    // variables stay `VarSupport::Bounded` so unsound bounded Gaussian elimination is still caught.
+    if conjugate_ids.contains(&var.id) {
+        return PlanVarSupport::Real;
+    }
+    map_support_kind(&var.ty.support)
+}
+
 fn build_elim_stage(
     model: &Model,
     active_vars: &[&VarDecl],
     elim_set: &BTreeSet<VarId>,
+    conjugate_ids: &BTreeSet<VarId>,
     pass: PlanElimPass,
     dim_sizes: &BTreeMap<String, usize>,
     coordinates: CoordinateSpace,
@@ -368,7 +384,7 @@ fn build_elim_stage(
     for (idx, v) in ordered_vars.iter().enumerate() {
         let len = resolve_var_sampling_len(model, v, dim_sizes, coordinates)?;
         let start = var_supports.len();
-        let sup = map_support_kind(&v.ty.support);
+        let sup = map_support_kind_for_plan(v, conjugate_ids);
         for _ in 0..len {
             var_supports.push(sup);
         }
@@ -571,6 +587,11 @@ fn analyze_compiled_plan(
 
     let mut active_vars: Vec<&VarDecl> = compiled.pre_density.state_vars.iter().collect();
     let mut elim_stages = Vec::new();
+    let conjugate_ids: BTreeSet<VarId> = compiled
+        .conjugate_eliminations
+        .iter()
+        .map(|c| c.eliminated_var)
+        .collect();
 
     // Stage 1: Pass 3 discrete HMM elimination(s), if any.
     if !compiled.hmm_marginals.is_empty() {
@@ -583,6 +604,7 @@ fn analyze_compiled_plan(
             &compiled.model,
             &active_vars,
             &hmm_ids,
+            &conjugate_ids,
             PlanElimPass::Hmm,
             dim_sizes,
             compiled.coordinates,
@@ -593,7 +615,8 @@ fn analyze_compiled_plan(
         }
     }
 
-    // Stage 2: Pass 4 continuous Gaussian elimination(s), grouped by Lean `ElimPass` tag.
+    // Stage 2: Pass 4 continuous Gaussian & non-Gaussian conjugate elimination(s), grouped by
+    // Lean `ElimPass` tag.
     let mut dense_gp_ids: BTreeSet<VarId> = compiled
         .dense_gp_eliminations
         .iter()
@@ -608,6 +631,7 @@ fn analyze_compiled_plan(
         &compiled.model,
         &active_vars,
         &dense_gp_ids,
+        &conjugate_ids,
         PlanElimPass::DenseGp,
         dim_sizes,
         compiled.coordinates,
@@ -626,6 +650,7 @@ fn analyze_compiled_plan(
         &compiled.model,
         &active_vars,
         &schur_ids,
+        &conjugate_ids,
         PlanElimPass::Schur,
         dim_sizes,
         compiled.coordinates,
@@ -654,6 +679,7 @@ fn analyze_compiled_plan(
         &compiled.model,
         &active_vars,
         &logquad_ids,
+        &conjugate_ids,
         PlanElimPass::LogQuad,
         dim_sizes,
         compiled.coordinates,
@@ -663,10 +689,27 @@ fn analyze_compiled_plan(
         active_vars.retain(|v| kept_set.contains(&v.id));
     }
 
+    if !conjugate_ids.is_empty()
+        && let Some((stage, kept_ids)) = build_elim_stage(
+            &compiled.model,
+            &active_vars,
+            &conjugate_ids,
+            &conjugate_ids,
+            PlanElimPass::LogQuad,
+            dim_sizes,
+            compiled.coordinates,
+        )?
+    {
+        elim_stages.push(stage);
+        let kept_set: BTreeSet<VarId> = kept_ids.into_iter().collect();
+        active_vars.retain(|v| kept_set.contains(&v.id));
+    }
+
     // Stage 3: Pass 5 Helmert intercept-mean collapse(s) (each eliminates 1 scalar Gaussian
-    // mean coordinate `m ~ N(0, sigma^2 / K)` via `NumenomicsPPL.helmert_interceptMean_collapse_fiberwise`
-    // whenever the group vector has at least 1 element (`K >= 1`) in unconstrained coordinates;
-    // at `K == 0` the group vector is empty and no coordinate is collapsed).
+    // mean coordinate `m ~ N(0, sigma^2 / K)` via `NumenomicsPPL.helmert_interceptMean_collapse_fiberwise`;
+    // `helmert_collapse.rs` aligns with `pudding@8c71b251` by requiring `K >= 2` whenever `K`
+    // is known at compile time, while `ZeroSum(K)` collapses 1 coordinate for any `K >= 1` if a
+    // data-less dynamic plan is later bound).
     if !compiled.helmert_collapses.is_empty()
         && compiled.coordinates == CoordinateSpace::Unconstrained
     {
@@ -706,7 +749,7 @@ fn analyze_compiled_plan(
             let len =
                 resolve_var_sampling_len(&compiled.model, v, dim_sizes, compiled.coordinates)?;
             let start = var_supports.len();
-            let sup = map_support_kind(&v.ty.support);
+            let sup = map_support_kind_for_plan(v, &conjugate_ids);
             for _ in 0..len {
                 var_supports.push(sup);
             }
@@ -881,6 +924,12 @@ fn build_schedule_metadata(
         "Data values satisfy declared supports and IEEE-754 finiteness holds along sampling trajectories".to_owned(),
         "PilotFrozen discipline discards pilot warmup draws prior to frozen production sampling".to_owned(),
     ];
+    if !analyzed.compiled.conjugate_eliminations.is_empty() {
+        assumed.push(
+            "Pass 4 non-Gaussian conjugate eliminations (natural supports Unit/Positive/Simplex) are projected onto inference-plan/v3's Eliminate(LogQuad) wire tag over Pass-6 unconstrained Real coordinate counts matching locked pudding@8c71b251 Core.lean; conjugate-specific soundness preconditions are verified by local numenomics-cert Pass 4 certificate replay recorded in rewrite_witnesses"
+                .to_owned(),
+        );
+    }
     if !analyzed.compiled.ablated_passes.is_empty() {
         assumed.push(format!(
             "Ablated compiler passes (--ablate-pass): {}",

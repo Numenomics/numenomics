@@ -6,14 +6,13 @@
 //!
 //! # Architecture
 //!
-//! * [`cascade::engine`] (re-exported at the crate root) — **Cascade v0.8**: Layer-1
-//!   Adaptive-WALNUTS + black-box funnel & conditional-Gaussian transports + ELBO Scout
-//!   stacked with Layer-2 always-on white-box `ModelGraph` structural passes and explicit
-//!   [`OutputContract`] separation ([`run_cascade`], [`run_cascade_with_model`]).
-//! * [`cascade`] — **Cascade v0.5**: two-phase posterior sampler combining multi-driver
-//!   CGTT with rotation-equivariant subspace discovery, split-harmonic `ROW-MHMC`,
-//!   WALNUTS-NUTS, and the `C^2` multi-chart DEO residual bridge ([`cascade::run_cascade`],
-//!   [`cascade::CascadePlan`]).
+//! * [`cascade::engine`] (re-exported at the crate root) — the canonical two-layer **Cascade**
+//!   engine: Layer-1 Adaptive-WALNUTS + black-box funnel & conditional-Gaussian transports +
+//!   ELBO Scout stacked with Layer-2 always-on white-box `ModelGraph` structural passes and
+//!   explicit [`OutputContract`] separation ([`run_cascade`], [`run_cascade_with_model`]).
+//! * [`cascade`] — composable sampling mechanisms (`cgtt`, `discover`, `harmonic_window`,
+//!   `heavy_tail_probe`, `multichart_tail`, `fast_modes`, budget/clock guards in `plan`)
+//!   backing the canonical [`cascade::engine`].
 //! * [`target`] — [`Target`] contract and adapters ([`FnTarget`], [`GraphTarget`],
 //!   [`target::SyncOracleTarget`], [`target::SyncHvpOracleTarget`]).
 //!
@@ -72,17 +71,18 @@ pub use cascade::engine::{
     CertifiedLogZEnclosure, CollapsedCoreSampleOutput, CollapsedNormalGroup,
     CollapsedNormalHierarchy, DEFAULT_SQUEEZE_BINS, ESS_ASIS_CERT_PROBE_EVALS,
     ESS_ASIS_MAX_LATENT_DIM, ESS_ASIS_MAX_PHI_DIM, ESS_ASIS_MIN_LATENT_DIM,
-    ESS_ASIS_MIN_WARMUP_RAM_ACCEPT, ESS_ASIS_SHARPNESS_THRESHOLD, ESS_MAX_SHRINK_ITERS,
-    EssAsisConfig, EssAsisDeclineReason, EssAsisError, EssAsisOutput, EssAsisRunOutcome,
-    EssAsisSpecModel, ExactIntegralEstimate, FisherDampingConfig, Frozen, FrozenDiffeomorphism,
-    FrozenPullbackTarget, FrozenTransport, FrozenTransportCoords, GaussianLocationPrior,
-    GaussianPriorLatentModel, GroupSuffBounds, LOG_Z_MCSE_RELIABILITY_THRESHOLD, LogZReliability,
-    MAX_QUADRATIC_SHEAR_DIM, OutputContract, PiecewiseSqueezeEnvelope, QuadCrossTerm,
-    QuadLinearTerm, QuadraticShearConfig, QuadraticShearDiagnostics, QuadraticShearTransport,
-    RawSqueezeBin, RelativeIntegralEstimate, ScalePrior1D, SqueezeError, SqueezeTelemetry,
-    StaticWhiteboxTransport, TaggedIntegralEstimate, TransportPipeline, WarmupDisagreementConfig,
-    WarmupSharpnessProbe, run_cascade, run_cascade_with_model, run_ess_asis,
-    supports_output_request,
+    ESS_ASIS_MIN_WARMUP_RAM_ACCEPT, ESS_ASIS_SHARPNESS_THRESHOLD,
+    ESS_ASIS_SHARPNESS_THRESHOLD_X1000, ESS_MAX_SHRINK_ITERS, EssAsisConfig, EssAsisDeclineReason,
+    EssAsisError, EssAsisOutput, EssAsisRunOutcome, EssAsisSpecModel, ExactIntegralEstimate,
+    FisherDampingConfig, Frozen, FrozenDiffeomorphism, FrozenPullbackTarget, FrozenTransport,
+    FrozenTransportCoords, GaussianLocationPrior, GaussianPriorLatentModel, GroupSuffBounds,
+    LOG_Z_MCSE_RELIABILITY_THRESHOLD, LogZReliability, MAX_QUADRATIC_SHEAR_DIM, OutputContract,
+    PiecewiseSqueezeEnvelope, QuadCrossTerm, QuadLinearTerm, QuadraticShearConfig,
+    QuadraticShearDiagnostics, QuadraticShearTransport, RawSqueezeBin, RelativeIntegralEstimate,
+    ScalePrior1D, SqueezeError, SqueezeTelemetry, StaticWhiteboxTransport, TaggedIntegralEstimate,
+    TransportPipeline, WarmupDisagreementConfig, WarmupSharpnessProbe,
+    check_ess_asis_sharpness_gate_x1000, ess_asis_sharpness_gate_admits, run_cascade,
+    run_cascade_with_model, run_ess_asis, supports_output_request,
 };
 pub use cascade::fast_modes::{
     InferenceMode, LaplaceConfig, LaplaceTargetOutput, OptimizeConfig, OptimizeTargetOutput,

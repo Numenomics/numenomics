@@ -1,4 +1,4 @@
-//! Integration tests for v0.10.0 Wave 1A structural passes (`pudding@7693f8fb`):
+//! Integration tests for v0.10.0 Wave 1A structural passes (`pudding@8c71b251`):
 //! 1. Non-Gaussian Conjugacy (`NumenomicsPPL/V010StructuralPasses.lean`, Section 1):
 //!    - Beta–Binomial (single, plated, `v09_efron_morris_baseball` `20D -> 2D`, `IndexedMap`)
 //!    - Gamma–Poisson (`NegBin`, single & plated with optional exposure `e_i >= 0`)

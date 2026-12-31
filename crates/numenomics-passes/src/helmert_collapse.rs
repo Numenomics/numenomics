@@ -1,6 +1,6 @@
 //! Pass 5 Helmert Intercept-Mean Collapse (`mu + u[g] = mu_eff + (H v)[g]`).
 //!
-//! Matches `NumenomicsPPL.V010StructuralPasses` Section 3.1 (`pudding@7693f8fb`) 1-for-1:
+//! Matches `NumenomicsPPL.V010StructuralPasses` Section 3.1 (`pudding@8c71b251`) 1-for-1:
 //! - `helmertAug_transpose_mul_self` & `helmert_isoGaussian_factorization`:
 //!   `u ~ N(0, sigma^2 I_{G+1})` decomposes orthogonally via the augmented Helmert matrix into
 //!   independent `m ~ N(0, sigma^2 / (G + 1))` and `v ~ N(0, sigma^2 I_G)` (`u_zs = H v` via
@@ -129,7 +129,34 @@ pub struct HelmertCollapseRewrite {
 }
 
 /// Exact Gaussian conditional redraw moments `(mean_m, sd_m)` for `m | mu_eff` matching
-/// `NumenomicsPPL.helmert_interceptMean_collapse_fiberwise` (`pudding@7693f8fb`):
+/// Shared zero-overhead production admission gate for Pass 5 Helmert intercept-mean collapse
+/// (`NumenomicsPlan.DiffRef.checkHelmertCollapse`, `pudding@8c71b251`).
+///
+/// Called directly by [`helmert_collapse_one_with_data_and_centering`] and the offline
+/// Lean↔Rust differential checker (`check-structural`), requiring `n_groups >= 2`.
+#[inline]
+#[must_use]
+pub const fn check_helmert_collapse_production_gate(
+    input: &numenomics_cert::HelmertCollapseInput,
+) -> numenomics_cert::HelmertCollapseVerdict {
+    let admitted = input.n_groups >= 2
+        && input.gaussian_intercept_prior
+        && input.gaussian_group_prior
+        && input.additive_with_intercept
+        && input.isolated_from_other_factors
+        && !input.support_bounds_ref_group;
+    let reduced_dim = if admitted {
+        input.n_groups - 1
+    } else {
+        input.n_groups
+    };
+    numenomics_cert::HelmertCollapseVerdict {
+        admitted,
+        reduced_dim,
+    }
+}
+
+/// `NumenomicsPPL.helmert_interceptMean_collapse_fiberwise` (`pudding@8c71b251`):
 /// - `v_mu = tau_0^2`, `v_m = sigma^2 / K` (`K = G + 1 >= 2`)
 /// - `w = v_m / (v_mu + v_m)`
 /// - `mean_m = w * (mu_eff - mu_0)`
@@ -176,12 +203,36 @@ pub fn helmert_collapse_one_with_reserved(
 ///
 /// # Errors
 /// Returns [`CertError`] only if an emitted certificate fails trusted replay verification.
-#[allow(clippy::too_many_lines)]
 pub fn helmert_collapse_one_with_options(
     pre: &Density<Constrained>,
     already_done: &[VarId],
     reserved_names: &[&str],
     data: Option<&crate::runtime::BoundData>,
+    decisions_out: &mut Vec<Decision>,
+) -> Result<Option<HelmertCollapseRewrite>, CertError> {
+    helmert_collapse_one_with_data_and_centering(
+        pre,
+        already_done,
+        reserved_names,
+        data,
+        true,
+        decisions_out,
+    )
+}
+
+/// Like [`helmert_collapse_one_with_options`], separating `data` (used to enforce `n_groups >= 2`
+/// via [`check_helmert_collapse_production_gate`]) from `use_data_for_centering` (whether to
+/// estimate empirical Fisher centering when `PartialCenter` is enabled).
+///
+/// # Errors
+/// Returns [`CertError`] only if an emitted certificate fails trusted replay verification.
+#[allow(clippy::too_many_lines)]
+pub fn helmert_collapse_one_with_data_and_centering(
+    pre: &Density<Constrained>,
+    already_done: &[VarId],
+    reserved_names: &[&str],
+    data: Option<&crate::runtime::BoundData>,
+    use_data_for_centering: bool,
     decisions_out: &mut Vec<Decision>,
 ) -> Result<Option<HelmertCollapseRewrite>, CertError> {
     // Scan candidate group vectors `u: real[D]` with `u[g] ~ normal(0, sigma)`.
@@ -202,11 +253,33 @@ pub fn helmert_collapse_one_with_options(
             continue;
         };
 
-        // Check static size >= 1 if known (`K = 1` degenerates cleanly to 0-dim ZeroSum +
-        // `mu_eff ~ N(mu_0, tau_0^2 + sigma^2)` with exact conditional redraw `m | mu_eff`).
-        if let Some(dim) = pre.dims.iter().find(|d| d.id == plate_dim)
-            && let Size::Static(k) = dim.size
-            && k < 1
+        // Resolve known group count from static dimension size or bound data (`n_groups >= 2`,
+        // matching `NumenomicsPlan.DiffRef.checkHelmertCollapse` in `pudding@8c71b251`).
+        let known_n_groups = pre
+            .dims
+            .iter()
+            .find(|d| d.id == plate_dim)
+            .and_then(|dim| match &dim.size {
+                Size::Static(k) => Some(*k),
+                Size::Dynamic(name) => data.and_then(|bound| {
+                    bound
+                        .dim_sizes
+                        .get(name)
+                        .or_else(|| bound.dim_sizes.get(&dim.name))
+                        .copied()
+                }),
+            });
+        let n_groups = known_n_groups.unwrap_or(2);
+        if let Some(k) = known_n_groups
+            && !check_helmert_collapse_production_gate(&numenomics_cert::HelmertCollapseInput {
+                n_groups: k,
+                gaussian_intercept_prior: true,
+                gaussian_group_prior: true,
+                additive_with_intercept: true,
+                isolated_from_other_factors: true,
+                support_bounds_ref_group: false,
+            })
+            .admitted
         {
             decisions_out.push(Decision {
                 pass: 5,
@@ -238,67 +311,65 @@ pub fn helmert_collapse_one_with_options(
 
             // Check if `mu + u[...]` actually occurs in remaining factors/deterministics first
             // so we only emit decline diagnostics for genuinely paired `(mu, u)` candidates.
-            if !has_combined_sum_use(pre, mu_decl.id, u_decl.id) {
+            let additive_with_intercept = has_combined_sum_use(pre, mu_decl.id, u_decl.id);
+            if !additive_with_intercept {
                 continue;
             }
 
             // Verify `mu` has an unmodified Gaussian prior `mu ~ normal(mu_0, tau_0)`.
-            let (mu_prior_id, mu_0, tau_0) = match find_scalar_prior(pre, mu_decl.id) {
-                ScalarPriorMatch::Gaussian(fid, m0, t0) => (fid, m0, t0),
-                ScalarPriorMatch::NonGaussian(fam) => {
-                    decisions_out.push(Decision {
-                        pass: 5,
-                        rule: RuleId::new(RULE_HELMERT_COLLAPSE),
-                        status: DecisionStatus::Refused,
-                        reason: format!(
-                            "({}, {}): {}",
-                            mu_decl.name,
-                            u_decl.name,
-                            HelmertCollapseDeclineReason::NonGaussianInterceptPrior {
-                                family: Some(fam)
-                            }
-                        ),
-                        spans: vec![mu_decl.span, u_decl.span],
-                        predicted_cost: None,
-                    });
-                    continue;
+            let scalar_prior = find_scalar_prior(pre, mu_decl.id);
+            let gaussian_intercept_prior = matches!(scalar_prior, ScalarPriorMatch::Gaussian(..));
+            let support_bounds_ref_group =
+                support_bounds_use_var(pre, mu_decl.id) || support_bounds_use_var(pre, u_decl.id);
+            let isolated_from_other_factors = match scalar_prior {
+                ScalarPriorMatch::Gaussian(mu_prior_id, _, _) => {
+                    all_uses_are_combined_sum(pre, mu_decl.id, u_decl.id, mu_prior_id, u_prior.id)
                 }
-                ScalarPriorMatch::Missing => {
-                    decisions_out.push(Decision {
-                        pass: 5,
-                        rule: RuleId::new(RULE_HELMERT_COLLAPSE),
-                        status: DecisionStatus::Refused,
-                        reason: format!(
-                            "({}, {}): {}",
-                            mu_decl.name,
-                            u_decl.name,
-                            HelmertCollapseDeclineReason::NonGaussianInterceptPrior {
-                                family: None
-                            }
-                        ),
-                        spans: vec![mu_decl.span, u_decl.span],
-                        predicted_cost: None,
-                    });
-                    continue;
-                }
+                ScalarPriorMatch::NonGaussian(_) | ScalarPriorMatch::Missing => false,
             };
 
-            if support_bounds_use_var(pre, mu_decl.id) || support_bounds_use_var(pre, u_decl.id) {
+            let gate =
+                check_helmert_collapse_production_gate(&numenomics_cert::HelmertCollapseInput {
+                    n_groups,
+                    gaussian_intercept_prior,
+                    gaussian_group_prior: true,
+                    additive_with_intercept,
+                    isolated_from_other_factors,
+                    support_bounds_ref_group,
+                });
+            if !gate.admitted {
+                let reason = match scalar_prior {
+                    ScalarPriorMatch::NonGaussian(fam) => {
+                        HelmertCollapseDeclineReason::NonGaussianInterceptPrior {
+                            family: Some(fam),
+                        }
+                    }
+                    ScalarPriorMatch::Missing => {
+                        HelmertCollapseDeclineReason::NonGaussianInterceptPrior { family: None }
+                    }
+                    ScalarPriorMatch::Gaussian(..) if n_groups < 2 => {
+                        HelmertCollapseDeclineReason::GroupDimTooSmall { size: n_groups }
+                    }
+                    ScalarPriorMatch::Gaussian(..) if support_bounds_ref_group => {
+                        HelmertCollapseDeclineReason::SupportBoundDependency
+                    }
+                    ScalarPriorMatch::Gaussian(..) => {
+                        HelmertCollapseDeclineReason::StandaloneVariableUse
+                    }
+                };
                 decisions_out.push(Decision {
                     pass: 5,
                     rule: RuleId::new(RULE_HELMERT_COLLAPSE),
                     status: DecisionStatus::Refused,
-                    reason: format!(
-                        "({}, {}): {}",
-                        mu_decl.name,
-                        u_decl.name,
-                        HelmertCollapseDeclineReason::SupportBoundDependency
-                    ),
+                    reason: format!("({}, {}): {reason}", mu_decl.name, u_decl.name),
                     spans: vec![mu_decl.span, u_decl.span],
                     predicted_cost: None,
                 });
                 continue;
             }
+            let ScalarPriorMatch::Gaussian(mu_prior_id, mu_0, tau_0) = scalar_prior else {
+                unreachable!("gate.admitted guarantees Gaussian intercept prior");
+            };
 
             // Hyperparameters `(mu_0, tau_0, sigma)` must be plate-free, independent of `(mu, u)`,
             // directly bindable by `runtime::resolve_scalar_expr`, and `tau_0, sigma` must be
@@ -327,26 +398,9 @@ pub fn helmert_collapse_one_with_options(
                 continue;
             }
 
-            // Ensure ALL uses of `mu` and `u` outside their two priors are combined `mu + u[...]`.
-            if !all_uses_are_combined_sum(pre, mu_decl.id, u_decl.id, mu_prior_id, u_prior.id) {
-                decisions_out.push(Decision {
-                    pass: 5,
-                    rule: RuleId::new(RULE_HELMERT_COLLAPSE),
-                    status: DecisionStatus::Refused,
-                    reason: format!(
-                        "({}, {}): {}",
-                        mu_decl.name,
-                        u_decl.name,
-                        HelmertCollapseDeclineReason::StandaloneVariableUse
-                    ),
-                    spans: vec![mu_decl.span, u_decl.span],
-                    predicted_cost: None,
-                });
-                continue;
-            }
-
             let non_centered_zs = sigma_depends_on_param(pre, sigma)
-                && if let Some(bound) = data
+                && if use_data_for_centering
+                    && let Some(bound) = data
                     && let Some(alphas) = crate::non_center::estimate_partial_centering_alphas(
                         pre, u_decl.id, plate_dim, bound,
                     )

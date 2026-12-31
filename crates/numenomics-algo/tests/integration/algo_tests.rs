@@ -609,3 +609,38 @@ fn nuts_rejects_zero_max_tree_depth_and_known_relative_omits_absolute_evidence()
         "KnownRelative oracle must NOT populate absolute log_evidence_est"
     );
 }
+
+#[test]
+fn pretrained_nuts_until_latches_one_shot_stop() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use numenomics_algo::nuts::{
+        LowRankDiagMetric, NutsConfig, run_nuts_chain_with_pretrained_metric_until,
+    };
+    use numenomics_core::golden::StandardNormal;
+    use numenomics_core::oracle::DensityOracle;
+
+    // One-shot `should_stop` returning true only once during retune must latch and prevent
+    // production draws from resuming on the aborted transition's state.
+    let calls = AtomicUsize::new(0);
+    let oracle = StandardNormal::new(2);
+    let mut ev = oracle.acquire_evaluator().expect("evaluator");
+    let out = run_nuts_chain_with_pretrained_metric_until(
+        &mut ev,
+        &[0.2, -0.3],
+        LowRankDiagMetric::diagonal(&[1.0, 1.0]),
+        0.2,
+        10,
+        15,
+        &NutsConfig::default(),
+        42,
+        0,
+        || calls.fetch_add(1, Ordering::Relaxed) == 3,
+        |_, _| {},
+    )
+    .expect("latched stop must succeed");
+    assert!(
+        out.draws.is_empty(),
+        "latched stop during retune must produce 0 production draws, got {}",
+        out.draws.len() / 2
+    );
+}
