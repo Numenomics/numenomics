@@ -20,17 +20,17 @@ All notable changes to Numenomics are documented in this file.
 ### Lockstep Lean 4 Formal Verification
 - Paired in lockstep with **`Numenomics/pudding` `v0.9.0`** (`5e8217f7`, byte-identical Lean/comparator proof tree to `78f247b7`): **4,532 audited declarations**, 6-kernel `paranoid.yml` **18/18 green** (run `52747500498`), restricted strictly to `[propext, Classical.choice, Quot.sound]`.
 
-### 13-Shard Hostile Audit Closure (`#328`–`#333`, 100% P0/P1/P2 Closed)
+### Soundness & Numerical Hardening
 - Fail closed on non-finite log-sum-exp in SoA block CSIR and tempered SMC (`#335`).
 - Add WALNUTS asymmetric non-finite skipping regression test (`#326`, `#336`).
-- **P0 `#328`:** Enforce frame preservation, exact HMM/MV marginals, and HMM wrapper replay in certificate verification and passes (`#337`).
-- **P0 `#329`:** Enforce totality and finite support cardinality in `audit_normalization_provenance` (`#338`).
-- **P1 `#332`:** Reserve Pass 3/4 bound variables in Pass 5 and allow data multivariate hyperparameters (`#342`).
-- **P2 `#333`:** Numerical and edge-case hardening across core, IR, passes, engine, and algo (`#345`).
+- Enforce frame preservation, exact HMM/MV marginals, and HMM wrapper replay in certificate verification and passes (`#328`, `#337`).
+- Enforce totality and finite support cardinality in `audit_normalization_provenance` (`#329`, `#338`).
+- Reserve Pass 3/4 bound variables in Pass 5 and allow data multivariate hyperparameters (`#332`, `#342`).
+- Numerical and edge-case hardening across core, IR, passes, engine, and algo (`#333`, `#345`).
 - Enforce symmetric `|ΔH| <= 1000` divergence / detailed-balance guard across GPU SoA and CPU ChEES-HMC (`#346`).
-- **P1 `#330`:** Certify `basin_evidence.rs` upper bound at `effective = 1.0` with generative lifetime branding (`#347`, `pudding#181`).
+- Certify `basin_evidence.rs` upper bound at `effective = 1.0` with generative lifetime branding (`#330`, `#347`, `pudding#181`).
 
-### Everyday-CPU Zero-Alloc & Compiler Fast Paths (`#334`, `COMPILER_ABI_VERSION = 9`)
+### Everyday-CPU Zero-Alloc & Compiler Fast Paths
 - Fused single-sort zero-alloc `DiagnosticWorkspace` and parallel FFI packer (`2.93×`, `#339`).
 - Zero-alloc `faer` `DenseGpBlock` LLT/inverse (`4.2×`) plus `zero_alloc_hot_paths.rs` `GlobalAlloc` CI guardrail (`#340`).
 - Plated `CondBranch` support-guard hoisting, `Stage::Data` `ArrayMap` folding, and TLS scratch reuse (`10–62×`, `#348`).
