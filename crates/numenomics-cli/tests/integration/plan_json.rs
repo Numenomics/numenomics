@@ -493,3 +493,169 @@ model hmm_discrete_elim[seq Time, State](y: real[Time]) {
         "optimized after plan must retain Pass 3 HMM proof claim"
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn plan_json_handles_non_gaussian_conjugate_eliminations() {
+    struct ConjugateCase<'a> {
+        name: &'a str,
+        src: &'a str,
+        data: Value,
+        expected_rule: &'a str,
+        orig_constrained_dim: usize,
+        reduced_constrained_dim: usize,
+        orig_dim: usize,
+        reduced_dim: usize,
+    }
+
+    let cases = [
+        ConjugateCase {
+            name: "beta_binomial_conjugate",
+            src: r"
+model beta_binomial_conjugate[Group](n: int[Group], y: int[Group]) {
+    alpha: positive ~ gamma(2.0, 1.0)
+    beta: positive ~ gamma(2.0, 1.0)
+    plate g in Group {
+        p[g]: unit ~ beta(alpha, beta)
+        observe y[g] ~ binomial(n[g], p[g])
+    }
+}
+",
+            data: json!({
+                "Group": 4,
+                "n": [10, 12, 8, 15],
+                "y": [3, 7, 2, 9]
+            }),
+            expected_rule: "pass4.conjugate_beta_binomial",
+            orig_constrained_dim: 6,
+            reduced_constrained_dim: 2,
+            orig_dim: 6,
+            reduced_dim: 2,
+        },
+        ConjugateCase {
+            name: "gamma_poisson_conjugate",
+            src: r"
+model gamma_poisson_conjugate[Group](y: int[Group]) {
+    alpha: positive ~ gamma(2.0, 1.0)
+    beta: positive ~ gamma(2.0, 1.0)
+    plate g in Group {
+        lam[g]: positive ~ gamma(alpha, beta)
+        observe y[g] ~ poisson(lam[g])
+    }
+}
+",
+            data: json!({
+                "Group": 4,
+                "y": [2, 5, 0, 7]
+            }),
+            expected_rule: "pass4.conjugate_gamma_poisson",
+            orig_constrained_dim: 6,
+            reduced_constrained_dim: 2,
+            orig_dim: 6,
+            reduced_dim: 2,
+        },
+        ConjugateCase {
+            name: "dirichlet_multinomial_conjugate",
+            src: r"
+model dirichlet_multinomial_conjugate[Group, K = 4](y: int[Group, K]) {
+    plate k in K {
+        alpha[k]: positive ~ gamma(2.0, 1.0)
+    }
+    plate g in Group {
+        p[g]: simplex[K] ~ dirichlet(alpha)
+        observe y[g] ~ multinomial(p[g])
+    }
+}
+",
+            data: json!({
+                "Group": 3,
+                "y": [[2, 3, 1, 4], [0, 5, 2, 1], [4, 1, 3, 2]]
+            }),
+            expected_rule: "pass4.conjugate_dirichlet_multinomial",
+            orig_constrained_dim: 16,
+            reduced_constrained_dim: 4,
+            orig_dim: 13,
+            reduced_dim: 4,
+        },
+    ];
+
+    for tc in &cases {
+        let dir = TempDir::new(tc.name);
+        let model_path = dir.write(&format!("{}.num", tc.name), tc.src);
+        let data_path = dir.write("data.json", &tc.data.to_string());
+        let model_s = model_path.to_str().expect("utf8");
+        let data_s = data_path.to_str().expect("utf8");
+
+        let model = compile_source(tc.src, &ModuleRegistry::new(), Some(tc.name))
+            .unwrap_or_else(|e| panic!("{}: compile failed: {e}", tc.name));
+        let bound = parse_bound_data_value(&tc.data, &model)
+            .unwrap_or_else(|e| panic!("{}: bind failed: {e}", tc.name));
+        let compiled = compile_plan(&model, CompileOptions::default())
+            .unwrap_or_else(|e| panic!("{}: compile_plan failed: {e}", tc.name));
+        assert_eq!(
+            compiled.conjugate_eliminations.len(),
+            1,
+            "{}: expected 1 conjugate elimination",
+            tc.name
+        );
+        assert_eq!(
+            try_count_reduced_coords(&compiled, &bound.dim_sizes),
+            Some(tc.reduced_dim),
+            "{}: production reduced dim mismatch",
+            tc.name
+        );
+
+        let plan_out = run_cli(&s(&["plan", model_s, "--data", data_s, "--json"]))
+            .unwrap_or_else(|e| panic!("{}: numenomics plan --json failed: {e}", tc.name));
+        let parsed: DeclarativeInferencePlan =
+            serde_json::from_str(&plan_out).expect("deserialize DeclarativeInferencePlan");
+        assert_eq!(parsed.schema, INFERENCE_PLAN_V3_SCHEMA);
+        assert_eq!(parsed.schedule.status, "UNVALIDATED");
+        assert_eq!(parsed.schedule.compiler_cert_replay, "PASSED");
+        assert_eq!(parsed.schedule.pudding_commit, PINNED_PUDDING_COMMIT);
+        assert_eq!(parsed.schedule.norm_tag, PlanNormTag::ExactNorm);
+        assert_eq!(
+            parsed.schedule.original_constrained_dim,
+            tc.orig_constrained_dim
+        );
+        assert_eq!(
+            parsed.schedule.reduced_constrained_dim,
+            tc.reduced_constrained_dim
+        );
+        assert_eq!(parsed.schedule.original_dim, tc.orig_dim);
+        assert_eq!(parsed.schedule.reduced_dim, tc.reduced_dim);
+        assert!(
+            parsed.nodes.iter().any(|n| matches!(
+                n,
+                PlanNode::Eliminate { kept_dim, .. } if *kept_dim == tc.reduced_dim
+            )),
+            "{}: missing Eliminate node with kept_dim={}",
+            tc.name,
+            tc.reduced_dim
+        );
+        assert!(
+            parsed
+                .schedule
+                .rewrite_witnesses
+                .iter()
+                .any(|w| w.rule == tc.expected_rule),
+            "{}: missing witness for rule {}",
+            tc.name,
+            tc.expected_rule
+        );
+
+        let contract_out = run_cli(&s(&["plan", model_s, "--data", data_s, "--contract"]))
+            .unwrap_or_else(|e| panic!("{}: numenomics plan --contract failed: {e}", tc.name));
+        let contract: ContractProgram =
+            serde_json::from_str(&contract_out).expect("deserialize ContractProgram");
+        assert_eq!(contract.schema, CONTRACT_PROGRAM_V3_SCHEMA);
+
+        let pair_out = run_cli(&s(&["plan", model_s, "--data", data_s, "--rewrite-pair"]))
+            .unwrap_or_else(|e| panic!("{}: numenomics plan --rewrite-pair failed: {e}", tc.name));
+        let pair: RewritePlanPair =
+            serde_json::from_str(&pair_out).expect("deserialize RewritePlanPair");
+        assert_eq!(pair.before.schedule.original_dim, tc.orig_dim);
+        assert_eq!(pair.after.schedule.reduced_dim, tc.reduced_dim);
+        assert_eq!(pair.before.schedule.rewrite_witnesses.len(), 0);
+    }
+}

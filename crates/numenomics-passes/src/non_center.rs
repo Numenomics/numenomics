@@ -374,7 +374,7 @@ pub fn non_center_one_with_reserved(
 /// Discovered and certified Pass 5 continuous per-group partial centering rewrite
 /// (`theta[g] = mu + sigma^(alpha_g) * z[g]`, `z[g] ~ N(0, sigma^(2 * (1 - alpha_g)))`,
 /// `alpha_g in [0, 1]`), matching `NumenomicsPPL.partialCenter_hierarchical_sound`
-/// (`pudding@7693f8fb`).
+/// (`pudding@8c71b251`).
 #[derive(Debug, Clone)]
 pub struct PartialCenterRewrite {
     /// Original centered hierarchical latent variable name (e.g., `"alpha"`).
@@ -403,6 +403,25 @@ pub struct PartialCenterRewrite {
     pub certificate: RewriteCertificate,
     /// Exact proof-carrying rewrite (`Density<Constrained> -> Density<Constrained>`).
     pub rewrite: Rewrite<Constrained, Constrained>,
+}
+
+/// Shared zero-overhead production admission gate for Pass 5 data-informed partial centering
+/// (`NumenomicsPlan.DiffRef.checkPartialCentering`, `pudding@8c71b251`).
+///
+/// Validates rational scaling `alpha = alpha_num / alpha_den in [0, 1]` and structural
+/// Gaussian-parent / positive-scale / no-support-bound-reference preconditions for
+/// [`partial_center_one_with_alphas`] and the offline Lean↔Rust differential checker
+/// (`check-structural`).
+#[inline]
+#[must_use]
+pub const fn check_partial_centering_production_gate(
+    input: &numenomics_cert::PartialCenteringInput,
+) -> bool {
+    input.alpha_den > 0
+        && input.alpha_num <= input.alpha_den
+        && input.gaussian_parent
+        && input.scale_positive
+        && !input.support_bounds_ref_var
 }
 
 /// Exact partial-centering log-Jacobian `sum_g alpha_g * ln(sigma)` matching

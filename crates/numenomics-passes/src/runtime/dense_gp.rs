@@ -7,12 +7,12 @@
 //!   `Stage::Data` jitter `j > 0` strictly outside `α²` (independent across duplicate rows!).
 //! - Observation noise: `S = σ² I` with scalar `σ > 0` (jitter `j` is NEVER folded into `σ²`).
 //! - Marginal evidence: `y ~ N(m, K + σ² I)`.
-//! - Exact reverse-mode gradient (`DenseGp.Model.log_marginal_deriv`):
+//! - Exact reverse-mode gradient (`NumenomicsPPL.DenseGp.Model.log_marginal_deriv`):
 //!   - `∂_α C = 2 α R_ℓ = 2 K_signal / α` (strictly EXCLUDING jitter `j I`!)
 //!   - `∂_ℓ C_{ij} = α² R_ℓ(X_i, X_j) ‖X_i - X_j‖² / ℓ³`
 //!   - `∂_σ C = 2 σ I`
 //!   - `∂_m log p = C⁻¹ (y - m)`
-//! - Non-deduplicating Matheron conditional reconstruction (`DenseGp.matheron_map`):
+//! - Non-deduplicating Matheron conditional reconstruction (`NumenomicsPPL.DenseGp.matheron_map`):
 //!   `f | y, θ = m + z₁ + K (K + σ² I)⁻¹ (y - m - (z₁ + z₂))`
 //!   where `z₁ = L_K ε_f ~ N(0, K)` via unpivoted Cholesky of full SPD `K = α² R_ℓ + j I`
 //!   and `z₂ = σ ε_y ~ N(0, σ² I)`. Coincident rows `X_i == X_j` are NEVER deduplicated.

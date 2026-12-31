@@ -1,6 +1,6 @@
 //! Pass 5 Helmert Intercept-Mean Collapse (`mu + u[g] = mu_eff + (H v)[g]`).
 //!
-//! Matches `NumenomicsPPL.V010StructuralPasses` Section 3.1 (`pudding@7693f8fb`) 1-for-1:
+//! Matches `NumenomicsPPL.V010StructuralPasses` Section 3.1 (`pudding@8c71b251`) 1-for-1:
 //! - `helmertAug_transpose_mul_self` & `helmert_isoGaussian_factorization`:
 //!   `u ~ N(0, sigma^2 I_{G+1})` decomposes orthogonally via the augmented Helmert matrix into
 //!   independent `m ~ N(0, sigma^2 / (G + 1))` and `v ~ N(0, sigma^2 I_G)` (`u_zs = H v` via
@@ -129,7 +129,34 @@ pub struct HelmertCollapseRewrite {
 }
 
 /// Exact Gaussian conditional redraw moments `(mean_m, sd_m)` for `m | mu_eff` matching
-/// `NumenomicsPPL.helmert_interceptMean_collapse_fiberwise` (`pudding@7693f8fb`):
+/// Shared zero-overhead production admission gate for Pass 5 Helmert intercept-mean collapse
+/// (`NumenomicsPlan.DiffRef.checkHelmertCollapse`, `pudding@8c71b251`).
+///
+/// Called by the offline Lean↔Rust differential checker (`check-structural`) and mirrors the
+/// multi-group (`n_groups >= 2`) admission contract of [`helmert_collapse_one_with_options`].
+#[inline]
+#[must_use]
+pub const fn check_helmert_collapse_production_gate(
+    input: &numenomics_cert::HelmertCollapseInput,
+) -> numenomics_cert::HelmertCollapseVerdict {
+    let admitted = input.n_groups >= 2
+        && input.gaussian_intercept_prior
+        && input.gaussian_group_prior
+        && input.additive_with_intercept
+        && input.isolated_from_other_factors
+        && !input.support_bounds_ref_group;
+    let reduced_dim = if admitted {
+        input.n_groups - 1
+    } else {
+        input.n_groups
+    };
+    numenomics_cert::HelmertCollapseVerdict {
+        admitted,
+        reduced_dim,
+    }
+}
+
+/// `NumenomicsPPL.helmert_interceptMean_collapse_fiberwise` (`pudding@8c71b251`):
 /// - `v_mu = tau_0^2`, `v_m = sigma^2 / K` (`K = G + 1 >= 2`)
 /// - `w = v_m / (v_mu + v_m)`
 /// - `mean_m = w * (mu_eff - mu_0)`

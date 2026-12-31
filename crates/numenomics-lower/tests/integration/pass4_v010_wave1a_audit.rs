@@ -1,4 +1,4 @@
-//! End-to-end Pass 4 v0.10.0 Wave 1A (`pudding@7693f8fb`: `V010StructuralPasses.lean` Section 1
+//! End-to-end Pass 4 v0.10.0 Wave 1A (`pudding@8c71b251`: `V010StructuralPasses.lean` Section 1
 //! and Markov `potential += normal_lpdf` Lift) audit, 5-seed posterior moment & quantile parity,
 //! and `--release` 5-seed ESS/s ablation benchmark.
 

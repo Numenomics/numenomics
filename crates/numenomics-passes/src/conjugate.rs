@@ -1,5 +1,5 @@
 //! Untrusted Pass 4 non-Gaussian conjugate marginalization and certificate-emitting elimination
-//! (`pudding@7693f8fb`: `NumenomicsPPL/V010StructuralPasses.lean`, Section 1).
+//! (`pudding@8c71b251`: `NumenomicsPPL/V010StructuralPasses.lean`, Section 1).
 //!
 //! Matches three exact `FiberwiseSoundRewrite` conjugate families:
 //! - **Beta–Binomial** (`betaBinom_plate_fiberwise_sound`):
@@ -97,9 +97,53 @@ struct MatchedObs {
     aux_expr: Option<ExprId>,
 }
 
+/// Shared zero-overhead production admission gate for Pass 4 non-Gaussian conjugate collapse
+/// (`NumenomicsPlan.DiffRef.checkConjugateCollapse`, `pudding@8c71b251`).
+///
+/// Called both by [`eliminate_non_gaussian_conjugate`] and the offline Lean↔Rust differential
+/// checker (`check-structural`).
+#[inline]
+#[must_use]
+pub const fn check_conjugate_collapse_production_gate(
+    input: &numenomics_cert::ConjugateCollapseInput,
+) -> numenomics_cert::ConjugateCollapseVerdict {
+    let dim_valid = if input.group_count == 0 {
+        false
+    } else {
+        match input.pair {
+            numenomics_cert::ConjugatePair::BetaBinomial
+            | numenomics_cert::ConjugatePair::GammaPoisson => input.latent_dim == input.group_count,
+            numenomics_cert::ConjugatePair::DirichletMultinomial => {
+                input.latent_dim.is_multiple_of(input.group_count)
+                    && input.latent_dim / input.group_count >= 2
+            }
+        }
+    };
+    let admitted = input.group_count >= 1
+        && dim_valid
+        && !input.has_factor_modifiers
+        && input.isolated_fiber
+        && input.hyperparams_positive
+        && input.obs_in_domain
+        && !input.support_bounds_ref_latent;
+    if admitted {
+        numenomics_cert::ConjugateCollapseVerdict {
+            admitted: true,
+            collapsed_dim: input.latent_dim,
+            redraw: Some(input.pair.redraw_family()),
+        }
+    } else {
+        numenomics_cert::ConjugateCollapseVerdict {
+            admitted: false,
+            collapsed_dim: 0,
+            redraw: None,
+        }
+    }
+}
+
 /// Attempts one Pass 4 non-Gaussian conjugate elimination on `pre`.
 ///
-/// Emits a [`RewriteCertificate`] backed by `pudding@7693f8fb` (`V010StructuralPasses.lean`) and
+/// Emits a [`RewriteCertificate`] backed by `pudding@8c71b251` (`V010StructuralPasses.lean`) and
 /// immediately replays it through [`verify_certificate`] before returning `Evidence::Proved`.
 ///
 /// # Errors

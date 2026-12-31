@@ -375,8 +375,8 @@ pub fn wiener_zero_drift_lpdf(dt: f64, a: f64, w: f64) -> f64 {
 pub const SURVIVAL_CROSSOVER_U: f64 = 0.25;
 
 /// Small-time `erfcx` drift-tilt factored series for `ln S(u; w, mu)` (Lean
-/// `NumenomicsPPL.WienerSurvival.wiener_erfcx_exponent_identity` and
-/// `wiener_erfcx_image_exponent_identity`).
+/// `NumenomicsPPL.wiener_erfcx_exponent_identity` and
+/// `NumenomicsPPL.wiener_erfcx_image_exponent_identity`).
 ///
 /// Uses the exact `k`-independent drift tilt factorization
 /// `2 k mu - (delta - mu u)^2 / (2 u) = -delta^2 / (2 u) + mu * tilt - 0.5 * mu^2 * u`
@@ -538,7 +538,7 @@ pub fn wiener_log_survival_small_time<T: Real>(u: &T, w: &T, mu: &T) -> IrResult
 }
 
 /// Overflow-free large-time spectral series for `ln S(u; w, mu)` (Lean
-/// `NumenomicsPPL.WienerSurvival.wiener_large_time_shift_equiv`).
+/// `NumenomicsPPL.wiener_large_time_shift_equiv`).
 ///
 /// Factors out `M = max(-mu * w, mu * (1 - w))` as a constant shift so both inner
 /// exponentials lie in `(0, 1]`, mode brackets lie in `(-1, 2]`, and all decay exponents

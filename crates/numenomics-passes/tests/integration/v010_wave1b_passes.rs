@@ -1,4 +1,4 @@
-//! v0.10.0 Compiler Wave 1B structural pass verification (`pudding@7693f8fb`):
+//! v0.10.0 Compiler Wave 1B structural pass verification (`pudding@8c71b251`):
 //! 1. Automatic Stan-scaled Thin-QR (`X = Q_ast R_ast`, `NumenomicsPPL.thinQR_soundRewrite`)
 //! 2. Helmert Intercept-Mean Collapse (`NumenomicsPPL.helmert_interceptMean_collapse_fiberwise`)
 //! 3. Data-Informed Partial Centering (`alpha_g in [0, 1]`, `NumenomicsPPL.partialCenter_hierarchical_sound`)

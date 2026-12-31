@@ -336,10 +336,25 @@ fn collect_expr_var_refs(model: &Model, root: ExprId, out: &mut BTreeSet<VarId>)
     }
 }
 
+fn map_support_kind_for_plan(var: &VarDecl, conjugate_ids: &BTreeSet<VarId>) -> PlanVarSupport {
+    // Certified Pass 4 non-Gaussian conjugate eliminations (Beta-Binomial on `(0, 1)`,
+    // Gamma-Poisson on `(0, inf)`, Dirichlet-Multinomial on `Simplex(K)`) are marginalized
+    // over their natural supports (`V010StructuralPasses.lean` Section 1) and enter
+    // `inference-plan/v3` via their Pass 6 unconstrained sampling coordinate lengths.
+    // Reporting `Real` consistently across all elimination stages for certified conjugate
+    // variables matches `Core.lean`'s continuous-elimination wire schema while keeping
+    // non-conjugate bounded variables tagged `Bounded` (preserving `DRIFT_D_BOUNDED_ELIM_SUPPORT`).
+    if conjugate_ids.contains(&var.id) {
+        return PlanVarSupport::Real;
+    }
+    map_support_kind(&var.ty.support)
+}
+
 fn build_elim_stage(
     model: &Model,
     active_vars: &[&VarDecl],
     elim_set: &BTreeSet<VarId>,
+    conjugate_ids: &BTreeSet<VarId>,
     pass: PlanElimPass,
     dim_sizes: &BTreeMap<String, usize>,
     coordinates: CoordinateSpace,
@@ -368,7 +383,7 @@ fn build_elim_stage(
     for (idx, v) in ordered_vars.iter().enumerate() {
         let len = resolve_var_sampling_len(model, v, dim_sizes, coordinates)?;
         let start = var_supports.len();
-        let sup = map_support_kind(&v.ty.support);
+        let sup = map_support_kind_for_plan(v, conjugate_ids);
         for _ in 0..len {
             var_supports.push(sup);
         }
@@ -571,6 +586,11 @@ fn analyze_compiled_plan(
 
     let mut active_vars: Vec<&VarDecl> = compiled.pre_density.state_vars.iter().collect();
     let mut elim_stages = Vec::new();
+    let conjugate_ids: BTreeSet<VarId> = compiled
+        .conjugate_eliminations
+        .iter()
+        .map(|c| c.eliminated_var)
+        .collect();
 
     // Stage 1: Pass 3 discrete HMM elimination(s), if any.
     if !compiled.hmm_marginals.is_empty() {
@@ -583,6 +603,7 @@ fn analyze_compiled_plan(
             &compiled.model,
             &active_vars,
             &hmm_ids,
+            &conjugate_ids,
             PlanElimPass::Hmm,
             dim_sizes,
             compiled.coordinates,
@@ -593,7 +614,8 @@ fn analyze_compiled_plan(
         }
     }
 
-    // Stage 2: Pass 4 continuous Gaussian elimination(s), grouped by Lean `ElimPass` tag.
+    // Stage 2: Pass 4 continuous Gaussian & non-Gaussian conjugate elimination(s), grouped by
+    // Lean `ElimPass` tag.
     let mut dense_gp_ids: BTreeSet<VarId> = compiled
         .dense_gp_eliminations
         .iter()
@@ -608,6 +630,7 @@ fn analyze_compiled_plan(
         &compiled.model,
         &active_vars,
         &dense_gp_ids,
+        &conjugate_ids,
         PlanElimPass::DenseGp,
         dim_sizes,
         compiled.coordinates,
@@ -626,6 +649,7 @@ fn analyze_compiled_plan(
         &compiled.model,
         &active_vars,
         &schur_ids,
+        &conjugate_ids,
         PlanElimPass::Schur,
         dim_sizes,
         compiled.coordinates,
@@ -654,10 +678,27 @@ fn analyze_compiled_plan(
         &compiled.model,
         &active_vars,
         &logquad_ids,
+        &conjugate_ids,
         PlanElimPass::LogQuad,
         dim_sizes,
         compiled.coordinates,
     )? {
+        elim_stages.push(stage);
+        let kept_set: BTreeSet<VarId> = kept_ids.into_iter().collect();
+        active_vars.retain(|v| kept_set.contains(&v.id));
+    }
+
+    if !conjugate_ids.is_empty()
+        && let Some((stage, kept_ids)) = build_elim_stage(
+            &compiled.model,
+            &active_vars,
+            &conjugate_ids,
+            &conjugate_ids,
+            PlanElimPass::LogQuad,
+            dim_sizes,
+            compiled.coordinates,
+        )?
+    {
         elim_stages.push(stage);
         let kept_set: BTreeSet<VarId> = kept_ids.into_iter().collect();
         active_vars.retain(|v| kept_set.contains(&v.id));
@@ -706,7 +747,7 @@ fn analyze_compiled_plan(
             let len =
                 resolve_var_sampling_len(&compiled.model, v, dim_sizes, compiled.coordinates)?;
             let start = var_supports.len();
-            let sup = map_support_kind(&v.ty.support);
+            let sup = map_support_kind_for_plan(v, &conjugate_ids);
             for _ in 0..len {
                 var_supports.push(sup);
             }
@@ -900,6 +941,12 @@ fn build_schedule_metadata(
         ),
         "IEEE-754 floating-point rounding, SIMD/codegen parity, and finite-sample MCMC mixing quality".to_owned(),
     ];
+    if !analyzed.compiled.conjugate_eliminations.is_empty() {
+        claimed_by_optimizer.push(
+            "Pass 4 non-Gaussian conjugate eliminations are represented in inference-plan/v3 via Eliminate(LogQuad) over Pass-6 unconstrained coordinate counts (with dedicated ConjugateCollapse admission validated via check-structural and Pass 4 certificate replay)"
+                .to_owned(),
+        );
+    }
     if let Some(note) = extra_claim {
         claimed_by_optimizer.push(note);
     }

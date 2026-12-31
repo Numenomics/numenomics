@@ -1,6 +1,6 @@
 //! Pass 4 certified separable Kronecker 2D GP (`K = K_1 ⊗ K_2`, `C = K_1 ⊗ K_2 + sigma^2 I`)
 //! `O(n_1^3 + n_2^3 + n_1 n_2 (n_1 + n_2))` spectral evaluator, exact analytic reverse-mode
-//! gradients, and exact spectral conditional sampler (`pudding@7693f8fb`, `KroneckerGpV010.lean`).
+//! gradients, and exact spectral conditional sampler (`pudding@8c71b251`, `KroneckerGpV010.lean`).
 
 #![forbid(unsafe_code)]
 

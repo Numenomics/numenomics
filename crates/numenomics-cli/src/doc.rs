@@ -188,7 +188,7 @@ Support types & data index types:
   index[Dim]        data index dtype referencing a declared `Dim`
 
 Structured GP kernel `LinOp` constructors:
-  rbf, matern32, matern52, ou (ornstein_uhlenbeck), periodic, linear_kernel, diag, dense
+  rbf, matern32, matern52, ou (ornstein_uhlenbeck), periodic, linear_kernel, diag, dense, kron
 
 Built-in math, linalg & density (`*_lpdf`) kernels:
   log_add_exp(a, b)             cauchit_inv(x)                hypot(x, y)
@@ -256,6 +256,36 @@ Untrusted rewrite passes emit compact structural certificates replayed by
           strictly positive scalar `Stage::Data` jitter outside amplitude, 1:1
           scalar `σ`) with non-deduplicating Matheron reconstruction.
           Theorem: NumenomicsPPL.denseGp_sound
+  Pass 4  pass4.dynamic_block_marginal (`RULE_DYNAMIC_BLOCK_MARGINAL`)
+          Dynamic conditionally Gaussian sparse block marginalization with exact
+          Takahashi selected-inverse VJP and conditional reconstruction.
+          Theorem: Cascade.Transforms.DynamicBlock.dynamicBlock_logMarginal_deriv
+  Pass 4  pass4.kronecker_gp_marginal (`RULE_KRONECKER_GP_MARGINAL`)
+          Separable 2D Kronecker GP spectral marginalization (`K_1 ⊗ K_2 + σ² I`)
+          over Lean-proved PSD kernels (`Rbf`, `OU`, `Matern32`, `Matern52`,
+          1D `Periodic`) with `O(n_1^3 + n_2^3)` spectral conditional redraw.
+          Theorem: NumenomicsPPL.kron_add_noise_quadForm
+  Pass 4  pass4.conjugate_beta_binomial (`RULE_CONJUGATE_BETA_BINOMIAL`)
+          Exact Beta-Binomial conjugate marginalization + Beta conditional redraw.
+          Theorem: NumenomicsPPL.betaBinom_plate_fiberwise_sound
+  Pass 4  pass4.conjugate_gamma_poisson (`RULE_CONJUGATE_GAMMA_POISSON`)
+          Exact Gamma-Poisson (`NegBin`) conjugate marginalization + Gamma redraw.
+          Theorem: NumenomicsPPL.gammaPoisson_prod_fiberwise_sound
+  Pass 4  pass4.conjugate_dirichlet_multinomial (`RULE_CONJUGATE_DIRICHLET_MULTINOMIAL`)
+          Exact Dirichlet-Multinomial conjugate marginalization + Dirichlet redraw.
+          Theorem: NumenomicsPPL.dirichletMultinom_logDensity_factorization
+  Pass 5  pass5.thin_qr (`RULE_THIN_QR`)
+          Automatic Stan-scaled thin-QR design orthogonalization (`X = Q_ast R_ast`,
+          `beta = R_ast^{-1} theta`) for ill-conditioned regression blocks.
+          Theorem: NumenomicsPPL.thinQR_soundRewrite
+  Pass 5  pass5.helmert_intercept_collapse (`RULE_HELMERT_COLLAPSE`)
+          Helmert intercept-mean collapse (`mu + u = mu_eff + H v`) eliminating
+          redundant additive group mean with exact conditional redraw `m | mu_eff`.
+          Theorem: NumenomicsPPL.helmert_interceptMean_collapse_fiberwise
+  Pass 5  pass5.partial_center (`RULE_PARTIAL_CENTER`)
+          Data-informed per-group partial centering (`alpha_g in [0, 1]`,
+          `theta[g] = mu + sigma^(alpha_g) z[g]`).
+          Theorem: NumenomicsPPL.partialCenter_hierarchical_sound
   Pass 5  non_center_chart (`RULE_NON_CENTER`)
           Automatic Gaussian non-centering chart transform on surviving
           hierarchical funnels (skipped for blocks eliminated in Pass 4).

@@ -1,5 +1,5 @@
 //! Pass 4 separable Kronecker 2D GP (`K = K_1 ⊗ K_2`, `C = K_1 ⊗ K_2 + sigma^2 I`)
-//! structural matcher, certified elimination, and decline diagnostics (`pudding@7693f8fb`).
+//! structural matcher, certified elimination, and decline diagnostics (`pudding@8c71b251`).
 //!
 //! Matches `NumenomicsPPL.KroneckerGpV010` 1-for-1:
 //! - Section 1: `kron_diag_add_noise`, `kron_add_noise_posDef`, `kron_add_noise_logDet`,
@@ -187,6 +187,30 @@ struct FactorKernelSpec {
     inputs_name: String,
     params: Vec<ExprId>,
     jitter: Option<ExprId>,
+}
+
+/// Shared zero-overhead production admission gate for Pass 4 separable Kronecker 2D GP
+/// factorization (`NumenomicsPlan.DiffRef.checkKroneckerGp`, `pudding@8c71b251`).
+///
+/// Called by the offline Lean↔Rust differential checker (`check-structural`) and mirrors the
+/// 2D grid, kernel family, positivity, and periodic-axis preconditions of
+/// [`eliminate_kronecker_gp`].
+#[inline]
+#[must_use]
+pub const fn check_kronecker_gp_production_gate(input: &numenomics_cert::KroneckerGpInput) -> bool {
+    let grid_matches = match input.n1.checked_mul(input.n2) {
+        Some(prod) => prod == input.total_obs,
+        None => false,
+    };
+    input.n1 >= 1
+        && input.n2 >= 1
+        && grid_matches
+        && input.hyperparams_positive
+        && input.noise_positive
+        && (!matches!(input.kernel1, numenomics_cert::GpKernelKind::Periodic)
+            || input.period_positive1)
+        && (!matches!(input.kernel2, numenomics_cert::GpKernelKind::Periodic)
+            || input.period_positive2)
 }
 
 /// Attempts one certified Pass 4 separable Kronecker 2D GP elimination / spectral lowering
