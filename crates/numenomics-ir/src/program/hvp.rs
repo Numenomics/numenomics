@@ -10,7 +10,7 @@
 use numenomics_core::special;
 use numenomics_core::{simd, vmath};
 
-use super::{Index, Op, OpKind, Program};
+use super::{Index, Op, OpKind, Program, madd_fma};
 use crate::array_map::{ArrayMap, CondBranch, packed};
 use crate::graph::expr::{apply_bin, apply_un, bin_derivatives, un_derivative};
 use crate::graph::{BinOp, UnOp};
@@ -87,8 +87,28 @@ impl Program {
         scratch.d_adj.fill(0.0);
     }
 
-    #[allow(clippy::too_many_lines)]
     fn run_forward_hvp(&self, sc: &mut HvpScratch) {
+        #[cfg(all(
+            target_arch = "x86_64",
+            any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+        ))]
+        if cfg!(all(target_feature = "avx2", target_feature = "fma"))
+            || std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
+        {
+            #[target_feature(enable = "avx2,fma")]
+            fn run_avx2(prog: &Program, sc: &mut HvpScratch) {
+                prog.run_forward_hvp_impl::<true>(sc);
+            }
+            // SAFETY: Runtime or compile-time check confirmed AVX2 + FMA.
+            unsafe { run_avx2(self, sc) };
+            return;
+        }
+        self.run_forward_hvp_impl::<false>(sc);
+    }
+
+    #[allow(clippy::too_many_lines, clippy::inline_always)]
+    #[inline(always)]
+    fn run_forward_hvp_impl<const FMA: bool>(&self, sc: &mut HvpScratch) {
         for batch in &self.batches {
             let n = batch.n;
             let out_s = batch.out;
@@ -120,7 +140,7 @@ impl Program {
                         sc.d_vals[out_s + k] = if da == 0.0 {
                             0.0
                         } else {
-                            t.mul_add(-t, 1.0) * da
+                            madd_fma::<FMA>(-t, t, 1.0) * da
                         };
                     }
                 }
@@ -166,7 +186,7 @@ impl Program {
                                 sc.d_vals[at] = if da == 0.0 {
                                     0.0
                                 } else {
-                                    t.mul_add(-t, 1.0) * da
+                                    madd_fma::<FMA>(-t, t, 1.0) * da
                                 };
                             }
                             OpKind::Bin(op) => {
@@ -287,8 +307,28 @@ impl Program {
     }
 
     /// Reverse pass propagating coupled `(adj, d_adj)` back to input slots `0..self.n_slots`.
-    #[allow(clippy::too_many_lines)]
     pub(crate) fn reverse_hvp(&self, sc: &mut HvpScratch) {
+        #[cfg(all(
+            target_arch = "x86_64",
+            any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+        ))]
+        if cfg!(all(target_feature = "avx2", target_feature = "fma"))
+            || std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
+        {
+            #[target_feature(enable = "avx2,fma")]
+            fn rev_avx2(prog: &Program, sc: &mut HvpScratch) {
+                prog.reverse_hvp_impl::<true>(sc);
+            }
+            // SAFETY: Runtime or compile-time check confirmed AVX2 + FMA.
+            unsafe { rev_avx2(self, sc) };
+            return;
+        }
+        self.reverse_hvp_impl::<false>(sc);
+    }
+
+    #[allow(clippy::too_many_lines, clippy::inline_always)]
+    #[inline(always)]
+    fn reverse_hvp_impl<const FMA: bool>(&self, sc: &mut HvpScratch) {
         let mut frame_cursor = sc.branch_frames.len();
         for batch in self.batches.iter().rev() {
             let n = batch.n;
@@ -330,7 +370,7 @@ impl Program {
                         let ia = index_pos(a, k);
                         let da = sc.d_vals[ia];
                         let t = sc.vals[out_s + k];
-                        let d1 = t.mul_add(-t, 1.0);
+                        let d1 = madd_fma::<FMA>(-t, t, 1.0);
                         if g == 0.0 {
                             sc.d_adj[ia] += dg * d1;
                         } else {
@@ -355,7 +395,7 @@ impl Program {
                         let ib = index_pos(b, k);
                         let (va, da) = (sc.vals[ia], sc.d_vals[ia]);
                         let (vb, db) = (sc.vals[ib], sc.d_vals[ib]);
-                        let (fa, fb, faa, fab, fbb) = bin_derivs_1_2(*op, va, vb);
+                        let (fa, fb, faa, fab, fbb) = bin_derivs_1_2_impl::<FMA>(*op, va, vb);
                         if g == 0.0 {
                             sc.d_adj[ia] += dg * fa;
                             sc.d_adj[ib] += dg * fb;
@@ -399,7 +439,7 @@ impl Program {
                             }
                             OpKind::Tanh => {
                                 let t = sc.vals[at];
-                                let d1 = t.mul_add(-t, 1.0);
+                                let d1 = madd_fma::<FMA>(-t, t, 1.0);
                                 if g == 0.0 {
                                     sc.d_adj[ia] += dg * d1;
                                 } else {
@@ -415,7 +455,8 @@ impl Program {
                             OpKind::Bin(op) => {
                                 let ib = s.b as usize;
                                 let (vb, db) = (sc.vals[ib], sc.d_vals[ib]);
-                                let (fa, fb, faa, fab, fbb) = bin_derivs_1_2(op, va, vb);
+                                let (fa, fb, faa, fab, fbb) =
+                                    bin_derivs_1_2_impl::<FMA>(op, va, vb);
                                 if g == 0.0 {
                                     sc.d_adj[ia] += dg * fa;
                                     sc.d_adj[ib] += dg * fb;
@@ -781,8 +822,15 @@ fn un_derivs_1_2(op: UnOp, va: f64, vi: f64) -> (f64, f64) {
 }
 
 /// First and second partial derivatives `(f_a, f_b, f_aa, f_ab, f_bb)` of binary op `op`.
-#[inline]
+#[cfg(test)]
 fn bin_derivs_1_2(op: BinOp, a: f64, b: f64) -> (f64, f64, f64, f64, f64) {
+    bin_derivs_1_2_impl::<false>(op, a, b)
+}
+
+/// First and second partial derivatives `(f_a, f_b, f_aa, f_ab, f_bb)` of binary op `op`.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn bin_derivs_1_2_impl<const FMA: bool>(op: BinOp, a: f64, b: f64) -> (f64, f64, f64, f64, f64) {
     match op {
         BinOp::Add => (1.0, 1.0, 0.0, 0.0, 0.0),
         BinOp::Sub => (1.0, -1.0, 0.0, 0.0, 0.0),
@@ -828,8 +876,16 @@ fn bin_derivs_1_2(op: BinOp, a: f64, b: f64) -> (f64, f64, f64, f64, f64) {
                 let scale = f64::from_bits(2046_u64.saturating_sub(biased).clamp(513, 1533) << 52);
                 let zs = a * scale;
                 let nus = (b * scale) * scale;
-                let diff = (-zs).mul_add(zs, nus);
-                let denom = zs.mul_add(zs, nus);
+                let (diff, denom) = if FMA {
+                    ((-zs).mul_add(zs, nus), zs.mul_add(zs, nus))
+                } else {
+                    // Exact Dekker split of `zs^2 = p_hi + p_lo` avoids cancellation without `libm::fma`.
+                    let z_hi = f64::from_bits(zs.to_bits() & !0x07FF_FFFF);
+                    let z_lo = zs - z_hi;
+                    let p_hi = zs * zs;
+                    let p_lo = ((z_hi * z_hi - p_hi) + 2.0 * z_hi * z_lo) + z_lo * z_lo;
+                    ((nus - p_hi) - p_lo, p_hi + nus)
+                };
                 (((2.0 * diff) / (denom * denom)) * scale) * scale
             };
             if ax > s {
