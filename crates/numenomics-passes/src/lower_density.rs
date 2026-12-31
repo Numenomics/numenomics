@@ -909,7 +909,7 @@ pub(crate) fn collect_live_det_vars(
         .iter()
         .filter_map(|dv| dv.init.map(|init| (dv.id, init)))
         .collect();
-    let mut visited_exprs = BTreeSet::new();
+    let mut visited_exprs = vec![false; density.exprs.len()];
     let mut expr_stack = Vec::new();
     let mut var_stack = Vec::new();
 
@@ -955,9 +955,11 @@ pub(crate) fn collect_live_det_vars(
     let mut live = BTreeSet::new();
     loop {
         while let Some(eid) = expr_stack.pop() {
-            if !visited_exprs.insert(eid) {
+            let idx = eid.0 as usize;
+            if idx >= visited_exprs.len() || visited_exprs[idx] {
                 continue;
             }
+            visited_exprs[idx] = true;
             let Some(node) = density.exprs.get(eid) else {
                 continue;
             };
@@ -1581,7 +1583,7 @@ fn collect_direct_vars_in_expr(
     expr: ExprId,
     out: &mut Vec<VarId>,
 ) {
-    let mut visited_exprs = BTreeSet::new();
+    let mut visited_exprs = std::collections::HashSet::new();
     let mut stack = vec![expr];
     while let Some(id) = stack.pop() {
         if !visited_exprs.insert(id) {

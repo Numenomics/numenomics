@@ -5438,25 +5438,26 @@ fn certify_schur_block(
                         }
                     }
                     if sig_pos {
-                        let mut diag_w = vec![0.0_f64; elim_dim];
+                        let mut by_coord: BTreeMap<usize, Vec<(f64, Option<usize>)>> =
+                            BTreeMap::new();
                         for &(ka, sa, ca) in &active_cols {
-                            let mut dot = 0.0_f64;
-                            for r in 0..lg.n {
-                                let xa = ca.map_or(1.0, |c| lg.design[r * lg.p + c]);
-                                dot += xa * xa;
-                            }
-                            diag_w[ka] += dot * sa * sa;
+                            by_coord.entry(ka).or_default().push((sa, ca));
                         }
-                        if active_cols.len() == 1 {
-                            let ka = active_cols[0].0;
-                            if diag_w[ka] > 0.0 && diag_w[ka].is_finite() {
-                                has_positive_quad_diag[ka] = true;
-                                solo_diag_spd[ka] = true;
+                        let unique_coords = by_coord.len();
+                        for (ka, entries) in by_coord {
+                            let mut norm_sq = 0.0_f64;
+                            for r in 0..lg.n {
+                                let mut row_coeff = 0.0_f64;
+                                for &(sa, ca) in &entries {
+                                    let xa = ca.map_or(1.0, |c| lg.design[r * lg.p + c]);
+                                    row_coeff += sa * xa;
+                                }
+                                norm_sq += row_coeff * row_coeff;
                             }
-                        } else {
-                            for (k, &w) in diag_w.iter().enumerate() {
-                                if w > 0.0 && w.is_finite() {
-                                    has_positive_quad_diag[k] = true;
+                            if norm_sq > 0.0 && norm_sq.is_finite() {
+                                has_positive_quad_diag[ka] = true;
+                                if unique_coords == 1 {
+                                    solo_diag_spd[ka] = true;
                                 }
                             }
                         }
@@ -7679,6 +7680,59 @@ mod tests {
         assert!(
             mg.schur_blocks.iter().all(|b| !b.elim_coords.contains(&0)),
             "ModelGraph must never include cancelled coordinate x[0] in any Schur block"
+        );
+    }
+
+    #[test]
+    fn diagonal_schur_rejects_opposing_linear_gaussian_columns_on_repeated_coord() {
+        use crate::graph::{LinearGaussianSpec, NoiseKind, OffsetKind};
+
+        // Two LinearGaussian columns targeting the same coordinate `x[0]` with opposing
+        // row coefficients (`+1 * x[0] + (-1) * x[0] = 0` in every row) yield zero precision
+        // on `x[0]`; Schur certification must reject `x[0]`.
+        let mut g = FactorGraph::new();
+        let x = g.add_block("x", VarType::Continuous, &[2], true).unwrap();
+        let h = g.add_block("h", VarType::Continuous, &[], false).unwrap();
+        g.add_factor(
+            "prior_h",
+            FactorKind::Normal,
+            &[g.var(h, 0), Expr::c(0.0), Expr::c(1.0)],
+        )
+        .unwrap();
+        let lg = LinearGaussianSpec {
+            y: vec![0.5, -0.3],
+            design: vec![1.0, -1.0, 2.0, -2.0],
+            n: 2,
+            p: 2,
+            offset: OffsetKind::None,
+            noise: NoiseKind::SharedSigma,
+            hoisted: None,
+        };
+        g.add_factor(
+            "cancelled_lg",
+            FactorKind::LinearGaussian(Box::new(lg)),
+            &[g.var(x, 0), g.var(x, 0), Expr::c(1.0)],
+        )
+        .unwrap();
+        g.add_factor(
+            "valid_x1",
+            FactorKind::Normal,
+            &[g.var(x, 1), g.var(h, 0), Expr::c(1.0)],
+        )
+        .unwrap();
+
+        let mut cache = SchurFactorCache::new(&g);
+        assert!(
+            certify_schur_block(&g, &[0, 1], &mut cache, true).is_none(),
+            "block [0, 1] with opposing LinearGaussian columns on x[0] must be rejected"
+        );
+        assert!(
+            certify_schur_block(&g, &[0], &mut cache, true).is_none(),
+            "single cancelled LinearGaussian coordinate [0] must be rejected"
+        );
+        assert!(
+            certify_schur_block(&g, &[1], &mut cache, true).is_some(),
+            "valid coordinate [1] must still certify"
         );
     }
 }
