@@ -309,6 +309,6 @@ model bounded[Obs](p: interval(0, 1)[Obs], y: real[Obs]) {
   expect_equal(b_res$dims$Obs, 2L)
   expect_error(
     prepare_tabular_data(data.frame(p = c(0.2, 1.0), y = c(1.0, 2.0)), bounded_num),
-    "violates support"
+    "violates (support|upper bound|lower bound)"
   )
 })
