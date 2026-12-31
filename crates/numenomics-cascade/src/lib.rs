@@ -6,14 +6,13 @@
 //!
 //! # Architecture
 //!
-//! * [`cascade::engine`] (re-exported at the crate root) — **Cascade v0.8**: Layer-1
-//!   Adaptive-WALNUTS + black-box funnel & conditional-Gaussian transports + ELBO Scout
-//!   stacked with Layer-2 always-on white-box `ModelGraph` structural passes and explicit
-//!   [`OutputContract`] separation ([`run_cascade`], [`run_cascade_with_model`]).
-//! * [`cascade`] — **Cascade v0.5**: two-phase posterior sampler combining multi-driver
-//!   CGTT with rotation-equivariant subspace discovery, split-harmonic `ROW-MHMC`,
-//!   WALNUTS-NUTS, and the `C^2` multi-chart DEO residual bridge ([`cascade::run_cascade`],
-//!   [`cascade::CascadePlan`]).
+//! * [`cascade::engine`] (re-exported at the crate root) — the canonical two-layer **Cascade**
+//!   engine: Layer-1 Adaptive-WALNUTS + black-box funnel & conditional-Gaussian transports +
+//!   ELBO Scout stacked with Layer-2 always-on white-box `ModelGraph` structural passes and
+//!   explicit [`OutputContract`] separation ([`run_cascade`], [`run_cascade_with_model`]).
+//! * [`cascade`] — composable sampling mechanisms (`cgtt`, `discover`, `harmonic_window`,
+//!   `heavy_tail_probe`, `multichart_tail`, `fast_modes`, budget/clock guards in `plan`)
+//!   backing the canonical [`cascade::engine`].
 //! * [`target`] — [`Target`] contract and adapters ([`FnTarget`], [`GraphTarget`],
 //!   [`target::SyncOracleTarget`], [`target::SyncHvpOracleTarget`]).
 //!

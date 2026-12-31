@@ -20,13 +20,14 @@ pub mod heavy_tail_probe;
 pub mod multichart_tail;
 pub mod plan;
 
-/// Backwards-compatible module alias for [`engine`].
-pub use engine as v06;
-
 pub use cgtt::{CgttChild, CgttTarget, MultiDriverCgtt};
 pub use discover::{
     DiscoveryConfig, DiscoveryReport, discover_conditional_subspace,
     discover_conditional_subspace_with_cancel,
+};
+pub use engine::{
+    CascadeConfig, CascadeDiagnostics, CascadeKernel, CascadeOutput, OutputContract, run_cascade,
+    run_cascade_with_model,
 };
 pub use fast_modes::{
     InferenceMode, LaplaceConfig, LaplaceTargetOutput, OptimizeConfig, OptimizeTargetOutput,
@@ -42,8 +43,5 @@ pub use multichart_tail::{
     MultiChartResidualBridge, RadialF2, RadialProfile,
 };
 pub use plan::{
-    BudgetedTarget, CascadeDiagnostics, CascadeKernel, CascadePlan, CascadeRunConfig,
-    CascadeRunOutput, CoupledBurnInCertification, Deadline, EvalBudget, LatentGeometry,
-    LatentTarget, PlanKernel, Stopwatch, certify_uncensored_coupled_burnin, fit_cascade_plan,
-    run_cascade, run_cascade_with_plan,
+    BudgetedTarget, ChainBudgetGuard, Deadline, EvalBudget, LocalBudgetGuard, Stopwatch,
 };

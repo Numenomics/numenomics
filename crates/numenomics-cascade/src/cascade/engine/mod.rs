@@ -1,8 +1,6 @@
 //! **Cascade** — Two-Layer Posterior Inference Engine (`Layer-1 Black-Box Adaptive-WALNUTS` +
 //! `Layer-2 Always-On White-Box Connector` + explicit [`OutputContract`] soundness split).
 //!
-//! Keeps [`crate::cascade::plan`] (`v05`) addressable for side-by-side comparison.
-//!
 //! ### Routing
 //! - **Layer 2 (optional [`numenomics_ir::ModelGraph`] handle):**
 //!   - **Pass 0 — Affine peeling:** peels leading invertible `u = A * z + b` maps before
@@ -110,23 +108,17 @@ pub use frozen_transport::{
 };
 pub use integral_estimate::{
     ExactIntegralEstimate, FactorizedLeafLift, IntegralEstimateSummary,
-    IntegralEstimateSummary as V06IntegralEstimateSummary, LOG_Z_MCSE_RELIABILITY_THRESHOLD,
-    LeafBlockCandidates, LogZReliability, RelativeIntegralEstimate, TaggedIntegralEstimate,
-    eval_factorized_leaf_lift, run_cross_fit_bridge_exact, run_cross_fit_bridge_exact_mapped,
-    run_cross_fit_bridge_relative, run_cross_fit_bridge_relative_mapped,
+    LOG_Z_MCSE_RELIABILITY_THRESHOLD, LeafBlockCandidates, LogZReliability,
+    RelativeIntegralEstimate, TaggedIntegralEstimate, eval_factorized_leaf_lift,
+    run_cross_fit_bridge_exact, run_cross_fit_bridge_exact_mapped, run_cross_fit_bridge_relative,
+    run_cross_fit_bridge_relative_mapped,
 };
 pub use quadratic_shear::{
     MAX_QUADRATIC_SHEAR_DIM, QuadCrossTerm, QuadLinearTerm, QuadraticShearConfig,
     QuadraticShearDiagnostics, QuadraticShearTransport,
 };
-pub use schur::{
-    SchurCollapseSpec, SchurCollapseSpec as V06SchurCollapseSpec, SchurCollapsedTarget,
-    SchurCollapsedTarget as V06SchurTarget,
-};
-pub use scout::{
-    DEAD_TRAP_ELBO_GAP_NATS, DiscoveredBasin, ScoutConfig, ScoutConfig as V06ScoutConfig,
-    ScoutReport,
-};
+pub use schur::{SchurCollapseSpec, SchurCollapsedTarget};
+pub use scout::{DEAD_TRAP_ELBO_GAP_NATS, DiscoveredBasin, ScoutConfig, ScoutReport};
 pub use squeeze_rejection::{
     CertifiedLogZEnclosure, CollapsedCoreSampleOutput, CollapsedNormalGroup,
     CollapsedNormalHierarchy, DEFAULT_SQUEEZE_BINS, GaussianLocationPrior, GroupSuffBounds,
@@ -135,7 +127,7 @@ pub use squeeze_rejection::{
 pub use subspace_funnel::{FunnelBlock, SubspaceFunnel};
 pub use sv_transport::SvTridiagPulledTarget;
 pub use trace::{Trace, TraceSink};
-pub use whitebox::{StructuralPulledTarget, StructuralPulledTarget as V06StructuralPulledTarget};
+pub use whitebox::StructuralPulledTarget;
 
 /// Upper dimension envelope for black-box dense `O(d^3)` funnel/transport discovery and
 /// dense `O(d^2)`-per-step coordinate maps (`NeckPencil`, `ChildFunnels`, `SubspaceFunnel`).
@@ -164,7 +156,7 @@ pub enum OutputContract {
 pub enum CascadeKernel {
     /// Layer-1 continuous expanding-window Adaptive-WALNUTS (Dense Fisher SPD / BdLr + Funnel).
     AdaptiveWalnuts,
-    /// Exact Gaussian `ROW-MHMC` / Newton–Cholesky fast path (delegated to v0.5).
+    /// Exact Gaussian `ROW-MHMC` / Newton–Cholesky fast path.
     RowMhmc,
     /// Multi-chart residual bridge with DEO tempering for genuine equal-mass multimodality.
     MultiChartBridge,
@@ -180,9 +172,6 @@ pub enum CascadeKernel {
     /// sharpness gate (`NumenomicsPPL.V010EllipticalAsis`, `V010OmelyanSymplectic`).
     EssAsis,
 }
-
-/// Backwards-compatible alias for [`CascadeKernel`].
-pub type V06Kernel = CascadeKernel;
 
 /// Inputs of [`run_cascade`] and [`run_cascade_with_model`].
 #[derive(Clone, Debug, PartialEq)]
@@ -273,9 +262,6 @@ pub struct CascadeConfig {
     /// Report scouting, routing and warmup internals to a sink (see [`trace`]).
     pub trace: Option<Trace>,
 }
-
-/// Backwards-compatible alias for [`CascadeConfig`].
-pub type V06RunConfig = CascadeConfig;
 
 impl Default for CascadeConfig {
     fn default() -> Self {
@@ -588,9 +574,6 @@ pub struct CascadeDiagnostics {
     pub notes: Vec<String>,
 }
 
-/// Backwards-compatible alias for [`CascadeDiagnostics`].
-pub type V06Diagnostics = CascadeDiagnostics;
-
 /// Output of [`run_cascade`] and [`run_cascade_with_model`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct CascadeOutput {
@@ -608,9 +591,6 @@ pub struct CascadeOutput {
     /// Detailed run diagnostics.
     pub diagnostics: CascadeDiagnostics,
 }
-
-/// Backwards-compatible alias for [`CascadeOutput`].
-pub type V06RunOutput = CascadeOutput;
 
 impl CascadeOutput {
     /// Chains `C`.
@@ -1766,7 +1746,6 @@ fn run_cascade_core_mut_impl<T: Target + Sync>(
             draws_per_chain: n,
             warmup_frac,
             seed: cfg.seed,
-            require_coupled_burnin: false,
             parallel_chains: cfg.parallel_chains,
             enable_cgtt: true,
             force_kernel: Some(match selected {
@@ -4246,11 +4225,6 @@ pub fn run_cascade<T: Target + Sync>(target: &T, cfg: &CascadeConfig) -> Cascade
     run_cascade_with_model(target, None, cfg)
 }
 
-/// Backwards-compatible alias for [`run_cascade`].
-pub fn run_cascade_v06<T: Target + Sync>(target: &T, cfg: &CascadeConfig) -> CascadeOutput {
-    run_cascade(target, cfg)
-}
-
 /// Run Cascade Two-Layer inference on `target` with an optional PPL-agnostic
 /// [`ModelGraph`] handle.
 ///
@@ -4594,15 +4568,6 @@ pub fn run_cascade_with_model<T: Target + Sync>(
     diag.notes.extend(prior_notes);
     diag.notes.push(rejected);
     out
-}
-
-/// Backwards-compatible alias for [`run_cascade_with_model`].
-pub fn run_cascade_v06_with_model<T: Target + Sync>(
-    target: &T,
-    model_graph: Option<&ModelGraph>,
-    cfg: &CascadeConfig,
-) -> CascadeOutput {
-    run_cascade_with_model(target, model_graph, cfg)
 }
 
 /// Bind a Layer-2 collapse certificate to its coordinate frame: if the certificate (or
@@ -8326,12 +8291,7 @@ mod tests {
     }
 
     #[test]
-    fn v06_compat_aliases_match_unversioned_api_and_diagnostics_are_clean() {
-        use crate::cascade::v06::{
-            V06Diagnostics, V06Kernel, V06RunConfig, V06RunOutput, run_cascade_v06,
-            run_cascade_v06_with_model,
-        };
-
+    fn canonical_cascade_api_and_diagnostics_are_clean() {
         let target = RosenbrockBanana;
         let cfg = CascadeConfig {
             n_chains: 2,
@@ -8341,19 +8301,11 @@ mod tests {
             force_kernel: Some(CascadeKernel::AdaptiveWalnuts),
             ..CascadeConfig::default()
         };
-        let v06_cfg = V06RunConfig {
-            force_kernel: Some(V06Kernel::AdaptiveWalnuts),
-            ..cfg.clone()
-        };
         let out: CascadeOutput = run_cascade(&target, &cfg);
-        let compat_out: V06RunOutput = run_cascade_v06(&target, &v06_cfg);
-        let compat_model_out: V06RunOutput = run_cascade_v06_with_model(&target, None, &v06_cfg);
-        let diag_alias: &V06Diagnostics = &compat_out.diagnostics;
+        let model_out: CascadeOutput = run_cascade_with_model(&target, None, &cfg);
 
-        assert_eq!(out.chains, compat_out.chains);
-        assert_eq!(out.chains, compat_model_out.chains);
+        assert_eq!(out.chains, model_out.chains);
         assert_eq!(out.diagnostics.cascade_version, "0.8.0");
-        assert_eq!(diag_alias.cascade_version, "0.8.0");
         assert!(
             out.diagnostics
                 .notes

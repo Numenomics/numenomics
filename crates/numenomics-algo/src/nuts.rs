@@ -7823,57 +7823,6 @@ pub fn run_nuts_chain_with_pretrained_metric_until<E: GradEvaluator>(
     .map(|segment| segment.chain)
 }
 
-/// Variant of [`run_nuts_chain_with_pretrained_metric`] supporting an exact per-draw post-transition
-/// hook (e.g., global `q_0` IMH cadence for guaranteed Harris ergodicity across disconnected
-/// support components).
-///
-/// # Errors
-/// Returns [`OracleError`] on invalid `NutsConfig`, dimension mismatch, fatal evaluator failure,
-/// or if `initial_theta` is non-finite / outside support.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-pub(crate) fn run_nuts_chain_with_pretrained_metric_and_hook<E, H, F>(
-    eval: &mut E,
-    initial_theta: &[f64],
-    pretrained_metric: LowRankDiagMetric,
-    initial_eps: f64,
-    n_retune_warmup: usize,
-    n_draws: usize,
-    config: &NutsConfig,
-    seed: u64,
-    chain_id: u32,
-    on_post_draw: H,
-    on_step: F,
-) -> Result<NutsChainOutput, OracleError>
-where
-    E: GradEvaluator,
-    H: FnMut(
-        usize,
-        &mut E,
-        &mut [f64],
-        &mut f64,
-        &mut [f64],
-        &mut Substream,
-    ) -> Result<(), OracleError>,
-    F: FnMut(bool, bool),
-{
-    run_nuts_chain_with_pretrained_metric_and_hook_until(
-        eval,
-        initial_theta,
-        pretrained_metric,
-        initial_eps,
-        n_retune_warmup,
-        n_draws,
-        config,
-        seed,
-        chain_id,
-        || false,
-        on_post_draw,
-        on_step,
-        false,
-    )
-    .map(|segment| segment.chain)
-}
-
 /// Internal unified implementation for pretrained-metric NUTS with both an early-stop predicate
 /// and an optional post-draw hook.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]

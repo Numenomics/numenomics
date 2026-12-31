@@ -47,9 +47,9 @@ use numenomics_core::plan::{ExecutionDevice, InferencePlan};
 use numenomics_core::result::{InferenceResult, ResultPayload};
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_engine::{
-    CascadeConfig, CascadeRoute, MamsConfig, MetricAdaptation, NutsConfig, SparseGaussianMrfOracle,
+    MamsConfig, MetricAdaptation, NutsConfig, SparseGaussianMrfOracle,
     SparseLogisticSubsampleOracle, SparsePrecisionCholeskyOracle, StickyZigZagConfig,
-    run_cascade_parallel, run_mams_parallel, run_nuts_parallel, run_sticky_zigzag,
+    run_mams_parallel, run_nuts_parallel, run_sticky_zigzag,
 };
 
 // ============================================================================
@@ -629,27 +629,27 @@ fn run_benchmark_1_sas(rows: &mut Vec<ChainBenchRow>) {
         let oracle = SasAr1Oracle::new(dim, eps, tau, rho);
         let plan = InferencePlan::nuts(4, 400, 400, 2026_5400 + idx as u64);
 
-        // Method A: Cascade LowRankFisher NUTS
+        // Method A: LowRankFisher NUTS
         oracle.reset_evals();
-        let cfg_nuts = CascadeConfig {
-            force_route: Some(CascadeRoute::FlattenedNuts),
-            ..CascadeConfig::default()
+        let cfg_nuts = NutsConfig {
+            metric_adaptation: MetricAdaptation::LowRankFisher,
+            ..NutsConfig::default()
         };
         let prep = plan.prepare_parallel(&oracle, &device).expect("prep nuts");
         let t0 = Instant::now();
-        let out = run_cascade_parallel(prep, &cfg_nuts).expect("cascade nuts");
+        let out = run_nuts_parallel(prep, &cfg_nuts).expect("nuts");
         let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
         let (mean_z, max_z, sd_err, max_rhat, min_ess, ess_s, div) =
-            summarize_chain_result(&out.result, &true_mean, &true_sd, wall_ms);
+            summarize_chain_result(&out, &true_mean, &true_sd, wall_ms);
         let evals = oracle.eval_count();
         println!(
             "{dim:>6} | {:<22} | {wall_ms:>9.1} | {evals:>9} | {mean_z:>7.4} | {sd_err:>7.4} | {max_rhat:>7.4} | {min_ess:>8.1} | {ess_s:>9.1} | {div:>4}",
-            "Cascade LowRank NUTS"
+            "LowRankFisher NUTS"
         );
         rows.push(ChainBenchRow {
             benchmark: "sas_ar1_sec42".to_owned(),
             dim,
-            method: "cascade_lowrank_fisher_nuts".to_owned(),
+            method: "lowrank_fisher_nuts".to_owned(),
             wall_ms,
             evals,
             mean_z_err: mean_z,
@@ -661,28 +661,24 @@ fn run_benchmark_1_sas(rows: &mut Vec<ChainBenchRow>) {
             divergences: div,
         });
 
-        // Method B: Cascade MAMS
+        // Method B: MAMS
         oracle.reset_evals();
-        let cfg_mams = CascadeConfig {
-            force_route: Some(CascadeRoute::MicrocanonicalMams),
-            enable_mams_highd: true,
-            ..CascadeConfig::default()
-        };
+        let cfg_mams = MamsConfig::default();
         let prep_m = plan.prepare_parallel(&oracle, &device).expect("prep mams");
         let t1 = Instant::now();
-        let out_m = run_cascade_parallel(prep_m, &cfg_mams).expect("cascade mams");
+        let out_m = run_mams_parallel(prep_m, &cfg_mams).expect("mams");
         let wall_ms_m = t1.elapsed().as_secs_f64() * 1e3;
         let (mean_zm, max_zm, sd_errm, max_rhat_m, min_ess_m, ess_sm, div_m) =
-            summarize_chain_result(&out_m.result, &true_mean, &true_sd, wall_ms_m);
+            summarize_chain_result(&out_m, &true_mean, &true_sd, wall_ms_m);
         let evals_m = oracle.eval_count();
         println!(
             "{dim:>6} | {:<22} | {wall_ms_m:>9.1} | {evals_m:>9} | {mean_zm:>7.4} | {sd_errm:>7.4} | {max_rhat_m:>7.4} | {min_ess_m:>8.1} | {ess_sm:>9.1} | {div_m:>4}",
-            "Cascade MAMS"
+            "MAMS"
         );
         rows.push(ChainBenchRow {
             benchmark: "sas_ar1_sec42".to_owned(),
             dim,
-            method: "cascade_mams".to_owned(),
+            method: "mams".to_owned(),
             wall_ms: wall_ms_m,
             evals: evals_m,
             mean_z_err: mean_zm,

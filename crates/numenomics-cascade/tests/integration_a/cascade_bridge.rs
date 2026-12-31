@@ -376,3 +376,43 @@ fn builder_from_basins_runs_hz_psis_and_floors_defensive_weight() {
     // RadialF2 tail map for the mode charts.
     assert!(b.charts()[1].radial().is_some() && b.charts()[2].radial().is_some());
 }
+
+#[test]
+fn bridge_run_deo_until_retains_completed_rounds_on_cancel() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    let t = target();
+    let charts = vec![
+        BridgeChart::diagonal(vec![0.0; 2], &[4.0; 2], None).expect("broad"),
+        BridgeChart::diagonal(vec![-4.0, 0.0], &[1.0; 2], None).expect("left"),
+        BridgeChart::diagonal(vec![4.0, 0.0], &[1.0; 2], None).expect("right"),
+    ];
+    let b = MultiChartResidualBridge::new(&t, charts, &[0.2, 0.4, 0.4]).expect("bridge");
+    let bcfg = BridgeRunConfig {
+        betas: vec![0.0, 0.5, 1.0],
+        row: RowMhmcConfig {
+            window_len: 4,
+            step_size: 0.4,
+            step_jitter: 0.3,
+            eta: 0.5,
+            origin: WindowOrigin::Uniform,
+        },
+        n_within: 1,
+        n_jumps: 1,
+    };
+    let mut rng = Substream::new(55, PhaseDomain::Pilot, 0, 0);
+    let init: Vec<_> = bcfg
+        .betas
+        .iter()
+        .map(|_| b.exact_reference_draw(&mut rng))
+        .collect();
+    let polls = AtomicUsize::new(0);
+    // Round 0 has 1 pre-round poll + 2 non-zero replicas * 2 polls + 1 swap poll = 6 polls.
+    // Triggering stop during round 2 (poll >= 14) must retain rounds 0 and 1.
+    let run = b
+        .run_deo_until(&init, &bcfg, 5, 1, 777, || {
+            polls.fetch_add(1, Ordering::Relaxed) >= 14
+        })
+        .expect("deo_until");
+    assert_eq!(run.draws.len(), 2, "expected 2 retained rounds before stop");
+}
