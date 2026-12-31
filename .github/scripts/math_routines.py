@@ -56,6 +56,10 @@ ALLOWED = {
         "builds expression nodes",
         "softplus sigmoid log_sigmoid normal_lcdf normal_lccdf log_add_exp log_diff_exp",
     ),
+    "crates/numenomics-ir/src/density_builder.rs": (
+        "builds IR expression nodes for regularized incomplete gamma and beta special functions",
+        "gamma_p gamma_q inc_beta",
+    ),
     "crates/numenomics-ir/src/stan_mir.rs": ("builds expression nodes", "log_add_exp"),
     "crates/numenomics-ir/src/linalg.rs": (
         "Cholesky over any `Real`, and the choice between core and faer by size",
