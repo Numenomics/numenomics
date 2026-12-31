@@ -2257,16 +2257,7 @@ fn eval_dist_linpred(
         DistFamily::MvNormal | DistFamily::MvNormalChol | DistFamily::MvNormalPrec => {
             mv_location(args, site)
         }
-        DistFamily::MvStudentT | DistFamily::MvStudentTChol => {
-            let nu = sarg(0)?;
-            if !(nu.is_finite() && nu > 1.0) {
-                return Err(format!(
-                    "epred for {} is undefined when degrees of freedom nu <= 1 (got {nu})",
-                    family.as_str()
-                ));
-            }
-            mv_location(&args[1..], site)
-        }
+        DistFamily::MvStudentT | DistFamily::MvStudentTChol => mv_location(&args[1..], site),
         other => Err(format!(
             "linpred does not yet support distribution {}",
             other.as_str()
@@ -2403,7 +2394,8 @@ mod tests {
         let eye2 = Tensor::from_f64(vec![DimId(0), DimId(1)], vec![2, 2], &[1.0, 0.0, 0.0, 1.0]);
         let sp = SourceSpan::SYNTHETIC;
 
-        // 1. StudentT / MvStudentT / MvStudentTChol must fail closed when nu <= 1.0 (undefined mean).
+        // 1. StudentT / MvStudentT / MvStudentTChol must fail closed in `epred` when nu <= 1.0
+        //    (undefined mean), while `linpred` still extracts location `mu` at nu = 0.5.
         for bad_nu in [1.0, 0.5, 0.0, -2.0, f64::NAN] {
             assert!(
                 eval_dist_epred(DistFamily::StudentT, &[s(bad_nu), s(2.5), s(1.0)], sp).is_err(),
@@ -2416,6 +2408,16 @@ mod tests {
                     "{fam:?} epred must fail for nu={bad_nu}"
                 );
             }
+        }
+        assert_eq!(
+            eval_dist_linpred(DistFamily::StudentT, &[s(0.5), s(2.5), s(1.0)], sp).unwrap(),
+            vec![2.5]
+        );
+        for fam in [DistFamily::MvStudentT, DistFamily::MvStudentTChol] {
+            assert_eq!(
+                eval_dist_linpred(fam, &[s(0.5), vec_t(&[1.0, -2.0]), eye2.clone()], sp).unwrap(),
+                vec![1.0, -2.0]
+            );
         }
         assert_eq!(
             eval_dist_epred(DistFamily::StudentT, &[s(1.5), s(2.5), s(1.0)], sp).unwrap(),

@@ -2505,3 +2505,59 @@ model helmert_ode[G, seq Time, seq State = 1](
     let (lp, g) = eval_val_grad(&post, &vec![0.1; post.layout().total_dim]);
     assert!(lp.is_finite() && g.iter().all(|v| v.is_finite()));
 }
+
+#[test]
+fn astra_r1_p1_3_helmert_surviving_potential_scope_rewritten_and_verified() {
+    let src = r#"
+module test.helmert_surviving_potential
+
+model helmert_pot[G](y: real[G]) {
+    mu: real ~ normal(0.0, 2.0)
+    sigma: positive ~ half_normal(1.0)
+    plate g in G {
+        u[g]: real ~ normal(0.0, sigma)
+    }
+    plate g in G {
+        potential(mu, u) += normal_lpdf(y[g], mu + u[g], 1.0)
+    }
+}
+"#;
+    let model = parse_model(src, "helmert_pot");
+    let bound = BoundData::new()
+        .with_dim("G", 4)
+        .with_reals("y", vec![0.3, -0.4, 0.8, 0.1]);
+    let plan = compile_plan(&model, CompileOptions::default()).expect("compile helmert_pot");
+    assert_eq!(plan.helmert_collapses.len(), 1);
+    let hc = &plan.helmert_collapses[0];
+    assert!(hc.non_centered_zs);
+    // Surviving potential factor scope must exclude deleted (mu, u) and include (mu_eff, u_zs, sigma).
+    let sigma_var = plan
+        .post_constrained
+        .state_vars
+        .iter()
+        .find(|v| v.name == "sigma")
+        .expect("sigma state var")
+        .id;
+    let surviving_pot = plan
+        .post_constrained
+        .factors
+        .iter()
+        .find(|f| {
+            f.id != hc.collapsed_prior_factor
+                && matches!(f.kind, numenomics_model::FactorKind::Potential { .. })
+        })
+        .expect("surviving potential factor");
+    let numenomics_model::FactorKind::Potential { scope, .. } = &surviving_pot.kind else {
+        unreachable!();
+    };
+    assert!(!scope.contains(&hc.intercept_var));
+    assert!(!scope.contains(&hc.group_var));
+    assert!(scope.contains(&hc.mu_eff_var));
+    assert!(scope.contains(&hc.u_zs_var));
+    assert!(scope.contains(&sigma_var));
+    plan.replay_certificates()
+        .expect("helmert surviving potential replay_certificates must pass");
+    let post = ReducedPosterior::bind(plan, &bound).expect("bind helmert_pot");
+    let (lp, g) = eval_val_grad(&post, &vec![0.1; post.layout().total_dim]);
+    assert!(lp.is_finite() && g.iter().all(|v| v.is_finite()));
+}

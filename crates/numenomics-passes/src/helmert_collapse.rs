@@ -493,6 +493,42 @@ fn build_certified_helmert_collapse(
             &mut memo,
         );
     }
+    // Recompute canonical `Potential.scope` for every surviving `Potential` factor whose
+    // expression or pre-rewrite scope touched `mu` or `u`, removing deleted `VarId`s and adding
+    // `mu_eff`, `u_zs`, and (when non-centered) `sigma`.
+    let mut updated_scopes: Vec<(FactorId, Vec<VarId>)> = Vec::new();
+    for f in &post.factors {
+        if let FactorKind::Potential { expr, scope, .. } = &f.kind {
+            let pre_expr =
+                pre.factors
+                    .iter()
+                    .find(|pf| pf.id == f.id)
+                    .and_then(|pf| match &pf.kind {
+                        FactorKind::Potential { expr: pe, .. } => Some(*pe),
+                        _ => None,
+                    });
+            let touches_collapsed = pre_expr.is_some_and(|pe| {
+                expr_uses_var(pre, pe, mu_decl.id) || expr_uses_var(pre, pe, u_decl.id)
+            }) || scope.contains(&mu_decl.id)
+                || scope.contains(&u_decl.id);
+            if touches_collapsed {
+                let mut new_scope = Vec::new();
+                crate::logquad::collect_expr_vars(&post, *expr, &mut new_scope);
+                new_scope.sort_unstable();
+                new_scope.dedup();
+                updated_scopes.push((f.id, new_scope));
+            }
+        }
+    }
+    for (fid, new_scope) in updated_scopes {
+        if let Some(Factor {
+            kind: FactorKind::Potential { scope, .. },
+            ..
+        }) = post.factors.iter_mut().find(|f| f.id == fid)
+        {
+            *scope = new_scope;
+        }
+    }
 
     let mut prior_args = vec![mu_eff_ref, u_zs_ref, mu_0, tau_0, sigma];
     if non_centered_zs {
@@ -927,7 +963,21 @@ fn all_uses_are_combined_sum(
         };
         let ok = match &f.kind {
             FactorKind::Dist { value, args, .. } => check(*value) && args.iter().all(|&a| check(a)),
-            FactorKind::Potential { expr, .. } => check(*expr),
+            FactorKind::Potential { expr, role, .. } => {
+                let role_leaks = match role {
+                    PotentialRole::FlatPrior { target } | PotentialRole::Prior { target, .. } => {
+                        *target == mu || *target == u
+                    }
+                    PotentialRole::Observed { is_missing, value } => {
+                        is_missing
+                            .is_some_and(|m| expr_uses_var(d, m, mu) || expr_uses_var(d, m, u))
+                            || value
+                                .is_some_and(|v| expr_uses_var(d, v, mu) || expr_uses_var(d, v, u))
+                    }
+                    PotentialRole::Raw => false,
+                };
+                !role_leaks && check(*expr)
+            }
             _ => !expr_uses_var_in_factor(d, f, mu) && !expr_uses_var_in_factor(d, f, u),
         };
         if !ok {

@@ -2544,13 +2544,20 @@ fn verify_helmert_wrapper_matches_cert(
         )));
     }
     let post = &hc.rewrite.post;
-    let mu_eff_ok = post
-        .state_vars
-        .iter()
-        .any(|v| v.id == hc.mu_eff_var && v.name == hc.mu_eff_name && v.ty.dims.is_empty());
+    let mu_eff_ok = post.state_vars.iter().any(|v| {
+        v.id == hc.mu_eff_var
+            && v.name == hc.mu_eff_name
+            && v.kind == numenomics_model::VarKind::Param
+            && v.ty.stage == numenomics_model::Stage::Param
+            && v.init.is_none()
+            && v.ty.dims.is_empty()
+    });
     let u_zs_ok = post.state_vars.iter().any(|v| {
         v.id == hc.u_zs_var
             && v.name == hc.u_zs_name
+            && v.kind == numenomics_model::VarKind::Param
+            && v.ty.stage == numenomics_model::Stage::Param
+            && v.init.is_none()
             && v.ty.dims.as_slice() == [hc.plate_dim]
             && v.ty.support == Support::ZeroSum(hc.plate_dim)
     });
@@ -2616,6 +2623,9 @@ fn verify_partial_center_wrapper_matches_cert(
     let z_ok = post.state_vars.iter().any(|v| {
         v.id == pc.partial_var
             && v.name == pc.partial_name
+            && v.kind == numenomics_model::VarKind::Param
+            && v.ty.stage == numenomics_model::Stage::Param
+            && v.init.is_none()
             && v.ty.dims.as_slice() == [pc.plate_dim]
     });
     let Some(binding) = post.deterministic_vars.last() else {

@@ -9100,12 +9100,43 @@ fn factors_match_helmert_sum(
         }
         (
             FactorKind::Potential {
-                expr: e1, role: r1, ..
+                expr: e1,
+                scope: s1,
+                role: r1,
             },
             FactorKind::Potential {
-                expr: e2, role: r2, ..
+                expr: e2,
+                scope: s2,
+                role: r2,
             },
-        ) => r1 == r2 && check(*e1, *e2),
+        ) => {
+            let role_leaks = matches!(
+                r1,
+                PotentialRole::FlatPrior { target } | PotentialRole::Prior { target, .. }
+                    if *target == mu || *target == u
+            ) || matches!(
+                r1,
+                PotentialRole::Observed { is_missing, value }
+                    if is_missing.is_some_and(|m| expr_refs_var(pre, m, mu) || expr_refs_var(pre, m, u))
+                        || value.is_some_and(|v| expr_refs_var(pre, v, mu) || expr_refs_var(pre, v, u))
+            );
+            if role_leaks || r1 != r2 || !check(*e1, *e2) {
+                return false;
+            }
+            let touches_collapsed = expr_refs_var(pre, *e1, mu)
+                || expr_refs_var(pre, *e1, u)
+                || s1.contains(&mu)
+                || s1.contains(&u);
+            if touches_collapsed {
+                let mut expected_scope = Vec::new();
+                collect_expr_vars(post, *e2, &mut expected_scope);
+                expected_scope.sort_unstable();
+                expected_scope.dedup();
+                *s2 == expected_scope
+            } else {
+                s1 == s2
+            }
+        }
         _ => pre_f == post_f && !factor_refs_var(pre, pre_f, mu) && !factor_refs_var(pre, pre_f, u),
     }
 }
@@ -9255,7 +9286,9 @@ fn verify_helmert_collapse(
                 || post_v.kind != VarKind::Param
                 || post_v.ty.dtype != Dtype::Real
                 || post_v.ty.support != Support::Real
+                || post_v.ty.stage != Stage::Param
                 || !post_v.ty.dims.is_empty()
+                || post_v.init.is_some()
                 || post_v.name.trim().is_empty()
                 || pre_names.contains(post_v.name.as_str())
             {
@@ -9267,7 +9300,9 @@ fn verify_helmert_collapse(
                 || post_v.kind != VarKind::Param
                 || post_v.ty.dtype != Dtype::Real
                 || post_v.ty.support != Support::ZeroSum(w.plate_dim)
+                || post_v.ty.stage != Stage::Param
                 || post_v.ty.dims.as_slice() != [w.plate_dim]
+                || post_v.init.is_some()
                 || post_v.name.trim().is_empty()
                 || pre_names.contains(post_v.name.as_str())
             {
@@ -9532,9 +9567,12 @@ fn verify_partial_center(
     for (pre_v, post_v) in pre.state_vars.iter().zip(&post.state_vars) {
         if pre_v.id == w.centered_var {
             if post_v.id != w.partial_var
+                || post_v.kind != VarKind::Param
                 || post_v.ty.dtype != Dtype::Real
                 || post_v.ty.support != Support::Real
+                || post_v.ty.stage != Stage::Param
                 || post_v.ty.dims.as_slice() != [w.plate_dim]
+                || post_v.init.is_some()
                 || post_v.name.trim().is_empty()
                 || pre
                     .state_vars
@@ -14389,6 +14427,81 @@ mod tests {
             "verify_helmert_collapse MUST reject non-canonical collapsed_prior_factor scope"
         );
 
+        // Mutant A4 [Astra R1 P1 #3]: stale or forged surviving Potential.scope -> REJECTED!
+        let mut pot_pre = base_pre.clone();
+        pot_pre.factors.push(Factor {
+            id: FactorId(8),
+            plates: vec![g_dim],
+            kind: FactorKind::Potential {
+                expr: mu_plus_u_g,
+                scope: vec![mu_var, u_var],
+                role: PotentialRole::Raw,
+            },
+            modifier: None,
+            span: sp,
+        });
+        let mut pot_post_ok = valid_hc_post.clone();
+        pot_post_ok.factors.push(Factor {
+            id: FactorId(8),
+            plates: vec![g_dim],
+            kind: FactorKind::Potential {
+                expr: mu_eff_plus_u_zs,
+                scope: vec![mu_eff_var, u_zs_var],
+                role: PotentialRole::Raw,
+            },
+            modifier: None,
+            span: sp,
+        });
+        verify_certificate(&pot_pre, &pot_post_ok, &seal_hc(&pot_pre, &pot_post_ok))
+            .expect("surviving Potential with rewritten canonical scope must pass");
+        let mut pot_post_stale = pot_post_ok.clone();
+        if let FactorKind::Potential { scope, .. } = &mut pot_post_stale.factors[2].kind {
+            *scope = vec![mu_var, u_var]; // stale pre-collapse scope!
+        }
+        assert!(
+            verify_certificate(
+                &pot_pre,
+                &pot_post_stale,
+                &seal_hc(&pot_pre, &pot_post_stale)
+            )
+            .is_err(),
+            "verify_helmert_collapse MUST reject stale surviving Potential.scope"
+        );
+        let mut pot_post_forged = pot_post_ok;
+        if let FactorKind::Potential { scope, .. } = &mut pot_post_forged.factors[2].kind {
+            *scope = vec![mu_eff_var]; // missing u_zs_var
+        }
+        assert!(
+            verify_certificate(
+                &pot_pre,
+                &pot_post_forged,
+                &seal_hc(&pot_pre, &pot_post_forged)
+            )
+            .is_err(),
+            "verify_helmert_collapse MUST reject forged surviving Potential.scope"
+        );
+
+        // Mutant A5 [Astra R1 P2 #4]: replacement state decl metadata (kind/stage/init) -> REJECTED!
+        let mut bad_hc_kind = valid_hc_post.clone();
+        bad_hc_kind.state_vars[0].kind = VarKind::Deterministic;
+        assert!(
+            verify_certificate(&base_pre, &bad_hc_kind, &seal_hc(&base_pre, &bad_hc_kind)).is_err(),
+            "verify_helmert_collapse MUST reject non-Param mu_eff"
+        );
+        let mut bad_hc_stage = valid_hc_post.clone();
+        bad_hc_stage.state_vars[2].ty.stage = Stage::Data;
+        assert!(
+            verify_certificate(&base_pre, &bad_hc_stage, &seal_hc(&base_pre, &bad_hc_stage))
+                .is_err(),
+            "verify_helmert_collapse MUST reject Stage::Data u_zs"
+        );
+        let mut bad_hc_init = valid_hc_post.clone();
+        bad_hc_init.state_vars[0].init = Some(zero);
+        assert!(
+            verify_certificate(&base_pre, &bad_hc_init, &seal_hc(&base_pre, &bad_hc_init)).is_err(),
+            "verify_helmert_collapse MUST reject non-None init on mu_eff"
+        );
+
         // ---- B. PartialCenter [P0-4]: alpha_bits.len() != 1 && != static plate_dim size ----
         let pc_var = VarId(12);
         let build_pc = |alphas: &[f64]| {
@@ -14492,6 +14605,43 @@ mod tests {
         assert!(
             verify_certificate(&base_pre, &pc_bad5, &cert_bad5).is_err(),
             "verify_partial_center MUST reject alpha_bits.len()=5 for static plate_dim size 4"
+        );
+
+        // [Astra R1 P2 #4] PartialCenter replacement state decl metadata (kind/stage/init) -> REJECTED!
+        let reseal_pc = |po: &Density<Constrained>, base_cert: &RewriteCertificate| {
+            RewriteCertificate::seal(
+                RULE_PARTIAL_CENTER,
+                THEOREM_PARTIAL_CENTER,
+                base_pre.model_hash,
+                base_pre.content_hash(),
+                po.content_hash(),
+                base_cert.witness.clone(),
+            )
+        };
+        let mut pc_bad_kind = pc_ok1.clone();
+        pc_bad_kind.state_vars[2].kind = VarKind::Deterministic;
+        assert!(
+            verify_certificate(&base_pre, &pc_bad_kind, &reseal_pc(&pc_bad_kind, &cert_ok1))
+                .is_err(),
+            "verify_partial_center MUST reject non-Param partial_var"
+        );
+        let mut pc_bad_stage = pc_ok1.clone();
+        pc_bad_stage.state_vars[2].ty.stage = Stage::Data;
+        assert!(
+            verify_certificate(
+                &base_pre,
+                &pc_bad_stage,
+                &reseal_pc(&pc_bad_stage, &cert_ok1)
+            )
+            .is_err(),
+            "verify_partial_center MUST reject Stage::Data partial_var"
+        );
+        let mut pc_bad_init = pc_ok1.clone();
+        pc_bad_init.state_vars[2].init = Some(zero);
+        assert!(
+            verify_certificate(&base_pre, &pc_bad_init, &reseal_pc(&pc_bad_init, &cert_ok1))
+                .is_err(),
+            "verify_partial_center MUST reject non-None init on partial_var"
         );
 
         // ---- C. Kronecker GP [P1-2]: non-canonical Potential.scope -> REJECTED! ----

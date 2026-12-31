@@ -1050,6 +1050,27 @@ fn binomial_ln_pmf_ratio(n: f64, r: f64, q: f64, m: f64, y: f64) -> f64 {
     ln_pmf_y - ln_pmf_m
 }
 
+/// BTPE log-space acceptance test for `|cand - m| > 20`.
+///
+/// The Kachitvichyanukul & Schmeiser (1988) squeeze bounds are only guaranteed valid when
+/// `20 < |cand - m| < npq / 2 - 1`; outside that interval, falls straight through to the
+/// exact cancellation-free Loader log-PMF ratio [`binomial_ln_pmf_ratio`].
+#[allow(clippy::many_single_char_names)]
+fn btpe_accept_log_v(trials: f64, r: f64, q: f64, npq: f64, m: f64, cand: f64, log_v: f64) -> bool {
+    let k = (cand - m).abs();
+    if k > 20.0 && k < npq * 0.5 - 1.0 {
+        let rho = (k / npq) * ((k * (k / 3.0 + 0.625) + 1.0 / 6.0) / npq + 0.5);
+        let t = -(k * k) / (2.0 * npq);
+        if log_v < t - rho {
+            return true;
+        }
+        if log_v > t + rho {
+            return false;
+        }
+    }
+    log_v <= binomial_ln_pmf_ratio(trials, r, q, m, cand)
+}
+
 /// Exact `O(1)` expected-time sampler for `Binomial(trials, p)` up to `trials <= MAX_COUNT (2^53)`:
 /// - `trials * min(p, 1 - p) < 10`: exact inverse-CDF (`BINV`) using `exp(n * ln_1p(-r))`.
 /// - `trials * min(p, 1 - p) >= 10`: exact BTPE (Kachitvichyanukul & Schmeiser 1988) with
@@ -1190,16 +1211,7 @@ fn sample_binomial(trials: f64, p: f64, rng: &mut Substream) -> f64 {
             if v <= 0.0 {
                 break cand;
             }
-            let log_v = v.ln();
-            let rho = (k / npq) * ((k * (k / 3.0 + 0.625) + 1.0 / 6.0) / npq + 0.5);
-            let t = -(k * k) / (2.0 * npq);
-            if log_v < t - rho {
-                break cand;
-            }
-            if log_v > t + rho {
-                continue;
-            }
-            if log_v <= binomial_ln_pmf_ratio(trials, r, q, m, cand) {
+            if btpe_accept_log_v(trials, r, q, npq, m, cand, v.ln()) {
                 break cand;
             }
         }
@@ -1880,10 +1892,21 @@ fn sample_multinomial(probs: &[f64], n: f64, rng: &mut Substream) -> Vec<f64> {
         if rem_prob <= 0.0 || pi <= 0.0 {
             continue;
         }
-        let p_cond = (pi / rem_prob).clamp(0.0, 1.0);
-        let c = sample_binomial(remaining, p_cond, rng);
-        counts[i] = c;
-        remaining -= c;
+        let tail_prob = suffix_probs[i + 1];
+        if pi > tail_prob {
+            // When the current category dominates the remaining suffix, draw the complementary
+            // tail count so `pi / (pi + tail_prob)` rounding up to `1.0` cannot erase ultra-rare
+            // tail categories at large `n` (e.g. `n = 2^53`).
+            let p_tail = (tail_prob / rem_prob).clamp(0.0, 1.0);
+            let rem_next = sample_binomial(remaining, p_tail, rng);
+            counts[i] = remaining - rem_next;
+            remaining = rem_next;
+        } else {
+            let p_cond = (pi / rem_prob).clamp(0.0, 1.0);
+            let c = sample_binomial(remaining, p_cond, rng);
+            counts[i] = c;
+            remaining -= c;
+        }
     }
     counts[k - 1] = remaining.max(0.0);
     counts
@@ -4014,7 +4037,12 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "too many draws")]
-    #[allow(clippy::cast_precision_loss, clippy::float_cmp, clippy::similar_names)]
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::float_cmp,
+        clippy::similar_names,
+        clippy::too_many_lines
+    )]
     fn hostile_gate_p1_3_binomial_btpe_and_multinomial_accuracy_and_speed() {
         const N_DRAWS: usize = 30_000;
 
@@ -4111,6 +4139,55 @@ mod tests {
                 "multinomial cat {i}: emp_mean={emp_mean}, exp_mean={exp_mean}, se={se}"
             );
         }
+
+        // 5. [Astra R1 P1 #1] BTPE squeeze domain restriction: at (n=1000, p=0.03, m=30, cand=0),
+        //    k = 30 >= npq/2 - 1 = 13.55; log_v = -27.564892 lies below the invalid squeeze
+        //    t - rho = -27.277666 yet above the exact log-PMF ratio (-27.852120) and MUST be rejected.
+        let n_sq = 1_000.0;
+        let r_sq = 0.03;
+        let q_sq = 1.0 - r_sq;
+        let npq_sq = n_sq * r_sq * q_sq;
+        let exact_ratio = binomial_ln_pmf_ratio(n_sq, r_sq, q_sq, 30.0, 0.0);
+        assert!(
+            (exact_ratio - (-27.852_120)).abs() < 1e-4,
+            "unexpected exact log-PMF ratio: {exact_ratio}"
+        );
+        assert!(
+            !btpe_accept_log_v(n_sq, r_sq, q_sq, npq_sq, 30.0, 0.0, -27.564_892),
+            "BTPE must reject (n=1000, p=0.03, m=30, cand=0, log_v=-27.564892) outside squeeze domain"
+        );
+        assert!(
+            btpe_accept_log_v(n_sq, r_sq, q_sq, npq_sq, 30.0, 0.0, exact_ratio - 1e-6),
+            "BTPE must accept log_v strictly below exact log-PMF ratio"
+        );
+
+        // 6. [Astra R1 P1 #2] Dominant-category multinomial tail preservation at n = 2^53:
+        //    category 2 has prob 2^-54 (expected count 0.5, P(c2 > 0) ≈ 39.35%) and must NOT
+        //    be erased by `0.5 / (0.5 + 2^-54)` rounding to 1.0.
+        let dom_probs = [
+            0.499_999_999_999_999_94_f64,
+            0.5_f64,
+            5.551_115_123_125_783e-17,
+        ];
+        let n_max_mn = MAX_COUNT;
+        let mut rng_dom = Substream::new(953, PhaseDomain::Production, 0, 0);
+        let mut nonzero_cat2 = 0usize;
+        let mut sum_cat2 = 0.0_f64;
+        let draws_dom = 2_000usize;
+        for _ in 0..draws_dom {
+            let counts = sample_multinomial(&dom_probs, n_max_mn, &mut rng_dom);
+            assert_eq!(counts.iter().sum::<f64>(), n_max_mn);
+            if counts[2] > 0.0 {
+                nonzero_cat2 += 1;
+                sum_cat2 += counts[2];
+            }
+        }
+        let emp_mean_cat2 = sum_cat2 / (draws_dom as f64);
+        let emp_pos_frac = (nonzero_cat2 as f64) / (draws_dom as f64);
+        assert!(
+            nonzero_cat2 > 500 && (emp_mean_cat2 - 0.5).abs() < 0.08,
+            "dominant-category multinomial erased rare tail cat 2: nonzero={nonzero_cat2}/{draws_dom} (frac={emp_pos_frac:.3}), mean={emp_mean_cat2:.4}"
+        );
     }
 
     #[test]
