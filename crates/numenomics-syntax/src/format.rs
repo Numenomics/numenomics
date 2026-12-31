@@ -716,6 +716,9 @@ impl<'a> Formatter<'a> {
             SupportSpec::Ordered(d) => {
                 let _ = write!(self.out, "ordered[{d}]");
             }
+            SupportSpec::PositiveOrdered(d) => {
+                let _ = write!(self.out, "positive_ordered[{d}]");
+            }
             SupportSpec::Simplex(d) => {
                 let _ = write!(self.out, "simplex[{d}]");
             }
@@ -724,6 +727,13 @@ impl<'a> Formatter<'a> {
             }
             SupportSpec::CholCorr(d) => {
                 let _ = write!(self.out, "chol_corr[{d}]");
+            }
+            SupportSpec::CholCov(r, c) => {
+                if r == c {
+                    let _ = write!(self.out, "chol_cov[{r}]");
+                } else {
+                    let _ = write!(self.out, "chol_cov[{r}, {c}]");
+                }
             }
             SupportSpec::Spd(d) => {
                 let _ = write!(self.out, "spd[{d}]");
@@ -1177,6 +1187,9 @@ fn format_type_expr_flat(out: &mut String, ty: &TypeExpr) {
         SupportSpec::Ordered(d) => {
             let _ = write!(out, "ordered[{d}]");
         }
+        SupportSpec::PositiveOrdered(d) => {
+            let _ = write!(out, "positive_ordered[{d}]");
+        }
         SupportSpec::Simplex(d) => {
             let _ = write!(out, "simplex[{d}]");
         }
@@ -1185,6 +1198,13 @@ fn format_type_expr_flat(out: &mut String, ty: &TypeExpr) {
         }
         SupportSpec::CholCorr(d) => {
             let _ = write!(out, "chol_corr[{d}]");
+        }
+        SupportSpec::CholCov(r, c) => {
+            if r == c {
+                let _ = write!(out, "chol_cov[{r}]");
+            } else {
+                let _ = write!(out, "chol_cov[{r}, {c}]");
+            }
         }
         SupportSpec::Spd(d) => {
             let _ = write!(out, "spd[{d}]");
@@ -1530,9 +1550,11 @@ mod tests {
             | SupportSpec::Positive
             | SupportSpec::Unit
             | SupportSpec::Ordered(_)
+            | SupportSpec::PositiveOrdered(_)
             | SupportSpec::Simplex(_)
             | SupportSpec::ZeroSum(_)
             | SupportSpec::CholCorr(_)
+            | SupportSpec::CholCov(_, _)
             | SupportSpec::Spd(_)
             | SupportSpec::UnitVector(_)
             | SupportSpec::Finite(_)

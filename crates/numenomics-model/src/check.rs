@@ -364,6 +364,7 @@ impl<'a> Checker<'a> {
                 }
             }
             Support::Ordered(d)
+            | Support::PositiveOrdered(d)
             | Support::Simplex(d)
             | Support::ZeroSum(d)
             | Support::UnitVector(d) => {
@@ -394,6 +395,28 @@ impl<'a> Checker<'a> {
                         span,
                         format!(
                             "matrix support {support:?} for `{var_name}` requires dim {d:?} twice"
+                        ),
+                    );
+                }
+            }
+            Support::CholCov(r, c) => {
+                if self.model.dim(r).is_none() || self.model.dim(c).is_none() {
+                    self.err(
+                        CheckErrorKind::UnknownRef,
+                        span,
+                        format!(
+                            "matrix support for `{var_name}` references unknown dim ({r:?}, {c:?})"
+                        ),
+                    );
+                } else if var_dims.len() < 2
+                    || var_dims[var_dims.len() - 2] != r
+                    || var_dims[var_dims.len() - 1] != c
+                {
+                    self.err(
+                        CheckErrorKind::DimMismatch,
+                        span,
+                        format!(
+                            "matrix support {support:?} for `{var_name}` requires trailing dims [{r:?}, {c:?}], got {var_dims:?}"
                         ),
                     );
                 }
@@ -439,17 +462,21 @@ impl<'a> Checker<'a> {
             );
         }
         if !ty.dims.is_empty() {
-            let names: Vec<&str> = ty
-                .dims
-                .iter()
-                .map(|&d| self.model.dim(d).map_or("?", |dim| dim.name.as_str()))
-                .collect();
-            let message = format!(
-                "support bound for `{var_name}` must be a scalar, but it still has dims [{}]; \
-                 index every one of them",
-                names.join(", ")
-            );
-            self.err(CheckErrorKind::DimMismatch, span, message);
+            let broadcast_ok =
+                combine_dims_strict(&ty.dims, var_dims).is_ok_and(|combined| combined == var_dims);
+            if !broadcast_ok {
+                let names: Vec<&str> = ty
+                    .dims
+                    .iter()
+                    .map(|&d| self.model.dim(d).map_or("?", |dim| dim.name.as_str()))
+                    .collect();
+                let message = format!(
+                    "support bound for `{var_name}` must be a scalar or broadcastable to variable dims, \
+                     but it still has dims [{}]; index every extra one of them",
+                    names.join(", ")
+                );
+                self.err(CheckErrorKind::DimMismatch, span, message);
+            }
         }
     }
 
@@ -2973,13 +3000,28 @@ impl<'a> Checker<'a> {
         out_dims.extend_from_slice(&idx_ty.dims);
         out_dims.extend_from_slice(&src_ty.dims[remove_pos + 1..]);
 
-        // Preserve element support when slicing an array of simplices / positive reals
+        // Preserve element support when slicing an array of simplices / positive reals / matrices
         let out_support = match &src_ty.support {
             Support::Simplex(sd)
             | Support::Ordered(sd)
+            | Support::PositiveOrdered(sd)
             | Support::ZeroSum(sd)
             | Support::UnitVector(sd)
                 if out_dims.contains(sd) =>
+            {
+                src_ty.support.clone()
+            }
+            Support::CholCorr(sd) | Support::Spd(sd)
+                if out_dims.len() >= 2
+                    && out_dims[out_dims.len() - 2] == *sd
+                    && out_dims[out_dims.len() - 1] == *sd =>
+            {
+                src_ty.support.clone()
+            }
+            Support::CholCov(r, c)
+                if out_dims.len() >= 2
+                    && out_dims[out_dims.len() - 2] == *r
+                    && out_dims[out_dims.len() - 1] == *c =>
             {
                 src_ty.support.clone()
             }
@@ -3404,8 +3446,20 @@ impl<'a> Checker<'a> {
             Support::Finite(d) => format!("finite[{}]", self.fmt_dim_name(*d)),
             Support::Simplex(d) => format!("simplex[{}]", self.fmt_dim_name(*d)),
             Support::Ordered(d) => format!("ordered[{}]", self.fmt_dim_name(*d)),
+            Support::PositiveOrdered(d) => format!("positive_ordered[{}]", self.fmt_dim_name(*d)),
             Support::ZeroSum(d) => format!("zero_sum[{}]", self.fmt_dim_name(*d)),
             Support::CholCorr(d) => format!("chol_corr[{}]", self.fmt_dim_name(*d)),
+            Support::CholCov(r, c) => {
+                if r == c {
+                    format!("chol_cov[{}]", self.fmt_dim_name(*r))
+                } else {
+                    format!(
+                        "chol_cov[{}, {}]",
+                        self.fmt_dim_name(*r),
+                        self.fmt_dim_name(*c)
+                    )
+                }
+            }
             Support::Spd(d) => format!("spd[{}]", self.fmt_dim_name(*d)),
             Support::UnitVector(d) => format!("unit_vector[{}]", self.fmt_dim_name(*d)),
             other => format!("{other:?}"),
@@ -3558,6 +3612,137 @@ pub fn combine_dims_nary(dim_lists: &[&[DimId]]) -> Result<Vec<DimId>, String> {
         }
     }
     Ok(max_dims.to_vec())
+}
+
+/// Projects a multi-index `var_coords` along `var_dims` into a row-major flat index of a tensor
+/// with layout `(bound_dims, bound_shape)`.
+///
+/// - When `bound_dims` is empty (scalar), returns `0`.
+/// - When `bound_dims == var_dims` (including repeated axes such as `[K, K]` or `[G, K, K]`),
+///   uses exact positional indexing so repeated dimensions never collapse onto the diagonal.
+/// - Otherwise matches `bound_dims` as an ordered subsequence of `var_dims` and rejects any
+///   ambiguous broadcast over a repeated dimension.
+///
+/// # Errors
+/// Returns an error string if `bound_dims` is incompatible or ambiguous with respect to `var_dims`.
+pub fn project_broadcast_flat_index(
+    bound_dims: &[DimId],
+    bound_shape: &[usize],
+    var_dims: &[DimId],
+    var_coords: &[usize],
+) -> Result<usize, String> {
+    if bound_dims.is_empty() {
+        return Ok(0);
+    }
+    if bound_dims.len() != bound_shape.len() {
+        return Err(format!(
+            "bound dims len {} != bound shape len {}",
+            bound_dims.len(),
+            bound_shape.len()
+        ));
+    }
+    if var_dims.len() != var_coords.len() {
+        return Err(format!(
+            "variable dims len {} != variable coords len {}",
+            var_dims.len(),
+            var_coords.len()
+        ));
+    }
+    if bound_dims == var_dims {
+        let mut flat = 0usize;
+        for (&coord, &sz) in var_coords.iter().zip(bound_shape) {
+            flat = flat * sz + coord;
+        }
+        return Ok(flat);
+    }
+    let mut cursor = 0usize;
+    let mut flat = 0usize;
+    for (&bd, &sz) in bound_dims.iter().zip(bound_shape) {
+        let bound_count = bound_dims.iter().filter(|&&d| d == bd).count();
+        let var_count = var_dims.iter().filter(|&&vd| vd == bd).count();
+        if bound_count != var_count {
+            return Err(format!(
+                "ambiguous broadcast of repeated dim {bd:?} from {bound_dims:?} to {var_dims:?}"
+            ));
+        }
+        let rel = var_dims[cursor..]
+            .iter()
+            .position(|&vd| vd == bd)
+            .ok_or_else(|| {
+                format!(
+                    "support bound dims {bound_dims:?} are not an ordered subset of variable dims {var_dims:?}"
+                )
+            })?;
+        let pos = cursor + rel;
+        flat = flat * sz + var_coords[pos];
+        cursor = pos + 1;
+    }
+    Ok(flat)
+}
+
+/// Returns `true` if `id` transitively references any [`Atom::PlateIndex`].
+#[must_use]
+pub fn expr_uses_plate_index(exprs: &ExprStore, id: ExprId) -> bool {
+    fn walk(exprs: &ExprStore, id: ExprId, seen: &mut BTreeSet<ExprId>) -> bool {
+        if !seen.insert(id) {
+            return false;
+        }
+        let Some(node) = exprs.get(id) else {
+            return false;
+        };
+        match &node.kind {
+            ExprKind::Atom {
+                atom: Atom::PlateIndex(_),
+                ..
+            } => true,
+            ExprKind::Atom { .. } => false,
+            ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
+                args.iter().any(|&a| walk(exprs, a, seen))
+            }
+            ExprKind::Reduce { arg, .. } => walk(exprs, *arg, seen),
+            ExprKind::Gather { source, index, .. } => {
+                walk(exprs, *source, seen) || walk(exprs, *index, seen)
+            }
+            ExprKind::Contract { inputs, .. } => inputs.iter().any(|&(e, _)| walk(exprs, e, seen)),
+            ExprKind::Scan { init, body, .. } => {
+                walk(exprs, *init, seen) || walk(exprs, *body, seen)
+            }
+            ExprKind::LinOp(op) => linop_uses_plate_index(exprs, op, seen),
+        }
+    }
+    fn linop_uses_plate_index(exprs: &ExprStore, op: &LinOp, seen: &mut BTreeSet<ExprId>) -> bool {
+        match op {
+            LinOp::Diag { diag, .. } => walk(exprs, *diag, seen),
+            LinOp::Dense { matrix, .. } => walk(exprs, *matrix, seen),
+            LinOp::Sparse { values, .. } => walk(exprs, *values, seen),
+            LinOp::LowRank { factor, diag, .. } => {
+                walk(exprs, *factor, seen) || walk(exprs, *diag, seen)
+            }
+            LinOp::Kron(a, b) => {
+                linop_uses_plate_index(exprs, a, seen) || linop_uses_plate_index(exprs, b, seen)
+            }
+            LinOp::BlockDiag { block, .. } => linop_uses_plate_index(exprs, block, seen),
+            LinOp::Kernel { inputs, params, .. } => {
+                walk(exprs, *inputs, seen) || params.iter().any(|&e| walk(exprs, e, seen))
+            }
+            LinOp::StateSpace {
+                transition,
+                process_cov,
+                ..
+            } => walk(exprs, *transition, seen) || walk(exprs, *process_cov, seen),
+            LinOp::Sum(ops) => ops.iter().any(|o| linop_uses_plate_index(exprs, o, seen)),
+            LinOp::Scale { scalar, op } => {
+                walk(exprs, *scalar, seen) || linop_uses_plate_index(exprs, op, seen)
+            }
+            LinOp::Congruence { design, inner } => {
+                walk(exprs, *design, seen)
+                    || inner
+                        .as_deref()
+                        .is_some_and(|m| linop_uses_plate_index(exprs, m, seen))
+            }
+        }
+    }
+    walk(exprs, id, &mut BTreeSet::new())
 }
 
 /// Infers the static output dimension list of `expr_id` without evaluating it

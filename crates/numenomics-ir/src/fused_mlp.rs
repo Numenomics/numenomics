@@ -348,7 +348,7 @@ impl FusedDenseMlp {
                     let d_col = &mut pre[j * nr..(j + 1) * nr];
                     let mut sum_col = 0.0_f64;
                     for (d, &a) in d_col.iter_mut().zip(a_col) {
-                        *d *= a.mul_add(-a, 1.0);
+                        *d *= 1.0 - a * a;
                         sum_col += *d;
                     }
                     if let Some(gb1) = g_b1 {

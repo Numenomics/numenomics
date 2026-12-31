@@ -15,11 +15,12 @@ use std::collections::{BTreeMap, HashMap};
 use numenomics_core::vmath::{self, Operand};
 
 use super::{
-    Batch, Index, Op, OpKind, Program, ProgramBuilder, node_id, sigmoid_with_subnormal_tail,
-    softplus_with_subnormal_tail, vmath_add_lgamma_grad_inlined, vmath_exp_inlined,
+    Batch, Index, Op, OpKind, Program, ProgramBuilder, madd_fma, node_id,
+    sigmoid_with_subnormal_tail, softplus_with_subnormal_tail, vmath_add_erf_grad_inlined,
+    vmath_add_lgamma_grad_inlined, vmath_erf_inlined, vmath_exp_inlined, vmath_hypot_grad_inlined,
     vmath_hypot_inlined, vmath_lgamma_inlined, vmath_ln_inlined, vmath_ln1p_inlined,
-    vmath_log1p_sq_div_inlined, vmath_log1p_sq_inlined, vmath_normal_lccdf_inlined,
-    vmath_normal_lcdf_inlined, vmath_tanh_inlined,
+    vmath_log_add_exp_inlined, vmath_log1p_sq_div_inlined, vmath_log1p_sq_inlined,
+    vmath_normal_lccdf_inlined, vmath_normal_lcdf_inlined, vmath_tanh_inlined,
 };
 use crate::array_map::{ArrayMap, CondBranch};
 use crate::graph::expr::{apply_bin, apply_un, bin_derivatives, un_derivative};
@@ -198,13 +199,16 @@ impl Program {
                         let (da_block, db_block) = aux_soa
                             [batch.aux * k..(batch.aux + 2 * batch.n) * k]
                             .split_at_mut(batch.n * k);
-                        vmath::log_add_exp_inlined::<FMA>(
-                            xa,
-                            xb,
-                            out,
-                            &mut da_block[j * k..(j + 1) * k],
-                            &mut db_block[j * k..(j + 1) * k],
-                        );
+                        // SAFETY: `FMA == true` only inside `wide` (`avx2,fma`).
+                        unsafe {
+                            vmath_log_add_exp_inlined::<FMA>(
+                                xa,
+                                xb,
+                                out,
+                                &mut da_block[j * k..(j + 1) * k],
+                                &mut db_block[j * k..(j + 1) * k],
+                            );
+                        }
                     }
                 }
                 Op::Bin(op, a, b) => {
@@ -350,7 +354,10 @@ impl Program {
                         // SAFETY: `FMA == true` only inside `wide` (`avx2,fma`).
                         unsafe { vmath_normal_lccdf_inlined::<FMA>(a, out) };
                     }
-                    UnOp::Erf => vmath::erf_inlined::<FMA>(a, out),
+                    UnOp::Erf => {
+                        // SAFETY: `FMA == true` only inside `wide` (`avx2,fma`).
+                        unsafe { vmath_erf_inlined::<FMA>(a, out) };
+                    }
                     UnOp::Lgamma => {
                         // SAFETY: `FMA == true` only inside `wide` (`avx2,fma`).
                         unsafe { vmath_lgamma_inlined::<FMA>(a, out) };
@@ -585,7 +592,7 @@ impl Program {
                             if HAS_SELECT && !numenomics_core::simd::all_finite(out) {
                                 for i in 0..k {
                                     if g[i] != 0.0 {
-                                        dst[i] += g[i] * out[i].mul_add(-out[i], 1.0);
+                                        dst[i] += g[i] * madd_fma::<FMA>(-out[i], out[i], 1.0);
                                     }
                                 }
                             } else {
@@ -679,7 +686,8 @@ impl Program {
                                 }
                             }
                         } else {
-                            vmath::hypot_grad_inlined::<FMA>(xa, xb, out, g, ga, gb);
+                            // SAFETY: `FMA == true` only inside `wide` (`avx2,fma`).
+                            unsafe { vmath_hypot_grad_inlined::<FMA>(xa, xb, out, g, ga, gb) };
                         }
                         if let Some(a_row) = self.dyn_row(a_pos) {
                             add_slice_inlined::<FMA>(&mut done_adj[a_row * k..(a_row + 1) * k], ga);
@@ -941,7 +949,8 @@ impl Program {
                                 }
                             }
                         } else {
-                            vmath::add_erf_grad_inlined::<FMA>(dst, g, xa);
+                            // SAFETY: `FMA == true` only inside `wide` (`avx2,fma`).
+                            unsafe { vmath_add_erf_grad_inlined::<FMA>(dst, g, xa) };
                         }
                     }
                     UnOp::Lgamma => {
@@ -996,7 +1005,7 @@ impl Program {
                     if HAS_SELECT && !numenomics_core::simd::all_finite(out) {
                         for i in 0..k {
                             if g[i] != 0.0 {
-                                dst[i] += g[i] * out[i].mul_add(-out[i], 1.0);
+                                dst[i] += g[i] * madd_fma::<FMA>(-out[i], out[i], 1.0);
                             }
                         }
                     } else {

@@ -245,7 +245,7 @@ impl TiltedAxisPrecomp {
         }
         let x = if self.slope > 0.0 {
             // x = hi + (1/a) * ln(u + (1 - u) * exp(-a * w))
-            let inner = (1.0 - u).mul_add(self.exp_factor, u);
+            let inner = (1.0 - u) * self.exp_factor + u;
             self.hi + inner.ln() * self.inv_a
         } else {
             // a < 0: x = lo + (1/a) * ln(1 + u * expm1(a * w))

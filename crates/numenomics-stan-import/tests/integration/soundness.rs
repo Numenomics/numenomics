@@ -1868,15 +1868,27 @@ generated quantities {
     });
     assert_same_density(&imported, &data, &points);
 
-    // Parameter declarations of `cov_matrix`, `corr_matrix`, `cholesky_factor_cov` MUST refuse.
-    for (decl, expected) in [
-        ("cov_matrix[2] S;", "cov_matrix parameter"),
-        ("corr_matrix[2] R;", "corr_matrix parameter"),
-        ("cholesky_factor_cov[2] L;", "cholesky_factor_cov parameter"),
-    ] {
-        let (construct, ..) = refused(&format!("parameters {{ {decl} }} model {{ }}"));
-        assert!(construct.contains(expected), "`{decl}` gave `{construct}`");
-    }
+    // Parameter declarations of `cov_matrix` and `cholesky_factor_cov` import cleanly as
+    // `spd[D]` / `chol_cov[D]`, while `corr_matrix` still refuses in favor of `cholesky_factor_corr`.
+    let cov_imported = import("parameters { cov_matrix[2] S; } model { }");
+    assert!(
+        cov_imported.num_source.contains("S: spd[Dim2] ~ flat()"),
+        "{}",
+        cov_imported.num_source
+    );
+    let chol_imported = import("parameters { cholesky_factor_cov[2] L; } model { }");
+    assert!(
+        chol_imported
+            .num_source
+            .contains("L: chol_cov[Dim2] ~ flat()"),
+        "{}",
+        chol_imported.num_source
+    );
+    let (construct, ..) = refused("parameters { corr_matrix[2] R; } model { }");
+    assert!(
+        construct.contains("corr_matrix parameter"),
+        "`corr_matrix[2] R;` gave `{construct}`"
+    );
 
     // Parameter-dependent `cov_matrix` in `transformed parameters` MUST refuse (unverified SPD constraint).
     let (construct, ..) = refused(

@@ -1222,6 +1222,103 @@ dispatch!(
     /// VJP of `sqrt(x)`.
     add_sqrt_grad, add_sqrt_grad_loop, (dst: &mut [f64], g: &[f64], out: &[f64])
 );
+/// 4-wide AVX2+FMA `exp(y)` for non-positive lanes (`y <= 0.0`, flushing `y < EXP_MIN` to `0.0`
+/// and propagating `NaN`).
+#[cfg(all(
+    target_arch = "x86_64",
+    any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+))]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn exp_nonpos_4_avx2(y: core::arch::x86_64::__m256d) -> core::arch::x86_64::__m256d {
+    use core::arch::x86_64::{
+        _CMP_LT_OQ, _mm256_add_epi64, _mm256_add_pd, _mm256_blendv_pd, _mm256_castpd_si256,
+        _mm256_castsi256_pd, _mm256_cmp_pd, _mm256_fmadd_pd, _mm256_fmsub_pd, _mm256_fnmadd_pd,
+        _mm256_mul_pd, _mm256_set1_epi64x, _mm256_set1_pd, _mm256_setzero_pd, _mm256_slli_epi64,
+        _mm256_sub_pd,
+    };
+
+    let log2_e = _mm256_set1_pd(core::f64::consts::LOG2_E);
+    let rmagic = _mm256_set1_pd(ROUND_MAGIC);
+    let ln2_hi = _mm256_set1_pd(LN2_HI);
+    let ln2_lo = _mm256_set1_pd(LN2_LO);
+    let one = _mm256_set1_pd(1.0);
+    let two = _mm256_set1_pd(2.0);
+    let zero = _mm256_setzero_pd();
+    let exp_min = _mm256_set1_pd(EXP_MIN);
+
+    let sh = _mm256_fmadd_pd(y, log2_e, rmagic);
+    let k = _mm256_sub_pd(sh, rmagic);
+    let hi = _mm256_fnmadd_pd(k, ln2_hi, y);
+    let lo = _mm256_mul_pd(k, ln2_lo);
+    let r = _mm256_sub_pd(hi, lo);
+    let r2 = _mm256_mul_pd(r, r);
+    let r4 = _mm256_mul_pd(r2, r2);
+    let r8 = _mm256_mul_pd(r4, r4);
+    let p01 = _mm256_fmadd_pd(r, _mm256_set1_pd(EXP_C1), _mm256_set1_pd(EXP_C0));
+    let p23 = _mm256_fmadd_pd(r, _mm256_set1_pd(EXP_C3), _mm256_set1_pd(EXP_C2));
+    let p45 = _mm256_fmadd_pd(r, _mm256_set1_pd(EXP_C5), _mm256_set1_pd(EXP_C4));
+    let p67 = _mm256_fmadd_pd(r, _mm256_set1_pd(EXP_C7), _mm256_set1_pd(EXP_C6));
+    let p89 = _mm256_fmadd_pd(r, _mm256_set1_pd(EXP_C9), _mm256_set1_pd(EXP_C8));
+    let pab = _mm256_fmadd_pd(r, _mm256_set1_pd(EXP_C11), _mm256_set1_pd(EXP_C10));
+    let p03 = _mm256_fmadd_pd(r2, p23, p01);
+    let p47 = _mm256_fmadd_pd(r2, p67, p45);
+    let p8b = _mm256_fmadd_pd(r2, pab, p89);
+    let p07 = _mm256_fmadd_pd(r4, p47, p03);
+    let p = _mm256_fmadd_pd(r8, p8b, p07);
+    let v = _mm256_add_pd(one, _mm256_add_pd(hi, _mm256_fmsub_pd(r2, p, lo)));
+    let hs = _mm256_castsi256_pd(_mm256_slli_epi64::<52>(_mm256_add_epi64(
+        _mm256_castpd_si256(sh),
+        _mm256_set1_epi64x(1022),
+    )));
+    let scaled = _mm256_mul_pd(_mm256_mul_pd(v, hs), two);
+    _mm256_blendv_pd(scaled, zero, _mm256_cmp_pd::<_CMP_LT_OQ>(y, exp_min))
+}
+
+/// 4-wide AVX2+FMA `ln(1 + e)` for `e in [0, 1]` (propagates `NaN`).
+#[cfg(all(
+    target_arch = "x86_64",
+    any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+))]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn ln_1p_unit_4_avx2(e: core::arch::x86_64::__m256d) -> core::arch::x86_64::__m256d {
+    use core::arch::x86_64::{
+        _CMP_GT_OQ, _mm256_add_pd, _mm256_blendv_pd, _mm256_cmp_pd, _mm256_div_pd, _mm256_fmadd_pd,
+        _mm256_mul_pd, _mm256_set1_pd, _mm256_setzero_pd, _mm256_sub_pd,
+    };
+
+    let thresh = _mm256_set1_pd(core::f64::consts::SQRT_2 - 1.0);
+    let one = _mm256_set1_pd(1.0);
+    let two = _mm256_set1_pd(2.0);
+    let half = _mm256_set1_pd(0.5);
+    let zero = _mm256_setzero_pd();
+    let upper = _mm256_cmp_pd::<_CMP_GT_OQ>(e, thresh);
+    let f = _mm256_blendv_pd(e, _mm256_mul_pd(half, _mm256_sub_pd(e, one)), upper);
+    let k = _mm256_blendv_pd(zero, one, upper);
+    let s = _mm256_div_pd(f, _mm256_add_pd(two, f));
+    let z = _mm256_mul_pd(s, s);
+    let mut p = _mm256_fmadd_pd(
+        z,
+        _mm256_set1_pd(1.479_819_860_511_658_6e-1),
+        _mm256_set1_pd(1.531_383_769_920_937_3e-1),
+    );
+    p = _mm256_fmadd_pd(z, p, _mm256_set1_pd(1.818_357_216_161_805e-1));
+    p = _mm256_fmadd_pd(z, p, _mm256_set1_pd(2.222_219_843_214_978_4e-1));
+    p = _mm256_fmadd_pd(z, p, _mm256_set1_pd(2.857_142_874_366_239e-1));
+    p = _mm256_fmadd_pd(z, p, _mm256_set1_pd(3.999_999_999_940_942e-1));
+    p = _mm256_fmadd_pd(z, p, _mm256_set1_pd(6.666_666_666_666_735e-1));
+    let hsq = _mm256_mul_pd(_mm256_mul_pd(half, f), f);
+    let r = _mm256_add_pd(
+        _mm256_mul_pd(s, _mm256_add_pd(hsq, _mm256_mul_pd(z, p))),
+        _mm256_mul_pd(k, _mm256_set1_pd(LN2_LO)),
+    );
+    _mm256_sub_pd(
+        _mm256_mul_pd(k, _mm256_set1_pd(LN2_HI)),
+        _mm256_sub_pd(_mm256_sub_pd(hsq, r), f),
+    )
+}
+
 dispatch!(
     /// `out[i] = 1 / (1 + exp(-x[i]))` and its cancellation-free derivative
     /// `deriv[i] = exp(-|x[i]|) / (1 + exp(-|x[i]|))^2`.
@@ -1232,10 +1329,319 @@ dispatch!(
     /// `out[i] = erfc(x[i])`.
     erfc, erfc_loop, (x: &[f64], out: &mut [f64])
 );
-dispatch!(
-    /// `out[i] = erf(x[i])`.
-    erf, erf_loop, (x: &[f64], out: &mut [f64])
-);
+
+/// `out[i] = erf(x[i])` (2×4 unrolled AVX2+FMA fast path for `|x| < 4` on `x86_64`).
+///
+/// # Panics
+/// Panics if the slices differ in length.
+pub fn erf(x: &[f64], out: &mut [f64]) {
+    assert_eq!(x.len(), out.len());
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+    ))]
+    if x.len() >= 8
+        && (cfg!(all(target_feature = "avx2", target_feature = "fma"))
+            || std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma"))
+    {
+        // SAFETY: Runtime or compile-time check confirmed AVX2 + FMA; slices have equal length.
+        unsafe { erf_avx2(x.as_ptr(), out.as_mut_ptr(), x.len()) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2,fma")]
+        fn wide(x: &[f64], out: &mut [f64]) {
+            erf_loop::<true>(x, out);
+        }
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: AVX2 and FMA were just detected on this CPU.
+            unsafe { wide(x, out) };
+            return;
+        }
+    }
+    erf_loop::<false>(x, out);
+}
+
+/// 2×4 unrolled AVX2+FMA `erf` with branch-masked small-`|x|` (`< 0.5`) and `erfcx` (`[0.5, 4)`)
+/// fast paths, falling back elementwise to [`erf_one`] outside `|x| < 4` or for `NaN`.
+#[cfg(all(
+    target_arch = "x86_64",
+    any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+))]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+#[allow(clippy::too_many_lines, clippy::similar_names)]
+unsafe fn erf_avx2(x: *const f64, out: *mut f64, n: usize) {
+    use core::arch::x86_64::{
+        _CMP_LT_OQ, _mm256_and_pd, _mm256_blendv_pd, _mm256_castsi256_pd, _mm256_cmp_pd,
+        _mm256_div_pd, _mm256_fmadd_pd, _mm256_fmsub_pd, _mm256_loadu_pd, _mm256_movemask_pd,
+        _mm256_mul_pd, _mm256_or_pd, _mm256_set1_epi64x, _mm256_set1_pd, _mm256_setzero_pd,
+        _mm256_storeu_pd, _mm256_sub_pd,
+    };
+
+    let abs_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7FFF_FFFF_FFFF_FFFF_u64.cast_signed()));
+    let sign_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(i64::MIN));
+    let four = _mm256_set1_pd(4.0);
+    let half = _mm256_set1_pd(0.5);
+    let neg_half = _mm256_set1_pd(-0.5);
+    let one = _mm256_set1_pd(1.0);
+    let zero = _mm256_setzero_pd();
+
+    let mut i = 0_usize;
+    while i + 8 <= n {
+        // SAFETY: `i + 8 <= n`, so loads/stores at `i..i+8` are in bounds and AVX2+FMA is active.
+        unsafe {
+            let x0 = _mm256_loadu_pd(x.add(i));
+            let x1 = _mm256_loadu_pd(x.add(i + 4));
+            let z0 = _mm256_and_pd(x0, abs_mask);
+            let z1 = _mm256_and_pd(x1, abs_mask);
+            let ok = _mm256_and_pd(
+                _mm256_cmp_pd::<_CMP_LT_OQ>(z0, four),
+                _mm256_cmp_pd::<_CMP_LT_OQ>(z1, four),
+            );
+            if _mm256_movemask_pd(ok) == 0b1111 {
+                let sm0 = _mm256_cmp_pd::<_CMP_LT_OQ>(z0, half);
+                let sm1 = _mm256_cmp_pd::<_CMP_LT_OQ>(z1, half);
+                let m0 = _mm256_movemask_pd(sm0);
+                let m1 = _mm256_movemask_pd(sm1);
+                let z2_0 = _mm256_mul_pd(z0, z0);
+                let z2_1 = _mm256_mul_pd(z1, z1);
+                let z4_0 = _mm256_mul_pd(z2_0, z2_0);
+                let z4_1 = _mm256_mul_pd(z2_1, z2_1);
+
+                let (s_res0, s_res1) = if (m0 | m1) != 0 {
+                    let p01_0 = _mm256_fmadd_pd(
+                        z2_0,
+                        _mm256_set1_pd(ERF_SMALL_P[1]),
+                        _mm256_set1_pd(ERF_SMALL_P[0]),
+                    );
+                    let p01_1 = _mm256_fmadd_pd(
+                        z2_1,
+                        _mm256_set1_pd(ERF_SMALL_P[1]),
+                        _mm256_set1_pd(ERF_SMALL_P[0]),
+                    );
+                    let p23_0 = _mm256_fmadd_pd(
+                        z2_0,
+                        _mm256_set1_pd(ERF_SMALL_P[3]),
+                        _mm256_set1_pd(ERF_SMALL_P[2]),
+                    );
+                    let p23_1 = _mm256_fmadd_pd(
+                        z2_1,
+                        _mm256_set1_pd(ERF_SMALL_P[3]),
+                        _mm256_set1_pd(ERF_SMALL_P[2]),
+                    );
+                    let p45_0 = _mm256_fmadd_pd(
+                        z2_0,
+                        _mm256_set1_pd(ERF_SMALL_P[5]),
+                        _mm256_set1_pd(ERF_SMALL_P[4]),
+                    );
+                    let p45_1 = _mm256_fmadd_pd(
+                        z2_1,
+                        _mm256_set1_pd(ERF_SMALL_P[5]),
+                        _mm256_set1_pd(ERF_SMALL_P[4]),
+                    );
+                    let p67_0 = _mm256_fmadd_pd(
+                        z2_0,
+                        _mm256_set1_pd(ERF_SMALL_P[7]),
+                        _mm256_set1_pd(ERF_SMALL_P[6]),
+                    );
+                    let p67_1 = _mm256_fmadd_pd(
+                        z2_1,
+                        _mm256_set1_pd(ERF_SMALL_P[7]),
+                        _mm256_set1_pd(ERF_SMALL_P[6]),
+                    );
+                    let p03_0 = _mm256_fmadd_pd(z4_0, p23_0, p01_0);
+                    let p03_1 = _mm256_fmadd_pd(z4_1, p23_1, p01_1);
+                    let p47_0 = _mm256_fmadd_pd(z4_0, p67_0, p45_0);
+                    let p47_1 = _mm256_fmadd_pd(z4_1, p67_1, p45_1);
+                    let z8_0 = _mm256_mul_pd(z4_0, z4_0);
+                    let z8_1 = _mm256_mul_pd(z4_1, z4_1);
+                    (
+                        _mm256_mul_pd(z0, _mm256_fmadd_pd(z8_0, p47_0, p03_0)),
+                        _mm256_mul_pd(z1, _mm256_fmadd_pd(z8_1, p47_1, p03_1)),
+                    )
+                } else {
+                    (zero, zero)
+                };
+
+                let (l_res0, l_res1) = if (m0 & m1) == 0b1111 {
+                    (zero, zero)
+                } else {
+                    let z8_0 = _mm256_mul_pd(z4_0, z4_0);
+                    let z8_1 = _mm256_mul_pd(z4_1, z4_1);
+                    let p0 = _mm256_fmadd_pd(
+                        z8_0,
+                        _mm256_set1_pd(ERFCX_A_P[8]),
+                        _mm256_fmadd_pd(
+                            z4_0,
+                            _mm256_fmadd_pd(
+                                z2_0,
+                                _mm256_fmadd_pd(
+                                    z0,
+                                    _mm256_set1_pd(ERFCX_A_P[7]),
+                                    _mm256_set1_pd(ERFCX_A_P[6]),
+                                ),
+                                _mm256_fmadd_pd(
+                                    z0,
+                                    _mm256_set1_pd(ERFCX_A_P[5]),
+                                    _mm256_set1_pd(ERFCX_A_P[4]),
+                                ),
+                            ),
+                            _mm256_fmadd_pd(
+                                z2_0,
+                                _mm256_fmadd_pd(
+                                    z0,
+                                    _mm256_set1_pd(ERFCX_A_P[3]),
+                                    _mm256_set1_pd(ERFCX_A_P[2]),
+                                ),
+                                _mm256_fmadd_pd(
+                                    z0,
+                                    _mm256_set1_pd(ERFCX_A_P[1]),
+                                    _mm256_set1_pd(ERFCX_A_P[0]),
+                                ),
+                            ),
+                        ),
+                    );
+                    let p1 = _mm256_fmadd_pd(
+                        z8_1,
+                        _mm256_set1_pd(ERFCX_A_P[8]),
+                        _mm256_fmadd_pd(
+                            z4_1,
+                            _mm256_fmadd_pd(
+                                z2_1,
+                                _mm256_fmadd_pd(
+                                    z1,
+                                    _mm256_set1_pd(ERFCX_A_P[7]),
+                                    _mm256_set1_pd(ERFCX_A_P[6]),
+                                ),
+                                _mm256_fmadd_pd(
+                                    z1,
+                                    _mm256_set1_pd(ERFCX_A_P[5]),
+                                    _mm256_set1_pd(ERFCX_A_P[4]),
+                                ),
+                            ),
+                            _mm256_fmadd_pd(
+                                z2_1,
+                                _mm256_fmadd_pd(
+                                    z1,
+                                    _mm256_set1_pd(ERFCX_A_P[3]),
+                                    _mm256_set1_pd(ERFCX_A_P[2]),
+                                ),
+                                _mm256_fmadd_pd(
+                                    z1,
+                                    _mm256_set1_pd(ERFCX_A_P[1]),
+                                    _mm256_set1_pd(ERFCX_A_P[0]),
+                                ),
+                            ),
+                        ),
+                    );
+                    let q0 = _mm256_fmadd_pd(
+                        z8_0,
+                        _mm256_set1_pd(ERFCX_A_Q[8]),
+                        _mm256_fmadd_pd(
+                            z4_0,
+                            _mm256_fmadd_pd(
+                                z2_0,
+                                _mm256_fmadd_pd(
+                                    z0,
+                                    _mm256_set1_pd(ERFCX_A_Q[7]),
+                                    _mm256_set1_pd(ERFCX_A_Q[6]),
+                                ),
+                                _mm256_fmadd_pd(
+                                    z0,
+                                    _mm256_set1_pd(ERFCX_A_Q[5]),
+                                    _mm256_set1_pd(ERFCX_A_Q[4]),
+                                ),
+                            ),
+                            _mm256_fmadd_pd(
+                                z2_0,
+                                _mm256_fmadd_pd(
+                                    z0,
+                                    _mm256_set1_pd(ERFCX_A_Q[3]),
+                                    _mm256_set1_pd(ERFCX_A_Q[2]),
+                                ),
+                                _mm256_fmadd_pd(
+                                    z0,
+                                    _mm256_set1_pd(ERFCX_A_Q[1]),
+                                    _mm256_set1_pd(ERFCX_A_Q[0]),
+                                ),
+                            ),
+                        ),
+                    );
+                    let q1 = _mm256_fmadd_pd(
+                        z8_1,
+                        _mm256_set1_pd(ERFCX_A_Q[8]),
+                        _mm256_fmadd_pd(
+                            z4_1,
+                            _mm256_fmadd_pd(
+                                z2_1,
+                                _mm256_fmadd_pd(
+                                    z1,
+                                    _mm256_set1_pd(ERFCX_A_Q[7]),
+                                    _mm256_set1_pd(ERFCX_A_Q[6]),
+                                ),
+                                _mm256_fmadd_pd(
+                                    z1,
+                                    _mm256_set1_pd(ERFCX_A_Q[5]),
+                                    _mm256_set1_pd(ERFCX_A_Q[4]),
+                                ),
+                            ),
+                            _mm256_fmadd_pd(
+                                z2_1,
+                                _mm256_fmadd_pd(
+                                    z1,
+                                    _mm256_set1_pd(ERFCX_A_Q[3]),
+                                    _mm256_set1_pd(ERFCX_A_Q[2]),
+                                ),
+                                _mm256_fmadd_pd(
+                                    z1,
+                                    _mm256_set1_pd(ERFCX_A_Q[1]),
+                                    _mm256_set1_pd(ERFCX_A_Q[0]),
+                                ),
+                            ),
+                        ),
+                    );
+                    let e0 = _mm256_div_pd(p0, q0);
+                    let e1 = _mm256_div_pd(p1, q1);
+                    let z2_lo0 = _mm256_fmsub_pd(z0, z0, z2_0);
+                    let z2_lo1 = _mm256_fmsub_pd(z1, z1, z2_1);
+                    let h0 = exp_nonpos_4_avx2(_mm256_mul_pd(neg_half, z2_0));
+                    let h1 = exp_nonpos_4_avx2(_mm256_mul_pd(neg_half, z2_1));
+                    let r0 = _mm256_mul_pd(
+                        _mm256_mul_pd(_mm256_mul_pd(h0, e0), _mm256_sub_pd(one, z2_lo0)),
+                        h0,
+                    );
+                    let r1 = _mm256_mul_pd(
+                        _mm256_mul_pd(_mm256_mul_pd(h1, e1), _mm256_sub_pd(one, z2_lo1)),
+                        h1,
+                    );
+                    (_mm256_sub_pd(one, r0), _mm256_sub_pd(one, r1))
+                };
+
+                let mag0 = _mm256_blendv_pd(l_res0, s_res0, sm0);
+                let mag1 = _mm256_blendv_pd(l_res1, s_res1, sm1);
+                _mm256_storeu_pd(out.add(i), _mm256_or_pd(mag0, _mm256_and_pd(x0, sign_mask)));
+                _mm256_storeu_pd(
+                    out.add(i + 4),
+                    _mm256_or_pd(mag1, _mm256_and_pd(x1, sign_mask)),
+                );
+            } else {
+                for k in 0..8 {
+                    *out.add(i + k) = erf_one::<true>(*x.add(i + k));
+                }
+            }
+        }
+        i += 8;
+    }
+    while i < n {
+        // SAFETY: `i < n`.
+        unsafe {
+            *out.add(i) = erf_one::<true>(*x.add(i));
+        }
+        i += 1;
+    }
+}
 
 /// `out[i] = ln Phi(x[i])`, accurate to `< 1e-13` relative error across the full domain.
 ///
@@ -1302,10 +1708,100 @@ dispatch!(
     add_normal_lccdf_grad, add_normal_lccdf_grad_loop,
     (dst: &mut [f64], g: &[f64], x: &[f64], out: &[f64])
 );
-dispatch!(
-    /// `dst[i] += g[i] * (2 / sqrt(pi)) * exp(-x[i]^2)`.
-    add_erf_grad, add_erf_grad_loop, (dst: &mut [f64], g: &[f64], x: &[f64])
-);
+/// `dst[i] += g[i] * (2 / sqrt(pi)) * exp(-x[i]^2)` (preserving `g[i] == 0 => +0` even for NaN `x`).
+///
+/// # Panics
+/// Panics if the slices differ in length.
+pub fn add_erf_grad(dst: &mut [f64], g: &[f64], x: &[f64]) {
+    assert_eq!(dst.len(), g.len());
+    assert_eq!(dst.len(), x.len());
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+    ))]
+    if dst.len() >= 8
+        && (cfg!(all(target_feature = "avx2", target_feature = "fma"))
+            || std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma"))
+    {
+        // SAFETY: Runtime or compile-time check confirmed AVX2 + FMA; slices have equal length.
+        unsafe { add_erf_grad_avx2(dst.as_mut_ptr(), g.as_ptr(), x.as_ptr(), dst.len()) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2,fma")]
+        fn wide(dst: &mut [f64], g: &[f64], x: &[f64]) {
+            add_erf_grad_loop::<true>(dst, g, x);
+        }
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: AVX2 and FMA were just detected on this CPU.
+            unsafe { wide(dst, g, x) };
+            return;
+        }
+    }
+    add_erf_grad_loop::<false>(dst, g, x);
+}
+
+/// 2×4 unrolled AVX2+FMA `dst[i] += g[i] * (2 / sqrt(pi)) * exp(-x[i]^2)`.
+#[cfg(all(
+    target_arch = "x86_64",
+    any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+))]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn add_erf_grad_avx2(dst: *mut f64, g: *const f64, x: *const f64, n: usize) {
+    use core::arch::x86_64::{
+        _CMP_EQ_OQ, _mm256_blendv_pd, _mm256_castsi256_pd, _mm256_cmp_pd, _mm256_fmadd_pd,
+        _mm256_loadu_pd, _mm256_movemask_pd, _mm256_mul_pd, _mm256_set1_epi64x, _mm256_set1_pd,
+        _mm256_setzero_pd, _mm256_storeu_pd, _mm256_xor_pd,
+    };
+
+    let zero = _mm256_setzero_pd();
+    let sign_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(i64::MIN));
+    let scale = _mm256_set1_pd(core::f64::consts::FRAC_2_SQRT_PI);
+
+    let mut i = 0_usize;
+    while i + 8 <= n {
+        // SAFETY: `i + 8 <= n`, so loads/stores at `i..i+8` are in bounds and AVX2+FMA is active.
+        unsafe {
+            let g0 = _mm256_loadu_pd(g.add(i));
+            let g1 = _mm256_loadu_pd(g.add(i + 4));
+            let z0 = _mm256_cmp_pd::<_CMP_EQ_OQ>(g0, zero);
+            let z1 = _mm256_cmp_pd::<_CMP_EQ_OQ>(g1, zero);
+            let zm = _mm256_movemask_pd(z0) | (_mm256_movemask_pd(z1) << 4);
+            if zm != 0xff {
+                let x0 = _mm256_blendv_pd(_mm256_loadu_pd(x.add(i)), zero, z0);
+                let x1 = _mm256_blendv_pd(_mm256_loadu_pd(x.add(i + 4)), zero, z1);
+                let e0 = exp_nonpos_4_avx2(_mm256_xor_pd(_mm256_mul_pd(x0, x0), sign_mask));
+                let e1 = exp_nonpos_4_avx2(_mm256_xor_pd(_mm256_mul_pd(x1, x1), sign_mask));
+                let d0 = _mm256_loadu_pd(dst.add(i));
+                let d1 = _mm256_loadu_pd(dst.add(i + 4));
+                let u0 = _mm256_fmadd_pd(g0, _mm256_mul_pd(scale, e0), d0);
+                let u1 = _mm256_fmadd_pd(g1, _mm256_mul_pd(scale, e1), d1);
+                if zm == 0 {
+                    _mm256_storeu_pd(dst.add(i), u0);
+                    _mm256_storeu_pd(dst.add(i + 4), u1);
+                } else {
+                    _mm256_storeu_pd(dst.add(i), _mm256_blendv_pd(u0, d0, z0));
+                    _mm256_storeu_pd(dst.add(i + 4), _mm256_blendv_pd(u1, d1, z1));
+                }
+            }
+        }
+        i += 8;
+    }
+    while i < n {
+        // SAFETY: `i < n`.
+        unsafe {
+            let gi = *g.add(i);
+            if gi != 0.0 {
+                let xi = *x.add(i);
+                let deriv = core::f64::consts::FRAC_2_SQRT_PI * exp_one::<true>(-(xi * xi));
+                *dst.add(i) = madd::<true>(gi, deriv, *dst.add(i));
+            }
+        }
+        i += 1;
+    }
+}
 dispatch!(
     /// `dst[i] += g[i] * sign(x[i])` (with `sign(0) = 0`).
     add_abs_grad, add_abs_grad_loop, (dst: &mut [f64], g: &[f64], x: &[f64])
@@ -1341,12 +1837,155 @@ pub fn hypot(a: &[f64], b: &[f64], out: &mut [f64]) {
     hypot_loop::<false>(a, b, out);
 }
 
-dispatch!(
-    /// Reverse-mode VJP of [`hypot`]: `ga[i] += g[i] * a[i] / out[i]`, `gb[i] += g[i] * b[i] / out[i]`
-    /// with overflow/underflow-safe scaling for extreme values.
-    hypot_grad, hypot_grad_loop,
-    (a: &[f64], b: &[f64], out: &[f64], g: &[f64], ga: &mut [f64], gb: &mut [f64])
-);
+/// Reverse-mode VJP of [`hypot`]: `ga[i] += g[i] * a[i] / out[i]`, `gb[i] += g[i] * b[i] / out[i]`
+/// with overflow/underflow-safe scaling for extreme values and a 2×4 AVX2+FMA fast path on `x86_64`.
+///
+/// # Panics
+/// Panics if the slices differ in length.
+pub fn hypot_grad(a: &[f64], b: &[f64], out: &[f64], g: &[f64], ga: &mut [f64], gb: &mut [f64]) {
+    assert_eq!(a.len(), b.len());
+    assert_eq!(a.len(), out.len());
+    assert_eq!(a.len(), g.len());
+    assert_eq!(a.len(), ga.len());
+    assert_eq!(a.len(), gb.len());
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+    ))]
+    if a.len() >= 8
+        && (cfg!(all(target_feature = "avx2", target_feature = "fma"))
+            || std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma"))
+    {
+        // SAFETY: Runtime or compile-time check confirmed AVX2 + FMA; slices have equal length.
+        unsafe {
+            hypot_grad_avx2(
+                a.as_ptr(),
+                b.as_ptr(),
+                out.as_ptr(),
+                g.as_ptr(),
+                ga.as_mut_ptr(),
+                gb.as_mut_ptr(),
+                a.len(),
+            );
+        }
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2,fma")]
+        fn wide(a: &[f64], b: &[f64], out: &[f64], g: &[f64], ga: &mut [f64], gb: &mut [f64]) {
+            hypot_grad_loop::<true>(a, b, out, g, ga, gb);
+        }
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: AVX2 and FMA were just detected on this CPU.
+            unsafe { wide(a, b, out, g, ga, gb) };
+            return;
+        }
+    }
+    hypot_grad_loop::<false>(a, b, out, g, ga, gb);
+}
+
+/// 2×4 unrolled AVX2+FMA `hypot_grad` with normal-range fast path and exact `g == 0` masking.
+#[cfg(all(
+    target_arch = "x86_64",
+    any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+))]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+#[allow(clippy::too_many_arguments, clippy::similar_names)]
+unsafe fn hypot_grad_avx2(
+    a: *const f64,
+    b: *const f64,
+    out: *const f64,
+    g: *const f64,
+    ga: *mut f64,
+    gb: *mut f64,
+    n: usize,
+) {
+    use core::arch::x86_64::{
+        _CMP_EQ_OQ, _CMP_GT_OQ, _CMP_LT_OQ, _mm256_and_pd, _mm256_blendv_pd, _mm256_cmp_pd,
+        _mm256_div_pd, _mm256_fmadd_pd, _mm256_loadu_pd, _mm256_movemask_pd, _mm256_set1_pd,
+        _mm256_setzero_pd, _mm256_storeu_pd,
+    };
+
+    let zero = _mm256_setzero_pd();
+    let lo = _mm256_set1_pd(1e-150);
+    let hi = _mm256_set1_pd(1e150);
+    let mut i = 0_usize;
+    while i + 8 <= n {
+        // SAFETY: `i + 8 <= n`, so all loads/stores at `i..i+8` are in bounds.
+        unsafe {
+            let o0 = _mm256_loadu_pd(out.add(i));
+            let o1 = _mm256_loadu_pd(out.add(i + 4));
+            let ok0 = _mm256_and_pd(
+                _mm256_cmp_pd::<_CMP_GT_OQ>(o0, lo),
+                _mm256_cmp_pd::<_CMP_LT_OQ>(o0, hi),
+            );
+            let ok1 = _mm256_and_pd(
+                _mm256_cmp_pd::<_CMP_GT_OQ>(o1, lo),
+                _mm256_cmp_pd::<_CMP_LT_OQ>(o1, hi),
+            );
+            if _mm256_movemask_pd(_mm256_and_pd(ok0, ok1)) == 0b1111 {
+                let g0 = _mm256_loadu_pd(g.add(i));
+                let g1 = _mm256_loadu_pd(g.add(i + 4));
+                let z0 = _mm256_cmp_pd::<_CMP_EQ_OQ>(g0, zero);
+                let z1 = _mm256_cmp_pd::<_CMP_EQ_OQ>(g1, zero);
+                let zm = _mm256_movemask_pd(z0) | (_mm256_movemask_pd(z1) << 4);
+                if zm != 0xff {
+                    let s0 = _mm256_div_pd(g0, o0);
+                    let s1 = _mm256_div_pd(g1, o1);
+                    let a0 = _mm256_loadu_pd(a.add(i));
+                    let a1 = _mm256_loadu_pd(a.add(i + 4));
+                    let b0 = _mm256_loadu_pd(b.add(i));
+                    let b1 = _mm256_loadu_pd(b.add(i + 4));
+                    let ga0 = _mm256_loadu_pd(ga.add(i));
+                    let ga1 = _mm256_loadu_pd(ga.add(i + 4));
+                    let gb0 = _mm256_loadu_pd(gb.add(i));
+                    let gb1 = _mm256_loadu_pd(gb.add(i + 4));
+                    let na0 = _mm256_fmadd_pd(s0, a0, ga0);
+                    let na1 = _mm256_fmadd_pd(s1, a1, ga1);
+                    let nb0 = _mm256_fmadd_pd(s0, b0, gb0);
+                    let nb1 = _mm256_fmadd_pd(s1, b1, gb1);
+                    if zm == 0 {
+                        _mm256_storeu_pd(ga.add(i), na0);
+                        _mm256_storeu_pd(ga.add(i + 4), na1);
+                        _mm256_storeu_pd(gb.add(i), nb0);
+                        _mm256_storeu_pd(gb.add(i + 4), nb1);
+                    } else {
+                        _mm256_storeu_pd(ga.add(i), _mm256_blendv_pd(na0, ga0, z0));
+                        _mm256_storeu_pd(ga.add(i + 4), _mm256_blendv_pd(na1, ga1, z1));
+                        _mm256_storeu_pd(gb.add(i), _mm256_blendv_pd(nb0, gb0, z0));
+                        _mm256_storeu_pd(gb.add(i + 4), _mm256_blendv_pd(nb1, gb1, z1));
+                    }
+                }
+            } else {
+                hypot_grad_loop::<true>(
+                    core::slice::from_raw_parts(a.add(i), 8),
+                    core::slice::from_raw_parts(b.add(i), 8),
+                    core::slice::from_raw_parts(out.add(i), 8),
+                    core::slice::from_raw_parts(g.add(i), 8),
+                    core::slice::from_raw_parts_mut(ga.add(i), 8),
+                    core::slice::from_raw_parts_mut(gb.add(i), 8),
+                );
+            }
+        }
+        i += 8;
+    }
+    if i < n {
+        let rem = n - i;
+        // SAFETY: `i + rem == n`, so all tail slices are in bounds and non-overlapping.
+        unsafe {
+            hypot_grad_loop::<true>(
+                core::slice::from_raw_parts(a.add(i), rem),
+                core::slice::from_raw_parts(b.add(i), rem),
+                core::slice::from_raw_parts(out.add(i), rem),
+                core::slice::from_raw_parts(g.add(i), rem),
+                core::slice::from_raw_parts_mut(ga.add(i), rem),
+                core::slice::from_raw_parts_mut(gb.add(i), rem),
+            );
+        }
+    }
+}
 
 /// 2×4 unrolled AVX2+FMA `hypot` with a normal-range fast path.
 ///
@@ -3382,12 +4021,143 @@ dispatch!(
     /// `out[i] = ln(1 + exp(x[i]))` and its derivative `sigmoid[i] = 1 / (1 + exp(-x[i]))`.
     softplus, softplus_loop, (x: &[f64], out: &mut [f64], sigmoid: &mut [f64])
 );
-dispatch!(
-    /// `out[i] = ln(exp(a[i]) + exp(b[i]))` and its derivatives in `a` and `b`. Terms equal to
-    /// `-inf` contribute nothing.
-    log_add_exp, log_add_exp_loop,
-    (a: &[f64], b: &[f64], out: &mut [f64], da: &mut [f64], db: &mut [f64])
-);
+
+/// `out[i] = ln(exp(a[i]) + exp(b[i]))` and its derivatives in `a` and `b`. Terms equal to
+/// `-inf` contribute nothing. Uses 2×4 unrolled AVX2+FMA on `x86_64`.
+///
+/// # Panics
+/// Panics if the slices differ in length.
+pub fn log_add_exp(a: &[f64], b: &[f64], out: &mut [f64], da: &mut [f64], db: &mut [f64]) {
+    assert_eq!(a.len(), b.len());
+    assert_eq!(a.len(), out.len());
+    assert_eq!(a.len(), da.len());
+    assert_eq!(a.len(), db.len());
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+    ))]
+    if a.len() >= 8
+        && (cfg!(all(target_feature = "avx2", target_feature = "fma"))
+            || std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma"))
+    {
+        // SAFETY: Runtime or compile-time check confirmed AVX2 + FMA; slices have equal length.
+        unsafe {
+            log_add_exp_avx2(
+                a.as_ptr(),
+                b.as_ptr(),
+                out.as_mut_ptr(),
+                da.as_mut_ptr(),
+                db.as_mut_ptr(),
+                a.len(),
+            );
+        }
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2,fma")]
+        fn wide(a: &[f64], b: &[f64], out: &mut [f64], da: &mut [f64], db: &mut [f64]) {
+            log_add_exp_loop::<true>(a, b, out, da, db);
+        }
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: AVX2 and FMA were just detected on this CPU.
+            unsafe { wide(a, b, out, da, db) };
+            return;
+        }
+    }
+    log_add_exp_loop::<false>(a, b, out, da, db);
+}
+
+/// 2×4 unrolled AVX2+FMA `log_add_exp` and partial derivatives `da`, `db`.
+#[cfg(all(
+    target_arch = "x86_64",
+    any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+))]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+#[allow(clippy::too_many_arguments, clippy::similar_names)]
+unsafe fn log_add_exp_avx2(
+    a: *const f64,
+    b: *const f64,
+    out: *mut f64,
+    da: *mut f64,
+    db: *mut f64,
+    n: usize,
+) {
+    use core::arch::x86_64::{
+        _CMP_EQ_OQ, _CMP_GT_OQ, _mm256_add_pd, _mm256_and_pd, _mm256_blendv_pd, _mm256_cmp_pd,
+        _mm256_div_pd, _mm256_loadu_pd, _mm256_mul_pd, _mm256_set1_pd, _mm256_setzero_pd,
+        _mm256_storeu_pd, _mm256_sub_pd,
+    };
+
+    let one = _mm256_set1_pd(1.0);
+    let zero = _mm256_setzero_pd();
+    let pos_inf = _mm256_set1_pd(f64::INFINITY);
+    let neg_inf = _mm256_set1_pd(f64::NEG_INFINITY);
+
+    let mut i = 0_usize;
+    while i + 8 <= n {
+        // SAFETY: `i + 8 <= n`, so all loads/stores at `i..i+8` are in bounds and AVX2+FMA is active.
+        unsafe {
+            let a0 = _mm256_loadu_pd(a.add(i));
+            let a1 = _mm256_loadu_pd(a.add(i + 4));
+            let b0 = _mm256_loadu_pd(b.add(i));
+            let b1 = _mm256_loadu_pd(b.add(i + 4));
+            let aw0 = _mm256_cmp_pd::<_CMP_GT_OQ>(a0, b0);
+            let aw1 = _mm256_cmp_pd::<_CMP_GT_OQ>(a1, b1);
+            let hi0 = _mm256_blendv_pd(b0, a0, aw0);
+            let hi1 = _mm256_blendv_pd(b1, a1, aw1);
+            let lo0 = _mm256_blendv_pd(a0, b0, aw0);
+            let lo1 = _mm256_blendv_pd(a1, b1, aw1);
+            let gap0 = exp_nonpos_4_avx2(_mm256_sub_pd(lo0, hi0));
+            let gap1 = exp_nonpos_4_avx2(_mm256_sub_pd(lo1, hi1));
+            let m0 = _mm256_and_pd(
+                _mm256_cmp_pd::<_CMP_EQ_OQ>(lo0, neg_inf),
+                _mm256_cmp_pd::<_CMP_EQ_OQ>(hi0, hi0),
+            );
+            let m1 = _mm256_and_pd(
+                _mm256_cmp_pd::<_CMP_EQ_OQ>(lo1, neg_inf),
+                _mm256_cmp_pd::<_CMP_EQ_OQ>(hi1, hi1),
+            );
+            let e0 = _mm256_blendv_pd(gap0, zero, m0);
+            let e1 = _mm256_blendv_pd(gap1, zero, m1);
+            let inv0 = _mm256_div_pd(one, _mm256_add_pd(one, e0));
+            let inv1 = _mm256_div_pd(one, _mm256_add_pd(one, e1));
+            let sum0 = _mm256_add_pd(hi0, ln_1p_unit_4_avx2(e0));
+            let sum1 = _mm256_add_pd(hi1, ln_1p_unit_4_avx2(e1));
+            let bp0 = _mm256_and_pd(
+                _mm256_cmp_pd::<_CMP_EQ_OQ>(hi0, pos_inf),
+                _mm256_cmp_pd::<_CMP_EQ_OQ>(lo0, pos_inf),
+            );
+            let bp1 = _mm256_and_pd(
+                _mm256_cmp_pd::<_CMP_EQ_OQ>(hi1, pos_inf),
+                _mm256_cmp_pd::<_CMP_EQ_OQ>(lo1, pos_inf),
+            );
+            let ei0 = _mm256_mul_pd(e0, inv0);
+            let ei1 = _mm256_mul_pd(e1, inv1);
+            _mm256_storeu_pd(out.add(i), _mm256_blendv_pd(sum0, pos_inf, bp0));
+            _mm256_storeu_pd(out.add(i + 4), _mm256_blendv_pd(sum1, pos_inf, bp1));
+            _mm256_storeu_pd(da.add(i), _mm256_blendv_pd(ei0, inv0, aw0));
+            _mm256_storeu_pd(da.add(i + 4), _mm256_blendv_pd(ei1, inv1, aw1));
+            _mm256_storeu_pd(db.add(i), _mm256_blendv_pd(inv0, ei0, aw0));
+            _mm256_storeu_pd(db.add(i + 4), _mm256_blendv_pd(inv1, ei1, aw1));
+        }
+        i += 8;
+    }
+    if i < n {
+        let rem = n - i;
+        // SAFETY: `i + rem == n`, so all tail slices are in bounds and non-overlapping.
+        unsafe {
+            log_add_exp_loop::<true>(
+                core::slice::from_raw_parts(a.add(i), rem),
+                core::slice::from_raw_parts(b.add(i), rem),
+                core::slice::from_raw_parts_mut(out.add(i), rem),
+                core::slice::from_raw_parts_mut(da.add(i), rem),
+                core::slice::from_raw_parts_mut(db.add(i), rem),
+            );
+        }
+    }
+}
 
 /// One argument of an elementwise operation.
 #[derive(Clone, Copy, Debug)]
@@ -3809,6 +4579,135 @@ pub unsafe fn lgamma_avx2_slice(x: &[f64], out: &mut [f64]) {
         unsafe { lgamma_avx2(x.as_ptr(), out.as_mut_ptr(), x.len()) };
     } else {
         lgamma_loop::<true>(x, out);
+    }
+}
+
+/// Direct AVX2+FMA `log_add_exp` entrypoint for callers already inside `#[target_feature(enable = "avx2,fma")]`.
+///
+/// # Safety
+/// Caller must ensure the current CPU supports `avx2` and `fma`.
+///
+/// # Panics
+/// Panics if the slices differ in length.
+#[cfg(all(
+    target_arch = "x86_64",
+    any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+))]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+pub unsafe fn log_add_exp_avx2_slice(
+    a: &[f64],
+    b: &[f64],
+    out: &mut [f64],
+    da: &mut [f64],
+    db: &mut [f64],
+) {
+    assert_eq!(a.len(), b.len());
+    assert_eq!(a.len(), out.len());
+    assert_eq!(a.len(), da.len());
+    assert_eq!(a.len(), db.len());
+    if a.len() >= 8 {
+        // SAFETY: AVX2+FMA guaranteed by function precondition; lengths match.
+        unsafe {
+            log_add_exp_avx2(
+                a.as_ptr(),
+                b.as_ptr(),
+                out.as_mut_ptr(),
+                da.as_mut_ptr(),
+                db.as_mut_ptr(),
+                a.len(),
+            );
+        }
+    } else {
+        log_add_exp_loop::<true>(a, b, out, da, db);
+    }
+}
+
+/// Direct AVX2+FMA `erf` entrypoint for callers already inside `#[target_feature(enable = "avx2,fma")]`.
+///
+/// # Safety
+/// Caller must ensure the current CPU supports `avx2` and `fma`.
+///
+/// # Panics
+/// Panics if `x.len() != out.len()`.
+#[cfg(all(
+    target_arch = "x86_64",
+    any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+))]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+pub unsafe fn erf_avx2_slice(x: &[f64], out: &mut [f64]) {
+    assert_eq!(x.len(), out.len());
+    if x.len() >= 8 {
+        // SAFETY: AVX2+FMA guaranteed by function precondition; lengths match.
+        unsafe { erf_avx2(x.as_ptr(), out.as_mut_ptr(), x.len()) };
+    } else {
+        erf_loop::<true>(x, out);
+    }
+}
+
+/// Direct AVX2+FMA `add_erf_grad` entrypoint for callers already inside
+/// `#[target_feature(enable = "avx2,fma")]`.
+///
+/// # Safety
+/// Caller must ensure the current CPU supports `avx2` and `fma`.
+#[cfg(all(
+    target_arch = "x86_64",
+    any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+))]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+pub unsafe fn add_erf_grad_avx2_slice(dst: &mut [f64], g: &[f64], x: &[f64]) {
+    let n = dst.len().min(g.len()).min(x.len());
+    if n >= 8 {
+        // SAFETY: AVX2+FMA guaranteed by function precondition; `n` bounds all 3 pointers.
+        unsafe { add_erf_grad_avx2(dst.as_mut_ptr(), g.as_ptr(), x.as_ptr(), n) };
+    } else {
+        add_erf_grad_loop::<true>(dst, g, x);
+    }
+}
+
+/// Direct AVX2+FMA `hypot_grad` entrypoint for callers already inside
+/// `#[target_feature(enable = "avx2,fma")]`.
+///
+/// # Safety
+/// Caller must ensure the current CPU supports `avx2` and `fma`.
+#[cfg(all(
+    target_arch = "x86_64",
+    any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+))]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+pub unsafe fn hypot_grad_avx2_slice(
+    a: &[f64],
+    b: &[f64],
+    out: &[f64],
+    g: &[f64],
+    ga: &mut [f64],
+    gb: &mut [f64],
+) {
+    let n = a
+        .len()
+        .min(b.len())
+        .min(out.len())
+        .min(g.len())
+        .min(ga.len())
+        .min(gb.len());
+    if n >= 8 {
+        // SAFETY: AVX2+FMA guaranteed by function precondition; `n` bounds all 6 pointers.
+        unsafe {
+            hypot_grad_avx2(
+                a.as_ptr(),
+                b.as_ptr(),
+                out.as_ptr(),
+                g.as_ptr(),
+                ga.as_mut_ptr(),
+                gb.as_mut_ptr(),
+                n,
+            );
+        }
+    } else {
+        hypot_grad_loop::<true>(a, b, out, g, ga, gb);
     }
 }
 
@@ -5180,6 +6079,219 @@ mod tests {
                 );
                 assert!(da_bad[0].is_nan(), "da at nu={bad_nu} must be NaN");
                 assert!(db_bad[0].is_nan(), "db at nu={bad_nu} must be NaN");
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+    fn avx2_erf_sigmoid_log_add_exp_hypot_grad_ieee754_parity() {
+        let assert_close = |label: &str, got: f64, want: f64, tol: f64| {
+            if want.is_nan() {
+                assert!(got.is_nan(), "{label}: want NaN, got {got}");
+            } else if want.is_infinite() {
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "{label}: want {want}, got {got}"
+                );
+            } else if want == 0.0 {
+                assert!(got == 0.0, "{label}: want 0.0, got {got}");
+            } else {
+                assert!(
+                    (got - want).abs() <= tol * want.abs().max(1.0),
+                    "{label}: want {want}, got {got}"
+                );
+            }
+        };
+
+        // 1. erf across small, medium, large, negative, signed zero, subnormal, inf, NaN
+        let mut erf_x = vec![
+            -0.0_f64,
+            0.0,
+            f64::MIN_POSITIVE,
+            -f64::MIN_POSITIVE,
+            1e-310,
+            -1e-310,
+            0.49999,
+            0.5,
+            0.50001,
+            -0.5,
+            3.999,
+            4.0,
+            4.001,
+            -4.0,
+            26.5,
+            28.5,
+            -28.5,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        for k in -120..=120 {
+            erf_x.push(f64::from(k) * 0.04);
+        }
+        let mut erf_got = vec![0.0; erf_x.len()];
+        let mut erf_ref = vec![0.0; erf_x.len()];
+        erf(&erf_x, &mut erf_got);
+        erf_loop::<false>(&erf_x, &mut erf_ref);
+        for i in 0..erf_x.len() {
+            assert_close("erf", erf_got[i], erf_ref[i], 8.0 * f64::EPSILON);
+            if erf_x[i] == 0.0 {
+                assert_eq!(erf_got[i].to_bits(), erf_x[i].to_bits());
+            }
+        }
+
+        // 2. add_erf_grad including g == 0 with NaN/inf x
+        let gs = [0.0, -0.0, 1.5, -2.0, f64::NAN];
+        let xs = [
+            -0.0,
+            0.0,
+            0.5,
+            -3.5,
+            30.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        let (mut gv, mut xv) = (Vec::new(), Vec::new());
+        for &g in &gs {
+            for &x in &xs {
+                gv.push(g);
+                xv.push(x);
+            }
+        }
+        let mut eg_got = vec![0.25; gv.len()];
+        let mut eg_ref = vec![0.25; gv.len()];
+        add_erf_grad(&mut eg_got, &gv, &xv);
+        add_erf_grad_loop::<false>(&mut eg_ref, &gv, &xv);
+        for i in 0..gv.len() {
+            assert_close("add_erf_grad", eg_got[i], eg_ref[i], 8.0 * f64::EPSILON);
+        }
+
+        // 3. sigmoid & log_add_exp full edge grids
+        let edge = [
+            f64::NEG_INFINITY,
+            -1000.0,
+            -708.0,
+            -2.5,
+            -0.0,
+            0.0,
+            1.5,
+            708.0,
+            1000.0,
+            f64::INFINITY,
+            f64::NAN,
+        ];
+        let (mut sig_out, mut sig_deriv) = (vec![0.0; edge.len()], vec![0.0; edge.len()]);
+        let (mut sig_out_ref, mut sig_deriv_ref) = (vec![0.0; edge.len()], vec![0.0; edge.len()]);
+        sigmoid(&edge, &mut sig_out, &mut sig_deriv);
+        sigmoid_loop::<false>(&edge, &mut sig_out_ref, &mut sig_deriv_ref);
+        for i in 0..edge.len() {
+            assert_close(
+                "sigmoid out",
+                sig_out[i],
+                sig_out_ref[i],
+                8.0 * f64::EPSILON,
+            );
+            assert_close(
+                "sigmoid deriv",
+                sig_deriv[i],
+                sig_deriv_ref[i],
+                8.0 * f64::EPSILON,
+            );
+        }
+
+        let (mut la, mut lb) = (Vec::new(), Vec::new());
+        for &x in &edge {
+            for &y in &edge {
+                la.push(x);
+                lb.push(y);
+            }
+        }
+        let m = la.len();
+        let (mut lae_out, mut d_first, mut d_second) = (vec![0.0; m], vec![0.0; m], vec![0.0; m]);
+        let (mut lae_out_ref, mut d_first_ref, mut d_second_ref) =
+            (vec![0.0; m], vec![0.0; m], vec![0.0; m]);
+        log_add_exp(&la, &lb, &mut lae_out, &mut d_first, &mut d_second);
+        log_add_exp_loop::<false>(
+            &la,
+            &lb,
+            &mut lae_out_ref,
+            &mut d_first_ref,
+            &mut d_second_ref,
+        );
+        for i in 0..m {
+            assert_close(
+                "log_add_exp out",
+                lae_out[i],
+                lae_out_ref[i],
+                8.0 * f64::EPSILON,
+            );
+            assert_close(
+                "log_add_exp da",
+                d_first[i],
+                d_first_ref[i],
+                8.0 * f64::EPSILON,
+            );
+            assert_close(
+                "log_add_exp db",
+                d_second[i],
+                d_second_ref[i],
+                8.0 * f64::EPSILON,
+            );
+        }
+
+        // 4. hypot_grad including g == 0, extreme magnitudes, inf, NaN, and unaligned n = 137
+        let n = 137_usize;
+        let ha: Vec<f64> = (0..n + 3)
+            .map(|i| match i {
+                5 => 1e-200,
+                11 => 1e200,
+                17 => f64::INFINITY,
+                23 => f64::NAN,
+                _ => -3.0 + 0.05 * (i as f64),
+            })
+            .collect();
+        let hb: Vec<f64> = (0..n + 3)
+            .map(|i| match i {
+                5 => 2e-200,
+                11 => 3e200,
+                _ => 2.5 - 0.04 * (i as f64),
+            })
+            .collect();
+        let hg: Vec<f64> = (0..n + 3)
+            .map(|i| {
+                if i % 7 == 0 {
+                    0.0
+                } else {
+                    0.5 - 0.01 * (i as f64)
+                }
+            })
+            .collect();
+        for off in [0_usize, 1, 2, 3] {
+            let a = &ha[off..off + n];
+            let b = &hb[off..off + n];
+            let g = &hg[off..off + n];
+            let mut h_out = vec![0.0; n];
+            hypot(a, b, &mut h_out);
+            let (mut grad_first_got, mut grad_second_got) = (vec![0.1; n], vec![-0.2; n]);
+            let (mut grad_first_ref, mut grad_second_ref) = (vec![0.1; n], vec![-0.2; n]);
+            hypot_grad(a, b, &h_out, g, &mut grad_first_got, &mut grad_second_got);
+            hypot_grad_loop::<false>(a, b, &h_out, g, &mut grad_first_ref, &mut grad_second_ref);
+            for i in 0..n {
+                assert_close(
+                    "hypot_grad ga",
+                    grad_first_got[i],
+                    grad_first_ref[i],
+                    16.0 * f64::EPSILON,
+                );
+                assert_close(
+                    "hypot_grad gb",
+                    grad_second_got[i],
+                    grad_second_ref[i],
+                    16.0 * f64::EPSILON,
+                );
             }
         }
     }

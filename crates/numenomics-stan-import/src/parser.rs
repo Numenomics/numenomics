@@ -115,6 +115,8 @@ impl Parser {
                         | "simplex"
                         | "ordered"
                         | "positive_ordered"
+                        | "sum_to_zero_vector"
+                        | "unit_vector"
                         | "cholesky_factor_corr"
                         | "cov_matrix"
                         | "corr_matrix"
@@ -345,6 +347,8 @@ impl Parser {
             "vector" => StanBaseType::Vector,
             "row_vector" => StanBaseType::RowVector,
             "matrix" => StanBaseType::Matrix,
+            "sum_to_zero_vector" => StanBaseType::SumToZeroVector,
+            "unit_vector" => StanBaseType::UnitVector,
             "cholesky_factor_corr" => StanBaseType::CholeskyFactorCorr,
             "cholesky_factor_cov" => StanBaseType::CholeskyFactorCov,
             "cov_matrix" => StanBaseType::CovMatrix,
@@ -518,6 +522,8 @@ impl Parser {
             "simplex" => StanBaseType::Simplex,
             "ordered" => StanBaseType::Ordered,
             "positive_ordered" => StanBaseType::PositiveOrdered,
+            "sum_to_zero_vector" => StanBaseType::SumToZeroVector,
+            "unit_vector" => StanBaseType::UnitVector,
             "cholesky_factor_corr" => StanBaseType::CholeskyFactorCorr,
             "cov_matrix" => StanBaseType::CovMatrix,
             "corr_matrix" => StanBaseType::CorrMatrix,

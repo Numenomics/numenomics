@@ -164,12 +164,16 @@ pub enum SupportSpec {
     Interval(Box<Expr>, Box<Expr>),
     /// `ordered[Dim]`
     Ordered(String),
+    /// `positive_ordered[Dim]`
+    PositiveOrdered(String),
     /// `simplex[Dim]`
     Simplex(String),
     /// `zero_sum[Dim]`
     ZeroSum(String),
     /// `chol_corr[Dim]`
     CholCorr(String),
+    /// `chol_cov[Dim]` or `chol_cov[Rows, Cols]`
+    CholCov(String, String),
     /// `spd[Dim]`
     Spd(String),
     /// `unit_vector[Dim]`

@@ -96,7 +96,10 @@ fn audit_normalization_provenance_impl(
     let mut det_init: BTreeMap<VarId, numenomics_model::ExprId> = BTreeMap::new();
     for v in &model.vars {
         if v.kind == VarKind::Param {
-            if matches!(v.ty.support, Support::Ordered(_)) {
+            if matches!(
+                v.ty.support,
+                Support::Ordered(_) | Support::PositiveOrdered(_)
+            ) {
                 return NormalizationProvenance::Unknown;
             }
             param_ids.insert(v.id);
@@ -442,6 +445,9 @@ fn validate_real_support(
         Support::Ordered(d) => check_dim_fibers(&var.ty.dims, shape, vals, *d, |fiber| {
             fiber.windows(2).all(|w| w[0] < w[1])
         }),
+        Support::PositiveOrdered(d) => check_dim_fibers(&var.ty.dims, shape, vals, *d, |fiber| {
+            fiber.first().is_some_and(|&v| v > 0.0) && fiber.windows(2).all(|w| w[0] < w[1])
+        }),
         Support::ZeroSum(d) => check_dim_fibers(&var.ty.dims, shape, vals, *d, |fiber| {
             fiber.iter().sum::<f64>().abs() <= DATA_SUPPORT_TOL
         }),
@@ -459,6 +465,9 @@ fn validate_real_support(
         }),
         Support::CholCorr(d) => {
             check_trailing_square_matrices(&var.ty.dims, shape, vals, *d, is_valid_chol_corr)
+        }
+        Support::CholCov(r, c) => {
+            check_trailing_rect_matrices(&var.ty.dims, shape, vals, *r, *c, is_valid_chol_cov)
         }
         Support::Spd(d) => {
             check_trailing_square_matrices(&var.ty.dims, shape, vals, *d, is_valid_spd)
@@ -522,6 +531,47 @@ fn check_trailing_square_matrices(
         return false;
     }
     vals.chunks_exact(k * k).all(|mat| predicate(k, mat))
+}
+
+fn check_trailing_rect_matrices(
+    dims: &[numenomics_model::DimId],
+    shape: &[usize],
+    vals: &[f64],
+    rows_dim: numenomics_model::DimId,
+    cols_dim: numenomics_model::DimId,
+    predicate: impl Fn(usize, usize, &[f64]) -> bool,
+) -> bool {
+    let n = dims.len();
+    if n < 2 || dims[n - 2] != rows_dim || dims[n - 1] != cols_dim {
+        return false;
+    }
+    let m = shape[n - 2];
+    let k = shape[n - 1];
+    if m == 0 || k == 0 || k > m {
+        return false;
+    }
+    vals.chunks_exact(m * k).all(|mat| predicate(m, k, mat))
+}
+
+fn is_valid_chol_cov(rows: usize, cols: usize, m: &[f64]) -> bool {
+    if cols > rows {
+        return false;
+    }
+    for i in 0..rows {
+        for j in 0..cols {
+            let v = m[i * cols + j];
+            if !v.is_finite() {
+                return false;
+            }
+            if i < j && v.abs() > DATA_SUPPORT_TOL {
+                return false;
+            }
+            if i == j && v <= 0.0 {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn is_valid_chol_corr(k: usize, m: &[f64]) -> bool {

@@ -83,6 +83,14 @@ fn sigmoid_subnormal_fixup(a: &[f64], out: &mut [f64], deriv: &mut [f64]) {
     }
 }
 
+/// `a * b + c`, fused only when `FMA == true` (inside `#[target_feature(enable = "avx2,fma")]`),
+/// avoiding `libm::fma` outlining on portable `x86_64` builds.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+pub(super) fn madd_fma<const FMA: bool>(a: f64, b: f64, c: f64) -> f64 {
+    if FMA { a.mul_add(b, c) } else { a * b + c }
+}
+
 /// Batched `sigmoid` + derivative that preserves subnormal outputs below `vmath::EXP_MIN`
 /// (`-708`), matching `special::sigmoid` and `RefInterpreter`.
 #[allow(clippy::inline_always)]
@@ -104,6 +112,91 @@ pub(super) fn sigmoid_with_subnormal_tail<const FMA: bool>(
     if any_tail {
         sigmoid_subnormal_fixup(a, out, deriv);
     }
+}
+
+/// Dispatch `vmath::log_add_exp` without crossing a `#[target_feature]` / `vzeroupper` boundary.
+///
+/// # Safety
+/// When `FMA == true` on `x86_64` (non-Miri), the caller must already be inside an
+/// `#[target_feature(enable = "avx2,fma")]` context.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+pub(super) unsafe fn vmath_log_add_exp_inlined<const FMA: bool>(
+    a: &[f64],
+    b: &[f64],
+    out: &mut [f64],
+    da: &mut [f64],
+    db: &mut [f64],
+) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if FMA {
+        // SAFETY: Caller guarantees `avx2,fma` when `FMA == true`.
+        unsafe { vmath::log_add_exp_avx2_slice(a, b, out, da, db) };
+        return;
+    }
+    vmath::log_add_exp_inlined::<FMA>(a, b, out, da, db);
+}
+
+/// Dispatch `vmath::erf` without crossing a `#[target_feature]` / `vzeroupper` boundary.
+///
+/// # Safety
+/// When `FMA == true` on `x86_64` (non-Miri), the caller must already be inside an
+/// `#[target_feature(enable = "avx2,fma")]` context.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+pub(super) unsafe fn vmath_erf_inlined<const FMA: bool>(a: &[f64], out: &mut [f64]) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if FMA {
+        // SAFETY: Caller guarantees `avx2,fma` when `FMA == true`.
+        unsafe { vmath::erf_avx2_slice(a, out) };
+        return;
+    }
+    vmath::erf_inlined::<FMA>(a, out);
+}
+
+/// Dispatch `vmath::add_erf_grad` without crossing a `#[target_feature]` / `vzeroupper` boundary.
+///
+/// # Safety
+/// When `FMA == true` on `x86_64` (non-Miri), the caller must already be inside an
+/// `#[target_feature(enable = "avx2,fma")]` context.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+pub(super) unsafe fn vmath_add_erf_grad_inlined<const FMA: bool>(
+    dst: &mut [f64],
+    g: &[f64],
+    x: &[f64],
+) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if FMA {
+        // SAFETY: Caller guarantees `avx2,fma` when `FMA == true`.
+        unsafe { vmath::add_erf_grad_avx2_slice(dst, g, x) };
+        return;
+    }
+    vmath::add_erf_grad_inlined::<FMA>(dst, g, x);
+}
+
+/// Dispatch `vmath::hypot_grad` without crossing a `#[target_feature]` / `vzeroupper` boundary.
+///
+/// # Safety
+/// When `FMA == true` on `x86_64` (non-Miri), the caller must already be inside an
+/// `#[target_feature(enable = "avx2,fma")]` context.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+pub(super) unsafe fn vmath_hypot_grad_inlined<const FMA: bool>(
+    a: &[f64],
+    b: &[f64],
+    out: &[f64],
+    g: &[f64],
+    ga: &mut [f64],
+    gb: &mut [f64],
+) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if FMA {
+        // SAFETY: Caller guarantees `avx2,fma` when `FMA == true`.
+        unsafe { vmath::hypot_grad_avx2_slice(a, b, out, g, ga, gb) };
+        return;
+    }
+    vmath::hypot_grad_inlined::<FMA>(a, b, out, g, ga, gb);
 }
 
 /// Dispatch `vmath::exp` without crossing a `#[target_feature]` / `vzeroupper` boundary.
@@ -991,7 +1084,10 @@ impl Program {
                             // SAFETY: `FMA == true` only inside `run_avx2` (`avx2,fma`).
                             unsafe { vmath_normal_lccdf_inlined::<FMA>(a, out) };
                         }
-                        UnOp::Erf => vmath::erf_inlined::<FMA>(a, out),
+                        UnOp::Erf => {
+                            // SAFETY: `FMA == true` only inside `run_avx2` (`avx2,fma`).
+                            unsafe { vmath_erf_inlined::<FMA>(a, out) };
+                        }
                         UnOp::Lgamma => {
                             // SAFETY: `FMA == true` only inside `run_avx2` (`avx2,fma`).
                             unsafe { vmath_lgamma_inlined::<FMA>(a, out) };
@@ -1023,7 +1119,8 @@ impl Program {
                 Op::Bin(BinOp::LogAddExp, a, b) => {
                     let (a, b) = (a.slice(done, n, ta), b.slice(done, n, tb));
                     let (da, db) = aux[batch.aux..batch.aux + 2 * n].split_at_mut(n);
-                    vmath::log_add_exp_inlined::<FMA>(a, b, out, da, db);
+                    // SAFETY: `FMA == true` only inside `run_avx2` (`avx2,fma`).
+                    unsafe { vmath_log_add_exp_inlined::<FMA>(a, b, out, da, db) };
                 }
                 Op::Bin(op, a, b) => {
                     let (a, b) = (a.read(done, n, ta), b.read(done, n, tb));
@@ -1350,16 +1447,20 @@ impl Program {
                             }
                         }
                     } else if let Index::Run(s) = a {
-                        vmath::add_erf_grad_inlined::<FMA>(
-                            &mut done[*s..*s + n],
-                            g,
-                            &vals[*s..*s + n],
-                        );
+                        // SAFETY: `FMA == true` only inside `reverse_avx2` (`avx2,fma`).
+                        unsafe {
+                            vmath_add_erf_grad_inlined::<FMA>(
+                                &mut done[*s..*s + n],
+                                g,
+                                &vals[*s..*s + n],
+                            );
+                        }
                     } else {
                         let x = a.slice(vals, n, ta);
                         tb.clear();
                         tb.resize(n, 0.0);
-                        vmath::add_erf_grad_inlined::<FMA>(tb, g, x);
+                        // SAFETY: `FMA == true` only inside `reverse_avx2` (`avx2,fma`).
+                        unsafe { vmath_add_erf_grad_inlined::<FMA>(tb, g, x) };
                         a.scatter_add_inlined::<FMA>(done, tb, one);
                     }
                 }
@@ -1616,7 +1717,7 @@ impl Program {
                                     Index::List(ids) => ids[l] as usize,
                                 };
                                 if !constants.contains(&pos) {
-                                    done[pos] += gi * ti.mul_add(-ti, 1.0);
+                                    done[pos] += gi * madd_fma::<FMA>(-ti, ti, 1.0);
                                 }
                             }
                         }
@@ -1628,13 +1729,13 @@ impl Program {
                             Index::Same(i) => {
                                 let mut sum = 0.0;
                                 for (&gi, &ti) in g.iter().zip(out) {
-                                    sum += gi * ti.mul_add(-ti, 1.0);
+                                    sum += gi * madd_fma::<FMA>(-ti, ti, 1.0);
                                 }
                                 done[*i] += sum;
                             }
                             Index::List(ids) => {
                                 for ((&i, &gi), &ti) in ids.iter().zip(&*g).zip(out) {
-                                    done[i as usize] += gi * ti.mul_add(-ti, 1.0);
+                                    done[i as usize] += gi * madd_fma::<FMA>(-ti, ti, 1.0);
                                 }
                             }
                         }
@@ -1933,7 +2034,7 @@ impl Program {
                             }
                             OpKind::Tanh => {
                                 let t = vals[at];
-                                adj[s.a as usize] += g * t.mul_add(-t, 1.0);
+                                adj[s.a as usize] += g * madd_fma::<FMA>(-t, t, 1.0);
                             }
                             OpKind::Bin(BinOp::Div) => {
                                 // Scale `g` by `1 / b` before multiplying by `vals[at] = a / b`
@@ -1980,14 +2081,17 @@ impl Program {
                         (Index::Run(sa), Index::Run(sb)) if *sa + na <= *sb => {
                             let (left, right) = done.split_at_mut(*sb);
                             if is_hypot {
-                                vmath::hypot_grad_inlined::<FMA>(
-                                    xa,
-                                    xb,
-                                    out,
-                                    g,
-                                    &mut left[*sa..*sa + na],
-                                    &mut right[..nb],
-                                );
+                                // SAFETY: `FMA == true` only inside `reverse_avx2` (`avx2,fma`).
+                                unsafe {
+                                    vmath_hypot_grad_inlined::<FMA>(
+                                        xa,
+                                        xb,
+                                        out,
+                                        g,
+                                        &mut left[*sa..*sa + na],
+                                        &mut right[..nb],
+                                    );
+                                }
                             } else {
                                 map.vjp_pair(
                                     xa,
@@ -2003,14 +2107,17 @@ impl Program {
                         (Index::Run(sa), Index::Run(sb)) if *sb + nb <= *sa => {
                             let (left, right) = done.split_at_mut(*sa);
                             if is_hypot {
-                                vmath::hypot_grad_inlined::<FMA>(
-                                    xa,
-                                    xb,
-                                    out,
-                                    g,
-                                    &mut right[..na],
-                                    &mut left[*sb..*sb + nb],
-                                );
+                                // SAFETY: `FMA == true` only inside `reverse_avx2` (`avx2,fma`).
+                                unsafe {
+                                    vmath_hypot_grad_inlined::<FMA>(
+                                        xa,
+                                        xb,
+                                        out,
+                                        g,
+                                        &mut right[..na],
+                                        &mut left[*sb..*sb + nb],
+                                    );
+                                }
                             } else {
                                 map.vjp_pair(
                                     xa,
@@ -2028,14 +2135,17 @@ impl Program {
                                 tc.clear();
                                 tc.resize(nb, 0.0);
                                 if is_hypot {
-                                    vmath::hypot_grad_inlined::<FMA>(
-                                        xa,
-                                        xb,
-                                        out,
-                                        g,
-                                        &mut done[*sa..*sa + na],
-                                        tc,
-                                    );
+                                    // SAFETY: `FMA == true` only inside `reverse_avx2` (`avx2,fma`).
+                                    unsafe {
+                                        vmath_hypot_grad_inlined::<FMA>(
+                                            xa,
+                                            xb,
+                                            out,
+                                            g,
+                                            &mut done[*sa..*sa + na],
+                                            tc,
+                                        );
+                                    }
                                 } else {
                                     map.vjp_pair(
                                         xa,
@@ -2067,14 +2177,17 @@ impl Program {
                                 tc.clear();
                                 tc.resize(na, 0.0);
                                 if is_hypot {
-                                    vmath::hypot_grad_inlined::<FMA>(
-                                        xa,
-                                        xb,
-                                        out,
-                                        g,
-                                        tc,
-                                        &mut done[*sb..*sb + nb],
-                                    );
+                                    // SAFETY: `FMA == true` only inside `reverse_avx2` (`avx2,fma`).
+                                    unsafe {
+                                        vmath_hypot_grad_inlined::<FMA>(
+                                            xa,
+                                            xb,
+                                            out,
+                                            g,
+                                            tc,
+                                            &mut done[*sb..*sb + nb],
+                                        );
+                                    }
                                 } else {
                                     map.vjp_pair(
                                         xa,
@@ -2108,7 +2221,10 @@ impl Program {
                             tc.resize(ga_len + gb_len, 0.0);
                             let (ga, gb) = tc.split_at_mut(ga_len);
                             if is_hypot {
-                                vmath::hypot_grad_inlined::<FMA>(xa, xb, out, g, ga, gb);
+                                // SAFETY: `FMA == true` only inside `reverse_avx2` (`avx2,fma`).
+                                unsafe {
+                                    vmath_hypot_grad_inlined::<FMA>(xa, xb, out, g, ga, gb);
+                                }
                             } else {
                                 map.vjp_pair(xa, xb, out, work, g, ga, gb);
                             }

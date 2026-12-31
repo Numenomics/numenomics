@@ -2181,8 +2181,20 @@ mod tests {
             invert(DistFamily::Normal, (Some(2.0), Some(1.0))),
             InversionResult::Unreachable
         );
+        // T1.3 added accurate regularized incomplete gamma CDFs, so deep-tail Gamma(1, 1) on
+        // [100, 101] now inverts cleanly instead of returning `Unsupported`.
+        match invert(DistFamily::Gamma, (Some(100.0), Some(101.0))) {
+            InversionResult::Draw(x) => {
+                assert!(
+                    (100.0..=101.0).contains(&x),
+                    "Gamma(1, 1) truncated draw {x} outside [100, 101]"
+                );
+            }
+            other => panic!("expected InversionResult::Draw in [100, 101], got {other:?}"),
+        }
+        // Families without an analytic CDF still report `Unsupported`.
         assert_eq!(
-            invert(DistFamily::Gamma, (Some(100.0), Some(101.0))),
+            invert(DistFamily::VonMises, (Some(0.0), Some(1.0))),
             InversionResult::Unsupported
         );
         // Non-finite explicit bounds must fail immediately instead of entering bisection.

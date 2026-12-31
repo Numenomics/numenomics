@@ -542,21 +542,22 @@ class ModelBuilder:
 
     def explain(
         self,
-        data: dict[str, Any] | None = None,
+        data: Any | None = None,
         *,
         optimize: int = 6,
     ) -> dict[str, Any]:
         """Compile this model and return its RFC `explain()` report and decisions."""
         source = self.export_num()
-        data_json = json.dumps(data or {})
+        bound_data, _, _ = _resolve_data_for_model(data, source, self.name)
+        data_json = json.dumps(bound_data)
         native = _native_module()
         if native is not None and hasattr(native, "ppl_explain"):
             return json.loads(native.ppl_explain(source, data_json, self.name, optimize))
-        return _cli_explain(source, data, self.name, optimize)
+        return _cli_explain(source, bound_data if data is not None else None, self.name, optimize)
 
     def sample(
         self,
-        data: dict[str, Any],
+        data: Any,
         *,
         chains: int = 4,
         warmup: int = 200,
@@ -579,7 +580,7 @@ class ModelBuilder:
 
     def optimize(
         self,
-        data: dict[str, Any],
+        data: Any,
         *,
         jacobian: bool = True,
         max_iters: int = 500,
@@ -600,7 +601,7 @@ class ModelBuilder:
 
     def laplace(
         self,
-        data: dict[str, Any],
+        data: Any,
         *,
         draws: int = 1000,
         max_iters: int = 500,
@@ -620,7 +621,7 @@ class ModelBuilder:
 
     def pathfinder(
         self,
-        data: dict[str, Any],
+        data: Any,
         *,
         paths: int = 4,
         draws: int = 1000,
@@ -642,7 +643,7 @@ class ModelBuilder:
 
     def sbc(
         self,
-        data: dict[str, Any],
+        data: Any,
         sims: int = 24,
         chains: int = 2,
         warmup: int = 80,
@@ -657,7 +658,8 @@ class ModelBuilder:
                 f"invalid SBC mode {mode!r} (expected 'prior' or 'posterior')"
             )
         source = self.export_num()
-        data_json = json.dumps(data)
+        bound_data, _, _ = _resolve_data_for_model(data, source, self.name)
+        data_json = json.dumps(bound_data)
         primed_json = json.dumps(primed_bounds) if primed_bounds is not None else None
         native = _native_module()
         if native is not None and hasattr(native, "ppl_sbc"):
@@ -680,12 +682,12 @@ class ModelBuilder:
                 "primed_bounds requires the compiled `numenomics._numenomics` native extension"
             )
         return _cli_sbc(
-            source, data, self.name, sims, chains, warmup, draws, seed, mode=mode
+            source, bound_data, self.name, sims, chains, warmup, draws, seed, mode=mode
         )
 
     def posterior_sbc(
         self,
-        data: dict[str, Any],
+        data: Any,
         sims: int = 24,
         chains: int = 2,
         warmup: int = 80,
@@ -703,26 +705,55 @@ class ModelBuilder:
             mode="posterior",
         )
 
-    def audit(self, data: dict[str, Any]) -> dict[str, Any]:
+    def audit(self, data: Any) -> dict[str, Any]:
         """Replay rewrite certificates and run differential Bayes-factorization audit."""
         source = self.export_num()
-        data_json = json.dumps(data)
+        bound_data, _, _ = _resolve_data_for_model(data, source, self.name)
+        data_json = json.dumps(bound_data)
         native = _native_module()
         if native is not None and hasattr(native, "ppl_audit"):
             return json.loads(native.ppl_audit(source, data_json, self.name))
-        return _cli_audit(source, data, self.name)
+        return _cli_audit(source, bound_data, self.name)
 
 
 class NumFit:
     """Self-contained versioned `.numfit` artifact (`schema_version = "numfit/v1"`)."""
 
-    def __init__(self, payload: dict[str, Any]) -> None:
+    def __init__(
+        self,
+        payload: dict[str, Any],
+        *,
+        group_encodings: dict[str, list[str]] | None = None,
+        dim_encodings: dict[str, list[str]] | None = None,
+    ) -> None:
         version = payload.get("schema_version")
         if version != "numfit/v1":
             raise ValueError(
                 f"unsupported NumFit schema_version {version!r} (expected 'numfit/v1')"
             )
         self._payload = payload
+        raw_grp = group_encodings if group_encodings is not None else payload.get("group_encodings")
+        raw_dim = dim_encodings if dim_encodings is not None else payload.get("dim_encodings")
+        self._group_encodings: dict[str, list[str]] = (
+            {str(k): list(v) for k, v in raw_grp.items()} if isinstance(raw_grp, dict) else {}
+        )
+        self._dim_encodings: dict[str, list[str]] = (
+            {str(k): list(v) for k, v in raw_dim.items()} if isinstance(raw_dim, dict) else {}
+        )
+        if self._group_encodings:
+            self._payload["group_encodings"] = {k: list(v) for k, v in self._group_encodings.items()}
+        if self._dim_encodings:
+            self._payload["dim_encodings"] = {k: list(v) for k, v in self._dim_encodings.items()}
+
+    @property
+    def group_encodings(self) -> dict[str, list[str]]:
+        """Per-column hierarchical group label mapping when fitted from a tabular DataFrame."""
+        return {k: list(v) for k, v in self._group_encodings.items()}
+
+    @property
+    def dim_encodings(self) -> dict[str, list[str]]:
+        """Per-dimension hierarchical group label mapping when fitted from a tabular DataFrame."""
+        return {k: list(v) for k, v in self._dim_encodings.items()}
 
     @property
     def schema_version(self) -> str:
@@ -883,7 +914,7 @@ class NumFit:
 
     def predict(
         self,
-        newdata: dict[str, Any],
+        newdata: Any,
         *,
         allow_new_levels: bool = True,
         seed: int = 42,
@@ -894,24 +925,32 @@ class NumFit:
             raise ValueError(
                 f"invalid predict kind {kind!r} (expected 'linpred', 'epred', or 'predict')"
             )
+        bound_newdata, _, _ = _resolve_data_for_model(
+            newdata,
+            self.num_source,
+            self.model_name,
+            for_predict=True,
+            known_dim_encodings=self._dim_encodings or None,
+            fit_json=self.to_json(),
+        )
         native = _native_module()
         if native is not None and hasattr(native, "ppl_predict"):
             return json.loads(
                 native.ppl_predict(
                     self.to_json(),
-                    json.dumps(newdata),
+                    json.dumps(bound_newdata),
                     bool(allow_new_levels),
                     int(seed),
                     kind,
                 )
             )
         return _cli_predict(
-            self, newdata, allow_new_levels=allow_new_levels, seed=seed, kind=kind
+            self, bound_newdata, allow_new_levels=allow_new_levels, seed=seed, kind=kind
         )
 
     def posterior_linpred(
         self,
-        newdata: dict[str, Any],
+        newdata: Any,
         *,
         allow_new_levels: bool = True,
         seed: int = 42,
@@ -923,7 +962,7 @@ class NumFit:
 
     def posterior_epred(
         self,
-        newdata: dict[str, Any],
+        newdata: Any,
         *,
         allow_new_levels: bool = True,
         seed: int = 42,
@@ -935,7 +974,7 @@ class NumFit:
 
     def posterior_predict(
         self,
-        newdata: dict[str, Any],
+        newdata: Any,
         *,
         allow_new_levels: bool = True,
         seed: int = 42,
@@ -945,21 +984,23 @@ class NumFit:
             newdata, allow_new_levels=allow_new_levels, seed=seed, kind="predict"
         )
 
-    def loo(self, data: dict[str, Any]) -> dict[str, Any]:
+    def loo(self, data: Any) -> dict[str, Any]:
         """Compute PSIS-LOO-CV diagnostics (native extension with CLI fallback)."""
+        bound_data, _, _ = _resolve_data_for_model(data, self.num_source, self.model_name)
         native = _native_module()
         if native is not None and hasattr(native, "ppl_loo"):
-            return json.loads(native.ppl_loo(self.to_json(), json.dumps(data)))
-        return _cli_loo(self, data)
+            return json.loads(native.ppl_loo(self.to_json(), json.dumps(bound_data)))
+        return _cli_loo(self, bound_data)
 
-    def priorsense(self, data: dict[str, Any], alpha: float = 1.05) -> dict[str, Any]:
+    def priorsense(self, data: Any, alpha: float = 1.05) -> dict[str, Any]:
         """Compute power-scaling prior sensitivity diagnostics (native extension with CLI fallback)."""
+        bound_data, _, _ = _resolve_data_for_model(data, self.num_source, self.model_name)
         native = _native_module()
         if native is not None and hasattr(native, "ppl_priorsense"):
             return json.loads(
-                native.ppl_priorsense(self.to_json(), json.dumps(data), float(alpha))
+                native.ppl_priorsense(self.to_json(), json.dumps(bound_data), float(alpha))
             )
-        return _cli_priorsense(self, data, alpha)
+        return _cli_priorsense(self, bound_data, alpha)
 
     def to_arviz(
         self,
@@ -1383,9 +1424,65 @@ def _as_source_and_model(
 _VALID_INFERENCE_MODES = ("cascade", "nuts", "pathfinder", "laplace", "optimize", "map")
 
 
+def _resolve_data_for_model(
+    data: Any,
+    source: str,
+    model_name: str | None,
+    *,
+    for_predict: bool = False,
+    known_dim_encodings: dict[str, list[str]] | None = None,
+    fit_json: str | None = None,
+) -> tuple[dict[str, Any], dict[str, list[str]], dict[str, list[str]]]:
+    from .tabular import (
+        TabularDataResult,
+        is_tabular,
+        prepare_tabular_data,
+        validate_tabular_result_for_predict,
+    )
+
+    if data is None:
+        return {}, {}, {}
+    if isinstance(data, TabularDataResult):
+        if for_predict:
+            validate_tabular_result_for_predict(data, known_dim_encodings)
+        return data.data, data.group_encodings, data.dim_encodings
+    if is_tabular(data):
+        res = prepare_tabular_data(
+            data,
+            source,
+            model=model_name,
+            known_dim_encodings=known_dim_encodings,
+            for_predict=for_predict,
+            fit_json=fit_json,
+        )
+        return res.data, res.group_encodings, res.dim_encodings
+    if isinstance(data, dict):
+        return data, {}, {}
+    raise TypeError(
+        f"expected data to be a dict, TabularDataResult, or tabular DataFrame/Table, "
+        f"got {type(data).__name__}"
+    )
+
+
+def _attach_tabular_encodings(
+    fit: NumFit,
+    group_encodings: dict[str, list[str]],
+    dim_encodings: dict[str, list[str]],
+) -> NumFit:
+    if group_encodings:
+        copied_grp = {k: list(v) for k, v in group_encodings.items()}
+        fit._group_encodings = copied_grp
+        fit._payload["group_encodings"] = {k: list(v) for k, v in copied_grp.items()}
+    if dim_encodings:
+        copied_dim = {k: list(v) for k, v in dim_encodings.items()}
+        fit._dim_encodings = copied_dim
+        fit._payload["dim_encodings"] = {k: list(v) for k, v in copied_dim.items()}
+    return fit
+
+
 def sample_num(
     source_or_model: ModelBuilder | dict[str, Any] | str,
-    data: dict[str, Any] | None = None,
+    data: Any | None = None,
     *,
     model: str | None = None,
     chains: int = 4,
@@ -1402,22 +1499,23 @@ def sample_num(
             f"invalid inference mode {mode!r} (expected one of {_VALID_INFERENCE_MODES})"
         )
     source, mname = _as_source_and_model(source_or_model, model)
-    bound_data = data or {}
+    bound_data, group_enc, dim_enc = _resolve_data_for_model(data, source, mname)
     data_json = json.dumps(bound_data)
     native = _native_module()
     if native is not None and hasattr(native, "ppl_sample"):
         fit_json = native.ppl_sample(
             source, data_json, mname, chains, warmup, draws, seed, norm_mode
         )
-        return NumFit.from_json(fit_json)
-    return _cli_sample(
+        return _attach_tabular_encodings(NumFit.from_json(fit_json), group_enc, dim_enc)
+    fit = _cli_sample(
         source, bound_data, mname, chains, warmup, draws, seed, mode=norm_mode
     )
+    return _attach_tabular_encodings(fit, group_enc, dim_enc)
 
 
 def optimize_num(
     source_or_model: ModelBuilder | dict[str, Any] | str,
-    data: dict[str, Any] | None = None,
+    data: Any | None = None,
     *,
     model: str | None = None,
     jacobian: bool = True,
@@ -1428,7 +1526,7 @@ def optimize_num(
     """Compute an L-BFGS MAP (`jacobian=True`) or constrained penalized-MLE (`jacobian=False`)
     point estimate over a `.num` model, returning mode parameters, emits, and diagnostics."""
     source, mname = _as_source_and_model(source_or_model, model)
-    bound_data = data or {}
+    bound_data, _, _ = _resolve_data_for_model(data, source, mname)
     data_json = json.dumps(bound_data)
     native = _native_module()
     if native is not None and hasattr(native, "ppl_optimize"):
@@ -1456,7 +1554,7 @@ def optimize_num(
 
 def laplace_num(
     source_or_model: ModelBuilder | dict[str, Any] | str,
-    data: dict[str, Any] | None = None,
+    data: Any | None = None,
     *,
     model: str | None = None,
     draws: int = 1000,
@@ -1469,7 +1567,7 @@ def laplace_num(
     draws, reconstructed latents, emits, `log_det_cov`, `hessian_method`,
     `hessian_regularized`, and (when sound) `laplace_log_z`."""
     source, mname = _as_source_and_model(source_or_model, model)
-    bound_data = data or {}
+    bound_data, group_enc, dim_enc = _resolve_data_for_model(data, source, mname)
     data_json = json.dumps(bound_data)
     native = _native_module()
     if native is not None and hasattr(native, "ppl_laplace"):
@@ -1482,8 +1580,8 @@ def laplace_num(
             float(grad_tol),
             int(seed),
         )
-        return NumFit.from_json(fit_json)
-    return _cli_laplace(
+        return _attach_tabular_encodings(NumFit.from_json(fit_json), group_enc, dim_enc)
+    fit = _cli_laplace(
         source,
         bound_data,
         mname,
@@ -1492,11 +1590,12 @@ def laplace_num(
         grad_tol=grad_tol,
         seed=seed,
     )
+    return _attach_tabular_encodings(fit, group_enc, dim_enc)
 
 
 def pathfinder_num(
     source_or_model: ModelBuilder | dict[str, Any] | str,
-    data: dict[str, Any] | None = None,
+    data: Any | None = None,
     *,
     model: str | None = None,
     paths: int = 4,
@@ -1508,7 +1607,7 @@ def pathfinder_num(
     """Run multi-path Pathfinder with PSIS importance resampling and return a `NumFit`
     carrying constrained draws, reconstructed latents, emits, `pareto_k`, and `elbo`."""
     source, mname = _as_source_and_model(source_or_model, model)
-    bound_data = data or {}
+    bound_data, group_enc, dim_enc = _resolve_data_for_model(data, source, mname)
     data_json = json.dumps(bound_data)
     native = _native_module()
     if native is not None and hasattr(native, "ppl_pathfinder"):
@@ -1522,8 +1621,8 @@ def pathfinder_num(
             int(max_evals_per_path),
             int(seed),
         )
-        return NumFit.from_json(fit_json)
-    return _cli_pathfinder(
+        return _attach_tabular_encodings(NumFit.from_json(fit_json), group_enc, dim_enc)
+    fit = _cli_pathfinder(
         source,
         bound_data,
         mname,
@@ -1533,6 +1632,7 @@ def pathfinder_num(
         max_evals_per_path=max_evals_per_path,
         seed=seed,
     )
+    return _attach_tabular_encodings(fit, group_enc, dim_enc)
 
 
 def model(name: str = "m", module: str | None = None) -> ModelBuilder:
