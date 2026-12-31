@@ -1016,6 +1016,7 @@ fn kernel_short(k: Option<CascadeKernel>) -> &'static str {
         Some(CascadeKernel::MultiChartBridge) => "MultiChartBridge",
         Some(CascadeKernel::FrozenStudentImh) => "FrozenStudentImh",
         Some(CascadeKernel::SqueezeRejection1D) => "SqueezeRejection1D",
+        Some(CascadeKernel::EssAsis) => "EssAsis",
         None => "None",
     }
 }

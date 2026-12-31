@@ -1006,6 +1006,246 @@ pub struct Bym2GuardedTransportSpec {
     pub requires_affine_peel: bool,
 }
 
+/// Prior parameterization for an uncollapsed latent Gaussian GP / GMRF block eligible for
+/// `ESS + ASIS` (`NumenomicsPPL.V010EllipticalAsis`, `pudding#189`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EssAsisPriorParam {
+    /// Centered covariance prior `f | φ ~ mv_normal(μ(φ), K(φ))` (`L(φ) = chol(K(φ))`).
+    Covariance,
+    /// Centered Cholesky prior `f | φ ~ mv_normal_chol(μ(φ), L(φ))` (`K(φ) = L(φ) L(φ)^T`).
+    Cholesky,
+}
+
+/// Parametric covariance or Cholesky-factor kernel specification over hyperparameter
+/// coordinates `φ` (`0..phi_coords.len()`) for [`EssAsisGpSpec`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum EssAsisKernelSpec {
+    /// Squared-exponential (RBF) covariance:
+    /// `K_{ij}(φ) = α(φ)² exp(-0.5 * sq_dist_{ij} / ℓ(φ)²) + diag_jitter_i δ_{ij}`.
+    Rbf {
+        /// Row-major `N × N` symmetric nonnegative squared-distance matrix (`diag == 0`).
+        sq_dist: Vec<f64>,
+        /// Additive diagonal jitter `diag_jitter_i >= 0` (length `N`).
+        diag_jitter: Vec<f64>,
+        /// Amplitude `α(φ) > 0` in `phi_coords` indexing (`0..d_phi`).
+        amplitude_expr: CompiledScalarExpr,
+        /// Length-scale `ℓ(φ) > 0` in `phi_coords` indexing (`0..d_phi`).
+        length_scale_expr: CompiledScalarExpr,
+    },
+    /// Matérn-3/2 covariance:
+    /// `K_{ij}(φ) = α(φ)² (1 + s) exp(-s) + diag_jitter_i δ_{ij}`, `s = √3 * dist_{ij} / ℓ(φ)`.
+    Matern32 {
+        /// Row-major `N × N` symmetric nonnegative Euclidean distance matrix (`diag == 0`).
+        dist: Vec<f64>,
+        /// Additive diagonal jitter `diag_jitter_i >= 0` (length `N`).
+        diag_jitter: Vec<f64>,
+        /// Amplitude `α(φ) > 0` in `phi_coords` indexing (`0..d_phi`).
+        amplitude_expr: CompiledScalarExpr,
+        /// Length-scale `ℓ(φ) > 0` in `phi_coords` indexing (`0..d_phi`).
+        length_scale_expr: CompiledScalarExpr,
+    },
+    /// Matérn-5/2 covariance:
+    /// `K_{ij}(φ) = α(φ)² (1 + s + s²/3) exp(-s) + diag_jitter_i δ_{ij}`, `s = √5 * dist_{ij} / ℓ(φ)`.
+    Matern52 {
+        /// Row-major `N × N` symmetric nonnegative Euclidean distance matrix (`diag == 0`).
+        dist: Vec<f64>,
+        /// Additive diagonal jitter `diag_jitter_i >= 0` (length `N`).
+        diag_jitter: Vec<f64>,
+        /// Amplitude `α(φ) > 0` in `phi_coords` indexing (`0..d_phi`).
+        amplitude_expr: CompiledScalarExpr,
+        /// Length-scale `ℓ(φ) > 0` in `phi_coords` indexing (`0..d_phi`).
+        length_scale_expr: CompiledScalarExpr,
+    },
+    /// Scaled constant covariance or Cholesky factor:
+    /// - When `is_cholesky == false`: `K(φ) = scale(φ) * base_matrix + diag_jitter * I`
+    ///   (for `scale(φ) > 0`, e.g. `α(φ)² * R_0`).
+    /// - When `is_cholesky == true`: `L(φ) = scale(φ) * base_matrix` (`scale(φ) > 0`,
+    ///   lower-triangular `base_matrix` with positive diagonal).
+    ScaledBaseMatrix {
+        /// Row-major `N × N` constant base matrix (symmetric SPD or lower-triangular Cholesky).
+        base_matrix: Vec<f64>,
+        /// Additive diagonal jitter `diag_jitter_i >= 0` (length `N`; ignored when `is_cholesky`).
+        diag_jitter: Vec<f64>,
+        /// Positive scalar multiplier `scale(φ) > 0` in `phi_coords` indexing (`0..d_phi`).
+        scale_expr: CompiledScalarExpr,
+        /// `true` iff `base_matrix` is already a lower-triangular Cholesky factor `L_0`.
+        is_cholesky: bool,
+    },
+}
+
+/// Observation likelihood family `L(y | f, φ)` paired with an uncollapsed latent Gaussian
+/// GP / GMRF block in [`EssAsisGpSpec`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum EssAsisLikelihoodSpec {
+    /// Poisson log-rate likelihood:
+    /// `y[i] ~ Poisson(exp(log_offset[i] + shift(φ) + f[i]))`.
+    PoissonLog {
+        /// Non-negative observed counts `y[0..N]`.
+        counts: Vec<f64>,
+        /// Finite constant log-exposure / offset `log_offset[0..N]`.
+        log_offset: Vec<f64>,
+        /// Optional scalar shift `shift(φ)` in `phi_coords` indexing (`0..d_phi`).
+        linear_shift_expr: Option<CompiledScalarExpr>,
+    },
+    /// Bernoulli logit likelihood:
+    /// `y[i] ~ BernoulliLogit(offset[i] + shift(φ) + f[i])`.
+    BernoulliLogit {
+        /// Observed binary outcomes `{0.0, 1.0}` of length `N`.
+        y: Vec<f64>,
+        /// Finite constant offsets `offset[0..N]`.
+        offset: Vec<f64>,
+        /// Optional scalar shift `shift(φ)` in `phi_coords` indexing (`0..d_phi`).
+        linear_shift_expr: Option<CompiledScalarExpr>,
+    },
+    /// Binomial logit likelihood:
+    /// `successes[i] ~ BinomialLogit(trials[i], offset[i] + shift(φ) + f[i])`.
+    BinomialLogit {
+        /// Observed successes `0 <= successes[i] <= trials[i]` (length `N`).
+        successes: Vec<f64>,
+        /// Trial counts `trials[i] >= 0` (length `N`).
+        trials: Vec<f64>,
+        /// Finite constant offsets `offset[0..N]`.
+        offset: Vec<f64>,
+        /// Optional scalar shift `shift(φ)` in `phi_coords` indexing (`0..d_phi`).
+        linear_shift_expr: Option<CompiledScalarExpr>,
+    },
+    /// Student-`t` robust observation likelihood:
+    /// `y[i] ~ StudentT(df(φ), offset[i] + shift(φ) + f[i], scale(φ))`.
+    StudentT {
+        /// Finite observed responses `y[0..N]`.
+        y: Vec<f64>,
+        /// Finite constant offsets `offset[0..N]`.
+        offset: Vec<f64>,
+        /// Degrees of freedom `df(φ) > 0` in `phi_coords` indexing (`0..d_phi`).
+        df_expr: CompiledScalarExpr,
+        /// Observation scale `scale(φ) > 0` in `phi_coords` indexing (`0..d_phi`).
+        scale_expr: CompiledScalarExpr,
+        /// Optional scalar shift `shift(φ)` in `phi_coords` indexing (`0..d_phi`).
+        linear_shift_expr: Option<CompiledScalarExpr>,
+    },
+    /// Uncollapsed Gaussian observation likelihood (used ONLY when Gaussian GP collapse did
+    /// NOT already marginalize `f`, e.g. centered GP lengthscale funnels):
+    /// `y[i] ~ Normal(offset[i] + shift(φ) + f[i], scale(φ))`.
+    Normal {
+        /// Finite observed responses `y[0..N]`.
+        y: Vec<f64>,
+        /// Finite constant offsets `offset[0..N]`.
+        offset: Vec<f64>,
+        /// Observation scale `scale(φ) > 0` in `phi_coords` indexing (`0..d_phi`).
+        scale_expr: CompiledScalarExpr,
+        /// Optional scalar shift `shift(φ)` in `phi_coords` indexing (`0..d_phi`).
+        linear_shift_expr: Option<CompiledScalarExpr>,
+    },
+}
+
+impl EssAsisLikelihoodSpec {
+    /// Returns `true` iff this likelihood is non-Gaussian (non-conjugate to the Gaussian prior).
+    #[must_use]
+    pub const fn is_non_gaussian(&self) -> bool {
+        !matches!(self, Self::Normal { .. })
+    }
+
+    /// Returns `true` iff `log L(y | f, φ)` directly depends on `φ` (so centered `φ | f`
+    /// must re-evaluate the likelihood).
+    #[must_use]
+    pub fn depends_on_phi(&self) -> bool {
+        match self {
+            Self::PoissonLog {
+                linear_shift_expr, ..
+            }
+            | Self::BernoulliLogit {
+                linear_shift_expr, ..
+            }
+            | Self::BinomialLogit {
+                linear_shift_expr, ..
+            } => linear_shift_expr
+                .as_ref()
+                .is_some_and(|e| !e.deps.is_empty()),
+            Self::StudentT {
+                df_expr,
+                scale_expr,
+                linear_shift_expr,
+                ..
+            } => {
+                !df_expr.deps.is_empty()
+                    || !scale_expr.deps.is_empty()
+                    || linear_shift_expr
+                        .as_ref()
+                        .is_some_and(|e| !e.deps.is_empty())
+            }
+            Self::Normal {
+                scale_expr,
+                linear_shift_expr,
+                ..
+            } => {
+                !scale_expr.deps.is_empty()
+                    || linear_shift_expr
+                        .as_ref()
+                        .is_some_and(|e| !e.deps.is_empty())
+            }
+        }
+    }
+}
+
+/// Structural specification for an uncollapsed latent-Gaussian GP / GMRF block eligible for
+/// Cascade Layer-2 `ESS + ASIS` (`C3-A3`: standard adaptive Elliptical Slice Sampling on
+/// `f | φ, y` + centered/non-centered ASIS interweaving + warmup-only Vihola RAM on `φ`,
+/// formally verified in `NumenomicsPPL.V010EllipticalAsis` (`pudding#189`) and
+/// `NumenomicsPPL.V010OmelyanSymplectic` (`pudding#195`)).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EssAsisGpSpec {
+    /// Dimension `N` of the latent Gaussian field `f` (`N == latent_coords.len()`).
+    pub n_latent: usize,
+    /// Unconstrained coordinate indices of `f` (length `n_latent`).
+    pub latent_coords: Vec<usize>,
+    /// Unconstrained coordinate indices of hyperparameters `φ` (length `d_phi`).
+    pub phi_coords: Vec<usize>,
+    /// Prior parameterization (`mv_normal` covariance or `mv_normal_chol` Cholesky factor).
+    pub prior_param: EssAsisPriorParam,
+    /// Prior mean `μ_i(φ)` expressions in `phi_coords` indexing (`0..d_phi`, length `n_latent`).
+    pub mean_exprs: Vec<CompiledScalarExpr>,
+    /// Parametric covariance or Cholesky-factor kernel `K(φ)` / `L(φ)`.
+    pub kernel: EssAsisKernelSpec,
+    /// Observation likelihood `L(y | f, φ)`.
+    pub likelihood: EssAsisLikelihoodSpec,
+    /// Factor graph over `0..d_phi` encoding the exact unconstrained prior `log p(φ)`
+    /// (including Pass-6 support bijector log-Jacobians).
+    pub phi_prior_graph: FactorGraph,
+    /// Optional initial unconstrained hyperparameter center `φ_0` (length `d_phi`); defaults
+    /// to zeros when `None`.
+    #[serde(default)]
+    pub initial_phi: Option<Vec<f64>>,
+    /// `true` iff any factor in the model carried an unsupported distribution modifier
+    /// (truncation, censoring, missingness, power scaling) — causes fail-closed rejection.
+    #[serde(default)]
+    pub has_unsupported_modifiers: bool,
+    /// `true` iff coordinates and expressions are bound to the post-affine-peel frame.
+    #[serde(default)]
+    pub requires_affine_peel: bool,
+}
+
+impl EssAsisGpSpec {
+    /// Verify that `latent_coords` and `phi_coords` form a disjoint, complete partition of
+    /// `0..total_dim` and that `mean_exprs.len() == n_latent`.
+    #[must_use]
+    pub fn is_valid_partition(&self, total_dim: usize) -> bool {
+        if self.latent_coords.len() != self.n_latent
+            || self.mean_exprs.len() != self.n_latent
+            || self.n_latent.checked_add(self.phi_coords.len()) != Some(total_dim)
+        {
+            return false;
+        }
+        let mut seen = vec![false; total_dim];
+        for &idx in self.latent_coords.iter().chain(self.phi_coords.iter()) {
+            if idx >= total_dim || seen[idx] {
+                return false;
+            }
+            seen[idx] = true;
+        }
+        seen.iter().all(|&s| s)
+    }
+}
+
 /// Provenance of the compiled density available to audit a [`ModelGraph`] against an oracle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DensityAuditProvenance {
@@ -1059,6 +1299,10 @@ pub struct ModelGraph {
     /// Candidate Lean-backed `guarded` semi-BYM2 spatial transport, if recognized.
     #[serde(default)]
     pub bym2_guarded_transport: Option<Bym2GuardedTransportSpec>,
+    /// Candidate uncollapsed latent-Gaussian GP / GMRF block eligible for Layer-2 `ESS + ASIS`
+    /// (`NumenomicsPPL.V010EllipticalAsis`, `V010OmelyanSymplectic`), if recognized.
+    #[serde(default)]
+    pub ess_asis_gp: Option<EssAsisGpSpec>,
     /// `true` if `log_sum_exp` or `log_mix` appeared in the model body.
     pub has_log_sum_exp: bool,
     /// Number of hoistable `LinearGaussian` linear predictors in the graph.
@@ -1119,6 +1363,9 @@ impl ModelGraph {
             }
             if let Some(bym2) = &mut mg.bym2_guarded_transport {
                 bym2.requires_affine_peel = true;
+            }
+            if let Some(ea) = &mut mg.ess_asis_gp {
+                ea.requires_affine_peel = true;
             }
         }
         mg.has_log_sum_exp = lifted.report.has_log_sum_exp;
@@ -1189,6 +1436,9 @@ impl ModelGraph {
             if let Some(bym2) = &mut mg.bym2_guarded_transport {
                 bym2.requires_affine_peel = true;
             }
+            if let Some(ea) = &mut mg.ess_asis_gp {
+                ea.requires_affine_peel = true;
+            }
         }
         mg.has_log_sum_exp = has_log_sum_exp;
         if has_peel {
@@ -1252,6 +1502,7 @@ impl ModelGraph {
             uncollapsed_gp: None,
             sv_tridiag_transport: None,
             bym2_guarded_transport: None,
+            ess_asis_gp: None,
             has_log_sum_exp: false,
             hoisted_linear_predictors,
             graph,
@@ -1285,16 +1536,18 @@ impl ModelGraph {
         stripped.uncollapsed_gp = None;
         stripped.sv_tridiag_transport = None;
         stripped.bym2_guarded_transport = None;
+        stripped.ess_asis_gp = None;
         stripped
     }
 
     /// Return a clone retaining ONLY certified global diffeomorphism transports
-    /// ([`Self::sv_tridiag_transport`] and/or [`Self::bym2_guarded_transport`], with all
-    /// graph-derived collapse/peel/funnel certificates stripped).
+    /// ([`Self::sv_tridiag_transport`] and/or [`Self::bym2_guarded_transport`]) and
+    /// oracle-certified uncollapsed GP specs ([`Self::ess_asis_gp`]), with all unverified
+    /// graph-derived collapse/peel/funnel certificates stripped.
     ///
-    /// Safe under `require_certified_lift` when `graph` contains opaque leaves because these
-    /// transports are pure changes of variables around the exact oracle target rather than
-    /// replacement densities.
+    /// Safe under `require_certified_lift` when `graph` contains opaque leaves because
+    /// transports wrap the exact oracle target and `ess_asis_gp` certifies its joint
+    /// log-density against the exact oracle target at runtime probe points before sampling.
     #[must_use]
     pub fn global_transport_only_clone(&self) -> Option<Self> {
         if self.requires_affine_peel {
@@ -1310,7 +1563,12 @@ impl ModelGraph {
             .as_ref()
             .filter(|b| !b.requires_affine_peel)
             .cloned();
-        if sv.is_none() && bym2.is_none() {
+        let ea = self
+            .ess_asis_gp
+            .as_ref()
+            .filter(|e| !e.requires_affine_peel)
+            .cloned();
+        if sv.is_none() && bym2.is_none() && ea.is_none() {
             return None;
         }
         let mut stripped = self.clone();
@@ -1322,6 +1580,7 @@ impl ModelGraph {
         stripped.uncollapsed_gp = None;
         stripped.sv_tridiag_transport = sv;
         stripped.bym2_guarded_transport = bym2;
+        stripped.ess_asis_gp = ea;
         Some(stripped)
     }
 
@@ -1347,6 +1606,7 @@ impl ModelGraph {
         stripped.uncollapsed_gp = None;
         stripped.sv_tridiag_transport = Some(sv.clone());
         stripped.bym2_guarded_transport = None;
+        stripped.ess_asis_gp = None;
         Some(stripped)
     }
 

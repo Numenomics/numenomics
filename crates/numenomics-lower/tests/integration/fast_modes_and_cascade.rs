@@ -750,3 +750,101 @@ model dyn_bound() {
     assert!((opt_mle.params["a"][0]).abs() < 1e-6);
     assert!((opt_mle.params["b"][0] - 2.0).abs() < 1e-6);
 }
+
+#[test]
+fn native_num_uncollapsed_poisson_gp_routes_to_ess_asis_and_excludes_invalid_cases() {
+    const POISSON_GP_SRC: &str = r"
+model poisson_gp[N](x: real[N], log_ext: real[N], y: int[N]) {
+    amp: positive ~ log_normal(-0.7, 0.5)
+    ell: positive ~ log_normal(-0.4, 0.6)
+    k_cov = matern32(x, amp, ell) + diag(1e-6, N)
+    f: real[N] ~ mv_normal(zeros(N), k_cov)
+    plate i in N {
+        observe y[i] ~ poisson_log(log_ext[i] + f[i])
+    }
+}
+";
+    const TRUNC_GP_SRC: &str = r"
+model trunc_gp[N](x: real[N], log_ext: real[N], y: int[N]) {
+    amp: positive ~ log_normal(-0.7, 0.5) | trunc(0.05, 10.0)
+    ell: positive ~ log_normal(-0.4, 0.6)
+    k_cov = matern32(x, amp, ell) + diag(1e-6, N)
+    f: real[N] ~ mv_normal(zeros(N), k_cov)
+    plate i in N {
+        observe y[i] ~ poisson_log(log_ext[i] + f[i])
+    }
+}
+";
+    // Positive case: N = 8 >= 4, non-Gaussian PoissonLog likelihood -> ModelGraph detects
+    // `ess_asis_gp`, certifies against `ReducedCascadeTarget`, passes `mean_f_lik_evals <= 7.5`,
+    // and populates `EngineMeta.route = Some("EssAsis")`.
+    let n = 8_usize;
+    let x: Vec<f64> = (0..8_u32).map(|i| f64::from(i) * 0.35).collect();
+    let log_ext = vec![0.0_f64; n];
+    let y: Vec<i64> = vec![1, 2, 1, 3, 2, 2, 1, 2];
+    let data = BoundData::new()
+        .with_dim("N", n)
+        .with_reals("x", x)
+        .with_reals("log_ext", log_ext)
+        .with_ints("y", y);
+    let (_model, posterior, _, _) = bind_model(POISSON_GP_SRC, &data);
+    let mg = posterior
+        .build_model_graph(&data, "num")
+        .expect("uncollapsed Poisson GP must build ModelGraph");
+    assert!(
+        mg.ess_asis_gp.is_some(),
+        "expected ModelGraph::ess_asis_gp to be structurally detected"
+    );
+
+    let cfg = SampleConfig {
+        n_chains: 2,
+        n_warmup: 200,
+        n_draws: 200,
+        seed: 42,
+    };
+    let (out, meta) = sample_reduced_posterior(
+        &posterior,
+        Some(&data),
+        &cfg,
+        "poisson_gp",
+        InferenceMode::Cascade,
+    )
+    .expect("sample uncollapsed Poisson GP via Cascade");
+    assert_eq!(meta.engine, "cascade");
+    assert_eq!(meta.route.as_deref(), Some("EssAsis"));
+    assert_eq!(out.divergences, 0);
+    assert_eq!(meta.warmup_draws, Some(200));
+    let mf = meta
+        .mean_f_lik_evals
+        .expect("EngineMeta::mean_f_lik_evals should be populated");
+    assert!(
+        mf.is_finite() && mf <= 7.5,
+        "unexpected mean_f_lik_evals={mf}"
+    );
+    assert!(meta.laplace_log_z.is_none());
+
+    // Negative control 1: dim_f = 3 < 4 is structurally excluded.
+    let small_data = BoundData::new()
+        .with_dim("N", 3)
+        .with_reals("x", vec![0.0, 0.5, 1.0])
+        .with_reals("log_ext", vec![0.0, 0.0, 0.0])
+        .with_ints("y", vec![1, 2, 1]);
+    let (_, small_post, _, _) = bind_model(POISSON_GP_SRC, &small_data);
+    let small_mg = small_post
+        .build_model_graph(&small_data, "num")
+        .expect("small ModelGraph");
+    assert!(
+        small_mg.ess_asis_gp.is_none(),
+        "dim_f=3 < 4 must be structurally excluded from ESS+ASIS"
+    );
+
+    // Negative control 2: unsupported distribution modifier (`trunc`) is excluded.
+    let (_, trunc_post, _, _) = bind_model(TRUNC_GP_SRC, &data);
+    let trunc_mg = trunc_post
+        .build_model_graph(&data, "num")
+        .expect("truncated ModelGraph");
+    assert!(
+        trunc_mg.ess_asis_gp.is_none(),
+        "model with truncated modifier must be structurally excluded from ESS+ASIS"
+    );
+}

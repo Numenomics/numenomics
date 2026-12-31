@@ -63,10 +63,10 @@ pub use graph::{FactorGraph, FactorKind, Plate};
 pub use interval::{Interval, RayTaylor1, TaylorJet2};
 pub use model_graph::{
     Bym2GuardedTransportSpec, Bym2LikelihoodSpec, CertifiedSchurBlock, CompiledScalarExpr,
-    DensityAuditProvenance, ModelGraph, StructuralFunnelEdge, SvLatentParam,
-    SvTridiagTransportSpec, SymbolicQuadFactor, SymbolicSparsePrec, TapeScratch,
-    WoodburyLinearBlock, apply_funnel_forward, apply_funnel_inverse, apply_funnel_vjp,
-    apply_funnel_vjp_with_mask,
+    DensityAuditProvenance, EssAsisGpSpec, EssAsisKernelSpec, EssAsisLikelihoodSpec,
+    EssAsisPriorParam, ModelGraph, StructuralFunnelEdge, SvLatentParam, SvTridiagTransportSpec,
+    SymbolicQuadFactor, SymbolicSparsePrec, TapeScratch, WoodburyLinearBlock, apply_funnel_forward,
+    apply_funnel_inverse, apply_funnel_vjp, apply_funnel_vjp_with_mask,
 };
 pub use oracle::GraphOracle;
 pub use planner::{BackSampler, CompiledModelPlan, PlannerConfig, compile};
