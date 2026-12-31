@@ -27,7 +27,7 @@ theorems replayed on every compile.
 Available topics:
   overview        This guide, quickstart model, and key CLI verbs
   syntax          Blockless `.num` declarations, modifiers, Tier 2 fns, ODEs
-  distributions   All 53 built-in distributions, supports, GP kernels, ODEs
+  distributions   All 62 built-in distributions, supports, GP kernels, linalg, ODEs
   passes          Passes 0-6 rewrite pipeline and Lean 4 soundness theorems
   diagnostics     Static error codes N00-N30, N30 proofs, and fix hints
   workflow        CLI commands: check, sample, predict, loo, sbc, audit, bench
@@ -124,11 +124,12 @@ Tier 2 user-defined extensions:
         name: "distributions",
         title: "Distributions, Supports, GP Kernels & ODE Solvers",
         content: "\
-All 53 built-in `DistFamily` distributions:
+All 62 built-in `DistFamily` distributions:
 
-Continuous — unbounded (5):
+Continuous — unbounded (7):
   normal(mu, sigma)             student_t(nu, mu, sigma)      cauchy(loc, scale)
-  laplace(mu, b)                asym_laplace(mu, sigma, p)
+  laplace(mu, b)                asym_laplace(mu, sigma, p)    logistic(mu, s)
+  gumbel(mu, beta)
 
 Continuous — skewed / response-time / circular / extreme (6):
   skew_normal(xi, omega, alpha) exgaussian(mu, sigma, beta)   von_mises(mu, kappa)
@@ -143,18 +144,23 @@ Continuous — positive `(0, +inf)` (11):
   log_normal(mu, sigma)         weibull(alpha, sigma)         scaled_inv_chi_square(nu, s)
   beta_prime(alpha, beta)       frechet(alpha, sigma)
 
-Continuous — positive / unit / bounded (6):
+Continuous — positive / unit / bounded (7):
   gompertz(eta, b)              inv_gaussian(mu, lambda)      pareto(m, alpha)
-  beta(alpha, beta)             kumaraswamy(a, b)             uniform(lo, hi)
+  beta(alpha, beta)             beta_proportion(mu, kappa)    kumaraswamy(a, b)
+  uniform(lo, hi)
 
 Discrete — binary & binomial (6):
   bernoulli(p)                  bernoulli_logit(eta)
   binomial(n, p)                binomial_logit(n, eta)
   beta_binomial(n, alpha, beta) beta_binomial_logit(n, eta, phi)
 
-Discrete — counts (4):
+Discrete — counts (8):
   poisson(lambda)               poisson_log(eta)
   neg_binomial_2(mu, phi)       neg_binomial_2_log(eta, phi)
+  zero_inflated_poisson(theta, lambda)
+  zero_inflated_neg_binomial(theta, mu, phi)
+  hurdle_poisson(theta, lambda)
+  hurdle_neg_binomial(theta, mu, phi)
 
 Discrete — categorical & multinomial (5):
   categorical(probs)            categorical_logit(logits)
@@ -165,9 +171,10 @@ Discrete — ordinal (5):
   ordered_logistic(eta, c)      ordered_probit(eta, c)
   ordered_sratio(eta, c)        ordered_cratio(eta, c)        ordered_acat(eta, c)
 
-Multivariate & constrained (5):
+Multivariate & constrained (7):
   dirichlet(alpha)              mv_normal(mu, cov)            mv_normal_chol(mu, L)
-  mv_normal_prec(mu, P)         lkj_corr_chol(eta)
+  mv_normal_prec(mu, P)         mv_student_t(nu, mu, Sigma)   mv_student_t_chol(nu, mu, L)
+  lkj_corr_chol(eta)
 
 Support types & data index types:
   real              (-inf, +inf)         positive          sugar for lower(0)
@@ -182,10 +189,18 @@ Support types & data index types:
 Structured GP kernel `LinOp` constructors:
   rbf, matern32, matern52, ou (ornstein_uhlenbeck), periodic, linear_kernel, diag, dense
 
-Built-in math & density (`*_lpdf`) kernels:
-  log_add_exp(a, b)             cauchit_inv(x)
+Built-in math, linalg & density (`*_lpdf`) kernels:
+  log_add_exp(a, b)             cauchit_inv(x)                hypot(x, y)
+  floor(x)                      ceil(x)
+  cholesky(A)                   solve_lower(L, b)             lower_self_transpose(L)
+  eigenvalues_sym(A)            eigenvectors_sym(A)           log_determinant(A)
+  quad_form(A, B)               tcrossprod(A)                 crossprod(A)
+  diag_pre_multiply(v, M)       diag_post_multiply(M, v)      trace(A)
+  diagonal(A)                   cumulative_sum(v)             variance(x)
+  sd(x)
   normal_lpdf(x, mu, sigma)     mv_normal_lpdf(x, mu, Sigma)
   mv_normal_chol_lpdf(x, mu, L) mv_student_t_lpdf(x, nu, mu, Sigma)
+  mv_student_t_chol_lpdf(x, nu, mu, L)
   mv_normal_mix_lpdf(x, log_w, mu, Sigma)
   mv_student_t_mix_lpdf(x, log_w, nu, mu, Sigma)
 
@@ -471,7 +486,7 @@ mod tests {
             .filter(|name| DistFamily::from_name(name).is_some())
             .collect();
         let listed = distribution_names();
-        assert_eq!(listed.len(), 53);
+        assert_eq!(listed.len(), 62);
         assert_eq!(listed.iter().copied().collect::<BTreeSet<_>>(), known);
         let topic = doc_json(Some("distributions")).expect("topic")["content"].to_string();
         assert!(topic.contains(&format!("All {} built-in", listed.len())));

@@ -243,6 +243,51 @@ impl NativeDensityBuilder {
         self.inner.call(ArrayMap::Cholesky { n }, packed_lower)
     }
 
+    /// Lower-triangular self-transpose product `A = L L^T` from row-packed lower-triangular `L`
+    /// to row-packed symmetric `A`.
+    ///
+    /// # Errors
+    /// Returns an error string if argument counts mismatch or lowering fails.
+    pub fn lower_self_transpose(
+        &mut self,
+        n: usize,
+        packed_lower: &[Expr],
+    ) -> Result<Vec<Expr>, String> {
+        if packed_lower.len() != packed(n, 0) {
+            return Err(format!(
+                "lower_self_transpose({n}) expects {} packed entries, got {}",
+                packed(n, 0),
+                packed_lower.len()
+            ));
+        }
+        self.inner
+            .call(ArrayMap::LowerSelfTranspose { n }, packed_lower)
+    }
+
+    /// Symmetric eigendecomposition of a row-packed lower triangle of `A` (`n x n`).
+    ///
+    /// Returns `(eigenvalues, eigenvectors_col_major)` where `eigenvalues` has length `n`
+    /// (ascending) and `eigenvectors_col_major[i + n * j]` is row `i`, column `j`.
+    ///
+    /// # Errors
+    /// Returns an error string if argument counts mismatch or lowering fails.
+    pub fn eigen_sym(
+        &mut self,
+        n: usize,
+        packed_lower: &[Expr],
+    ) -> Result<(Vec<Expr>, Vec<Expr>), String> {
+        if packed_lower.len() != packed(n, 0) {
+            return Err(format!(
+                "eigen_sym({n}) expects {} packed entries, got {}",
+                packed(n, 0),
+                packed_lower.len()
+            ));
+        }
+        let mut out = self.inner.call(ArrayMap::Eigen { n }, packed_lower)?;
+        let vectors = out.split_off(n);
+        Ok((out, vectors))
+    }
+
     /// Solve `L x = b` for `n x n` row-packed lower-triangular `L` and length-`n` vector `b`.
     ///
     /// # Errors

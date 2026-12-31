@@ -1207,7 +1207,11 @@ model {
 }
 ";
     let imp_mvt = import(mvt);
-    assert!(imp_mvt.num_source.contains("mv_student_t_lpdf("));
+    assert!(
+        imp_mvt.num_source.contains("~ mv_student_t("),
+        "expected declarative mv_student_t factor:\n{}",
+        imp_mvt.num_source
+    );
     let nu = 4.5_f64;
     let mu0 = [0.3, -0.6];
     let data_mvt = DataEnv::new()
@@ -2174,7 +2178,7 @@ model {
     );
 
     // 2. Sampling form `z ~ multi_student_t_cholesky(nu, mu, cholesky_decompose(Sigma))`
-    //    simplifies directly to `mv_student_t_lpdf(z, nu, mu, Sigma)`.
+    //    simplifies directly to declarative `z ~ mv_student_t(nu, mu, Sigma)`.
     let mvt_decomp = r"
 data {
   int<lower=1> D;
@@ -2190,7 +2194,11 @@ model {
 }
 ";
     let imp_decomp = import(mvt_decomp);
-    assert!(imp_decomp.num_source.contains("mv_student_t_lpdf("));
+    assert!(
+        imp_decomp.num_source.contains("~ mv_student_t("),
+        "expected declarative mv_student_t factor:\n{}",
+        imp_decomp.num_source
+    );
     let ref_cov = DataEnv::new()
         .with_dim("D", 2)
         .with_real("nu", nu)

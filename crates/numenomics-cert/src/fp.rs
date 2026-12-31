@@ -439,7 +439,10 @@ fn is_real_expr_depth(
             | MapOp::TanHalfInv
             | MapOp::LogAddExp
             | MapOp::LogDiffExp
-            | MapOp::LogMix => true,
+            | MapOp::LogMix
+            | MapOp::Hypot
+            | MapOp::Floor
+            | MapOp::Ceil => true,
             MapOp::Neg | MapOp::Abs | MapOp::Square | MapOp::Relu | MapOp::Expand(_) => {
                 args.len() == 1 && is_real_expr_depth(d, args[0], shadowed, budget - 1)
             }

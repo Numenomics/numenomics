@@ -131,8 +131,26 @@ pub enum DistFamily {
     OrderedAcat,
     /// `wiener(alpha, tau, beta, delta)` upper-boundary Wiener first-passage time on `(tau, +∞)`
     Wiener,
-    /// `pareto(m, alpha)` Type-I Pareto on `(m, +∞)` with scale/minimum `m > 0` and shape `alpha > 0`
+    /// `pareto(m, alpha)` Type-I Pareto on `[m, +∞)` with scale/minimum `m > 0` and shape `alpha > 0`
     Pareto,
+    /// `mv_student_t(nu, mu, Sigma)` multivariate Student-t with `nu > 0` and SPD covariance `Sigma`
+    MvStudentT,
+    /// `mv_student_t_chol(nu, mu, L)` multivariate Student-t with `nu > 0` and lower Cholesky factor `L`
+    MvStudentTChol,
+    /// `beta_proportion(mu, kappa)` mean-precision Beta on `(0, 1)` with `mu in (0, 1), kappa > 0`
+    BetaProportion,
+    /// `logistic(mu, s)` on `ℝ` with scale `s > 0`
+    Logistic,
+    /// `gumbel(mu, beta)` on `ℝ` with scale `beta > 0`
+    Gumbel,
+    /// `zero_inflated_poisson(theta, lambda)` on `ℕ₀` with `theta in (0, 1), lambda > 0`
+    ZeroInflatedPoisson,
+    /// `zero_inflated_neg_binomial(theta, mu, phi)` on `ℕ₀` with `theta in (0, 1), mu > 0, phi > 0`
+    ZeroInflatedNegBinomial,
+    /// `hurdle_poisson(theta, lambda)` on `ℕ₀` with `theta in (0, 1), lambda > 0`
+    HurdlePoisson,
+    /// `hurdle_neg_binomial(theta, mu, phi)` on `ℕ₀` with `theta in (0, 1), mu > 0, phi > 0`
+    HurdleNegBinomial,
 }
 
 impl DistFamily {
@@ -193,6 +211,15 @@ impl DistFamily {
             Self::OrderedAcat => "ordered_acat",
             Self::Wiener => "wiener",
             Self::Pareto => "pareto",
+            Self::MvStudentT => "mv_student_t",
+            Self::MvStudentTChol => "mv_student_t_chol",
+            Self::BetaProportion => "beta_proportion",
+            Self::Logistic => "logistic",
+            Self::Gumbel => "gumbel",
+            Self::ZeroInflatedPoisson => "zero_inflated_poisson",
+            Self::ZeroInflatedNegBinomial => "zero_inflated_neg_binomial",
+            Self::HurdlePoisson => "hurdle_poisson",
+            Self::HurdleNegBinomial => "hurdle_neg_binomial",
         }
     }
 
@@ -253,6 +280,15 @@ impl DistFamily {
             "ordered_acat" => Some(Self::OrderedAcat),
             "wiener" => Some(Self::Wiener),
             "pareto" => Some(Self::Pareto),
+            "mv_student_t" => Some(Self::MvStudentT),
+            "mv_student_t_chol" => Some(Self::MvStudentTChol),
+            "beta_proportion" => Some(Self::BetaProportion),
+            "logistic" => Some(Self::Logistic),
+            "gumbel" => Some(Self::Gumbel),
+            "zero_inflated_poisson" => Some(Self::ZeroInflatedPoisson),
+            "zero_inflated_neg_binomial" => Some(Self::ZeroInflatedNegBinomial),
+            "hurdle_poisson" => Some(Self::HurdlePoisson),
+            "hurdle_neg_binomial" => Some(Self::HurdleNegBinomial),
             _ => None,
         }
     }
@@ -304,7 +340,12 @@ impl DistFamily {
             | Self::OrderedSratio
             | Self::OrderedCratio
             | Self::OrderedAcat
-            | Self::Pareto => 2,
+            | Self::Pareto
+            | Self::BetaProportion
+            | Self::Logistic
+            | Self::Gumbel
+            | Self::ZeroInflatedPoisson
+            | Self::HurdlePoisson => 2,
             Self::StudentT
             | Self::BetaBinomial
             | Self::BetaBinomialLogit
@@ -312,7 +353,11 @@ impl DistFamily {
             | Self::ShiftedLogNormal
             | Self::ExGaussian
             | Self::AsymLaplace
-            | Self::GenExtremeValue => 3,
+            | Self::GenExtremeValue
+            | Self::MvStudentT
+            | Self::MvStudentTChol
+            | Self::ZeroInflatedNegBinomial
+            | Self::HurdleNegBinomial => 3,
             Self::Wiener => 4,
         }
     }
@@ -341,6 +386,8 @@ impl DistFamily {
             | Self::MvNormal
             | Self::MvNormalChol
             | Self::MvNormalPrec
+            | Self::MvStudentT
+            | Self::MvStudentTChol
             | Self::Multinomial
             | Self::MultinomialLogit
             | Self::DirichletMultinomial => 1,
@@ -374,6 +421,10 @@ impl DistFamily {
                 | Self::OrderedSratio
                 | Self::OrderedCratio
                 | Self::OrderedAcat
+                | Self::ZeroInflatedPoisson
+                | Self::ZeroInflatedNegBinomial
+                | Self::HurdlePoisson
+                | Self::HurdleNegBinomial
         )
     }
 
@@ -432,6 +483,15 @@ impl DistFamily {
             Self::OrderedAcat => 50,
             Self::Wiener => 51,
             Self::Pareto => 52,
+            Self::MvStudentT => 53,
+            Self::MvStudentTChol => 54,
+            Self::BetaProportion => 55,
+            Self::Logistic => 56,
+            Self::Gumbel => 57,
+            Self::ZeroInflatedPoisson => 58,
+            Self::ZeroInflatedNegBinomial => 59,
+            Self::HurdlePoisson => 60,
+            Self::HurdleNegBinomial => 61,
         };
         enc.write_tag(tag);
     }

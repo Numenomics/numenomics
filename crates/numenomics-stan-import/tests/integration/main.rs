@@ -8,3 +8,4 @@ mod issue_195;
 mod lpmf_and_2d_recurrences;
 mod soundness;
 mod stan_import_conformance;
+mod v010_t1_6_t1_7_stan_roundtrip;

@@ -2,13 +2,14 @@
 
 use crate::env::{DataEnv, ParamEnv};
 use crate::math::{
-    cauchit_inv, cholesky_lower, cloglog_inv, dirichlet_logp, dirichlet_multinomial_logp, erfcx_fn,
-    lgamma, lkj_corr_chol_logp, log_add_exp, log_bessel_i0, log_diff_exp, log_mix_with_opts,
-    log_sum_exp, matrix_inverse_ref, multinomial_logit_logp, multinomial_logp, mv_normal_chol_logp,
-    mv_normal_logp, mv_normal_mix_logp, mv_normal_prec_logp, mv_student_t_logp,
-    mv_student_t_mix_logp, ordered_acat_logp, ordered_cratio_logp, ordered_logistic_logp,
-    ordered_probit_logp, ordered_sratio_logp, phi_approx, qr_thin_ref, scalar_dist_cens_logp,
-    scalar_dist_logp, scalar_dist_trunc_logp, sigmoid, softplus, std_normal_lcdf, tan_half_inv,
+    cauchit_inv, check_symmetric_covariance, cholesky_lower, cloglog_inv, dirichlet_logp,
+    dirichlet_multinomial_logp, erfcx_fn, lgamma, lkj_corr_chol_logp, log_add_exp, log_bessel_i0,
+    log_diff_exp, log_mix_with_opts, log_sum_exp, matrix_inverse_ref, multinomial_logit_logp,
+    multinomial_logp, mv_normal_chol_logp, mv_normal_logp, mv_normal_mix_logp, mv_normal_prec_logp,
+    mv_student_t_chol_logp, mv_student_t_logp, mv_student_t_mix_logp, ordered_acat_logp,
+    ordered_cratio_logp, ordered_logistic_logp, ordered_probit_logp, ordered_sratio_logp,
+    phi_approx, qr_thin_ref, scalar_dist_cens_logp, scalar_dist_logp, scalar_dist_trunc_logp,
+    sigmoid, softplus, solve_lower, std_normal_lcdf, symmetric_eigen_jacobi, tan_half_inv,
     wiener_lccdf_logp,
 };
 use crate::tensor::{
@@ -17,10 +18,10 @@ use crate::tensor::{
 };
 use numenomics_model::{
     Atom, DensityKernel, DimId, DistFamily, DistModifier, Dtype, Evaluator, ExprId, ExprKind,
-    FactorKind, FaultKind, GpKernel, Layout, LinOp, Literal, MATRIX_INVERSE_KERNEL, MapOp, Model,
-    Outcome, PotentialRole, QR_THIN_Q_KERNEL, QR_THIN_R_KERNEL, SCATTER_KERNEL, ScanOutput, Size,
-    SourceSpan, Support, VEC_LIKE_KERNEL, VarId, VarKind, VarLayout, infer_expr_dims,
-    is_ode_kernel, parse_user_ode_kernel,
+    FactorKind, FaultKind, GpKernel, Layout, LinOp, LinalgKernel, Literal, MATRIX_INVERSE_KERNEL,
+    MapOp, Model, Outcome, PotentialRole, QR_THIN_Q_KERNEL, QR_THIN_R_KERNEL, SCATTER_KERNEL,
+    ScanOutput, Size, SourceSpan, Support, VEC_LIKE_KERNEL, VarId, VarKind, VarLayout,
+    infer_expr_dims, is_ode_kernel, parse_user_ode_kernel,
 };
 use std::collections::BTreeMap;
 
@@ -1139,6 +1140,8 @@ impl<'a> EvalContext<'a> {
                     | DistFamily::MvNormal
                     | DistFamily::MvNormalChol
                     | DistFamily::MvNormalPrec
+                    | DistFamily::MvStudentT
+                    | DistFamily::MvStudentTChol
             )
         {
             return Outcome::Fault {
@@ -1303,6 +1306,37 @@ impl<'a> EvalContext<'a> {
                     DistFamily::MvNormal => mv_normal_logp(&x, &mu, &mat, site),
                     DistFamily::MvNormalChol => mv_normal_chol_logp(&x, &mu, &mat, site),
                     DistFamily::MvNormalPrec => mv_normal_prec_logp(&x, &mu, &mat, site),
+                    _ => unreachable!(),
+                }
+            }
+            DistFamily::MvStudentT | DistFamily::MvStudentTChol => {
+                let x = match val_t.to_f64_vec(site) {
+                    Ok(v) => v,
+                    Err(o) => return o,
+                };
+                let nu = match arg_ts[0].to_scalar(site).and_then(|s| s.as_f64(site)) {
+                    Ok(v) => v,
+                    Err(o) => return o,
+                };
+                let mu = if arg_ts[1].is_scalar() {
+                    let m0 = match arg_ts[1].to_scalar(site).and_then(|s| s.as_f64(site)) {
+                        Ok(v) => v,
+                        Err(o) => return o,
+                    };
+                    vec![m0; x.len()]
+                } else {
+                    match arg_ts[1].to_f64_vec(site) {
+                        Ok(v) => v,
+                        Err(o) => return o,
+                    }
+                };
+                let mat = match arg_ts[2].to_f64_vec(site) {
+                    Ok(v) => v,
+                    Err(o) => return o,
+                };
+                match family {
+                    DistFamily::MvStudentT => mv_student_t_logp(&x, nu, &mu, &mat, site),
+                    DistFamily::MvStudentTChol => mv_student_t_chol_logp(&x, nu, &mu, &mat, site),
                     _ => unreachable!(),
                 }
             }
@@ -1944,6 +1978,12 @@ impl<'a> EvalContext<'a> {
                             evaluated.push(self.eval_expr_inner(a, custom_kernel.as_deref_mut())?);
                         }
                         eval_density_kernel(density, &evaluated, site)
+                    } else if let Some(linalg) = LinalgKernel::from_name(&kernel.0) {
+                        let mut evaluated = Vec::with_capacity(args.len());
+                        for a in args {
+                            evaluated.push(self.eval_expr_inner(a, custom_kernel.as_deref_mut())?);
+                        }
+                        eval_linalg_kernel(linalg, &evaluated, site)
                     } else if custom_kernel.is_some() {
                         let mut evaluated = Vec::with_capacity(args.len());
                         for a in args {
@@ -2706,6 +2746,7 @@ const fn literal_to_scalar(lit: Literal) -> Scalar {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn eval_unary_f64(op: MapOp, x: f64, site: SourceSpan) -> Result<f64, Outcome> {
     let y = match op {
         MapOp::Exp => x.exp(),
@@ -2786,6 +2827,8 @@ fn eval_unary_f64(op: MapOp, x: f64, site: SourceSpan) -> Result<f64, Outcome> {
         MapOp::CauchitInv => cauchit_inv(x),
         MapOp::CloglogInv => cloglog_inv(x),
         MapOp::TanHalfInv => tan_half_inv(x),
+        MapOp::Floor => x.floor(),
+        MapOp::Ceil => x.ceil(),
         _ => {
             return Err(Outcome::Fault {
                 site,
@@ -2955,6 +2998,7 @@ fn eval_binary_scalar(
             fa / fb
         }
         MapOp::Pow => fa.powf(fb),
+        MapOp::Hypot => fa.hypot(fb),
         MapOp::LogAddExp => log_add_exp(fa, fb),
         MapOp::LogDiffExp => {
             if fa < fb {
@@ -3101,6 +3145,13 @@ fn eval_density_kernel(
             let cov = args[3].to_f64_vec(site)?;
             mv_student_t_logp(&x, nu, &mu, &cov, site)
         }
+        DensityKernel::MvStudentTCholLpdf => {
+            let x = args[0].to_f64_vec(site)?;
+            let nu = args[1].to_scalar(site)?.as_f64(site)?;
+            let mu = args[2].to_f64_vec(site)?;
+            let l = args[3].to_f64_vec(site)?;
+            mv_student_t_chol_logp(&x, nu, &mu, &l, site)
+        }
         DensityKernel::MvNormalMixLpdf => {
             let x = args[0].to_f64_vec(site)?;
             let log_w = args[1].to_f64_vec(site)?;
@@ -3214,6 +3265,343 @@ fn eval_density_kernel(
     match outcome {
         Outcome::Finite(v) => Ok(Tensor::scalar(Scalar::Real(v))),
         other => Err(other),
+    }
+}
+
+fn check_all_finite_vec(data: &[f64], label: &str, site: SourceSpan) -> Result<(), Outcome> {
+    if let Some(&bad) = data.iter().find(|v| !v.is_finite()) {
+        return Err(Outcome::Fault {
+            site,
+            kind: if bad.is_nan() {
+                FaultKind::NaN
+            } else {
+                FaultKind::Infinity
+            },
+            message: format!("non-finite entry in `{label}`"),
+        });
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines, clippy::many_single_char_names)]
+fn eval_linalg_kernel(
+    linalg: LinalgKernel,
+    args: &[Tensor],
+    site: SourceSpan,
+) -> Result<Tensor, Outcome> {
+    let name = linalg.as_str();
+    let arg_dims: Vec<&[DimId]> = args.iter().map(|t| t.dims.as_slice()).collect();
+    let out_dims = linalg.infer_dims(&arg_dims).map_err(|msg| Outcome::Fault {
+        site,
+        kind: FaultKind::DimensionMismatch,
+        message: msg,
+    })?;
+    match linalg {
+        LinalgKernel::Cholesky => {
+            let n = args[0].shape[0];
+            let a = args[0].to_f64_vec(site)?;
+            check_symmetric_covariance(n, &a, name, site)?;
+            let Some(l) = cholesky_lower(n, &a) else {
+                return Err(Outcome::OutsideSupport);
+            };
+            check_all_finite_vec(&l, name, site)?;
+            Ok(Tensor {
+                dims: out_dims,
+                shape: vec![n, n],
+                data: l.into_iter().map(Scalar::Real).collect(),
+            })
+        }
+        LinalgKernel::SolveLower => {
+            let n = args[0].shape[0];
+            let l = args[0].to_f64_vec(site)?;
+            let b = args[1].to_f64_vec(site)?;
+            check_all_finite_vec(&l, name, site)?;
+            check_all_finite_vec(&b, name, site)?;
+            // Require strictly positive diagonal `L_ii > 0` (upper triangle ignored, matching ArrayMap::SolveLower).
+            for i in 0..n {
+                if l[i * n + i] <= 0.0 || !l[i * n + i].is_finite() {
+                    return Err(Outcome::OutsideSupport);
+                }
+            }
+            if args[1].shape.len() == 1 {
+                let Some(y) = solve_lower(n, &l, &b) else {
+                    return Err(Outcome::OutsideSupport);
+                };
+                check_all_finite_vec(&y, name, site)?;
+                Ok(Tensor {
+                    dims: out_dims,
+                    shape: vec![n],
+                    data: y.into_iter().map(Scalar::Real).collect(),
+                })
+            } else {
+                let c = args[1].shape[1];
+                let mut out = vec![0.0_f64; n * c];
+                let mut col_rhs = vec![0.0_f64; n];
+                for j in 0..c {
+                    for i in 0..n {
+                        col_rhs[i] = b[i * c + j];
+                    }
+                    let Some(col_sol) = solve_lower(n, &l, &col_rhs) else {
+                        return Err(Outcome::OutsideSupport);
+                    };
+                    for i in 0..n {
+                        out[i * c + j] = col_sol[i];
+                    }
+                }
+                check_all_finite_vec(&out, name, site)?;
+                Ok(Tensor {
+                    dims: out_dims,
+                    shape: vec![n, c],
+                    data: out.into_iter().map(Scalar::Real).collect(),
+                })
+            }
+        }
+        LinalgKernel::LowerSelfTranspose => {
+            let n = args[0].shape[0];
+            let l = args[0].to_f64_vec(site)?;
+            check_all_finite_vec(&l, name, site)?;
+            let mut out = vec![0.0_f64; n * n];
+            for i in 0..n {
+                for j in 0..=i {
+                    let mut s = 0.0_f64;
+                    for k in 0..=j {
+                        s += l[i * n + k] * l[j * n + k];
+                    }
+                    out[i * n + j] = s;
+                    out[j * n + i] = s;
+                }
+            }
+            check_all_finite_vec(&out, name, site)?;
+            Ok(Tensor {
+                dims: out_dims,
+                shape: vec![n, n],
+                data: out.into_iter().map(Scalar::Real).collect(),
+            })
+        }
+        LinalgKernel::EigenvaluesSym | LinalgKernel::EigenvectorsSym => {
+            let n = args[0].shape[0];
+            let a = args[0].to_f64_vec(site)?;
+            check_symmetric_covariance(n, &a, name, site)?;
+            let Some((vals, vecs)) = symmetric_eigen_jacobi(n, &a) else {
+                return Err(Outcome::OutsideSupport);
+            };
+            if linalg == LinalgKernel::EigenvaluesSym {
+                Ok(Tensor {
+                    dims: out_dims,
+                    shape: vec![n],
+                    data: vals.into_iter().map(Scalar::Real).collect(),
+                })
+            } else {
+                Ok(Tensor {
+                    dims: out_dims,
+                    shape: vec![n, n],
+                    data: vecs.into_iter().map(Scalar::Real).collect(),
+                })
+            }
+        }
+        LinalgKernel::LogDeterminant => {
+            let n = args[0].shape[0];
+            let a = args[0].to_f64_vec(site)?;
+            check_symmetric_covariance(n, &a, name, site)?;
+            let Some(l) = cholesky_lower(n, &a) else {
+                return Err(Outcome::OutsideSupport);
+            };
+            let log_det: f64 = 2.0 * (0..n).map(|i| l[i * n + i].ln()).sum::<f64>();
+            if !log_det.is_finite() {
+                return Err(Outcome::OutsideSupport);
+            }
+            Ok(Tensor::scalar(Scalar::Real(log_det)))
+        }
+        LinalgKernel::QuadForm => {
+            let n = args[0].shape[0];
+            let a = args[0].to_f64_vec(site)?;
+            let b = args[1].to_f64_vec(site)?;
+            check_all_finite_vec(&a, name, site)?;
+            check_all_finite_vec(&b, name, site)?;
+            if args[1].shape.len() == 1 {
+                let mut acc = 0.0_f64;
+                for i in 0..n {
+                    let mut row_dot = 0.0_f64;
+                    for j in 0..n {
+                        row_dot += a[i * n + j] * b[j];
+                    }
+                    acc += b[i] * row_dot;
+                }
+                check_all_finite_vec(&[acc], name, site)?;
+                Ok(Tensor::scalar(Scalar::Real(acc)))
+            } else {
+                let c = args[1].shape[1];
+                let mut ab = vec![0.0_f64; n * c];
+                for i in 0..n {
+                    for k in 0..c {
+                        let mut s = 0.0_f64;
+                        for j in 0..n {
+                            s += a[i * n + j] * b[j * c + k];
+                        }
+                        ab[i * c + k] = s;
+                    }
+                }
+                let mut out = vec![0.0_f64; c * c];
+                for p in 0..c {
+                    for q in 0..c {
+                        let mut s = 0.0_f64;
+                        for i in 0..n {
+                            s += b[i * c + p] * ab[i * c + q];
+                        }
+                        out[p * c + q] = s;
+                    }
+                }
+                check_all_finite_vec(&out, name, site)?;
+                Ok(Tensor {
+                    dims: out_dims,
+                    shape: vec![c, c],
+                    data: out.into_iter().map(Scalar::Real).collect(),
+                })
+            }
+        }
+        LinalgKernel::Tcrossprod => {
+            let (r, c) = (args[0].shape[0], args[0].shape[1]);
+            let a = args[0].to_f64_vec(site)?;
+            check_all_finite_vec(&a, name, site)?;
+            let mut out = vec![0.0_f64; r * r];
+            for i in 0..r {
+                for j in 0..=i {
+                    let mut s = 0.0_f64;
+                    for k in 0..c {
+                        s += a[i * c + k] * a[j * c + k];
+                    }
+                    out[i * r + j] = s;
+                    out[j * r + i] = s;
+                }
+            }
+            check_all_finite_vec(&out, name, site)?;
+            Ok(Tensor {
+                dims: out_dims,
+                shape: vec![r, r],
+                data: out.into_iter().map(Scalar::Real).collect(),
+            })
+        }
+        LinalgKernel::Crossprod => {
+            let (r, c) = (args[0].shape[0], args[0].shape[1]);
+            let a = args[0].to_f64_vec(site)?;
+            check_all_finite_vec(&a, name, site)?;
+            let mut out = vec![0.0_f64; c * c];
+            for i in 0..c {
+                for j in 0..=i {
+                    let mut s = 0.0_f64;
+                    for k in 0..r {
+                        s += a[k * c + i] * a[k * c + j];
+                    }
+                    out[i * c + j] = s;
+                    out[j * c + i] = s;
+                }
+            }
+            check_all_finite_vec(&out, name, site)?;
+            Ok(Tensor {
+                dims: out_dims,
+                shape: vec![c, c],
+                data: out.into_iter().map(Scalar::Real).collect(),
+            })
+        }
+        LinalgKernel::DiagPreMultiply => {
+            let (r, c) = (args[1].shape[0], args[1].shape[1]);
+            let v = args[0].to_f64_vec(site)?;
+            let m = args[1].to_f64_vec(site)?;
+            check_all_finite_vec(&v, name, site)?;
+            check_all_finite_vec(&m, name, site)?;
+            let mut out = vec![0.0_f64; r * c];
+            for i in 0..r {
+                let vi = v[i];
+                for j in 0..c {
+                    out[i * c + j] = vi * m[i * c + j];
+                }
+            }
+            check_all_finite_vec(&out, name, site)?;
+            Ok(Tensor {
+                dims: out_dims,
+                shape: vec![r, c],
+                data: out.into_iter().map(Scalar::Real).collect(),
+            })
+        }
+        LinalgKernel::DiagPostMultiply => {
+            let (r, c) = (args[0].shape[0], args[0].shape[1]);
+            let m = args[0].to_f64_vec(site)?;
+            let v = args[1].to_f64_vec(site)?;
+            check_all_finite_vec(&m, name, site)?;
+            check_all_finite_vec(&v, name, site)?;
+            let mut out = vec![0.0_f64; r * c];
+            for i in 0..r {
+                for j in 0..c {
+                    out[i * c + j] = m[i * c + j] * v[j];
+                }
+            }
+            check_all_finite_vec(&out, name, site)?;
+            Ok(Tensor {
+                dims: out_dims,
+                shape: vec![r, c],
+                data: out.into_iter().map(Scalar::Real).collect(),
+            })
+        }
+        LinalgKernel::Trace => {
+            let n = args[0].shape[0];
+            let a = args[0].to_f64_vec(site)?;
+            check_all_finite_vec(&a, name, site)?;
+            let tr: f64 = (0..n).map(|i| a[i * n + i]).sum();
+            check_all_finite_vec(&[tr], name, site)?;
+            Ok(Tensor::scalar(Scalar::Real(tr)))
+        }
+        LinalgKernel::Diagonal => {
+            let n = args[0].shape[0];
+            let a = args[0].to_f64_vec(site)?;
+            check_all_finite_vec(&a, name, site)?;
+            let diag: Vec<Scalar> = (0..n).map(|i| Scalar::Real(a[i * n + i])).collect();
+            Ok(Tensor {
+                dims: out_dims,
+                shape: vec![n],
+                data: diag,
+            })
+        }
+        LinalgKernel::CumulativeSum => {
+            let n = args[0].shape[0];
+            let x = args[0].to_f64_vec(site)?;
+            check_all_finite_vec(&x, name, site)?;
+            let mut out = Vec::with_capacity(n);
+            let mut acc = 0.0_f64;
+            for &xi in &x {
+                acc += xi;
+                out.push(acc);
+            }
+            check_all_finite_vec(&out, name, site)?;
+            Ok(Tensor {
+                dims: out_dims,
+                shape: vec![n],
+                data: out.into_iter().map(Scalar::Real).collect(),
+            })
+        }
+        LinalgKernel::Variance | LinalgKernel::Sd => {
+            let x = args[0].to_f64_vec(site)?;
+            check_all_finite_vec(&x, name, site)?;
+            if x.is_empty() {
+                return Err(Outcome::Fault {
+                    site,
+                    kind: FaultKind::DomainError,
+                    message: format!("`{name}` requires a non-empty tensor"),
+                });
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let n = x.len() as f64;
+            let mean = x.iter().sum::<f64>() / n;
+            let ss: f64 = x.iter().map(|&v| (v - mean) * (v - mean)).sum();
+            let denom = if x.len() > 1 { n - 1.0 } else { 1.0 };
+            let var = ss / denom;
+            let res = if linalg == LinalgKernel::Sd {
+                var.sqrt()
+            } else {
+                var
+            };
+            check_all_finite_vec(&[res], name, site)?;
+            Ok(Tensor::scalar(Scalar::Real(res)))
+        }
     }
 }
 

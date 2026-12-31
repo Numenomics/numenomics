@@ -2179,6 +2179,8 @@ fn eval_dist_linpred(
         | DistFamily::LogNormal
         | DistFamily::Cauchy
         | DistFamily::Laplace
+        | DistFamily::Logistic
+        | DistFamily::Gumbel
         | DistFamily::SkewNormal
         | DistFamily::OrderedLogistic
         | DistFamily::OrderedProbit
@@ -2186,9 +2188,13 @@ fn eval_dist_linpred(
         | DistFamily::OrderedCratio
         | DistFamily::OrderedAcat => Ok(vec![sarg(0)?]),
         DistFamily::BinomialLogit | DistFamily::StudentT => Ok(vec![sarg(1)?]),
-        DistFamily::Bernoulli => Ok(vec![safe_logit(sarg(0)?)]),
+        DistFamily::Bernoulli | DistFamily::BetaProportion => Ok(vec![safe_logit(sarg(0)?)]),
         DistFamily::Binomial => Ok(vec![safe_logit(sarg(1)?)]),
         DistFamily::Poisson | DistFamily::NegBinomial2 => Ok(vec![sarg(0)?.max(1e-300).ln()]),
+        DistFamily::ZeroInflatedPoisson
+        | DistFamily::ZeroInflatedNegBinomial
+        | DistFamily::HurdlePoisson
+        | DistFamily::HurdleNegBinomial => Ok(vec![sarg(1)?.max(1e-300).ln()]),
         DistFamily::Exponential => Ok(vec![-sarg(0)?.max(1e-300).ln()]),
         DistFamily::Gamma => Ok(vec![sarg(0)?.max(1e-300).ln() - sarg(1)?.max(1e-300).ln()]),
         DistFamily::Beta => {
@@ -2199,6 +2205,7 @@ fn eval_dist_linpred(
         DistFamily::MvNormal | DistFamily::MvNormalChol | DistFamily::MvNormalPrec => {
             mv_location(args, site)
         }
+        DistFamily::MvStudentT | DistFamily::MvStudentTChol => mv_location(&args[1..], site),
         other => Err(format!(
             "linpred does not yet support distribution {}",
             other.as_str()
@@ -2218,7 +2225,26 @@ fn eval_dist_epred(
         | DistFamily::Poisson
         | DistFamily::NegBinomial2
         | DistFamily::Normal
-        | DistFamily::Laplace => Ok(vec![sarg(0)?]),
+        | DistFamily::Laplace
+        | DistFamily::Logistic
+        | DistFamily::BetaProportion => Ok(vec![sarg(0)?]),
+        DistFamily::Gumbel => Ok(vec![sarg(0)? + std::f64::consts::EULER_GAMMA * sarg(1)?]),
+        DistFamily::ZeroInflatedPoisson | DistFamily::ZeroInflatedNegBinomial => {
+            Ok(vec![(1.0 - sarg(0)?) * sarg(1)?])
+        }
+        DistFamily::HurdlePoisson => {
+            let theta = sarg(0)?;
+            let lambda = sarg(1)?;
+            let one_minus_p0 = -(-lambda).exp_m1();
+            Ok(vec![(1.0 - theta) * lambda / one_minus_p0])
+        }
+        DistFamily::HurdleNegBinomial => {
+            let theta = sarg(0)?;
+            let mu = sarg(1)?;
+            let phi = sarg(2)?;
+            let one_minus_p0 = -(-phi * (mu / phi).ln_1p()).exp_m1();
+            Ok(vec![(1.0 - theta) * mu / one_minus_p0])
+        }
         DistFamily::BinomialLogit => Ok(vec![sarg(0)? * sigmoid(sarg(1)?)]),
         DistFamily::Binomial => Ok(vec![sarg(0)? * sarg(1)?]),
         DistFamily::PoissonLog | DistFamily::NegBinomial2Log => Ok(vec![sarg(0)?.exp()]),
@@ -2248,6 +2274,7 @@ fn eval_dist_epred(
         DistFamily::MvNormal | DistFamily::MvNormalChol | DistFamily::MvNormalPrec => {
             mv_location(args, site)
         }
+        DistFamily::MvStudentT | DistFamily::MvStudentTChol => mv_location(&args[1..], site),
         other => Err(format!(
             "epred does not yet support distribution {}",
             other.as_str()

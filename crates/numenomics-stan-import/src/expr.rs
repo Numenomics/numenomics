@@ -212,6 +212,8 @@ pub(crate) enum VarKind {
         param: bool,
         /// It is defined for all data and every draw.
         defined: bool,
+        /// It is provably symmetric for every draw.
+        symmetric: bool,
     },
     /// Carry binder inside `scan_all`.
     Carry {
@@ -786,8 +788,19 @@ impl Expr {
             return true;
         }
         match &self.node {
-            Node::Kernel(..) | Node::Diag(..) => true,
+            Node::Kernel(..)
+            | Node::Diag(..)
+            | Node::Var {
+                kind: VarKind::Binding {
+                    symmetric: true, ..
+                },
+                ..
+            }
+            | Node::Call("lower_self_transpose" | "tcrossprod" | "crossprod", _) => true,
             Node::Dense(a) => a.is_symmetric(),
+            Node::Call("quad_form", args) if args.len() == 2 && args[1].ty.dims().len() == 2 => {
+                args[0].is_symmetric()
+            }
             Node::Fill(value, _) => value.ty.is_scalar(),
             Node::Bin(_, a, b) => {
                 (a.ty.is_scalar() || a.is_symmetric()) && (b.ty.is_scalar() || b.is_symmetric())

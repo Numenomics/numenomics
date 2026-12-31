@@ -414,16 +414,22 @@ impl Expr {
                     // Defined for every finite argument.
                     "exp" | "expm1" | "abs" | "square" | "tanh" | "sin" | "cos" | "atan"
                     | "sigmoid" | "log1p_exp" | "log_add_exp" | "Phi" | "phi_approx"
-                    | "cloglog_inv" | "select" => true,
+                    | "cloglog_inv" | "erfcx" | "log_bessel_i0" | "hypot" | "floor" | "ceil"
+                    | "select" => true,
                     _ => false,
                 }
             }
-            // Stan rejects a matrix that is not positive definite.
-            Node::Cholesky(_) => false,
+            // Stan rejects a matrix that is not positive definite / symmetric / positive-diagonal.
+            Node::Cholesky(_)
+            | Node::Call(
+                "solve_lower" | "log_determinant" | "eigenvalues_sym" | "eigenvectors_sym",
+                _,
+            ) => false,
             Node::Call(
                 "mv_normal_lpdf"
                 | "mv_normal_chol_lpdf"
                 | "mv_student_t_lpdf"
+                | "mv_student_t_chol_lpdf"
                 | "mv_normal_mix_lpdf"
                 | "mv_student_t_mix_lpdf",
                 args,

@@ -22,7 +22,7 @@ pub use check::{
     infer_expr_dims, is_subsequence,
 };
 pub use expr::{
-    Atom, DensityKernel, ExprKind, ExprNode, ExprStore, GpKernel, LinOp, Literal,
+    Atom, DensityKernel, ExprKind, ExprNode, ExprStore, GpKernel, LinOp, LinalgKernel, Literal,
     MATRIX_INVERSE_KERNEL, MapOp, ODE_BDF_TWO_POOL, ODE_BDF_USER_PREFIX, ODE_RK45_DEFAULT_ATOL,
     ODE_RK45_DEFAULT_MAX_STEPS, ODE_RK45_DEFAULT_RTOL, ODE_RK45_LOTKA_VOLTERRA,
     ODE_RK45_ONE_COMP_MM, ODE_RK45_SIR, ODE_RK45_USER_PREFIX, PsdStatus, QR_THIN_Q_KERNEL,

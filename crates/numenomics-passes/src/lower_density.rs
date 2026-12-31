@@ -23,7 +23,7 @@ use numenomics_ir::sparse_gaussian::{SparseGaussianPlan, SparseGaussianWorkspace
 use numenomics_ir::{CompiledDensity, ProgramScratch};
 use numenomics_model::{
     Atom, BijectorKind, Bounds, Density, DensityKernel, DimId, DistFamily, DistModifier, Dtype,
-    ExprId, ExprKind, Factor, FactorId, FactorKind, GpKernel, LinOp, Literal,
+    ExprId, ExprKind, Factor, FactorId, FactorKind, GpKernel, LinOp, LinalgKernel, Literal,
     MATRIX_INVERSE_KERNEL, MapOp, Model, ODE_RK45_DEFAULT_ATOL, ODE_RK45_DEFAULT_MAX_STEPS,
     ODE_RK45_DEFAULT_RTOL, ODE_RK45_LOTKA_VOLTERRA, ODE_RK45_ONE_COMP_MM, ODE_RK45_SIR,
     QR_THIN_Q_KERNEL, QR_THIN_R_KERNEL, ReduceOp, SCATTER_KERNEL, ScanOutput, Support,
@@ -2287,6 +2287,7 @@ impl<'a> LowerCtx<'a> {
                 }
                 MapOp::NormalCdf => elems[0].clone().normal_lcdf().exp(),
                 MapOp::Erfcx => self.erfcx_expr(&elems[0])?,
+                MapOp::LogBesselI0 => self.log_bessel_i0_expr(elems[0].clone())?,
                 MapOp::PhiApprox => {
                     let x = elems[0].clone();
                     let arg = Expr::c(0.07056) * x.clone().powi(3) + Expr::c(1.5976) * x;
@@ -2341,6 +2342,9 @@ impl<'a> LowerCtx<'a> {
                 }
                 MapOp::LogAddExp => elems[0].clone().log_add_exp(elems[1].clone()),
                 MapOp::LogDiffExp => elems[0].clone().log_diff_exp(elems[1].clone()),
+                MapOp::Hypot => self.builder.hypot(elems[0].clone(), elems[1].clone())?,
+                MapOp::Floor => self.builder.floor(elems[0].clone())?,
+                MapOp::Ceil => self.builder.ceil(elems[0].clone())?,
                 other => {
                     return Err(format!(
                         "MapOp::{other:?} is not yet supported in CompiledDensity lowering"
@@ -5706,11 +5710,15 @@ impl<'a> LowerCtx<'a> {
                 DensityKernel::NormalLpdf => self.lower_normal_lpdf_call(args),
                 DensityKernel::MvNormalLpdf => self.lower_mv_normal_lpdf_call(args, false),
                 DensityKernel::MvNormalCholLpdf => self.lower_mv_normal_lpdf_call(args, true),
-                DensityKernel::MvStudentTLpdf => self.lower_mv_student_t_lpdf_call(args),
+                DensityKernel::MvStudentTLpdf => self.lower_mv_student_t_lpdf_call(args, false),
+                DensityKernel::MvStudentTCholLpdf => self.lower_mv_student_t_lpdf_call(args, true),
                 DensityKernel::MvNormalMixLpdf => self.lower_mv_normal_mix_lpdf_call(args),
                 DensityKernel::MvStudentTMixLpdf => self.lower_mv_student_t_mix_lpdf_call(args),
                 DensityKernel::WienerLccdf => self.lower_wiener_lccdf_call(args),
             };
+        }
+        if let Some(linalg) = LinalgKernel::from_name(kernel) {
+            return self.lower_linalg_kernel_call(linalg, args);
         }
         if let Some((stiff, ode_id)) = numenomics_model::parse_user_ode_kernel(kernel) {
             if stiff {
@@ -5933,8 +5941,8 @@ impl<'a> LowerCtx<'a> {
                     Expr::c(f64::NEG_INFINITY),
                 )?;
                 let diff = (upper.clone() - lower_ij.clone()).abs();
-                let upper_abs = upper.abs();
-                let lower_abs = lower_ij.abs();
+                let upper_abs = upper.clone().abs();
+                let lower_abs = lower_ij.clone().abs();
                 let max_abs = self.cond_or(
                     BranchCmp::Gt,
                     upper_abs.clone(),
@@ -6124,37 +6132,525 @@ impl<'a> LowerCtx<'a> {
         Ok(SymTensor::scalar(self.builder.bind(&lp)?))
     }
 
-    fn lower_mv_student_t_lpdf_call(&mut self, args: &[ExprId]) -> Result<SymTensor, String> {
-        if args.len() != 4 {
-            return Err(format!(
-                "mv_student_t_lpdf expects 4 args (x, nu, mu, Sigma), got {}",
-                args.len()
-            ));
+    /// Branchless/branch-isolated symmetry witness for a square `dim x dim` matrix:
+    /// evaluates to `0.0` when symmetric within `MATRIX_STRUCTURE_TOL` (and finite) and `NaN`
+    /// otherwise, so non-symmetric dynamic matrices fail closed in any expression context.
+    fn symmetry_nan_witness(&mut self, dim: usize, mat: &[Expr]) -> Result<Expr, String> {
+        let mut witness: Option<Expr> = None;
+        for row in 0..dim {
+            for col in (row + 1)..dim {
+                let upper = mat[row * dim + col].clone();
+                let lower_ij = mat[col * dim + row].clone();
+                if let (Some(u), Some(l)) = (upper.as_const(), lower_ij.as_const()) {
+                    if !u.is_finite() || !l.is_finite() {
+                        return Ok(Expr::c(f64::NAN));
+                    }
+                    let scale = 1.0 + u.abs().max(l.abs());
+                    if (u - l).abs() > MATRIX_STRUCTURE_TOL * scale {
+                        return Ok(Expr::c(f64::NAN));
+                    }
+                    continue;
+                }
+                let diff = (upper.clone() - lower_ij.clone()).abs();
+                let upper_abs = upper.clone().abs();
+                let lower_abs = lower_ij.clone().abs();
+                let max_abs = upper_abs.fmax(lower_abs);
+                let tol = Expr::c(MATRIX_STRUCTURE_TOL) + Expr::c(MATRIX_STRUCTURE_TOL) * max_abs;
+                let pair_ok =
+                    self.cond_or(BranchCmp::Le, diff, tol, Expr::c(0.0), Expr::c(f64::NAN))?;
+                let finite_guard = assert_finite_expr(upper) + assert_finite_expr(lower_ij);
+                let term = self.builder.bind(&(finite_guard + pair_ok))?;
+                witness = Some(match witness {
+                    Some(prev) => prev + term,
+                    None => term,
+                });
+            }
         }
-        let x_t = self.lower_expr(args[0])?;
-        let nu = self.lower_expr(args[1])?.as_scalar()?.clone();
-        let mu_t = self.lower_expr(args[2])?;
-        let cov_t = self.lower_expr(args[3])?;
-        let dim = x_t.data.len();
-        if dim == 0 || mu_t.data.len() != dim || cov_t.data.len() != dim * dim {
+        Ok(witness.unwrap_or_else(|| Expr::c(0.0)))
+    }
+
+    /// Row-major dense matrix product `A (nrows x kdim) * B (kdim x ncols) -> (nrows x ncols)`
+    /// lowered directly through `ArrayMap::ConstMatMul` / `ArrayMap::MatMul`.
+    fn lower_matmul_row_major(
+        &mut self,
+        nrows: usize,
+        kdim: usize,
+        ncols: usize,
+        mat_a: &[Expr],
+        mat_b: &[Expr],
+    ) -> Result<Vec<Expr>, String> {
+        let a_const = mat_a.iter().all(|e| e.as_const().is_some());
+        let b_const = mat_b.iter().all(|e| e.as_const().is_some());
+        if a_const && b_const {
+            let mut out = Vec::with_capacity(nrows * ncols);
+            for i in 0..nrows {
+                for j in 0..ncols {
+                    let mut acc = 0.0_f64;
+                    for p in 0..kdim {
+                        acc += mat_a[i * kdim + p].as_const().unwrap()
+                            * mat_b[p * ncols + j].as_const().unwrap();
+                    }
+                    out.push(Expr::c(acc));
+                }
+            }
+            return Ok(out);
+        }
+        let mut b_cm = Vec::with_capacity(kdim * ncols);
+        for col in 0..ncols {
+            for row in 0..kdim {
+                b_cm.push(mat_b[row * ncols + col].clone());
+            }
+        }
+        let col_major_out = if a_const && !b_const {
+            let mut x_cm = vec![0.0_f64; nrows * kdim];
+            for row in 0..nrows {
+                for col in 0..kdim {
+                    x_cm[row + nrows * col] = mat_a[row * kdim + col].as_const().unwrap();
+                }
+            }
+            self.builder
+                .const_mat_mul(nrows, kdim, x_cm, ncols, &b_cm)?
+        } else {
+            let mut a_cm = Vec::with_capacity(nrows * kdim);
+            for col in 0..kdim {
+                for row in 0..nrows {
+                    a_cm.push(mat_a[row * kdim + col].clone());
+                }
+            }
+            self.builder
+                .mat_mul(nrows, kdim, ncols, [!a_const, !b_const], &a_cm, &b_cm)?
+        };
+        let mut row_major_out = Vec::with_capacity(nrows * ncols);
+        for row in 0..nrows {
+            for col in 0..ncols {
+                row_major_out.push(col_major_out[row + nrows * col].clone());
+            }
+        }
+        Ok(row_major_out)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn lower_linalg_kernel_call(
+        &mut self,
+        linalg: LinalgKernel,
+        args: &[ExprId],
+    ) -> Result<SymTensor, String> {
+        let mut lowered = Vec::with_capacity(args.len());
+        for &a in args {
+            lowered.push(self.lower_expr(a)?);
+        }
+        let dim_slices: Vec<&[DimId]> = lowered.iter().map(|t| t.dims.as_slice()).collect();
+        let out_dims = linalg.infer_dims(&dim_slices)?;
+        match linalg {
+            LinalgKernel::Cholesky => {
+                let a = &lowered[0];
+                let n = a.shape[0];
+                let Some((l_packed, all_const)) =
+                    self.cholesky_lower_packed_or_const(n, &a.data)?
+                else {
+                    return Ok(SymTensor::from_vec(
+                        out_dims,
+                        vec![n, n],
+                        vec![Expr::c(f64::NAN); n * n],
+                    ));
+                };
+                let sym_guard = if all_const {
+                    Expr::c(0.0)
+                } else {
+                    self.symmetry_nan_witness(n, &a.data)?
+                };
+                let mut out = Vec::with_capacity(n * n);
+                for i in 0..n {
+                    for j in 0..n {
+                        match j.cmp(&i) {
+                            std::cmp::Ordering::Less => {
+                                out.push(l_packed[packed_lower_idx(i, j)].clone());
+                            }
+                            std::cmp::Ordering::Equal => {
+                                let d = l_packed[packed_lower_idx(i, i)].clone();
+                                let v = if all_const {
+                                    d
+                                } else {
+                                    self.builder.bind(&(d + sym_guard.clone()))?
+                                };
+                                out.push(v);
+                            }
+                            std::cmp::Ordering::Greater => {
+                                out.push(Expr::c(0.0));
+                            }
+                        }
+                    }
+                }
+                Ok(SymTensor::from_vec(out_dims, vec![n, n], out))
+            }
+            LinalgKernel::SolveLower => {
+                let l_mat = &lowered[0];
+                let rhs = &lowered[1];
+                let n = l_mat.shape[0];
+                let mut l_packed = Vec::with_capacity(packed_lower_idx(n, 0));
+                let mut const_bad = false;
+                for i in 0..n {
+                    for j in 0..=i {
+                        let entry = l_mat.data[i * n + j].clone();
+                        if i == j {
+                            if let Some(cv) = entry.as_const() {
+                                if !(cv > 0.0 && cv.is_finite()) {
+                                    const_bad = true;
+                                }
+                                l_packed.push(entry);
+                            } else {
+                                let guarded = self
+                                    .builder
+                                    .bind(&(entry.clone() + entry.apply(UnOp::AssertPosFinite)))?;
+                                l_packed.push(guarded);
+                            }
+                        } else {
+                            l_packed.push(entry);
+                        }
+                    }
+                }
+                if const_bad {
+                    let out_shape = rhs.shape.clone();
+                    let len: usize = out_shape.iter().product();
+                    return Ok(SymTensor::from_vec(
+                        out_dims,
+                        out_shape,
+                        vec![Expr::c(f64::NAN); len],
+                    ));
+                }
+                if rhs.shape.len() == 1 {
+                    let sol = self.builder.solve_lower(n, &l_packed, &rhs.data)?;
+                    Ok(SymTensor::from_vec(out_dims, vec![n], sol))
+                } else {
+                    let c = rhs.shape[1];
+                    let mut rhs_cm = Vec::with_capacity(n * c);
+                    for col in 0..c {
+                        for row in 0..n {
+                            rhs_cm.push(rhs.data[row * c + col].clone());
+                        }
+                    }
+                    let sol_cm = if c == 1 {
+                        self.builder.solve_lower(n, &l_packed, &rhs_cm)?
+                    } else {
+                        self.builder.solve_lower_multi(n, c, &l_packed, &rhs_cm)?
+                    };
+                    let mut sol_row_major = Vec::with_capacity(n * c);
+                    for row in 0..n {
+                        for col in 0..c {
+                            sol_row_major.push(sol_cm[row + n * col].clone());
+                        }
+                    }
+                    Ok(SymTensor::from_vec(out_dims, vec![n, c], sol_row_major))
+                }
+            }
+            LinalgKernel::LowerSelfTranspose => {
+                let l_mat = &lowered[0];
+                let n = l_mat.shape[0];
+                let mut l_packed = Vec::with_capacity(packed_lower_idx(n, 0));
+                for i in 0..n {
+                    for j in 0..=i {
+                        l_packed.push(l_mat.data[i * n + j].clone());
+                    }
+                }
+                let sym_packed = self.builder.lower_self_transpose(n, &l_packed)?;
+                let mut out = Vec::with_capacity(n * n);
+                for i in 0..n {
+                    for j in 0..n {
+                        out.push(sym_packed[packed_lower_idx(i.max(j), i.min(j))].clone());
+                    }
+                }
+                Ok(SymTensor::from_vec(out_dims, vec![n, n], out))
+            }
+            LinalgKernel::EigenvaluesSym | LinalgKernel::EigenvectorsSym => {
+                let a = &lowered[0];
+                let n = a.shape[0];
+                let sym_guard = self.symmetry_nan_witness(n, &a.data)?;
+                if sym_guard.as_const().is_some_and(f64::is_nan) {
+                    let (shape, len) = if linalg == LinalgKernel::EigenvaluesSym {
+                        (vec![n], n)
+                    } else {
+                        (vec![n, n], n * n)
+                    };
+                    return Ok(SymTensor::from_vec(
+                        out_dims,
+                        shape,
+                        vec![Expr::c(f64::NAN); len],
+                    ));
+                }
+                let mut lower = Vec::with_capacity(packed_lower_idx(n, 0));
+                for i in 0..n {
+                    for j in 0..=i {
+                        lower.push(a.data[i * n + j].clone());
+                    }
+                }
+                let (vals, vecs_cm) = self.builder.eigen_sym(n, &lower)?;
+                let has_dynamic_guard = sym_guard.as_const().is_none();
+                if linalg == LinalgKernel::EigenvaluesSym {
+                    let out = if has_dynamic_guard {
+                        vals.into_iter()
+                            .map(|v| self.builder.bind(&(v + sym_guard.clone())))
+                            .collect::<Result<Vec<_>, _>>()?
+                    } else {
+                        vals
+                    };
+                    Ok(SymTensor::from_vec(out_dims, vec![n], out))
+                } else {
+                    let mut out = Vec::with_capacity(n * n);
+                    for i in 0..n {
+                        for j in 0..n {
+                            let v = vecs_cm[i + n * j].clone();
+                            let entry = if has_dynamic_guard {
+                                self.builder.bind(&(v + sym_guard.clone()))?
+                            } else {
+                                v
+                            };
+                            out.push(entry);
+                        }
+                    }
+                    Ok(SymTensor::from_vec(out_dims, vec![n, n], out))
+                }
+            }
+            LinalgKernel::LogDeterminant => {
+                let a = &lowered[0];
+                let n = a.shape[0];
+                let Some((l_packed, all_const)) =
+                    self.cholesky_lower_packed_or_const(n, &a.data)?
+                else {
+                    return Ok(SymTensor::scalar(Expr::c(f64::NAN)));
+                };
+                let log_det = Expr::c(2.0)
+                    * sum_exprs(
+                        (0..n)
+                            .map(|i| l_packed[packed_lower_idx(i, i)].clone().ln())
+                            .collect(),
+                    );
+                let res = if all_const {
+                    log_det
+                } else {
+                    let sym_guard = self.symmetry_nan_witness(n, &a.data)?;
+                    log_det + sym_guard
+                };
+                Ok(SymTensor::scalar(self.builder.bind(&res)?))
+            }
+            LinalgKernel::QuadForm => {
+                let a = &lowered[0];
+                let b = &lowered[1];
+                let n = a.shape[0];
+                if b.shape.len() == 1 {
+                    let ab = self.lower_matmul_row_major(n, n, 1, &a.data, &b.data)?;
+                    let dot = sum_exprs(
+                        b.data
+                            .iter()
+                            .zip(ab)
+                            .map(|(bi, abi)| bi.clone() * abi)
+                            .collect(),
+                    );
+                    Ok(SymTensor::scalar(self.builder.bind(&dot)?))
+                } else {
+                    let c = b.shape[1];
+                    let ab = self.lower_matmul_row_major(n, n, c, &a.data, &b.data)?;
+                    let mut bt = Vec::with_capacity(c * n);
+                    for col in 0..c {
+                        for row in 0..n {
+                            bt.push(b.data[row * c + col].clone());
+                        }
+                    }
+                    let out = self.lower_matmul_row_major(c, n, c, &bt, &ab)?;
+                    Ok(SymTensor::from_vec(out_dims, vec![c, c], out))
+                }
+            }
+            LinalgKernel::Tcrossprod => {
+                let a = &lowered[0];
+                let (r, c) = (a.shape[0], a.shape[1]);
+                let mut at = Vec::with_capacity(c * r);
+                for col in 0..c {
+                    for row in 0..r {
+                        at.push(a.data[row * c + col].clone());
+                    }
+                }
+                let out = self.lower_matmul_row_major(r, c, r, &a.data, &at)?;
+                Ok(SymTensor::from_vec(out_dims, vec![r, r], out))
+            }
+            LinalgKernel::Crossprod => {
+                let a = &lowered[0];
+                let (r, c) = (a.shape[0], a.shape[1]);
+                let mut at = Vec::with_capacity(c * r);
+                for col in 0..c {
+                    for row in 0..r {
+                        at.push(a.data[row * c + col].clone());
+                    }
+                }
+                let out = self.lower_matmul_row_major(c, r, c, &at, &a.data)?;
+                Ok(SymTensor::from_vec(out_dims, vec![c, c], out))
+            }
+            LinalgKernel::DiagPreMultiply => {
+                let v = &lowered[0];
+                let m = &lowered[1];
+                let (r, c) = (m.shape[0], m.shape[1]);
+                let mut out = Vec::with_capacity(r * c);
+                for i in 0..r {
+                    let vi = v.data[i].clone();
+                    for j in 0..c {
+                        out.push(
+                            self.builder
+                                .bind(&(vi.clone() * m.data[i * c + j].clone()))?,
+                        );
+                    }
+                }
+                Ok(SymTensor::from_vec(out_dims, vec![r, c], out))
+            }
+            LinalgKernel::DiagPostMultiply => {
+                let m = &lowered[0];
+                let v = &lowered[1];
+                let (r, c) = (m.shape[0], m.shape[1]);
+                let mut out = Vec::with_capacity(r * c);
+                for i in 0..r {
+                    for j in 0..c {
+                        out.push(
+                            self.builder
+                                .bind(&(m.data[i * c + j].clone() * v.data[j].clone()))?,
+                        );
+                    }
+                }
+                Ok(SymTensor::from_vec(out_dims, vec![r, c], out))
+            }
+            LinalgKernel::Trace => {
+                let a = &lowered[0];
+                let n = a.shape[0];
+                let tr = sum_exprs((0..n).map(|i| a.data[i * n + i].clone()).collect());
+                Ok(SymTensor::scalar(self.builder.bind(&tr)?))
+            }
+            LinalgKernel::Diagonal => {
+                let a = &lowered[0];
+                let n = a.shape[0];
+                let diag: Vec<Expr> = (0..n).map(|i| a.data[i * n + i].clone()).collect();
+                Ok(SymTensor::from_vec(out_dims, vec![n], diag))
+            }
+            LinalgKernel::CumulativeSum => {
+                let x = &lowered[0];
+                let n = x.shape[0];
+                let mut out = Vec::with_capacity(n);
+                let mut acc: Option<Expr> = None;
+                for xi in &x.data {
+                    let next = match acc {
+                        Some(prev) => self.builder.bind(&(prev + xi.clone()))?,
+                        None => xi.clone(),
+                    };
+                    acc = Some(next.clone());
+                    out.push(next);
+                }
+                Ok(SymTensor::from_vec(out_dims, vec![n], out))
+            }
+            LinalgKernel::Variance | LinalgKernel::Sd => {
+                let x = &lowered[0];
+                let len = x.data.len();
+                if len == 0 {
+                    return Err(format!("`{}` requires a non-empty tensor", linalg.as_str()));
+                }
+                #[allow(clippy::cast_precision_loss)]
+                let n_f = len as f64;
+                let mean = self
+                    .builder
+                    .bind(&(sum_exprs(x.data.clone()) / Expr::c(n_f)))?;
+                let ss = sum_exprs(
+                    x.data
+                        .iter()
+                        .map(|xi| (xi.clone() - mean.clone()).square())
+                        .collect(),
+                );
+                let denom = if len > 1 { n_f - 1.0 } else { 1.0 };
+                let var = ss / Expr::c(denom);
+                let res = if linalg == LinalgKernel::Sd {
+                    var.sqrt()
+                } else {
+                    var
+                };
+                Ok(SymTensor::scalar(self.builder.bind(&res)?))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn lower_mv_student_t_expr(
+        &mut self,
+        x_data: &[Expr],
+        nu: Expr,
+        mu_data: &[Expr],
+        mat_data: &[Expr],
+        is_chol: bool,
+    ) -> Result<Expr, String> {
+        let dim = x_data.len();
+        if dim == 0 || (mu_data.len() != dim && mu_data.len() != 1) || mat_data.len() != dim * dim {
             return Err(format!(
-                "mv_student_t_lpdf shape mismatch: x={dim}, mu={}, Sigma={}",
-                mu_t.data.len(),
-                cov_t.data.len()
+                "mv_student_t{} shape mismatch: x={dim}, mu={}, mat={}",
+                if is_chol { "_chol" } else { "" },
+                mu_data.len(),
+                mat_data.len()
             ));
         }
         if nu.as_const().is_some_and(|v| !v.is_finite() || v <= 0.0) {
-            return Ok(SymTensor::scalar(Expr::c(f64::NEG_INFINITY)));
+            return Ok(Expr::c(f64::NEG_INFINITY));
         }
-        let Some((l_packed, all_const)) = self.cholesky_lower_packed_or_const(dim, &cov_t.data)?
-        else {
-            return Ok(SymTensor::scalar(Expr::c(f64::NEG_INFINITY)));
+        let (l_packed, all_const) = if is_chol {
+            let mut packed = Vec::with_capacity(packed_lower_idx(dim, 0));
+            let mut all_c = true;
+            let mut const_mat = Vec::with_capacity(dim * dim);
+            for row in 0..dim {
+                for col in 0..dim {
+                    if let Some(val) = mat_data[row * dim + col].as_const() {
+                        const_mat.push(val);
+                    } else {
+                        all_c = false;
+                    }
+                    if col <= row {
+                        let entry = mat_data[row * dim + col].clone();
+                        if row == col && entry.as_const().is_none() {
+                            // Guard L_ii > 0 ahead of `solve_lower` so singular L_ii == 0 never divides by zero.
+                            let safe_d = self
+                                .builder
+                                .bind(&(entry.clone() + entry.apply(UnOp::AssertPosFinite)))?;
+                            packed.push(safe_d);
+                        } else {
+                            packed.push(entry);
+                        }
+                    }
+                }
+            }
+            if all_c {
+                if const_mat.iter().any(|v| !v.is_finite()) {
+                    return Ok(Expr::c(f64::NEG_INFINITY));
+                }
+                for row in 0..dim {
+                    let diag_r = const_mat[row * dim + row];
+                    if diag_r <= 0.0 {
+                        return Ok(Expr::c(f64::NEG_INFINITY));
+                    }
+                    for col in (row + 1)..dim {
+                        let upper = const_mat[row * dim + col];
+                        let diag_c = const_mat[col * dim + col];
+                        let diag_scale = diag_r.abs().max(diag_c.abs());
+                        if upper.abs() > MATRIX_STRUCTURE_TOL * (1.0 + diag_scale) {
+                            return Ok(Expr::c(f64::NEG_INFINITY));
+                        }
+                    }
+                }
+            }
+            (packed, all_c)
+        } else {
+            let Some(res) = self.cholesky_lower_packed_or_const(dim, mat_data)? else {
+                return Ok(Expr::c(f64::NEG_INFINITY));
+            };
+            res
         };
-        let diff: Vec<Expr> = x_t
-            .data
-            .iter()
-            .zip(&mu_t.data)
-            .map(|(xi, mi)| xi.clone() - mi.clone())
+        let diff: Vec<Expr> = (0..dim)
+            .map(|i| {
+                let mu_i = if mu_data.len() == 1 {
+                    &mu_data[0]
+                } else {
+                    &mu_data[i]
+                };
+                x_data[i].clone() - mu_i.clone()
+            })
             .collect();
         let whitened = self.builder.solve_lower(dim, &l_packed, &diff)?;
         let quad = self
@@ -6167,13 +6663,24 @@ impl<'a> LowerCtx<'a> {
         );
         #[allow(clippy::cast_precision_loss)]
         let d_f = dim as f64;
-        let half_nu = Expr::c(0.5) * nu.clone();
-        let half_nu_p_d = Expr::c(0.5) * (nu.clone() + Expr::c(d_f));
+        let safe_nu = if nu.as_const().is_some() {
+            nu.clone()
+        } else {
+            self.cond_or(
+                BranchCmp::Gt,
+                nu.clone(),
+                Expr::c(0.0),
+                nu.clone(),
+                Expr::c(1.0),
+            )?
+        };
+        let half_nu = Expr::c(0.5) * safe_nu.clone();
+        let half_nu_p_d = Expr::c(0.5) * (safe_nu.clone() + Expr::c(d_f));
         let mut lp = half_nu_p_d.clone().apply(UnOp::Lgamma)
             - half_nu.apply(UnOp::Lgamma)
-            - Expr::c(0.5 * d_f) * (nu.clone() * Expr::c(PI)).ln()
+            - Expr::c(0.5 * d_f) * (safe_nu.clone() * Expr::c(PI)).ln()
             - log_det
-            - half_nu_p_d * (quad / nu.clone()).apply(UnOp::Ln1p);
+            - half_nu_p_d * (quad / safe_nu).apply(UnOp::Ln1p);
         lp = self.cond_or(
             BranchCmp::Gt,
             nu.clone(),
@@ -6189,9 +6696,33 @@ impl<'a> LowerCtx<'a> {
             Expr::c(f64::NEG_INFINITY),
         )?;
         if !all_const {
-            lp = self.guard_symmetric_covariance(dim, &cov_t.data, lp)?;
+            lp = if is_chol {
+                self.guard_lower_triangular_chol(dim, mat_data, lp)?
+            } else {
+                self.guard_symmetric_covariance(dim, mat_data, lp)?
+            };
         }
-        Ok(SymTensor::scalar(self.builder.bind(&lp)?))
+        self.builder.bind(&lp)
+    }
+
+    fn lower_mv_student_t_lpdf_call(
+        &mut self,
+        args: &[ExprId],
+        is_chol: bool,
+    ) -> Result<SymTensor, String> {
+        if args.len() != 4 {
+            return Err(format!(
+                "mv_student_t{}_lpdf expects 4 args, got {}",
+                if is_chol { "_chol" } else { "" },
+                args.len()
+            ));
+        }
+        let x_t = self.lower_expr(args[0])?;
+        let nu = self.lower_expr(args[1])?.as_scalar()?.clone();
+        let mu_t = self.lower_expr(args[2])?;
+        let mat_t = self.lower_expr(args[3])?;
+        let lp = self.lower_mv_student_t_expr(&x_t.data, nu, &mu_t.data, &mat_t.data, is_chol)?;
+        Ok(SymTensor::scalar(lp))
     }
 
     fn lower_mv_normal_mix_lpdf_call(&mut self, args: &[ExprId]) -> Result<SymTensor, String> {
@@ -7212,6 +7743,19 @@ impl<'a> LowerCtx<'a> {
                     - Expr::c(0.5) * sum_exprs(quad_terms);
                 return self.emit_modified_scalar_lp(lp, modifier);
             }
+            DistFamily::MvStudentT | DistFamily::MvStudentTChol => {
+                let nu = args_t[0].as_scalar()?.clone();
+                let mu = &args_t[1];
+                let mat = &args_t[2];
+                let lp = self.lower_mv_student_t_expr(
+                    &val_t.data,
+                    nu,
+                    &mu.data,
+                    &mat.data,
+                    family == DistFamily::MvStudentTChol,
+                )?;
+                return self.emit_modified_scalar_lp(lp, modifier);
+            }
             DistFamily::Dirichlet => {
                 let alpha = &args_t[0];
                 let k = alpha.data.len();
@@ -7642,7 +8186,10 @@ impl<'a> LowerCtx<'a> {
 
         // Check if `value_expr` refers directly (or via plate/axis gather) to a `unit`
         // IntervalLogit(0, 1) variable for saturation-safe `Beta` / `Kumaraswamy` priors.
-        let unit_u_tensor = if matches!(family, DistFamily::Beta | DistFamily::Kumaraswamy) {
+        let unit_u_tensor = if matches!(
+            family,
+            DistFamily::Beta | DistFamily::BetaProportion | DistFamily::Kumaraswamy
+        ) {
             self.resolve_unit_u_tensor(value_expr)
         } else {
             None
@@ -7916,8 +8463,21 @@ impl<'a> LowerCtx<'a> {
             | DistFamily::NegBinomial2Log
             | DistFamily::SkewNormal
             | DistFamily::ShiftedLogNormal
-            | DistFamily::GenExtremeValue => {
+            | DistFamily::GenExtremeValue
+            | DistFamily::Logistic
+            | DistFamily::Gumbel => {
                 witnesses.push(self.witness_pos_finite(&args[1])?);
+            }
+            DistFamily::BetaProportion
+            | DistFamily::ZeroInflatedPoisson
+            | DistFamily::HurdlePoisson => {
+                self.push_unit_open_witnesses(&args[0], witnesses)?;
+                witnesses.push(self.witness_pos_finite(&args[1])?);
+            }
+            DistFamily::ZeroInflatedNegBinomial | DistFamily::HurdleNegBinomial => {
+                self.push_unit_open_witnesses(&args[0], witnesses)?;
+                witnesses.push(self.witness_pos_finite(&args[1])?);
+                witnesses.push(self.witness_pos_finite(&args[2])?);
             }
             DistFamily::ExGaussian => {
                 witnesses.push(self.witness_pos_finite(&args[1])?);
@@ -8028,7 +8588,9 @@ impl<'a> LowerCtx<'a> {
             | DistFamily::InvGaussian => {
                 witnesses.push(self.witness_pos_finite(x)?);
             }
-            DistFamily::Beta | DistFamily::Kumaraswamy if !has_unit_u => {
+            DistFamily::Beta | DistFamily::BetaProportion | DistFamily::Kumaraswamy
+                if !has_unit_u =>
+            {
                 self.push_unit_open_witnesses(x, &mut witnesses)?;
             }
             DistFamily::Uniform => {
@@ -8042,7 +8604,7 @@ impl<'a> LowerCtx<'a> {
                 witnesses.push(self.witness_gt(x, &args[1])?);
             }
             DistFamily::Pareto => {
-                witnesses.push(self.witness_gt(x, &args[0])?);
+                witnesses.push(self.witness_outside_cmp(BranchCmp::Lt, x, &args[0])?);
             }
             DistFamily::Bernoulli | DistFamily::BernoulliLogit => {
                 witnesses.push(self.witness_outside_cmp(BranchCmp::Lt, x, &Expr::c(0.0))?);
@@ -8058,7 +8620,11 @@ impl<'a> LowerCtx<'a> {
             DistFamily::Poisson
             | DistFamily::PoissonLog
             | DistFamily::NegBinomial2
-            | DistFamily::NegBinomial2Log => {
+            | DistFamily::NegBinomial2Log
+            | DistFamily::ZeroInflatedPoisson
+            | DistFamily::ZeroInflatedNegBinomial
+            | DistFamily::HurdlePoisson
+            | DistFamily::HurdleNegBinomial => {
                 witnesses.push(self.witness_outside_cmp(BranchCmp::Lt, x, &Expr::c(0.0))?);
             }
             _ => {}
@@ -8269,6 +8835,86 @@ impl<'a> LowerCtx<'a> {
                     - b.clone().apply(UnOp::Lgamma)
                     + (a - Expr::c(1.0)) * ln_x
                     + (b - Expr::c(1.0)) * ln_1mx)
+            }
+            DistFamily::BetaProportion => {
+                let (mu, kappa) = (args[0].clone(), args[1].clone());
+                let (ln_x, ln_1mx) = if let Some(u) = unit_u {
+                    (-(-u.clone()).softplus(), -u.softplus())
+                } else {
+                    (x.clone().ln(), (-x).apply(UnOp::Ln1p))
+                };
+                let alpha = self.builder.bind(&(mu.clone() * kappa.clone()))?;
+                let beta = self.builder.bind(&((Expr::c(1.0) - mu) * kappa.clone()))?;
+                Ok(kappa.apply(UnOp::Lgamma)
+                    - alpha.clone().apply(UnOp::Lgamma)
+                    - beta.clone().apply(UnOp::Lgamma)
+                    + (alpha - Expr::c(1.0)) * ln_x
+                    + (beta - Expr::c(1.0)) * ln_1mx)
+            }
+            DistFamily::Gumbel => {
+                let (mu, beta) = (args[0].clone(), args[1].clone());
+                let z = self.builder.bind(&((x - mu) / beta.clone()))?;
+                let body = -(z.clone() + (-z.clone()).exp()) - beta.ln();
+                self.cond_or(
+                    BranchCmp::Gt,
+                    z,
+                    Expr::c(-709.0),
+                    body,
+                    Expr::c(f64::NEG_INFINITY),
+                )
+            }
+            DistFamily::ZeroInflatedPoisson => {
+                let (theta, lambda) = (args[0].clone(), args[1].clone());
+                let log_1m_theta = self.builder.bind(&(-theta.clone()).apply(UnOp::Ln1p))?;
+                let zero_lp = theta
+                    .ln()
+                    .log_add_exp(log_1m_theta.clone() - lambda.clone());
+                let pos_lp = log_1m_theta + x.clone() * lambda.clone().ln()
+                    - lambda
+                    - (x.clone() + Expr::c(1.0)).apply(UnOp::Lgamma);
+                self.cond_or(BranchCmp::Le, x, Expr::c(0.0), zero_lp, pos_lp)
+            }
+            DistFamily::ZeroInflatedNegBinomial => {
+                let (theta, mu, phi) = (args[0].clone(), args[1].clone(), args[2].clone());
+                let log_1m_theta = self.builder.bind(&(-theta.clone()).apply(UnOp::Ln1p))?;
+                let log_p0 = self
+                    .builder
+                    .bind(&(-phi.clone() * (mu.clone() / phi.clone()).apply(UnOp::Ln1p)))?;
+                let zero_lp = theta
+                    .ln()
+                    .log_add_exp(log_1m_theta.clone() + log_p0.clone());
+                let pos_lp = log_1m_theta + (x.clone() + phi.clone()).apply(UnOp::Lgamma)
+                    - (x.clone() + Expr::c(1.0)).apply(UnOp::Lgamma)
+                    - phi.clone().apply(UnOp::Lgamma)
+                    - x.clone() * (phi / mu).apply(UnOp::Ln1p)
+                    + log_p0;
+                self.cond_or(BranchCmp::Le, x, Expr::c(0.0), zero_lp, pos_lp)
+            }
+            DistFamily::HurdlePoisson => {
+                let (theta, lambda) = (args[0].clone(), args[1].clone());
+                let zero_lp = theta.clone().ln();
+                let log_1m_p0 = Expr::c(0.0).log_diff_exp(-lambda.clone());
+                let pos_lp = (-theta).apply(UnOp::Ln1p) + x.clone() * lambda.clone().ln()
+                    - lambda
+                    - (x.clone() + Expr::c(1.0)).apply(UnOp::Lgamma)
+                    - log_1m_p0;
+                self.cond_or(BranchCmp::Le, x, Expr::c(0.0), zero_lp, pos_lp)
+            }
+            DistFamily::HurdleNegBinomial => {
+                let (theta, mu, phi) = (args[0].clone(), args[1].clone(), args[2].clone());
+                let zero_lp = theta.clone().ln();
+                let log_p0 = self
+                    .builder
+                    .bind(&(-phi.clone() * (mu.clone() / phi.clone()).apply(UnOp::Ln1p)))?;
+                let log_1m_p0 = Expr::c(0.0).log_diff_exp(log_p0.clone());
+                let pos_lp = (-theta).apply(UnOp::Ln1p)
+                    + (x.clone() + phi.clone()).apply(UnOp::Lgamma)
+                    - (x.clone() + Expr::c(1.0)).apply(UnOp::Lgamma)
+                    - phi.clone().apply(UnOp::Lgamma)
+                    - x.clone() * (phi / mu).apply(UnOp::Ln1p)
+                    + log_p0
+                    - log_1m_p0;
+                self.cond_or(BranchCmp::Le, x, Expr::c(0.0), zero_lp, pos_lp)
             }
             _ => scalar_dist_expr(family, x, args, unit_u),
         }
@@ -8741,6 +9387,9 @@ impl<'a> LowerCtx<'a> {
 
     /// Evaluates `ln I_0(kappa)` for `kappa >= 0` with full AD accuracy (`< 1e-14`).
     fn log_bessel_i0_expr(&mut self, kappa: Expr) -> Result<Expr, String> {
+        // I_0 is an even function: I_0(-x) = I_0(x). Bind |x| so both positive and
+        // negative arguments use the exact small/asymptotic branches and signed AD.
+        let ax = self.builder.bind(&kappa.clone().apply(UnOp::Abs))?;
         let horner = |coeffs: &[f64], x: &Expr| -> Expr {
             let mut acc = Expr::c(*coeffs.last().unwrap_or(&0.0));
             for &c in coeffs[..coeffs.len() - 1].iter().rev() {
@@ -8750,6 +9399,8 @@ impl<'a> LowerCtx<'a> {
         };
 
         // Small-argument power series on [0, 20]: I_0(x) = sum_{k=0}^{44} (x^2 / 4)^k / (k!)^2.
+        // Use `kappa.square()` directly (not `ax.square()`) so C^infinity 1st/2nd derivatives
+        // at kappa = 0 are preserved instead of being zeroed by `abs'(0) = 0`.
         let mut small_coeffs = [0.0_f64; 45];
         small_coeffs[0] = 1.0;
         for k in 1_usize..small_coeffs.len() {
@@ -8757,11 +9408,11 @@ impl<'a> LowerCtx<'a> {
             let kf = k as f64;
             small_coeffs[k] = small_coeffs[k - 1] / (kf * kf);
         }
-        let half_sq = Expr::c(0.25) * kappa.clone().square();
+        let half_sq = Expr::c(0.25) * kappa.square();
         let small_lp = horner(&small_coeffs, &half_sq).ln();
 
         // Large-argument asymptotic expansion on (20, +inf):
-        // ln I_0(x) = x - 0.5 ln(2*pi*x) + ln(sum_{k=0}^{16} a_k / x^k).
+        // ln I_0(x) = |x| - 0.5 ln(2*pi*|x|) + ln(sum_{k=0}^{16} a_k / |x|^k).
         let mut large_coeffs = [0.0_f64; 17];
         large_coeffs[0] = 1.0;
         for k in 1_usize..large_coeffs.len() {
@@ -8770,11 +9421,11 @@ impl<'a> LowerCtx<'a> {
             let odd = 2.0 * kf - 1.0;
             large_coeffs[k] = large_coeffs[k - 1] * (odd * odd) / (8.0 * kf);
         }
-        let inv = Expr::c(1.0) / kappa.clone();
-        let large_lp = kappa.clone() - Expr::c(HALF_LN_2PI) - Expr::c(0.5) * kappa.clone().ln()
+        let inv = Expr::c(1.0) / ax.clone();
+        let large_lp = ax.clone() - Expr::c(HALF_LN_2PI) - Expr::c(0.5) * ax.clone().ln()
             + horner(&large_coeffs, &inv).ln();
 
-        self.cond_or(BranchCmp::Le, kappa, Expr::c(20.0), small_lp, large_lp)
+        self.cond_or(BranchCmp::Le, ax, Expr::c(20.0), small_lp, large_lp)
     }
 
     fn emit_modified_scalar_lp(
@@ -8892,7 +9543,9 @@ impl<'a> LowerCtx<'a> {
             DistFamily::Normal
             | DistFamily::StudentT
             | DistFamily::Cauchy
-            | DistFamily::Laplace => Some(CdfSupport::Unbounded),
+            | DistFamily::Laplace
+            | DistFamily::Logistic
+            | DistFamily::Gumbel => Some(CdfSupport::Unbounded),
             DistFamily::HalfNormal
             | DistFamily::HalfCauchy
             | DistFamily::HalfStudentT
@@ -8905,9 +9558,16 @@ impl<'a> LowerCtx<'a> {
             | DistFamily::Gompertz => Some(CdfSupport::LowerBounded(Expr::c(0.0))),
             DistFamily::Pareto => Some(CdfSupport::LowerBounded(args[0].clone())),
             DistFamily::ShiftedLogNormal => Some(CdfSupport::LowerBounded(args[2].clone())),
-            DistFamily::Beta => Some(CdfSupport::Bounded(Expr::c(0.0), Expr::c(1.0))),
+            DistFamily::Beta | DistFamily::BetaProportion => {
+                Some(CdfSupport::Bounded(Expr::c(0.0), Expr::c(1.0)))
+            }
             DistFamily::Uniform => Some(CdfSupport::Bounded(args[0].clone(), args[1].clone())),
-            DistFamily::Poisson | DistFamily::NegBinomial2 => Some(CdfSupport::DiscreteNonNeg),
+            DistFamily::Poisson
+            | DistFamily::NegBinomial2
+            | DistFamily::ZeroInflatedPoisson
+            | DistFamily::ZeroInflatedNegBinomial
+            | DistFamily::HurdlePoisson
+            | DistFamily::HurdleNegBinomial => Some(CdfSupport::DiscreteNonNeg),
             DistFamily::Binomial => Some(CdfSupport::DiscreteBounded(args[0].clone())),
             _ => None,
         }
@@ -8915,6 +9575,7 @@ impl<'a> LowerCtx<'a> {
 
     /// Raw `log F(x)` assuming `x` is strictly inside the family's open natural support
     /// (or for discrete families, `x` is integer `k >= 0` and for `Binomial`, `k < n`).
+    #[allow(clippy::too_many_lines)]
     fn scalar_dist_lcdf_raw(
         &mut self,
         family: DistFamily,
@@ -8969,6 +9630,69 @@ impl<'a> LowerCtx<'a> {
             DistFamily::Beta => self
                 .builder
                 .log_inc_beta(args[0].clone(), args[1].clone(), x),
+            DistFamily::BetaProportion => {
+                let alpha = args[0].clone() * args[1].clone();
+                let beta = (Expr::c(1.0) - args[0].clone()) * args[1].clone();
+                self.builder.log_inc_beta(alpha, beta, x)
+            }
+            DistFamily::Logistic => {
+                let z = (x - args[0].clone()) / args[1].clone();
+                Ok(-(-z).softplus())
+            }
+            DistFamily::Gumbel => {
+                let z = self
+                    .builder
+                    .bind(&((x - args[0].clone()) / args[1].clone()))?;
+                self.cond_or(
+                    BranchCmp::Gt,
+                    z.clone(),
+                    Expr::c(-709.0),
+                    -(-z).exp(),
+                    Expr::c(f64::NEG_INFINITY),
+                )
+            }
+            DistFamily::ZeroInflatedPoisson => {
+                let (theta, lambda) = (args[0].clone(), args[1].clone());
+                let p_lcdf = self.builder.log_gamma_q(x + Expr::c(1.0), lambda)?;
+                Ok(theta
+                    .clone()
+                    .ln()
+                    .log_add_exp((-theta).apply(UnOp::Ln1p) + p_lcdf))
+            }
+            DistFamily::ZeroInflatedNegBinomial => {
+                let (theta, mu, phi) = (args[0].clone(), args[1].clone(), args[2].clone());
+                let p_lcdf =
+                    self.builder
+                        .log_inc_beta_ratio(phi.clone(), x + Expr::c(1.0), phi, mu)?;
+                Ok(theta
+                    .clone()
+                    .ln()
+                    .log_add_exp((-theta).apply(UnOp::Ln1p) + p_lcdf))
+            }
+            DistFamily::HurdlePoisson => {
+                let (theta, lambda) = (args[0].clone(), args[1].clone());
+                let p_lccdf = self
+                    .builder
+                    .log_gamma_p(x.clone() + Expr::c(1.0), lambda.clone())?;
+                let lccdf = (-theta.clone()).apply(UnOp::Ln1p) + p_lccdf
+                    - Expr::c(0.0).log_diff_exp(-lambda);
+                let pos_lcdf = Expr::c(0.0).log_diff_exp(lccdf);
+                self.cond_or(BranchCmp::Le, x, Expr::c(0.0), theta.ln(), pos_lcdf)
+            }
+            DistFamily::HurdleNegBinomial => {
+                let (theta, mu, phi) = (args[0].clone(), args[1].clone(), args[2].clone());
+                let p_lccdf = self.builder.log_inc_beta_ratio(
+                    x.clone() + Expr::c(1.0),
+                    phi.clone(),
+                    mu.clone(),
+                    phi.clone(),
+                )?;
+                let log_p0 = -phi.clone() * (mu / phi).apply(UnOp::Ln1p);
+                let lccdf = (-theta.clone()).apply(UnOp::Ln1p) + p_lccdf
+                    - Expr::c(0.0).log_diff_exp(log_p0);
+                let pos_lcdf = Expr::c(0.0).log_diff_exp(lccdf);
+                self.cond_or(BranchCmp::Le, x, Expr::c(0.0), theta.ln(), pos_lcdf)
+            }
             DistFamily::LogNormal => {
                 Ok(((x.ln() - args[0].clone()) / args[1].clone()).normal_lcdf())
             }
@@ -9014,6 +9738,7 @@ impl<'a> LowerCtx<'a> {
 
     /// Raw `log(1 - F(x))` assuming `x` is strictly inside the family's open natural support
     /// (or for discrete families, `x` is integer `k >= 0` and for `Binomial`, `k < n`).
+    #[allow(clippy::too_many_lines)]
     fn scalar_dist_lccdf_raw(
         &mut self,
         family: DistFamily,
@@ -9062,6 +9787,58 @@ impl<'a> LowerCtx<'a> {
             DistFamily::Beta => self
                 .builder
                 .log_inc_beta_comp(args[0].clone(), args[1].clone(), x),
+            DistFamily::BetaProportion => {
+                let alpha = args[0].clone() * args[1].clone();
+                let beta = (Expr::c(1.0) - args[0].clone()) * args[1].clone();
+                self.builder.log_inc_beta_comp(alpha, beta, x)
+            }
+            DistFamily::Logistic => {
+                let z = (x - args[0].clone()) / args[1].clone();
+                Ok(-z.softplus())
+            }
+            DistFamily::Gumbel => {
+                let z = self
+                    .builder
+                    .bind(&((x - args[0].clone()) / args[1].clone()))?;
+                let mid = Expr::c(0.0).log_diff_exp(-(-z.clone()).exp());
+                let mid_or_hi =
+                    self.cond_or(BranchCmp::Ge, z.clone(), Expr::c(37.0), -z.clone(), mid)?;
+                self.cond_or(BranchCmp::Le, z, Expr::c(-709.0), Expr::c(0.0), mid_or_hi)
+            }
+            DistFamily::ZeroInflatedPoisson => {
+                let (theta, lambda) = (args[0].clone(), args[1].clone());
+                let p_lccdf = self.builder.log_gamma_p(x + Expr::c(1.0), lambda)?;
+                Ok((-theta).apply(UnOp::Ln1p) + p_lccdf)
+            }
+            DistFamily::ZeroInflatedNegBinomial => {
+                let (theta, mu, phi) = (args[0].clone(), args[1].clone(), args[2].clone());
+                let p_lccdf =
+                    self.builder
+                        .log_inc_beta_ratio(x + Expr::c(1.0), phi.clone(), mu, phi)?;
+                Ok((-theta).apply(UnOp::Ln1p) + p_lccdf)
+            }
+            DistFamily::HurdlePoisson => {
+                let (theta, lambda) = (args[0].clone(), args[1].clone());
+                let log_1m_theta = self.builder.bind(&(-theta).apply(UnOp::Ln1p))?;
+                let p_lccdf = self
+                    .builder
+                    .log_gamma_p(x.clone() + Expr::c(1.0), lambda.clone())?;
+                let pos_lccdf = log_1m_theta.clone() + p_lccdf - Expr::c(0.0).log_diff_exp(-lambda);
+                self.cond_or(BranchCmp::Le, x, Expr::c(0.0), log_1m_theta, pos_lccdf)
+            }
+            DistFamily::HurdleNegBinomial => {
+                let (theta, mu, phi) = (args[0].clone(), args[1].clone(), args[2].clone());
+                let log_1m_theta = self.builder.bind(&(-theta).apply(UnOp::Ln1p))?;
+                let p_lccdf = self.builder.log_inc_beta_ratio(
+                    x.clone() + Expr::c(1.0),
+                    phi.clone(),
+                    mu.clone(),
+                    phi.clone(),
+                )?;
+                let log_p0 = -phi.clone() * (mu / phi).apply(UnOp::Ln1p);
+                let pos_lccdf = log_1m_theta.clone() + p_lccdf - Expr::c(0.0).log_diff_exp(log_p0);
+                self.cond_or(BranchCmp::Le, x, Expr::c(0.0), log_1m_theta, pos_lccdf)
+            }
             DistFamily::LogNormal => {
                 Ok(((x.ln() - args[0].clone()) / args[1].clone()).normal_lccdf())
             }
@@ -10036,6 +10813,11 @@ fn scalar_dist_expr(
         DistFamily::Pareto => {
             let (m, alpha) = (args[0].clone(), args[1].clone());
             Ok(alpha.clone().ln() + alpha.clone() * m.ln() - (alpha + Expr::c(1.0)) * x.ln())
+        }
+        DistFamily::Logistic => {
+            let (mu, s) = (args[0].clone(), args[1].clone());
+            let az = ((x - mu) / s.clone()).abs();
+            Ok(-s.ln() - az.clone() - Expr::c(2.0) * (-az).softplus())
         }
         other => Err(format!(
             "DistFamily `{}` is not yet supported in CompiledDensity lowering",

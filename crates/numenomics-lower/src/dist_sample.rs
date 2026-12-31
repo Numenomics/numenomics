@@ -350,12 +350,80 @@ pub(crate) fn sample_dist_checked(
             let (m, alpha) = (positive(0, "scale")?, positive(1, "shape")?);
             let u = rng.uniform_f64();
             let x = m * (-u.ln() / alpha).exp();
-            if !x.is_finite() || x <= m {
+            if !x.is_finite() || x < m {
                 return Err(SampleError::Numerical(format!(
-                    "`pareto` drew boundary value {x} (outside open ({m}, +inf))"
+                    "`pareto` drew invalid value {x} (outside [{m}, +inf))"
                 )));
             }
             vec![x]
+        }
+        DistFamily::BetaProportion => {
+            let mu = checked(0, "mean in (0, 1)", |v| v > 0.0 && v < 1.0)?;
+            let kappa = positive(1, "precision")?;
+            let alpha = mu * kappa;
+            let beta = (1.0 - mu) * kappa;
+            if !(alpha.is_finite() && alpha > 0.0 && beta.is_finite() && beta > 0.0) {
+                return Err(SampleError::Numerical(
+                    "`beta_proportion` implied shape underflowed to 0".to_owned(),
+                ));
+            }
+            let x = sample_gamma(alpha, 1.0, rng)?;
+            let y = sample_gamma(beta, 1.0, rng)?;
+            vec![x / (x + y)]
+        }
+        DistFamily::Logistic => {
+            let (mu, s) = (finite(0, "location")?, positive(1, "scale")?);
+            let u = rng.uniform_f64();
+            vec![mu + s * (u.ln() - (-u).ln_1p())]
+        }
+        DistFamily::Gumbel => {
+            let (mu, beta) = (finite(0, "location")?, positive(1, "scale")?);
+            let u = rng.uniform_f64();
+            vec![mu - beta * (-u.ln()).ln()]
+        }
+        DistFamily::ZeroInflatedPoisson => {
+            let theta = checked(0, "zero-inflation probability in (0, 1)", |v| {
+                v > 0.0 && v < 1.0
+            })?;
+            let lambda = positive(1, "rate")?;
+            if rng.uniform_f64_half_open() < theta {
+                vec![0.0]
+            } else {
+                vec![sample_poisson(lambda, rng).map_err(SampleError::Invalid)?]
+            }
+        }
+        DistFamily::ZeroInflatedNegBinomial => {
+            let theta = checked(0, "zero-inflation probability in (0, 1)", |v| {
+                v > 0.0 && v < 1.0
+            })?;
+            let (mu, phi) = (positive(1, "mean")?, positive(2, "dispersion")?);
+            if rng.uniform_f64_half_open() < theta {
+                vec![0.0]
+            } else {
+                vec![sample_neg_binomial_2(mu, phi, rng).map_err(SampleError::Numerical)?]
+            }
+        }
+        DistFamily::HurdlePoisson => {
+            let theta = checked(0, "hurdle zero probability in (0, 1)", |v| {
+                v > 0.0 && v < 1.0
+            })?;
+            let lambda = positive(1, "rate")?;
+            if rng.uniform_f64_half_open() < theta {
+                vec![0.0]
+            } else {
+                vec![sample_zero_truncated_poisson(lambda, rng)?]
+            }
+        }
+        DistFamily::HurdleNegBinomial => {
+            let theta = checked(0, "hurdle zero probability in (0, 1)", |v| {
+                v > 0.0 && v < 1.0
+            })?;
+            let (mu, phi) = (positive(1, "mean")?, positive(2, "dispersion")?);
+            if rng.uniform_f64_half_open() < theta {
+                vec![0.0]
+            } else {
+                vec![sample_zero_truncated_neg_binomial_2(mu, phi, rng)?]
+            }
         }
         DistFamily::Bernoulli => vec![sample_binomial(1.0, probability(0)?, rng)],
         DistFamily::BernoulliLogit => {
@@ -639,6 +707,22 @@ pub(crate) fn sample_dist_checked(
                 .map_err(|e| SampleError::Invalid(format!("`mv_normal_prec` {e}")))?;
             sample_mv_normal_prec_chol(&mu, &chol, rng).map_err(SampleError::Invalid)?
         }
+        DistFamily::MvStudentT => {
+            let nu = positive(0, "degrees of freedom")?;
+            let mu = vector_arg(family, args, 1, site).map_err(SampleError::Invalid)?;
+            let cov = vector_arg(family, args, 2, site).map_err(SampleError::Invalid)?;
+            let chol = covariance_factor(&cov)
+                .map_err(|e| SampleError::Invalid(format!("`mv_student_t` {e}")))?;
+            sample_mv_student_t_chol(nu, &mu, &chol, rng)?
+        }
+        DistFamily::MvStudentTChol => {
+            let nu = positive(0, "degrees of freedom")?;
+            let mu = vector_arg(family, args, 1, site).map_err(SampleError::Invalid)?;
+            let chol = vector_arg(family, args, 2, site).map_err(SampleError::Invalid)?;
+            check_cholesky_factor(&chol)
+                .map_err(|e| SampleError::Invalid(format!("`mv_student_t_chol` {e}")))?;
+            sample_mv_student_t_chol(nu, &mu, &chol, rng)?
+        }
         DistFamily::LkjCorrChol => {
             let (dim, eta) = if let Some(shape) = event_shape {
                 let eta = sarg(0)?;
@@ -680,9 +764,12 @@ pub(crate) fn sample_dist_checked(
             family.as_str()
         )));
     }
-    if family == DistFamily::Beta && draw.iter().any(|&v| v <= 0.0 || v >= 1.0) {
+    if matches!(family, DistFamily::Beta | DistFamily::BetaProportion)
+        && draw.iter().any(|&v| v <= 0.0 || v >= 1.0)
+    {
         return Err(SampleError::Numerical(format!(
-            "`beta` drew boundary value {:?} (outside open (0, 1))",
+            "`{}` drew boundary value {:?} (outside open (0, 1))",
+            family.as_str(),
             draw[0]
         )));
     }
@@ -1134,6 +1221,132 @@ fn sample_mv_normal_chol(
         out[i] += acc;
     }
     Ok(out)
+}
+
+fn sample_mv_student_t_chol(
+    nu: f64,
+    mu: &[f64],
+    chol: &[f64],
+    rng: &mut Substream,
+) -> Result<Vec<f64>, SampleError> {
+    let d = if mu.len() == 1 {
+        chol.len().isqrt()
+    } else {
+        mu.len()
+    };
+    if chol.len() != d * d {
+        return Err(SampleError::Invalid(format!(
+            "Cholesky factor expected len {}, got {}",
+            d * d,
+            chol.len()
+        )));
+    }
+    let chi2_over_nu = sample_gamma(0.5 * nu, 0.5 * nu, rng)?;
+    if !chi2_over_nu.is_finite() || chi2_over_nu <= 0.0 {
+        return Err(SampleError::Numerical(
+            "`mv_student_t` chi-square scale draw underflowed".to_owned(),
+        ));
+    }
+    let scale = 1.0 / chi2_over_nu.sqrt();
+    let z: Vec<f64> = (0..d).map(|_| rng.normal_f64()).collect();
+    let mut out = if mu.len() == 1 {
+        vec![mu[0]; d]
+    } else {
+        mu.to_vec()
+    };
+    for i in 0..d {
+        let mut acc = 0.0_f64;
+        for j in 0..=i {
+            acc += chol[i * d + j] * z[j];
+        }
+        out[i] += scale * acc;
+    }
+    Ok(out)
+}
+
+/// Exact zero-truncated Poisson sampler on `{1, 2, ...}` for `lambda > 0`.
+///
+/// Uses rejection sampling from `Poisson(lambda)` for `lambda >= 1.0` (acceptance rate >= 63.2%)
+/// and exact inverse-CDF iteration for `lambda < 1.0` (O(1) even as `lambda -> 0+`).
+fn sample_zero_truncated_poisson(lambda: f64, rng: &mut Substream) -> Result<f64, SampleError> {
+    if !(lambda.is_finite() && lambda > 0.0) {
+        return Err(SampleError::Invalid(format!(
+            "`hurdle_poisson` needs rate > 0, got {lambda}"
+        )));
+    }
+    if lambda >= 1.0 {
+        for _ in 0..10_000 {
+            let k = sample_poisson(lambda, rng).map_err(SampleError::Numerical)?;
+            if k >= 1.0 {
+                return Ok(k);
+            }
+        }
+        return Err(SampleError::Numerical(format!(
+            "`hurdle_poisson` zero-truncated rejection exceeded 10000 draws for lambda={lambda}"
+        )));
+    }
+    // Exact inverse-CDF on k >= 1: p(1 | k >= 1) = lambda / expm1(lambda) > 0.582 for lambda < 1.
+    let u = rng.uniform_f64_half_open();
+    let mut p = lambda / lambda.exp_m1();
+    let mut cdf = p;
+    let mut k = 1.0_f64;
+    for _ in 0..1_000 {
+        if u <= cdf {
+            return Ok(k);
+        }
+        k += 1.0;
+        p *= lambda / k;
+        cdf += p;
+    }
+    Ok(k)
+}
+
+/// Exact zero-truncated Negative-Binomial-2 sampler on `{1, 2, ...}` for `mu > 0, phi > 0`.
+fn sample_zero_truncated_neg_binomial_2(
+    mu: f64,
+    phi: f64,
+    rng: &mut Substream,
+) -> Result<f64, SampleError> {
+    if !(mu.is_finite() && mu > 0.0 && phi.is_finite() && phi > 0.0) {
+        return Err(SampleError::Invalid(format!(
+            "`hurdle_neg_binomial` needs mu > 0 and phi > 0, got ({mu}, {phi})"
+        )));
+    }
+    let neg_log_p0 = phi * (mu / phi).ln_1p();
+    if neg_log_p0 >= std::f64::consts::LN_2 {
+        for _ in 0..10_000 {
+            let k = sample_neg_binomial_2(mu, phi, rng).map_err(SampleError::Numerical)?;
+            if k >= 1.0 {
+                return Ok(k);
+            }
+        }
+        return Err(SampleError::Numerical(format!(
+            "`hurdle_neg_binomial` zero-truncated rejection exceeded 10000 draws for mu={mu}, phi={phi}"
+        )));
+    }
+    // Exact inverse-CDF on k >= 1:
+    //   p(0) = exp(-neg_log_p0), 1 - p(0) = -expm1(-neg_log_p0),
+    //   p(1) = phi * (mu / (mu + phi)) * p(0),
+    //   p(k + 1) = p(k) * ((k + phi) / (k + 1)) * (mu / (mu + phi)).
+    let one_minus_p0 = -(-neg_log_p0).exp_m1();
+    if !(one_minus_p0.is_finite() && one_minus_p0 > 0.0) {
+        return Ok(1.0);
+    }
+    let q = mu / (mu + phi);
+    let p0 = (-neg_log_p0).exp();
+    let mut p = (phi * q * p0) / one_minus_p0;
+    let u = rng.uniform_f64_half_open();
+    let mut cdf = p;
+    let mut k = 1.0_f64;
+    for _ in 0..100_000 {
+        if u <= cdf {
+            return Ok(k);
+        }
+        p *= ((k + phi) / (k + 1.0)) * q;
+        k += 1.0;
+        cdf += p;
+    }
+    Ok(k)
 }
 
 /// Marsaglia-Tsang sampler for `Gamma(shape, rate)` with bounded rejection iterations.
@@ -2393,7 +2606,7 @@ mod tests {
         let vec_t = |xs: &[f64]| Tensor::from_f64(vec![DimId(0)], vec![xs.len()], xs);
         let mat2 = |xs: &[f64; 4]| Tensor::from_f64(vec![DimId(0), DimId(1)], vec![2, 2], xs);
 
-        let all_families: [F; 53] = [
+        let all_families: [F; 62] = [
             F::Normal,
             F::HalfNormal,
             F::StudentT,
@@ -2447,11 +2660,22 @@ mod tests {
             F::OrderedAcat,
             F::Wiener,
             F::Pareto,
+            F::MvStudentT,
+            F::MvStudentTChol,
+            F::BetaProportion,
+            F::Logistic,
+            F::Gumbel,
+            F::ZeroInflatedPoisson,
+            F::ZeroInflatedNegBinomial,
+            F::HurdlePoisson,
+            F::HurdleNegBinomial,
         ];
         let mut rng = Substream::new(53_000, PhaseDomain::Production, 0, 0);
         for family in all_families {
             let (args, event_shape): (Vec<Tensor>, Option<&[usize]>) = match family {
-                F::Normal | F::LogNormal | F::Laplace | F::Cauchy => (vec![s(0.5), s(1.2)], None),
+                F::Normal | F::LogNormal | F::Laplace | F::Cauchy | F::Logistic | F::Gumbel => {
+                    (vec![s(0.5), s(1.2)], None)
+                }
                 F::HalfNormal | F::HalfCauchy | F::Exponential => (vec![s(1.2)], None),
                 F::StudentT => (vec![s(5.0), s(0.5), s(1.2)], None),
                 F::HalfStudentT => (vec![s(5.0), s(1.2)], None),
@@ -2486,6 +2710,19 @@ mod tests {
                     (vec![vec_t(&[0.0, 1.0]), mat2(&[2.0, 0.4, 0.4, 1.5])], None)
                 }
                 F::MvNormalChol => (vec![vec_t(&[0.0, 1.0]), mat2(&[1.5, 0.0, 0.4, 1.2])], None),
+                F::MvStudentT => (
+                    vec![s(5.0), vec_t(&[0.0, 1.0]), mat2(&[2.0, 0.4, 0.4, 1.5])],
+                    None,
+                ),
+                F::MvStudentTChol => (
+                    vec![s(5.0), vec_t(&[0.0, 1.0]), mat2(&[1.5, 0.0, 0.4, 1.2])],
+                    None,
+                ),
+                F::BetaProportion => (vec![s(0.35), s(8.0)], None),
+                F::ZeroInflatedPoisson | F::HurdlePoisson => (vec![s(0.3), s(2.5)], None),
+                F::ZeroInflatedNegBinomial | F::HurdleNegBinomial => {
+                    (vec![s(0.3), s(4.0), s(2.0)], None)
+                }
                 F::LkjCorrChol => (vec![s(2.0)], Some(&[3, 3])),
                 F::OrderedLogistic
                 | F::OrderedProbit

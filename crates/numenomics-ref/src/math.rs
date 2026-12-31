@@ -373,7 +373,14 @@ pub fn scalar_dist_logp(family: DistFamily, x: f64, args: &[f64], site: SourceSp
         | DistFamily::GenExtremeValue
         | DistFamily::VonMises
         | DistFamily::Wiener
-        | DistFamily::Pareto => return scalar_dist_ext_logp(family, x, args, site),
+        | DistFamily::Pareto
+        | DistFamily::BetaProportion
+        | DistFamily::Logistic
+        | DistFamily::Gumbel
+        | DistFamily::ZeroInflatedPoisson
+        | DistFamily::ZeroInflatedNegBinomial
+        | DistFamily::HurdlePoisson
+        | DistFamily::HurdleNegBinomial => return scalar_dist_ext_logp(family, x, args, site),
         _ => {
             return Outcome::Fault {
                 site,
@@ -545,10 +552,112 @@ fn scalar_dist_ext_logp(family: DistFamily, x: f64, args: &[f64], site: SourceSp
         }
         DistFamily::Pareto => {
             let (m, alpha) = (args[0], args[1]);
-            if x <= m || m <= 0.0 || alpha <= 0.0 {
+            if x < m || m <= 0.0 || alpha <= 0.0 {
                 return Outcome::OutsideSupport;
             }
             alpha.ln() + alpha * m.ln() - (alpha + 1.0) * x.ln()
+        }
+        DistFamily::BetaProportion => {
+            let (mu, kappa) = (args[0], args[1]);
+            if x <= 0.0 || x >= 1.0 || mu <= 0.0 || mu >= 1.0 || kappa <= 0.0 {
+                return Outcome::OutsideSupport;
+            }
+            let alpha = mu * kappa;
+            let beta = (1.0 - mu) * kappa;
+            lgamma(kappa) - lgamma(alpha) - lgamma(beta)
+                + (alpha - 1.0) * x.ln()
+                + (beta - 1.0) * (-x).ln_1p()
+        }
+        DistFamily::Logistic => {
+            let (mu, s) = (args[0], args[1]);
+            if s <= 0.0 {
+                return Outcome::OutsideSupport;
+            }
+            let az = ((x - mu) / s).abs();
+            -s.ln() - az - 2.0 * softplus(-az)
+        }
+        DistFamily::Gumbel => {
+            let (mu, beta) = (args[0], args[1]);
+            if beta <= 0.0 {
+                return Outcome::OutsideSupport;
+            }
+            let z = (x - mu) / beta;
+            if z <= -709.0 {
+                f64::NEG_INFINITY
+            } else {
+                -(z + (-z).exp()) - beta.ln()
+            }
+        }
+        DistFamily::ZeroInflatedPoisson => {
+            let (theta, lambda) = (args[0], args[1]);
+            if x < 0.0 || !is_integer_valued(x) || theta <= 0.0 || theta >= 1.0 || lambda <= 0.0 {
+                return Outcome::OutsideSupport;
+            }
+            let log_1m_theta = (-theta).ln_1p();
+            if x.abs() < 1e-12 {
+                log_add_exp(theta.ln(), log_1m_theta - lambda)
+            } else {
+                log_1m_theta + x * lambda.ln() - lambda - lgamma(x + 1.0)
+            }
+        }
+        DistFamily::ZeroInflatedNegBinomial => {
+            let (theta, mu, phi) = (args[0], args[1], args[2]);
+            if x < 0.0
+                || !is_integer_valued(x)
+                || theta <= 0.0
+                || theta >= 1.0
+                || mu <= 0.0
+                || phi <= 0.0
+            {
+                return Outcome::OutsideSupport;
+            }
+            let log_1m_theta = (-theta).ln_1p();
+            let log_p0 = -phi * (mu / phi).ln_1p();
+            if x.abs() < 1e-12 {
+                log_add_exp(theta.ln(), log_1m_theta + log_p0)
+            } else {
+                log_1m_theta + lgamma(x + phi)
+                    - lgamma(x + 1.0)
+                    - lgamma(phi)
+                    - x * (phi / mu).ln_1p()
+                    + log_p0
+            }
+        }
+        DistFamily::HurdlePoisson => {
+            let (theta, lambda) = (args[0], args[1]);
+            if x < 0.0 || !is_integer_valued(x) || theta <= 0.0 || theta >= 1.0 || lambda <= 0.0 {
+                return Outcome::OutsideSupport;
+            }
+            if x.abs() < 1e-12 {
+                theta.ln()
+            } else {
+                let log_1m_p0 = log1mexp_neg(lambda);
+                (-theta).ln_1p() + x * lambda.ln() - lambda - lgamma(x + 1.0) - log_1m_p0
+            }
+        }
+        DistFamily::HurdleNegBinomial => {
+            let (theta, mu, phi) = (args[0], args[1], args[2]);
+            if x < 0.0
+                || !is_integer_valued(x)
+                || theta <= 0.0
+                || theta >= 1.0
+                || mu <= 0.0
+                || phi <= 0.0
+            {
+                return Outcome::OutsideSupport;
+            }
+            if x.abs() < 1e-12 {
+                theta.ln()
+            } else {
+                let neg_log_p0 = phi * (mu / phi).ln_1p();
+                let log_1m_p0 = log1mexp_neg(neg_log_p0);
+                (-theta).ln_1p() + lgamma(x + phi)
+                    - lgamma(x + 1.0)
+                    - lgamma(phi)
+                    - x * (phi / mu).ln_1p()
+                    - neg_log_p0
+                    - log_1m_p0
+            }
         }
         DistFamily::ExGaussian => {
             let (mu, sigma, beta) = (args[0], args[1], args[2]);
@@ -996,7 +1105,7 @@ pub fn dirichlet_logp(x: &[f64], alpha: &[f64], site: SourceSpan) -> Outcome {
 
 const MATRIX_STRUCTURE_TOL: f64 = 1e-8;
 
-fn check_symmetric_covariance(
+pub(crate) fn check_symmetric_covariance(
     n: usize,
     cov: &[f64],
     label: &str,
@@ -1022,7 +1131,7 @@ fn check_symmetric_covariance(
     Ok(())
 }
 
-fn check_lower_triangular_chol(
+pub(crate) fn check_lower_triangular_chol(
     n: usize,
     chol: &[f64],
     label: &str,
@@ -1229,6 +1338,156 @@ pub fn mv_student_t_logp(x: &[f64], nu: f64, mu: &[f64], cov: &[f64], site: Sour
         - log_det_half
         - half_nu_p_d * (quad / nu).ln_1p();
     check_finite_logp(logp, "mv_student_t", site)
+}
+
+/// Evaluates `mv_student_t_chol(nu, mu, L)` log-density directly from lower Cholesky factor `L`
+/// (`mvStudentT_chol_logPdf_eq`: `log_det = 2 * sum ln L_ii`, strict `nu > 0` & `L_ii > 0`).
+#[must_use]
+pub fn mv_student_t_chol_logp(
+    x: &[f64],
+    nu: f64,
+    mu: &[f64],
+    l: &[f64],
+    site: SourceSpan,
+) -> Outcome {
+    let n = x.len();
+    if n == 0 || mu.len() != n || l.len() != n * n {
+        return Outcome::Fault {
+            site,
+            kind: FaultKind::DimensionMismatch,
+            message: "mv_student_t_chol dimension mismatch".into(),
+        };
+    }
+    if !nu.is_finite() || x.iter().any(|v| !v.is_finite()) || mu.iter().any(|v| !v.is_finite()) {
+        return Outcome::Fault {
+            site,
+            kind: FaultKind::NaN,
+            message: "non-finite input to mv_student_t_chol".into(),
+        };
+    }
+    if nu <= 0.0 {
+        return Outcome::OutsideSupport;
+    }
+    if let Err(outcome) = check_lower_triangular_chol(n, l, "mv_student_t_chol", site) {
+        return outcome;
+    }
+    let diff: Vec<f64> = x.iter().zip(mu).map(|(&xi, &mi)| xi - mi).collect();
+    let Some(z) = solve_lower(n, l, &diff) else {
+        return Outcome::Fault {
+            site,
+            kind: FaultKind::NonPositiveDefinite,
+            message: "mv_student_t_chol solve failed".into(),
+        };
+    };
+    let quad: f64 = z.iter().map(|v| v * v).sum();
+    let log_det_half: f64 = (0..n).map(|i| l[i * n + i].ln()).sum();
+    #[allow(clippy::cast_precision_loss)]
+    let d_f = n as f64;
+    let half_nu = 0.5 * nu;
+    let half_nu_p_d = f64::midpoint(nu, d_f);
+    let logp = lgamma(half_nu_p_d)
+        - lgamma(half_nu)
+        - 0.5 * d_f * (nu * PI).ln()
+        - log_det_half
+        - half_nu_p_d * (quad / nu).ln_1p();
+    check_finite_logp(logp, "mv_student_t_chol", site)
+}
+
+/// Textbook cyclic Jacobi eigendecomposition of a symmetric `n x n` row-major matrix `a`.
+///
+/// Returns `(eigenvalues, eigenvectors_row_major)` where eigenvalues are sorted ascending
+/// and column `j` of `eigenvectors_row_major` (`v[i * n + j]`) is the unit eigenvector for
+/// `eigenvalues[j]`.
+#[must_use]
+#[allow(clippy::many_single_char_names)]
+pub fn symmetric_eigen_jacobi(n: usize, a: &[f64]) -> Option<(Vec<f64>, Vec<f64>)> {
+    if n == 0 || a.len() != n * n || a.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let mut mat = vec![0.0_f64; n * n];
+    for i in 0..n {
+        mat[i * n + i] = a[i * n + i];
+        for j in 0..i {
+            let avg = f64::midpoint(a[i * n + j], a[j * n + i]);
+            mat[i * n + j] = avg;
+            mat[j * n + i] = avg;
+        }
+    }
+    let mut v = vec![0.0_f64; n * n];
+    for i in 0..n {
+        v[i * n + i] = 1.0;
+    }
+    let max_sweeps = 100usize;
+    for _ in 0..max_sweeps {
+        let mut max_off = 0.0_f64;
+        for p in 0..n {
+            for q in (p + 1)..n {
+                max_off = max_off.max(mat[p * n + q].abs());
+            }
+        }
+        let diag_scale = (0..n).fold(0.0_f64, |acc, i| acc.max(mat[i * n + i].abs()));
+        if max_off <= 1e-15 * diag_scale.max(1.0) {
+            break;
+        }
+        for p in 0..n {
+            for q in (p + 1)..n {
+                let apq = mat[p * n + q];
+                if apq.abs() <= 1e-16 * (mat[p * n + p].abs() + mat[q * n + q].abs()).max(1e-300) {
+                    continue;
+                }
+                let app = mat[p * n + p];
+                let aqq = mat[q * n + q];
+                let tau = (aqq - app) / (2.0 * apq);
+                let t = if tau >= 0.0 {
+                    1.0 / (tau + tau.hypot(1.0))
+                } else {
+                    -1.0 / (-tau + tau.hypot(1.0))
+                };
+                let c = 1.0 / t.hypot(1.0);
+                let s = t * c;
+                mat[p * n + p] = app - t * apq;
+                mat[q * n + q] = aqq + t * apq;
+                mat[p * n + q] = 0.0;
+                mat[q * n + p] = 0.0;
+                for r in 0..n {
+                    if r != p && r != q {
+                        let arp = mat[r * n + p];
+                        let arq = mat[r * n + q];
+                        let nrp = c * arp - s * arq;
+                        let nrq = s * arp + c * arq;
+                        mat[r * n + p] = nrp;
+                        mat[p * n + r] = nrp;
+                        mat[r * n + q] = nrq;
+                        mat[q * n + r] = nrq;
+                    }
+                    let vrp = v[r * n + p];
+                    let vrq = v[r * n + q];
+                    v[r * n + p] = c * vrp - s * vrq;
+                    v[r * n + q] = s * vrp + c * vrq;
+                }
+            }
+        }
+    }
+    let mut vals: Vec<f64> = (0..n).map(|i| mat[i * n + i]).collect();
+    // Selection sort eigenvalues ascending, permuting eigenvector columns.
+    for i in 0..n {
+        let mut best = i;
+        for j in (i + 1)..n {
+            if vals[j] < vals[best] {
+                best = j;
+            }
+        }
+        if best != i {
+            vals.swap(i, best);
+            for r in 0..n {
+                v.swap(r * n + i, r * n + best);
+            }
+        }
+    }
+    if vals.iter().any(|x| !x.is_finite()) || v.iter().any(|x| !x.is_finite()) {
+        return None;
+    }
+    Some((vals, v))
 }
 
 /// Evaluates K-component multivariate Normal mixture log-density
@@ -2485,6 +2744,90 @@ fn scalar_dist_lcdf_lccdf(
                 Ok((log1mexp_neg(-lccdf), lccdf))
             }
         }
+        DistFamily::BetaProportion if args[0] > 0.0 && args[0] < 1.0 && args[1] > 0.0 => {
+            let alpha = args[0] * args[1];
+            let beta = (1.0 - args[0]) * args[1];
+            scalar_dist_lcdf_lccdf(DistFamily::Beta, x, &[alpha, beta], site)
+        }
+        DistFamily::Logistic if args[1] > 0.0 => {
+            let z = (x - args[0]) / args[1];
+            Ok((-softplus(-z), -softplus(z)))
+        }
+        DistFamily::Gumbel if args[1] > 0.0 => {
+            let z = (x - args[0]) / args[1];
+            if z <= -709.0 {
+                Ok((f64::NEG_INFINITY, 0.0))
+            } else if z >= 37.0 {
+                let u = (-z).exp();
+                Ok((-u, -z))
+            } else {
+                let u = (-z).exp();
+                Ok((-u, log1mexp_neg(u)))
+            }
+        }
+        DistFamily::ZeroInflatedPoisson if args[0] > 0.0 && args[0] < 1.0 && args[1] > 0.0 => {
+            if x < 0.0 {
+                Ok((f64::NEG_INFINITY, 0.0))
+            } else {
+                let (base_lo, base_hi) =
+                    scalar_dist_lcdf_lccdf(DistFamily::Poisson, x, &[args[1]], site)?;
+                let log_1m_theta = (-args[0]).ln_1p();
+                let lo = log_add_exp(args[0].ln(), log_1m_theta + base_lo);
+                let hi = log_1m_theta + base_hi;
+                Ok((lo, hi))
+            }
+        }
+        DistFamily::ZeroInflatedNegBinomial
+            if args[0] > 0.0 && args[0] < 1.0 && args[1] > 0.0 && args[2] > 0.0 =>
+        {
+            if x < 0.0 {
+                Ok((f64::NEG_INFINITY, 0.0))
+            } else {
+                let (base_lo, base_hi) =
+                    scalar_dist_lcdf_lccdf(DistFamily::NegBinomial2, x, &[args[1], args[2]], site)?;
+                let log_1m_theta = (-args[0]).ln_1p();
+                let lo = log_add_exp(args[0].ln(), log_1m_theta + base_lo);
+                let hi = log_1m_theta + base_hi;
+                Ok((lo, hi))
+            }
+        }
+        DistFamily::HurdlePoisson if args[0] > 0.0 && args[0] < 1.0 && args[1] > 0.0 => {
+            if x < 0.0 {
+                Ok((f64::NEG_INFINITY, 0.0))
+            } else {
+                let k = x.floor();
+                if k == 0.0 {
+                    Ok((args[0].ln(), (-args[0]).ln_1p()))
+                } else {
+                    let (_, p_lccdf) =
+                        scalar_dist_lcdf_lccdf(DistFamily::Poisson, k, &[args[1]], site)?;
+                    let lccdf = (-args[0]).ln_1p() + p_lccdf - log1mexp_neg(args[1]);
+                    Ok((log1mexp_neg(-lccdf), lccdf))
+                }
+            }
+        }
+        DistFamily::HurdleNegBinomial
+            if args[0] > 0.0 && args[0] < 1.0 && args[1] > 0.0 && args[2] > 0.0 =>
+        {
+            if x < 0.0 {
+                Ok((f64::NEG_INFINITY, 0.0))
+            } else {
+                let k = x.floor();
+                if k == 0.0 {
+                    Ok((args[0].ln(), (-args[0]).ln_1p()))
+                } else {
+                    let (_, p_lccdf) = scalar_dist_lcdf_lccdf(
+                        DistFamily::NegBinomial2,
+                        k,
+                        &[args[1], args[2]],
+                        site,
+                    )?;
+                    let neg_log_p0 = args[2] * (args[1] / args[2]).ln_1p();
+                    let lccdf = (-args[0]).ln_1p() + p_lccdf - log1mexp_neg(neg_log_p0);
+                    Ok((log1mexp_neg(-lccdf), lccdf))
+                }
+            }
+        }
         DistFamily::GenExtremeValue if args[1] > 0.0 => {
             let z = (x - args[0]) / args[1];
             let xi = args[2];
@@ -2541,6 +2884,13 @@ fn scalar_dist_lcdf_lccdf(
         | DistFamily::GenExtremeValue
         | DistFamily::Wiener
         | DistFamily::Pareto
+        | DistFamily::BetaProportion
+        | DistFamily::Logistic
+        | DistFamily::Gumbel
+        | DistFamily::ZeroInflatedPoisson
+        | DistFamily::ZeroInflatedNegBinomial
+        | DistFamily::HurdlePoisson
+        | DistFamily::HurdleNegBinomial
         | DistFamily::Poisson
         | DistFamily::Binomial
         | DistFamily::NegBinomial2 => Err(Outcome::OutsideSupport),
