@@ -1,18 +1,22 @@
-//! End-to-end jointly trained dense encoder + `MaskedAutoregressiveRqs` density head
-//! (`JointDenseMafRqs`) for [`crate::prism::ObservationSchema::DenseVector`].
+//! End-to-end jointly trained dense encoder + `MaskedAutoregressiveRqs` (with optional
+//! `ConditionalGmmBase`) density head (`JointDenseMafRqs`) for
+//! [`crate::prism::ObservationSchema::DenseVector`].
 //!
 //! Operates in two structure-matched modes strictly on train-split-normalized coordinates:
 //! - **Low/active-subset nonlinear MLP** (`active_cols.len() <= 24`, e.g., `slcp_distractors`
-//!   after robust marginal SIS isolates the 8 signal coordinates, or low-D dense tasks): a 2-layer
-//!   residual `SiLU` MLP over robust/linear-damped active coordinates `y[S]`.
+//!   after robust marginal SIS isolates the 8 signal coordinates, or low-D dense tasks): feeds
+//!   smooth bounded features `[x, sqrt(x^2 + 1e-4) - 1e-2, ln(1 + x^2)]` into a 2-layer residual
+//!   `SiLU` MLP over robust/linear-damped active coordinates `y[S]`.
 //! - **High-D position-specific linear projection** (`d_y > 24` with no sparse active subset,
-//!   e.g., fixed-stimulus `bernoulli_glm_raw` 100-spike vectors): a compact position-specific
-//!   linear map `s_lin = W y + b` (`d_y -> embed_dim`) with L2 weight decay, preserving exact
-//!   position-dependent sufficient statistics (`X^T y`) without translation-invariant pooling.
+//!   e.g., fixed-stimulus `bernoulli_glm_raw` 100-spike vectors): zero-initialized residual
+//!   position-specific linear map `delta_W * y + b` (`d_y -> embed_dim`) with L2 weight decay,
+//!   starting from exact baseline ridge summaries (`s_base`) at step 0 with zero collinearity
+//!   duplication.
 //!
 //! In both modes, the learned `embed_dim` vector is concatenated onto the frozen baseline
-//! `PrismEncoder` summary `s_base` and trained end-to-end with `MafRqsStack` via exact `dL/ds`,
-//! while the frozen baseline `PrismEncoder` remains the sole owner of the OOD reference bank.
+//! `PrismEncoder` summary `s_base` and trained end-to-end with `MafRqsStack` (+ optional
+//! `ConditionalGmmBase`) via exact `dL/ds`, while the frozen baseline `PrismEncoder` remains
+//! the sole owner of the OOD reference bank.
 
 #![allow(
     clippy::many_single_char_names,
@@ -33,11 +37,12 @@ use crate::nn::{
     shuffle_indices, silu, silu_deriv,
 };
 use crate::prism::maf_rqs::{
+    ConditionalGmmBase, ConditionalGmmGrads, ConditionalGmmWorkspace, GMM_USAGE_REG_INIT,
     MAF_RQS_MAX_AUTO_DIM, MadeMasks, MafRqsStack, MafRqsStackGrads, MafRqsStackWorkspace,
 };
 
 /// Maximum active dense coordinates for the 2-layer nonlinear MLP mode before switching to the
-/// compact position-specific linear projection `W y + b`.
+/// compact zero-initialized residual position-specific linear projection `delta_W y + b`.
 const DENSE_MLP_MAX_ACTIVE_DIM: usize = 24;
 
 #[inline]
@@ -92,14 +97,14 @@ fn build_internal_split(n: usize, rng: &mut Substream) -> (Vec<usize>, Vec<usize
 /// Architecture variant of [`DenseEmbeddingNet`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 enum DenseEmbedKind {
-    /// 2-layer residual `SiLU` MLP over `active_cols` (`in_dim <= 24`).
+    /// 2-layer residual `SiLU` MLP over smooth `[x, sqrt(x^2+1e-4)-1e-2, ln(1+x^2)]` (`in_dim = 3 * active`).
     NonlinearMlp {
         l0: Linear,
         l1: Linear,
         l2: Linear,
         hidden_dim: usize,
     },
-    /// Compact position-specific linear projection `W y + b` (`d_y > 24`).
+    /// Compact zero-initialized residual position-specific linear projection `delta_W y + b` (`d_y > 24`).
     PositionLinear { proj: Linear },
 }
 
@@ -212,7 +217,7 @@ impl DenseEmbedGrads {
 
 #[derive(Default)]
 struct DenseEmbedCache {
-    x_norm: Vec<f64>,
+    x_feat: Vec<f64>,
     z0: Vec<f64>,
     h0: Vec<f64>,
     z1: Vec<f64>,
@@ -238,10 +243,10 @@ impl DenseEmbeddingNet {
         embed_dim: usize,
         rng: &mut Substream,
     ) -> Self {
-        let in_dim = active_cols.len();
-        let mut center = Vec::with_capacity(in_dim);
-        let mut scale = Vec::with_capacity(in_dim);
-        let mut use_robust = Vec::with_capacity(in_dim);
+        let n_act = active_cols.len();
+        let mut center = Vec::with_capacity(n_act);
+        let mut scale = Vec::with_capacity(n_act);
+        let mut use_robust = Vec::with_capacity(n_act);
         let mut col_vals = Vec::with_capacity(n_train);
         let inv_n = 1.0 / (n_train.max(1) as f64);
 
@@ -262,8 +267,8 @@ impl DenseEmbeddingNet {
             let std = (var * inv_n).sqrt().max(1e-6);
             col_vals.sort_by(f64::total_cmp);
             let med = stats::quantile_sorted(&col_vals, 0.50);
-            let iqr = stats::quantile_sorted(&col_vals, 0.75)
-                - stats::quantile_sorted(&col_vals, 0.25);
+            let iqr =
+                stats::quantile_sorted(&col_vals, 0.75) - stats::quantile_sorted(&col_vals, 0.25);
             let rob_scale = (iqr / 1.348_979_5).max(1e-6);
             if std > 2.5 * rob_scale {
                 center.push(med);
@@ -276,17 +281,20 @@ impl DenseEmbeddingNet {
             }
         }
 
-        let kind = if in_dim <= DENSE_MLP_MAX_ACTIVE_DIM {
+        let kind = if n_act <= DENSE_MLP_MAX_ACTIVE_DIM {
             let h = hidden_dim.max(16);
+            let feat_dim = 3 * n_act;
             DenseEmbedKind::NonlinearMlp {
-                l0: Linear::new_xavier(in_dim, h, 1.0, rng),
+                l0: Linear::new_xavier(feat_dim, h, 1.0, rng),
                 l1: Linear::new_xavier(h, h, 0.6, rng),
                 l2: Linear::new_xavier(h, embed_dim, 0.15, rng),
                 hidden_dim: h,
             }
         } else {
+            // Zero-initialized residual linear projection: starts cleanly from frozen ridge `s_base`
+            // at step 0 without duplicating collinear random projections.
             DenseEmbedKind::PositionLinear {
-                proj: Linear::new_xavier(in_dim, embed_dim, 0.15, rng),
+                proj: Linear::new_zeros(n_act, embed_dim),
             }
         };
 
@@ -304,6 +312,14 @@ impl DenseEmbeddingNet {
     #[must_use]
     pub const fn embed_dim(&self) -> usize {
         self.embed_dim
+    }
+
+    #[inline]
+    fn feat_dim(&self) -> usize {
+        match &self.kind {
+            DenseEmbedKind::NonlinearMlp { .. } => 3 * self.active_cols.len(),
+            DenseEmbedKind::PositionLinear { .. } => self.active_cols.len(),
+        }
     }
 
     #[must_use]
@@ -372,14 +388,23 @@ impl DenseEmbeddingNet {
     }
 
     #[inline]
-    fn normalize_row(&self, y: &[f64], dst: &mut [f64]) {
+    fn extract_features(&self, y: &[f64], dst: &mut [f64]) {
+        let n_act = self.active_cols.len();
+        let is_mlp = matches!(self.kind, DenseEmbedKind::NonlinearMlp { .. });
         for (k, &col) in self.active_cols.iter().enumerate() {
             let z = (y[col] - self.center[k]) / self.scale[k];
-            dst[k] = if self.use_robust[k] {
+            let x = if self.use_robust[k] {
                 smooth_tail_damp(z)
             } else {
                 smooth_linear_damp(z)
             };
+            dst[k] = x;
+            if is_mlp {
+                let x2 = x * x;
+                // Smooth bounded magnitude & log-scale features (zero kink, zero 4th-moment blowup).
+                dst[n_act + k] = (x2 + 1e-4).sqrt() - 1e-2;
+                dst[2 * n_act + k] = x2.ln_1p();
+            }
         }
     }
 
@@ -387,9 +412,9 @@ impl DenseEmbeddingNet {
     pub fn encode_single(&self, y: &[f64], out: &mut [f64]) {
         debug_assert_eq!(y.len(), self.d_y);
         debug_assert_eq!(out.len(), self.embed_dim);
-        let in_dim = self.active_cols.len();
-        let mut x = vec![0.0; in_dim];
-        self.normalize_row(y, &mut x);
+        let f_dim = self.feat_dim();
+        let mut x = vec![0.0; f_dim];
+        self.extract_features(y, &mut x);
         let mut pre = vec![0.0; self.embed_dim];
         match &self.kind {
             DenseEmbedKind::NonlinearMlp {
@@ -429,13 +454,13 @@ impl DenseEmbeddingNet {
         out: &mut [f64],
         cache: &mut DenseEmbedCache,
     ) {
-        let in_dim = self.active_cols.len();
+        let f_dim = self.feat_dim();
         let e_dim = self.embed_dim;
-        cache.x_norm.resize(batch * in_dim, 0.0);
+        cache.x_feat.resize(batch * f_dim, 0.0);
         for b in 0..batch {
-            self.normalize_row(
+            self.extract_features(
                 &ys_batch[b * self.d_y..(b + 1) * self.d_y],
-                &mut cache.x_norm[b * in_dim..(b + 1) * in_dim],
+                &mut cache.x_feat[b * f_dim..(b + 1) * f_dim],
             );
         }
         cache.pre.resize(batch * e_dim, 0.0);
@@ -451,7 +476,7 @@ impl DenseEmbeddingNet {
                 cache.h0.resize(nh, 0.0);
                 cache.z1.resize(nh, 0.0);
                 cache.h1.resize(nh, 0.0);
-                l0.forward_batch(&cache.x_norm[..batch * in_dim], batch, &mut cache.z0[..nh]);
+                l0.forward_batch(&cache.x_feat[..batch * f_dim], batch, &mut cache.z0[..nh]);
                 for i in 0..nh {
                     cache.h0[i] = silu(cache.z0[i]);
                 }
@@ -463,7 +488,7 @@ impl DenseEmbeddingNet {
             }
             DenseEmbedKind::PositionLinear { proj } => {
                 proj.forward_batch(
-                    &cache.x_norm[..batch * in_dim],
+                    &cache.x_feat[..batch * f_dim],
                     batch,
                     &mut cache.pre[..batch * e_dim],
                 );
@@ -481,14 +506,14 @@ impl DenseEmbeddingNet {
         cache: &mut DenseEmbedCache,
         grads: &mut DenseEmbedGrads,
     ) {
-        let in_dim = self.active_cols.len();
+        let f_dim = self.feat_dim();
         let e_dim = self.embed_dim;
         cache.d_pre.resize(batch * e_dim, 0.0);
         for i in 0..(batch * e_dim) {
             let th = (cache.pre[i] / 3.0).tanh();
             cache.d_pre[i] = d_out[i] * (1.0 - th * th);
         }
-        cache.d_x_unused.resize(batch * in_dim, 0.0);
+        cache.d_x_unused.resize(batch * f_dim, 0.0);
         match (&self.kind, grads) {
             (
                 DenseEmbedKind::NonlinearMlp {
@@ -534,12 +559,12 @@ impl DenseEmbeddingNet {
                     cache.d_z0[i] = (cache.d_h0[i] + cache.d_h1[i]) * silu_deriv(cache.z0[i]);
                 }
                 l0.backward_batch(
-                    &cache.x_norm[..batch * in_dim],
+                    &cache.x_feat[..batch * f_dim],
                     &cache.d_z0[..nh],
                     batch,
                     gw0,
                     gb0,
-                    &mut cache.d_x_unused[..batch * in_dim],
+                    &mut cache.d_x_unused[..batch * f_dim],
                 );
             }
             (
@@ -547,12 +572,12 @@ impl DenseEmbeddingNet {
                 DenseEmbedGrads::PositionLinear { gw, gb },
             ) => {
                 proj.backward_batch(
-                    &cache.x_norm[..batch * in_dim],
+                    &cache.x_feat[..batch * f_dim],
                     &cache.d_pre[..batch * e_dim],
                     batch,
                     gw,
                     gb,
-                    &mut cache.d_x_unused[..batch * in_dim],
+                    &mut cache.d_x_unused[..batch * f_dim],
                 );
             }
             _ => unreachable!("DenseEmbedKind and DenseEmbedGrads variant mismatch"),
@@ -562,6 +587,7 @@ impl DenseEmbeddingNet {
 
 /// Configuration for [`JointDenseMafRqs`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct JointDenseMafRqsConfig {
     /// Hidden width of the 2-layer dense MLP (ignored in `PositionLinear` mode).
     pub dense_hidden_dim: usize,
@@ -573,8 +599,10 @@ pub struct JointDenseMafRqsConfig {
     pub n_bins: usize,
     /// Spline domain bound `[-bound, bound]`.
     pub bound: f64,
-    /// Optional Student-$t$ base degrees of freedom.
+    /// Optional Student-$t$ base degrees of freedom (ignored when `n_base_components >= 2`).
     pub base_df: Option<f64>,
+    /// Number of latent base components (`1` = unimodal, `2..=12` = conditional diagonal GMM base).
+    pub n_base_components: usize,
     /// Flow MADE hidden width.
     pub flow_hidden_dim: usize,
     /// Maximum training epochs.
@@ -598,6 +626,7 @@ impl Default for JointDenseMafRqsConfig {
             n_bins: 12,
             bound: 5.0,
             base_df: Some(7.0),
+            n_base_components: 1,
             flow_hidden_dim: 48,
             max_epochs: 95,
             batch_size: 64,
@@ -608,12 +637,15 @@ impl Default for JointDenseMafRqsConfig {
     }
 }
 
-/// End-to-end jointly trained [`DenseEmbeddingNet`] + [`MafRqsStack`] density head.
+/// End-to-end jointly trained [`DenseEmbeddingNet`] + [`MafRqsStack`] (with optional
+/// `ConditionalGmmBase`) density head.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct JointDenseMafRqs {
     base_summary_dim: usize,
     dim: usize,
     base_df: Option<f64>,
+    #[serde(default)]
+    base_gmm: Option<ConditionalGmmBase>,
     encoder: DenseEmbeddingNet,
     flow: MafRqsStack,
 }
@@ -678,6 +710,19 @@ impl JointDenseMafRqs {
             &mut rng,
         );
         let joint_s_dim = base_summary_dim + encoder.embed_dim();
+        let base_gmm = if cfg.n_base_components >= 2 {
+            let gmm_h = (cfg.flow_hidden_dim / 2).clamp(24, 48);
+            Some(ConditionalGmmBase::new(
+                joint_s_dim,
+                dim,
+                cfg.n_base_components,
+                gmm_h,
+                cfg.base_df,
+                &mut rng,
+            )?)
+        } else {
+            None
+        };
         let eff_flow_h = cfg.flow_hidden_dim.max(4 * dim);
         let flow = MafRqsStack::new(
             dim,
@@ -699,6 +744,7 @@ impl JointDenseMafRqs {
             base_summary_dim,
             dim,
             base_df: cfg.base_df,
+            base_gmm,
             encoder,
             flow,
         };
@@ -707,10 +753,20 @@ impl JointDenseMafRqs {
         let batch_size = cfg.batch_size.clamp(8, tr_idx.len().max(1));
         let max_epochs = cfg.max_epochs.max(1);
         let patience = (max_epochs / 5).clamp(10, 20);
+        let reg_epochs = (max_epochs / 4).max(1);
 
-        let total_params = model.encoder.param_count() + model.flow.param_count();
+        let gmm_params = model
+            .base_gmm
+            .as_ref()
+            .map_or(0, ConditionalGmmBase::param_count);
+        let total_params = model.encoder.param_count() + gmm_params + model.flow.param_count();
         let mut adam = AdamState::new(total_params);
         let mut enc_grads = DenseEmbedGrads::zeros_like(&model.encoder);
+        let mut gmm_grads = model
+            .base_gmm
+            .as_ref()
+            .map(ConditionalGmmGrads::zeros_like);
+        let mut gmm_ws = ConditionalGmmWorkspace::default();
         let mut flow_grads = MafRqsStackGrads::zeros_like(&model.flow);
         let mut enc_cache = DenseEmbedCache::default();
         let mut flow_ws = MafRqsStackWorkspace::new(&model.flow);
@@ -730,6 +786,9 @@ impl JointDenseMafRqs {
 
         let mut best_params = Vec::with_capacity(total_params);
         model.encoder.append_params(&mut best_params);
+        if let Some(g) = &model.base_gmm {
+            g.append_params(&mut best_params);
+        }
         model.flow.append_params(&mut best_params);
         let mut best_es_nll = if es_idx.is_empty() {
             f64::INFINITY
@@ -743,6 +802,11 @@ impl JointDenseMafRqs {
         for epoch in 0..max_epochs {
             shuffle_indices(&mut tr_idx, &mut rng);
             let lr = warmup_cosine_lr(epoch, max_epochs, cfg.learning_rate);
+            let usage_beta = if epoch < reg_epochs {
+                GMM_USAGE_REG_INIT * (1.0 - (epoch as f64) / (reg_epochs as f64))
+            } else {
+                0.0
+            };
 
             for chunk in tr_idx.chunks(batch_size) {
                 let b_len = chunk.len();
@@ -779,25 +843,42 @@ impl JointDenseMafRqs {
                 );
 
                 let inv_b = 1.0 / (b_len as f64);
-                let d_f = dim as f64;
                 for b in 0..b_len {
-                    let z = &z_batch[b * dim..(b + 1) * dim];
-                    let dz = &mut d_z_batch[b * dim..(b + 1) * dim];
-                    let coeff = match model.base_df {
-                        Some(df) => {
-                            let sq: f64 = z.iter().map(|&v| v * v).sum();
-                            inv_b * (df + d_f) / (df + sq)
-                        }
-                        None => inv_b,
-                    };
-                    for j in 0..dim {
-                        dz[j] = coeff * z[j];
-                    }
                     d_ld_batch[b] = -inv_b;
+                }
+                d_joint_s[..b_len * joint_s_dim].fill(0.0);
+
+                if let (Some(gmm), Some(gg)) = (&model.base_gmm, &mut gmm_grads) {
+                    gg.zero();
+                    let _ = gmm.forward_backward_batch_accum(
+                        &z_batch[..b_len * dim],
+                        &joint_s_batch[..b_len * joint_s_dim],
+                        b_len,
+                        usage_beta,
+                        &mut gmm_ws,
+                        gg,
+                        &mut d_z_batch[..b_len * dim],
+                        Some(&mut d_joint_s[..b_len * joint_s_dim]),
+                    );
+                } else {
+                    let d_f = dim as f64;
+                    for b in 0..b_len {
+                        let z = &z_batch[b * dim..(b + 1) * dim];
+                        let dz = &mut d_z_batch[b * dim..(b + 1) * dim];
+                        let coeff = match model.base_df {
+                            Some(df) => {
+                                let sq: f64 = z.iter().map(|&v| v * v).sum();
+                                inv_b * (df + d_f) / (df + sq)
+                            }
+                            None => inv_b,
+                        };
+                        for j in 0..dim {
+                            dz[j] = coeff * z[j];
+                        }
+                    }
                 }
 
                 flow_grads.zero();
-                d_joint_s[..b_len * joint_s_dim].fill(0.0);
                 model.flow.backward_batch_accum(
                     &d_z_batch[..b_len * dim],
                     &d_ld_batch[..b_len],
@@ -823,12 +904,19 @@ impl JointDenseMafRqs {
                 );
 
                 total_steps += 1;
-                let g_sq = enc_grads.grad_sq_norm() + flow_grads.grad_sq_norm();
+                let g_sq = enc_grads.grad_sq_norm()
+                    + gmm_grads
+                        .as_ref()
+                        .map_or(0.0, ConditionalGmmGrads::grad_sq_norm)
+                    + flow_grads.grad_sq_norm();
                 if let Some(step) = adam.begin_step(g_sq, lr, cfg.weight_decay, 5.0) {
                     let mut off = 0;
                     model
                         .encoder
                         .adam_step(&enc_grads, &mut adam, &mut off, step);
+                    if let (Some(gmm), Some(gg)) = (&mut model.base_gmm, &gmm_grads) {
+                        gmm.adam_step(gg, &mut adam, &mut off, step);
+                    }
                     model
                         .flow
                         .adam_step(&flow_grads, &mut adam, &mut off, step, &masks);
@@ -843,6 +931,9 @@ impl JointDenseMafRqs {
                     best_es_nll = nll;
                     best_params.clear();
                     model.encoder.append_params(&mut best_params);
+                    if let Some(g) = &model.base_gmm {
+                        g.append_params(&mut best_params);
+                    }
                     model.flow.append_params(&mut best_params);
                     epochs_no_improve = 0;
                 } else {
@@ -865,6 +956,9 @@ impl JointDenseMafRqs {
         if !es_idx.is_empty() {
             let mut off = 0;
             model.encoder.load_params(&best_params, &mut off);
+            if let Some(g) = &mut model.base_gmm {
+                g.load_params(&best_params, &mut off);
+            }
             model.flow.load_params(&best_params, &mut off);
         }
         Ok(model)
@@ -883,7 +977,14 @@ impl JointDenseMafRqs {
         joint
     }
 
-    fn base_log_prob(&self, z: &[f64]) -> f64 {
+    /// Precompute raw conditional GMM base parameters from a cached `joint_summary`.
+    pub(crate) fn eval_base_raw_from_joint(&self, joint_summary: &[f64]) -> Option<Vec<f64>> {
+        self.base_gmm
+            .as_ref()
+            .map(|g| g.eval_raw_single(joint_summary))
+    }
+
+    fn base_log_prob_unimodal(&self, z: &[f64]) -> f64 {
         match self.base_df {
             Some(df) => log_pdf_standard_t(z, df),
             None => log_pdf_standard_normal(z),
@@ -918,8 +1019,16 @@ impl JointDenseMafRqs {
         let mut lds = vec![0.0; n];
         self.flow.forward_batch(&us, &joint_ss, n, &mut zs, &mut lds);
         let mut nll = 0.0;
-        for i in 0..n {
-            nll -= self.base_log_prob(&zs[i * d..(i + 1) * d]) + lds[i];
+        if let Some(gmm) = &self.base_gmm {
+            let mut blps = vec![0.0; n];
+            gmm.log_prob_pairs_batch(&zs, &joint_ss, n, &mut blps);
+            for i in 0..n {
+                nll -= blps[i] + lds[i];
+            }
+        } else {
+            for i in 0..n {
+                nll -= self.base_log_prob_unimodal(&zs[i * d..(i + 1) * d]) + lds[i];
+            }
         }
         nll / (n as f64)
     }
@@ -950,8 +1059,16 @@ impl JointDenseMafRqs {
         let mut zs = vec![0.0; n * d];
         let mut lds = vec![0.0; n];
         self.flow.forward_batch(us, &joint_ss, n, &mut zs, &mut lds);
-        for i in 0..n {
-            out[i] = self.base_log_prob(&zs[i * d..(i + 1) * d]) + lds[i];
+        if let Some(gmm) = &self.base_gmm {
+            let mut blps = vec![0.0; n];
+            gmm.log_prob_pairs_batch(&zs, &joint_ss, n, &mut blps);
+            for i in 0..n {
+                out[i] = blps[i] + lds[i];
+            }
+        } else {
+            for i in 0..n {
+                out[i] = self.base_log_prob_unimodal(&zs[i * d..(i + 1) * d]) + lds[i];
+            }
         }
     }
 
@@ -960,7 +1077,13 @@ impl JointDenseMafRqs {
     pub fn log_prob_u_from_joint(&self, u: &[f64], joint_summary: &[f64]) -> f64 {
         let mut z = vec![0.0; self.dim];
         let ld = self.flow.forward_single(u, joint_summary, &mut z);
-        self.base_log_prob(&z) + ld
+        let blp = if let Some(gmm) = &self.base_gmm {
+            let raw = gmm.eval_raw_single(joint_summary);
+            gmm.log_prob_from_raw(&z, &raw)
+        } else {
+            self.base_log_prob_unimodal(&z)
+        };
+        blp + ld
     }
 
     /// Batched exact `log q_u(u_i | joint_summary)` for `n` points sharing a cached joint summary.
@@ -979,18 +1102,35 @@ impl JointDenseMafRqs {
         let mut lds = vec![0.0; n];
         self.flow
             .forward_batch_const_cond(us, joint_summary, n, &mut zs, &mut lds);
-        for i in 0..n {
-            out[i] = self.base_log_prob(&zs[i * d..(i + 1) * d]) + lds[i];
+        if let Some(gmm) = &self.base_gmm {
+            let raw = gmm.eval_raw_single(joint_summary);
+            for i in 0..n {
+                out[i] = gmm.log_prob_from_raw(&zs[i * d..(i + 1) * d], &raw) + lds[i];
+            }
+        } else {
+            for i in 0..n {
+                out[i] = self.base_log_prob_unimodal(&zs[i * d..(i + 1) * d]) + lds[i];
+            }
         }
     }
 
-    /// Draw a single base noise vector `z` in deterministic RNG order.
-    pub(crate) fn sample_base_z(&self, rng: &mut Substream, out: &mut [f64]) {
-        match self.base_df {
-            Some(df) => sample_standard_t(df, rng, out),
-            None => {
-                for zi in out.iter_mut() {
-                    *zi = rng.normal_f64();
+    /// Draw a single base noise vector `z` in deterministic RNG order (using precomputed `base_raw`
+    /// when `base_gmm` is active).
+    pub(crate) fn sample_base_z_with_raw(
+        &self,
+        base_raw: Option<&[f64]>,
+        rng: &mut Substream,
+        out: &mut [f64],
+    ) {
+        if let (Some(gmm), Some(raw)) = (&self.base_gmm, base_raw) {
+            gmm.sample_z_from_raw(raw, rng, out);
+        } else {
+            match self.base_df {
+                Some(df) => sample_standard_t(df, rng, out),
+                None => {
+                    for zi in out.iter_mut() {
+                        *zi = rng.normal_f64();
+                    }
                 }
             }
         }
@@ -1016,7 +1156,8 @@ impl JointDenseMafRqs {
     #[must_use]
     pub fn sample_u_from_joint(&self, joint_summary: &[f64], rng: &mut Substream) -> Vec<f64> {
         let mut z = vec![0.0; self.dim];
-        self.sample_base_z(rng, &mut z);
+        let raw = self.eval_base_raw_from_joint(joint_summary);
+        self.sample_base_z_with_raw(raw.as_deref(), rng, &mut z);
         let mut u = vec![0.0; self.dim];
         let _ = self.flow.inverse_single(&z, joint_summary, &mut u);
         u

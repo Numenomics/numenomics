@@ -21,17 +21,469 @@
 use core::f64::consts::PI;
 
 use numenomics_core::rng::{PhaseDomain, Substream};
+use numenomics_core::special::{HALF_LN_2PI, lgamma, log_sum_exp};
 use serde::{Deserialize, Serialize};
 
 use crate::SbiError;
 use crate::nn::{
-    AdamState, AdamStep, RQS_MAX_BINS, ResMlp, ResMlpBatchWorkspace, ResMlpGrads,
+    AdamState, AdamStep, Linear, RQS_MAX_BINS, ResMlp, ResMlpBatchWorkspace, ResMlpGrads,
     log_pdf_standard_normal, log_pdf_standard_t, rqs_backward_1d, rqs_forward_1d, rqs_inverse_1d,
-    rqs_params_per_dim, sample_standard_t, shuffle_indices,
+    rqs_params_per_dim, sample_categorical, sample_standard_t, shuffle_indices, silu, silu_deriv,
 };
 
 /// Maximum parameter dimension where MAF-RQS is automatically enabled in the Prism portfolio.
 pub const MAF_RQS_MAX_AUTO_DIM: usize = 16;
+/// Smooth `tanh` center & half-width bounding GMM base `log_sigma` strictly inside `(-2.5, +2.0)`.
+const GMM_LOG_STD_MID: f64 = -0.25;
+const GMM_LOG_STD_HALF: f64 = 2.25;
+/// Initial bias for `raw_ls` such that `log_sigma ≈ 0.0` (`sigma ≈ 1.0`) at step 0.
+const GMM_RAW_LS_INIT_BIAS: f64 = 0.251;
+/// Initial batch-averaged component usage regularizer weight (annealed linearly to 0 over first 25% epochs).
+pub(crate) const GMM_USAGE_REG_INIT: f64 = 0.05;
+
+#[inline]
+fn gmm_bound_log_std(raw: f64) -> (f64, f64) {
+    let th = (raw / GMM_LOG_STD_HALF).tanh();
+    (GMM_LOG_STD_MID + GMM_LOG_STD_HALF * th, 1.0 - th * th)
+}
+
+/// Conditional `K`-component diagonal Gaussian / Student-$t$ mixture latent base `p_Z(z | s)` for
+/// [`MaskedAutoregressiveRqs`] and joint-encoder flows.
+///
+/// Pullback through a single bijective [`MafRqsStack`] yields an exact `NormalizedPosterior`
+/// capable of representing disconnected multimodal posteriors with heavy-tailed outlier robustness
+/// (`base_df = Some(7.0)`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ConditionalGmmBase {
+    cond_dim: usize,
+    dim: usize,
+    n_components: usize,
+    hidden_dim: usize,
+    #[serde(default)]
+    base_df: Option<f64>,
+    l0: Linear,
+    l1: Linear,
+}
+
+pub(crate) struct ConditionalGmmGrads {
+    gw0: Vec<f64>,
+    gb0: Vec<f64>,
+    gw1: Vec<f64>,
+    gb1: Vec<f64>,
+}
+
+impl ConditionalGmmGrads {
+    pub(crate) fn zeros_like(gmm: &ConditionalGmmBase) -> Self {
+        Self {
+            gw0: vec![0.0; gmm.l0.w.len()],
+            gb0: vec![0.0; gmm.l0.b.len()],
+            gw1: vec![0.0; gmm.l1.w.len()],
+            gb1: vec![0.0; gmm.l1.b.len()],
+        }
+    }
+
+    pub(crate) fn zero(&mut self) {
+        self.gw0.fill(0.0);
+        self.gb0.fill(0.0);
+        self.gw1.fill(0.0);
+        self.gb1.fill(0.0);
+    }
+
+    pub(crate) fn grad_sq_norm(&self) -> f64 {
+        let mut sq = 0.0;
+        for slice in [&self.gw0, &self.gb0, &self.gw1, &self.gb1] {
+            for &g in slice {
+                sq += g * g;
+            }
+        }
+        sq
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ConditionalGmmWorkspace {
+    z0: Vec<f64>,
+    h0: Vec<f64>,
+    raw: Vec<f64>,
+    d_raw: Vec<f64>,
+    d_h0: Vec<f64>,
+    d_z0: Vec<f64>,
+    d_cond: Vec<f64>,
+}
+
+impl ConditionalGmmBase {
+    pub(crate) fn new(
+        cond_dim: usize,
+        dim: usize,
+        n_components: usize,
+        hidden_dim: usize,
+        base_df: Option<f64>,
+        rng: &mut Substream,
+    ) -> Result<Self, SbiError> {
+        if cond_dim == 0 || dim == 0 || !(2..=12).contains(&n_components) || hidden_dim == 0 {
+            return Err(SbiError::InvalidConfig {
+                detail: format!(
+                    "ConditionalGmmBase invalid config: cond_dim={cond_dim}, dim={dim}, K={n_components}"
+                ),
+            });
+        }
+        if let Some(df) = base_df
+            && (!df.is_finite() || df <= 0.0)
+        {
+            return Err(SbiError::InvalidConfig {
+                detail: format!("ConditionalGmmBase base_df must be finite > 0, got {df}"),
+            });
+        }
+        let h = hidden_dim.max(16);
+        let out_dim = n_components * (1 + 2 * dim);
+        let l0 = Linear::new_xavier(cond_dim, h, 1.0, rng);
+        let mut l1 = Linear::new_xavier(h, out_dim, 0.05, rng);
+
+        // Deterministic well-separated symmetry-breaking initial centers on unit sphere (radius 1.0),
+        // uniform initial logits (`0.0`), and unit initial scales (`sigma ≈ 1.0`).
+        for k in 0..n_components {
+            l1.b[k] = 0.0;
+            let mut v = vec![0.0; dim];
+            if k < 4 && dim >= 2 {
+                // First 4 components start on orthogonal +/- corners of the leading 2D plane so
+                // 2-mode and 4-mode symmetries separate cleanly from epoch 0.
+                v[0] = if k % 2 == 0 { 1.0 } else { -1.0 };
+                v[1] = if k / 2 == 0 { 1.0 } else { -1.0 };
+                for j in 2..dim {
+                    v[j] = 0.25 * rng.normal_f64();
+                }
+            } else {
+                for j in 0..dim {
+                    v[j] = rng.normal_f64();
+                }
+            }
+            let norm = v.iter().map(|&x| x * x).sum::<f64>().sqrt().max(1e-6);
+            let mu_off = n_components + k * dim;
+            let ls_off = n_components + n_components * dim + k * dim;
+            for j in 0..dim {
+                l1.b[mu_off + j] = v[j] / norm;
+                l1.b[ls_off + j] = GMM_RAW_LS_INIT_BIAS;
+            }
+        }
+
+        Ok(Self {
+            cond_dim,
+            dim,
+            n_components,
+            hidden_dim: h,
+            base_df,
+            l0,
+            l1,
+        })
+    }
+
+    #[inline]
+    fn base_const_term(&self) -> f64 {
+        let d = self.dim as f64;
+        match self.base_df {
+            Some(df) => lgamma(f64::midpoint(df, d)) - lgamma(0.5 * df) - 0.5 * d * (df * PI).ln(),
+            None => -d * HALF_LN_2PI,
+        }
+    }
+
+    pub(crate) fn param_count(&self) -> usize {
+        self.l0.param_count() + self.l1.param_count()
+    }
+
+    pub(crate) fn append_params(&self, dst: &mut Vec<f64>) {
+        self.l0.append_params(dst);
+        self.l1.append_params(dst);
+    }
+
+    pub(crate) fn load_params(&mut self, src: &[f64], offset: &mut usize) {
+        self.l0.load_params(src, offset);
+        self.l1.load_params(src, offset);
+    }
+
+    pub(crate) fn adam_step(
+        &mut self,
+        grads: &ConditionalGmmGrads,
+        adam: &mut AdamState,
+        offset: &mut usize,
+        step: AdamStep,
+    ) {
+        self.l0.adam_step(&grads.gw0, &grads.gb0, adam, offset, step);
+        self.l1.adam_step(&grads.gw1, &grads.gb1, adam, offset, step);
+    }
+
+    /// Evaluate raw GMM parameters `[K * (1 + 2 * dim)]` for a single conditioning summary.
+    pub(crate) fn eval_raw_single(&self, cond: &[f64]) -> Vec<f64> {
+        let mut z0 = vec![0.0; self.hidden_dim];
+        let mut h0 = vec![0.0; self.hidden_dim];
+        self.l0.forward(cond, &mut z0);
+        for i in 0..self.hidden_dim {
+            h0[i] = silu(z0[i]);
+        }
+        let mut raw = vec![0.0; self.n_components * (1 + 2 * self.dim)];
+        self.l1.forward(&h0, &mut raw);
+        raw
+    }
+
+    /// Evaluate exact normalized `log p_Z(z | raw)` from precomputed raw parameters.
+    #[inline]
+    pub(crate) fn log_prob_from_raw(&self, z: &[f64], raw: &[f64]) -> f64 {
+        let k_n = self.n_components;
+        let d = self.dim;
+        let logits = &raw[..k_n];
+        let lse_pi = log_sum_exp(logits);
+        let const_term = self.base_const_term();
+        let mut log_c = [f64::NEG_INFINITY; 12];
+        for k in 0..k_n {
+            let mu = &raw[k_n + k * d..k_n + (k + 1) * d];
+            let raw_ls = &raw[k_n + k_n * d + k * d..k_n + k_n * d + (k + 1) * d];
+            let mut sum_ls = 0.0;
+            let mut q = 0.0;
+            for j in 0..d {
+                let (ls, _) = gmm_bound_log_std(raw_ls[j]);
+                let e = (z[j] - mu[j]) * (-ls).exp();
+                sum_ls += ls;
+                q += e * e;
+            }
+            let kernel = match self.base_df {
+                Some(df) => -0.5 * (df + d as f64) * (1.0 + q / df).ln(),
+                None => -0.5 * q,
+            };
+            log_c[k] = (logits[k] - lse_pi) + const_term - sum_ls + kernel;
+        }
+        log_sum_exp(&log_c[..k_n])
+    }
+
+    /// Exact single-pass base draw `z ~ p_Z(. | raw)` using precomputed raw parameters.
+    pub(crate) fn sample_z_from_raw(&self, raw: &[f64], rng: &mut Substream, z_out: &mut [f64]) {
+        let k_n = self.n_components;
+        let d = self.dim;
+        let logits = &raw[..k_n];
+        let lse_pi = log_sum_exp(logits);
+        let mut probs = [0.0; 12];
+        for k in 0..k_n {
+            probs[k] = (logits[k] - lse_pi).exp();
+        }
+        let k = sample_categorical(&probs[..k_n], rng);
+        let mu = &raw[k_n + k * d..k_n + (k + 1) * d];
+        let raw_ls = &raw[k_n + k_n * d + k * d..k_n + k_n * d + (k + 1) * d];
+        match self.base_df {
+            Some(df) => {
+                sample_standard_t(df, rng, &mut z_out[..d]);
+                for j in 0..d {
+                    let (ls, _) = gmm_bound_log_std(raw_ls[j]);
+                    z_out[j] = mu[j] + ls.exp() * z_out[j];
+                }
+            }
+            None => {
+                for j in 0..d {
+                    let (ls, _) = gmm_bound_log_std(raw_ls[j]);
+                    z_out[j] = mu[j] + ls.exp() * rng.normal_f64();
+                }
+            }
+        }
+    }
+
+    /// Batched `log p_Z(z_i | cond_i)` for `n` paired rows.
+    pub(crate) fn log_prob_pairs_batch(
+        &self,
+        zs: &[f64],
+        conds: &[f64],
+        n: usize,
+        out: &mut [f64],
+    ) {
+        if n == 0 {
+            return;
+        }
+        let h = self.hidden_dim;
+        let out_dim = self.n_components * (1 + 2 * self.dim);
+        let mut z0 = vec![0.0; n * h];
+        let mut h0 = vec![0.0; n * h];
+        let mut raw = vec![0.0; n * out_dim];
+        self.l0.forward_batch_blocked(conds, n, &mut z0);
+        for i in 0..(n * h) {
+            h0[i] = silu(z0[i]);
+        }
+        self.l1.forward_batch_blocked(&h0, n, &mut raw);
+        for i in 0..n {
+            out[i] = self.log_prob_from_raw(
+                &zs[i * self.dim..(i + 1) * self.dim],
+                &raw[i * out_dim..(i + 1) * out_dim],
+            );
+        }
+    }
+
+    /// Batched forward + exact reverse-mode backward of
+    /// `L_base = -(1/B) sum_b log p_Z(z_b | s_b) - usage_reg_beta * sum_k ln(r_bar_k + 1e-6)`.
+    ///
+    /// Writes `d_z_out = dL_base / dz`, accumulates parameter gradients into `grads`, and optionally
+    /// accumulates `dL_base / d(cond)` into `d_cond_out`. Returns total batch loss `L_base`.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub(crate) fn forward_backward_batch_accum(
+        &self,
+        zs: &[f64],
+        conds: &[f64],
+        batch: usize,
+        usage_reg_beta: f64,
+        ws: &mut ConditionalGmmWorkspace,
+        grads: &mut ConditionalGmmGrads,
+        d_z_out: &mut [f64],
+        mut d_cond_out: Option<&mut [f64]>,
+    ) -> f64 {
+        if batch == 0 {
+            return 0.0;
+        }
+        let k_n = self.n_components;
+        let d = self.dim;
+        let h = self.hidden_dim;
+        let out_dim = k_n * (1 + 2 * d);
+        let nh = batch * h;
+
+        ws.z0.resize(nh, 0.0);
+        ws.h0.resize(nh, 0.0);
+        ws.raw.resize(batch * out_dim, 0.0);
+        ws.d_raw.resize(batch * out_dim, 0.0);
+        ws.d_h0.resize(nh, 0.0);
+        ws.d_z0.resize(nh, 0.0);
+        ws.d_cond.resize(batch * self.cond_dim, 0.0);
+
+        self.l0.forward_batch(conds, batch, &mut ws.z0[..nh]);
+        for i in 0..nh {
+            ws.h0[i] = silu(ws.z0[i]);
+        }
+        self.l1
+            .forward_batch(&ws.h0[..nh], batch, &mut ws.raw[..batch * out_dim]);
+
+        let inv_b = 1.0 / (batch as f64);
+        let const_term = self.base_const_term();
+
+        // Pass 1: compute per-sample responsibilities `r[b, k]`, `q[b, k]`, NLL, and batch-mean `r_bar[k]`.
+        let mut resp = vec![0.0; batch * k_n];
+        let mut pis = vec![0.0; batch * k_n];
+        let mut q_buf = vec![0.0; batch * k_n];
+        let mut r_bar = [0.0; 12];
+        let mut nll_sum = 0.0;
+        for b in 0..batch {
+            let z = &zs[b * d..(b + 1) * d];
+            let raw_b = &ws.raw[b * out_dim..(b + 1) * out_dim];
+            let logits = &raw_b[..k_n];
+            let lse_pi = log_sum_exp(logits);
+            let mut log_c = [f64::NEG_INFINITY; 12];
+            for k in 0..k_n {
+                let lpi = logits[k] - lse_pi;
+                pis[b * k_n + k] = lpi.exp();
+                let mu = &raw_b[k_n + k * d..k_n + (k + 1) * d];
+                let raw_ls = &raw_b[k_n + k_n * d + k * d..k_n + k_n * d + (k + 1) * d];
+                let mut sum_ls = 0.0;
+                let mut q = 0.0;
+                for j in 0..d {
+                    let (ls, _) = gmm_bound_log_std(raw_ls[j]);
+                    let e = (z[j] - mu[j]) * (-ls).exp();
+                    sum_ls += ls;
+                    q += e * e;
+                }
+                q_buf[b * k_n + k] = q;
+                let kernel = match self.base_df {
+                    Some(df) => -0.5 * (df + d as f64) * (1.0 + q / df).ln(),
+                    None => -0.5 * q,
+                };
+                log_c[k] = lpi + const_term - sum_ls + kernel;
+            }
+            let lp = log_sum_exp(&log_c[..k_n]);
+            nll_sum -= lp;
+            for k in 0..k_n {
+                let rk = (log_c[k] - lp).exp();
+                resp[b * k_n + k] = rk;
+                r_bar[k] += rk * inv_b;
+            }
+        }
+
+        // Batch-averaged usage regularizer `R = -beta * sum_k ln(r_bar_k + 1e-6)`.
+        let mut reg_loss = 0.0;
+        let mut u_reg = [0.0; 12];
+        if usage_reg_beta > 0.0 {
+            for k in 0..k_n {
+                reg_loss -= usage_reg_beta * (r_bar[k] + 1e-6).ln();
+                u_reg[k] = -usage_reg_beta * inv_b / (r_bar[k] + 1e-6);
+            }
+        }
+
+        // Pass 2: exact reverse-mode gradients wrt `z` and `raw`.
+        d_z_out[..batch * d].fill(0.0);
+        ws.d_raw[..batch * out_dim].fill(0.0);
+        for b in 0..batch {
+            let z = &zs[b * d..(b + 1) * d];
+            let raw_b = &ws.raw[b * out_dim..(b + 1) * out_dim];
+            let d_raw_b = &mut ws.d_raw[b * out_dim..(b + 1) * out_dim];
+            let dz_b = &mut d_z_out[b * d..(b + 1) * d];
+            let r_row = &resp[b * k_n..(b + 1) * k_n];
+            let pi_row = &pis[b * k_n..(b + 1) * k_n];
+
+            let mut r_dot_u = 0.0;
+            if usage_reg_beta > 0.0 {
+                for k in 0..k_n {
+                    r_dot_u += r_row[k] * u_reg[k];
+                }
+            }
+
+            for k in 0..k_n {
+                let rk = r_row[k];
+                let delta_k = if usage_reg_beta > 0.0 {
+                    rk * (u_reg[k] - r_dot_u)
+                } else {
+                    0.0
+                };
+                // `w_eff = -dL / d(log_c_k)` (note `sum_k w_eff == inv_b`).
+                let w_eff = inv_b * rk - delta_k;
+                d_raw_b[k] = inv_b * pi_row[k] - w_eff;
+
+                let t_scale = match self.base_df {
+                    Some(df) => (df + d as f64) / (df + q_buf[b * k_n + k]),
+                    None => 1.0,
+                };
+                let mu_off = k_n + k * d;
+                let ls_off = k_n + k_n * d + k * d;
+                for j in 0..d {
+                    let (ls, dls_draw) = gmm_bound_log_std(raw_b[ls_off + j]);
+                    let inv_sig = (-ls).exp();
+                    let e = (z[j] - raw_b[mu_off + j]) * inv_sig;
+                    let g_z = w_eff * t_scale * e * inv_sig;
+                    dz_b[j] += g_z;
+                    d_raw_b[mu_off + j] = -g_z;
+                    d_raw_b[ls_off + j] = w_eff * (1.0 - t_scale * e * e) * dls_draw;
+                }
+            }
+        }
+
+        // Backprop through `l1 -> silu -> l0`.
+        self.l1.backward_batch(
+            &ws.h0[..nh],
+            &ws.d_raw[..batch * out_dim],
+            batch,
+            &mut grads.gw1,
+            &mut grads.gb1,
+            &mut ws.d_h0[..nh],
+        );
+        for i in 0..nh {
+            ws.d_z0[i] = ws.d_h0[i] * silu_deriv(ws.z0[i]);
+        }
+        self.l0.backward_batch(
+            conds,
+            &ws.d_z0[..nh],
+            batch,
+            &mut grads.gw0,
+            &mut grads.gb0,
+            &mut ws.d_cond[..batch * self.cond_dim],
+        );
+
+        if let Some(ref mut dc_all) = d_cond_out {
+            for i in 0..(batch * self.cond_dim) {
+                dc_all[i] += ws.d_cond[i];
+            }
+        }
+
+        nll_sum * inv_b + reg_loss
+    }
+}
 
 /// Linear warmup (up to 5 epochs) followed by cosine decay to `0.02 * lr_max`.
 #[inline]
@@ -746,6 +1198,7 @@ impl MafRqsStack {
 
 /// Configuration for [`MaskedAutoregressiveRqs`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MaskedAutoregressiveRqsConfig {
     /// Number of alternating MADE-RQS blocks (`>= 2`, recommended `4..=6`).
     pub n_blocks: usize,
@@ -753,8 +1206,10 @@ pub struct MaskedAutoregressiveRqsConfig {
     pub n_bins: usize,
     /// Spline domain bound `[-bound, bound]` (`default = 5.0`).
     pub bound: f64,
-    /// Optional Student-$t$ base degrees of freedom (`None` = standard normal).
+    /// Optional Student-$t$ base degrees of freedom (`None` = standard normal; ignored when `n_base_components >= 2`).
     pub base_df: Option<f64>,
+    /// Number of latent base mixture components (`1` = unimodal Normal/Student-$t$, `2..=12` = conditional diagonal GMM base).
+    pub n_base_components: usize,
     /// Hidden width of each MADE `ResMlp` (floored to `>= 4 * dim`).
     pub hidden_dim: usize,
     /// Maximum training epochs.
@@ -776,6 +1231,7 @@ impl Default for MaskedAutoregressiveRqsConfig {
             n_bins: 12,
             bound: 5.0,
             base_df: Some(7.0),
+            n_base_components: 1,
             hidden_dim: 64,
             max_epochs: 115,
             batch_size: 64,
@@ -793,6 +1249,8 @@ pub struct MaskedAutoregressiveRqs {
     summary_dim: usize,
     dim: usize,
     base_df: Option<f64>,
+    #[serde(default)]
+    base_gmm: Option<ConditionalGmmBase>,
     flow: MafRqsStack,
 }
 
@@ -816,6 +1274,19 @@ impl MaskedAutoregressiveRqs {
                 ),
             });
         }
+        let base_gmm = if cfg.n_base_components >= 2 {
+            let gmm_h = (cfg.hidden_dim / 2).clamp(24, 48);
+            Some(ConditionalGmmBase::new(
+                summary_dim,
+                dim,
+                cfg.n_base_components,
+                gmm_h,
+                cfg.base_df,
+                rng,
+            )?)
+        } else {
+            None
+        };
         let flow = MafRqsStack::new(
             dim,
             summary_dim,
@@ -829,8 +1300,15 @@ impl MaskedAutoregressiveRqs {
             summary_dim,
             dim,
             base_df: cfg.base_df,
+            base_gmm,
             flow,
         })
+    }
+
+    /// Whether this flow uses a conditional diagonal-GMM latent base (`K >= 2`).
+    #[must_use]
+    pub const fn has_gmm_base(&self) -> bool {
+        self.base_gmm.is_some()
     }
 
     /// Fit a [`MaskedAutoregressiveRqs`] by exact maximum likelihood on `(train_s, train_u)`.
@@ -867,8 +1345,19 @@ impl MaskedAutoregressiveRqs {
         let batch_size = cfg.batch_size.clamp(8, tr_idx.len().max(1));
         let max_epochs = cfg.max_epochs.max(1);
         let patience = (max_epochs / 5).clamp(10, 24);
+        let reg_epochs = (max_epochs / 4).max(1);
 
-        let mut adam = AdamState::new(model.flow.param_count());
+        let gmm_param_cnt = model
+            .base_gmm
+            .as_ref()
+            .map_or(0, ConditionalGmmBase::param_count);
+        let total_params = gmm_param_cnt + model.flow.param_count();
+        let mut adam = AdamState::new(total_params);
+        let mut gmm_grads = model
+            .base_gmm
+            .as_ref()
+            .map(ConditionalGmmGrads::zeros_like);
+        let mut gmm_ws = ConditionalGmmWorkspace::default();
         let mut grads = MafRqsStackGrads::zeros_like(&model.flow);
         let mut ws = MafRqsStackWorkspace::new(&model.flow);
         let mut s_batch = vec![0.0; batch_size * summary_dim];
@@ -879,7 +1368,10 @@ impl MaskedAutoregressiveRqs {
         let mut d_ld_batch = vec![0.0; batch_size];
         let mut d_u_unused = vec![0.0; batch_size * dim];
 
-        let mut best_params = Vec::with_capacity(model.flow.param_count());
+        let mut best_params = Vec::with_capacity(total_params);
+        if let Some(g) = &model.base_gmm {
+            g.append_params(&mut best_params);
+        }
         model.flow.append_params(&mut best_params);
         let mut best_es_nll = if es_idx.is_empty() {
             f64::INFINITY
@@ -893,6 +1385,11 @@ impl MaskedAutoregressiveRqs {
         for epoch in 0..max_epochs {
             shuffle_indices(&mut tr_idx, &mut rng);
             let lr = warmup_cosine_lr(epoch, max_epochs, cfg.learning_rate);
+            let usage_beta = if epoch < reg_epochs {
+                GMM_USAGE_REG_INIT * (1.0 - (epoch as f64) / (reg_epochs as f64))
+            } else {
+                0.0
+            };
 
             for chunk in tr_idx.chunks(batch_size) {
                 let b_len = chunk.len();
@@ -913,21 +1410,38 @@ impl MaskedAutoregressiveRqs {
                 );
 
                 let inv_b = 1.0 / (b_len as f64);
-                let d_f = dim as f64;
                 for b in 0..b_len {
-                    let z = &z_batch[b * dim..(b + 1) * dim];
-                    let dz = &mut d_z_batch[b * dim..(b + 1) * dim];
-                    let coeff = match model.base_df {
-                        Some(df) => {
-                            let sq: f64 = z.iter().map(|&v| v * v).sum();
-                            inv_b * (df + d_f) / (df + sq)
-                        }
-                        None => inv_b,
-                    };
-                    for j in 0..dim {
-                        dz[j] = coeff * z[j];
-                    }
                     d_ld_batch[b] = -inv_b;
+                }
+
+                if let (Some(gmm), Some(gg)) = (&model.base_gmm, &mut gmm_grads) {
+                    gg.zero();
+                    let _ = gmm.forward_backward_batch_accum(
+                        &z_batch[..b_len * dim],
+                        &s_batch[..b_len * summary_dim],
+                        b_len,
+                        usage_beta,
+                        &mut gmm_ws,
+                        gg,
+                        &mut d_z_batch[..b_len * dim],
+                        None,
+                    );
+                } else {
+                    let d_f = dim as f64;
+                    for b in 0..b_len {
+                        let z = &z_batch[b * dim..(b + 1) * dim];
+                        let dz = &mut d_z_batch[b * dim..(b + 1) * dim];
+                        let coeff = match model.base_df {
+                            Some(df) => {
+                                let sq: f64 = z.iter().map(|&v| v * v).sum();
+                                inv_b * (df + d_f) / (df + sq)
+                            }
+                            None => inv_b,
+                        };
+                        for j in 0..dim {
+                            dz[j] = coeff * z[j];
+                        }
+                    }
                 }
 
                 grads.zero();
@@ -943,9 +1457,15 @@ impl MaskedAutoregressiveRqs {
                 );
 
                 total_steps += 1;
-                let g_sq = grads.grad_sq_norm();
+                let g_sq = grads.grad_sq_norm()
+                    + gmm_grads
+                        .as_ref()
+                        .map_or(0.0, ConditionalGmmGrads::grad_sq_norm);
                 if let Some(step) = adam.begin_step(g_sq, lr, cfg.weight_decay, 5.0) {
                     let mut off = 0;
+                    if let (Some(gmm), Some(gg)) = (&mut model.base_gmm, &gmm_grads) {
+                        gmm.adam_step(gg, &mut adam, &mut off, step);
+                    }
                     model
                         .flow
                         .adam_step(&grads, &mut adam, &mut off, step, &masks);
@@ -959,6 +1479,9 @@ impl MaskedAutoregressiveRqs {
                 if nll.is_finite() && nll < best_es_nll - 1e-5 {
                     best_es_nll = nll;
                     best_params.clear();
+                    if let Some(g) = &model.base_gmm {
+                        g.append_params(&mut best_params);
+                    }
                     model.flow.append_params(&mut best_params);
                     epochs_no_improve = 0;
                 } else {
@@ -980,12 +1503,15 @@ impl MaskedAutoregressiveRqs {
 
         if !es_idx.is_empty() {
             let mut off = 0;
+            if let Some(g) = &mut model.base_gmm {
+                g.load_params(&best_params, &mut off);
+            }
             model.flow.load_params(&best_params, &mut off);
         }
         Ok(model)
     }
 
-    fn base_log_prob(&self, z: &[f64]) -> f64 {
+    fn base_log_prob_unimodal(&self, z: &[f64]) -> f64 {
         match self.base_df {
             Some(df) => log_pdf_standard_t(z, df),
             None => log_pdf_standard_normal(z),
@@ -1011,6 +1537,11 @@ impl MaskedAutoregressiveRqs {
         nll / (n as f64)
     }
 
+    /// Precompute raw conditional GMM base parameters for a single conditioning summary (if GMM base).
+    pub(crate) fn eval_base_raw(&self, summary: &[f64]) -> Option<Vec<f64>> {
+        self.base_gmm.as_ref().map(|g| g.eval_raw_single(summary))
+    }
+
     /// Batched exact normalized `log q_u(u_i | s_i)` across `n` paired `(u_i, s_i)` rows.
     pub(crate) fn log_prob_u_pairs_batch(&self, us: &[f64], ss: &[f64], n: usize, out: &mut [f64]) {
         if n == 0 {
@@ -1020,8 +1551,16 @@ impl MaskedAutoregressiveRqs {
         let mut zs = vec![0.0; n * d];
         let mut lds = vec![0.0; n];
         self.flow.forward_batch(us, ss, n, &mut zs, &mut lds);
-        for i in 0..n {
-            out[i] = self.base_log_prob(&zs[i * d..(i + 1) * d]) + lds[i];
+        if let Some(gmm) = &self.base_gmm {
+            let mut base_lps = vec![0.0; n];
+            gmm.log_prob_pairs_batch(&zs, ss, n, &mut base_lps);
+            for i in 0..n {
+                out[i] = base_lps[i] + lds[i];
+            }
+        } else {
+            for i in 0..n {
+                out[i] = self.base_log_prob_unimodal(&zs[i * d..(i + 1) * d]) + lds[i];
+            }
         }
     }
 
@@ -1035,18 +1574,35 @@ impl MaskedAutoregressiveRqs {
         let mut lds = vec![0.0; n];
         self.flow
             .forward_batch_const_cond(us, summary, n, &mut zs, &mut lds);
-        for i in 0..n {
-            out[i] = self.base_log_prob(&zs[i * d..(i + 1) * d]) + lds[i];
+        if let Some(gmm) = &self.base_gmm {
+            let raw = gmm.eval_raw_single(summary);
+            for i in 0..n {
+                out[i] = gmm.log_prob_from_raw(&zs[i * d..(i + 1) * d], &raw) + lds[i];
+            }
+        } else {
+            for i in 0..n {
+                out[i] = self.base_log_prob_unimodal(&zs[i * d..(i + 1) * d]) + lds[i];
+            }
         }
     }
 
-    /// Draw a single base noise vector `z` in deterministic RNG order.
-    pub(crate) fn sample_base_z(&self, rng: &mut Substream, out: &mut [f64]) {
-        match self.base_df {
-            Some(df) => sample_standard_t(df, rng, out),
-            None => {
-                for zi in out.iter_mut() {
-                    *zi = rng.normal_f64();
+    /// Draw a single base noise vector `z` in deterministic RNG order (using precomputed `base_raw`
+    /// when `base_gmm` is active).
+    pub(crate) fn sample_base_z_with_raw(
+        &self,
+        base_raw: Option<&[f64]>,
+        rng: &mut Substream,
+        out: &mut [f64],
+    ) {
+        if let (Some(gmm), Some(raw)) = (&self.base_gmm, base_raw) {
+            gmm.sample_z_from_raw(raw, rng, out);
+        } else {
+            match self.base_df {
+                Some(df) => sample_standard_t(df, rng, out),
+                None => {
+                    for zi in out.iter_mut() {
+                        *zi = rng.normal_f64();
+                    }
                 }
             }
         }
@@ -1073,14 +1629,21 @@ impl MaskedAutoregressiveRqs {
     pub fn log_prob_u(&self, u: &[f64], summary: &[f64]) -> f64 {
         let mut z = vec![0.0; self.dim];
         let ld = self.flow.forward_single(u, summary, &mut z);
-        self.base_log_prob(&z) + ld
+        let base_lp = if let Some(gmm) = &self.base_gmm {
+            let raw = gmm.eval_raw_single(summary);
+            gmm.log_prob_from_raw(&z, &raw)
+        } else {
+            self.base_log_prob_unimodal(&z)
+        };
+        base_lp + ld
     }
 
     /// Exact single-pass sample `u ~ q_u(. | summary)`.
     #[must_use]
     pub fn sample_u(&self, summary: &[f64], rng: &mut Substream) -> Vec<f64> {
         let mut z = vec![0.0; self.dim];
-        self.sample_base_z(rng, &mut z);
+        let raw = self.eval_base_raw(summary);
+        self.sample_base_z_with_raw(raw.as_deref(), rng, &mut z);
         let mut u = vec![0.0; self.dim];
         let _ = self.flow.inverse_single(&z, summary, &mut u);
         u
@@ -1231,5 +1794,137 @@ mod tests {
                 d_s[c]
             );
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn conditional_gmm_base_fd_grads_with_usage_reg_and_2d_normalization() {
+        let cond_dim = 4;
+        let dim = 3;
+        let k_n = 4;
+        let batch = 5;
+        let mut rng = Substream::new(2026_1231, PhaseDomain::Pilot, 0x474D_4D01, 0);
+        let zs: Vec<f64> = (0..batch * dim).map(|_| 0.9 * rng.normal_f64()).collect();
+        let conds: Vec<f64> = (0..batch * cond_dim)
+            .map(|_| 0.7 * rng.normal_f64())
+            .collect();
+
+        // Check exact reverse-mode grads wrt z, cond, AND all GMM params for Gaussian AND Student-t(7),
+        // with BOTH beta=0 and beta=0.05!
+        for base_df in [None, Some(7.0)] {
+            let gmm =
+                ConditionalGmmBase::new(cond_dim, dim, k_n, 16, base_df, &mut rng).expect("gmm");
+            for beta in [0.0_f64, 0.05_f64] {
+                let mut ws = ConditionalGmmWorkspace::default();
+                let mut grads = ConditionalGmmGrads::zeros_like(&gmm);
+                let mut d_z = vec![0.0; batch * dim];
+                let mut d_c = vec![0.0; batch * cond_dim];
+                let _ = gmm.forward_backward_batch_accum(
+                    &zs,
+                    &conds,
+                    batch,
+                    beta,
+                    &mut ws,
+                    &mut grads,
+                    &mut d_z,
+                    Some(&mut d_c),
+                );
+
+                let eval_loss = |g: &ConditionalGmmBase, zv: &[f64], cv: &[f64]| -> f64 {
+                    let mut w2 = ConditionalGmmWorkspace::default();
+                    let mut g2 = ConditionalGmmGrads::zeros_like(g);
+                    let mut dz2 = vec![0.0; batch * dim];
+                    g.forward_backward_batch_accum(
+                        zv, cv, batch, beta, &mut w2, &mut g2, &mut dz2, None,
+                    )
+                };
+                let eps = 1e-6;
+                for idx in 0..zs.len() {
+                    let mut zp = zs.clone();
+                    let mut zm = zs.clone();
+                    zp[idx] += eps;
+                    zm[idx] -= eps;
+                    let fd = (eval_loss(&gmm, &zp, &conds) - eval_loss(&gmm, &zm, &conds))
+                        / (2.0 * eps);
+                    assert!(
+                        (fd - d_z[idx]).abs() < 1e-5,
+                        "df={base_df:?} beta={beta} dL/dz[{idx}] mismatch: analytic={} fd={fd}",
+                        d_z[idx]
+                    );
+                }
+                for idx in 0..conds.len() {
+                    let mut cp = conds.clone();
+                    let mut cm = conds.clone();
+                    cp[idx] += eps;
+                    cm[idx] -= eps;
+                    let fd = (eval_loss(&gmm, &zs, &cp) - eval_loss(&gmm, &zs, &cm)) / (2.0 * eps);
+                    assert!(
+                        (fd - d_c[idx]).abs() < 1e-5,
+                        "df={base_df:?} beta={beta} dL/dcond[{idx}] mismatch: analytic={} fd={fd}",
+                        d_c[idx]
+                    );
+                }
+                let mut analytic_p = Vec::new();
+                for s in [&grads.gw0, &grads.gb0, &grads.gw1, &grads.gb1] {
+                    analytic_p.extend_from_slice(s);
+                }
+                let mut params = Vec::new();
+                gmm.append_params(&mut params);
+                for idx in (0..params.len()).step_by(9) {
+                    let mut pp = params.clone();
+                    let mut pm = params.clone();
+                    pp[idx] += eps;
+                    pm[idx] -= eps;
+                    let mut gp = gmm.clone();
+                    let mut gm = gmm.clone();
+                    let (mut op, mut om) = (0, 0);
+                    gp.load_params(&pp, &mut op);
+                    gm.load_params(&pm, &mut om);
+                    let fd = (eval_loss(&gp, &zs, &conds) - eval_loss(&gm, &zs, &conds))
+                        / (2.0 * eps);
+                    assert!(
+                        (fd - analytic_p[idx]).abs() < 1e-5,
+                        "df={base_df:?} beta={beta} param grad[{idx}] mismatch: analytic={} fd={fd}",
+                        analytic_p[idx]
+                    );
+                }
+            }
+        }
+
+        // Exact 2D normalization integral check for Student-t(7) MixtureBaseMafRqs (`integral == 1.0`).
+        let cfg = MaskedAutoregressiveRqsConfig {
+            n_blocks: 2,
+            n_bins: 8,
+            bound: 4.5,
+            base_df: Some(7.0),
+            n_base_components: 4,
+            hidden_dim: 16,
+            ..MaskedAutoregressiveRqsConfig::default()
+        };
+        let mut model = MaskedAutoregressiveRqs::new(3, 2, &cfg, &mut rng).expect("gmm maf");
+        let masks = model.flow.masks();
+        for blk in &mut model.flow.blocks {
+            for w in &mut blk.net.l2.w {
+                *w = 0.15 * rng.normal_f64();
+            }
+            masks.apply_to_net(&mut blk.net);
+        }
+        let s = [0.5, -0.3, 0.2];
+        let n_grid = 160_usize;
+        let lo = -12.0_f64;
+        let hi = 12.0_f64;
+        let dx = (hi - lo) / (n_grid as f64);
+        let mut integral = 0.0;
+        for ix in 0..n_grid {
+            let x = lo + (ix as f64 + 0.5) * dx;
+            for iy in 0..n_grid {
+                let y = lo + (iy as f64 + 0.5) * dx;
+                integral += model.log_prob_u(&[x, y], &s).exp() * dx * dx;
+            }
+        }
+        assert!(
+            (integral - 1.0).abs() < 0.025,
+            "2D Student-t(7) ConditionalGmmBase MAF-RQS must integrate to 1.0, got {integral}"
+        );
     }
 }

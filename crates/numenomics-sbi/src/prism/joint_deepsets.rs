@@ -1,10 +1,12 @@
-//! End-to-end jointly trained `CountAwareDeepSets` + `MaskedAutoregressiveRqs` density head
-//! (`JointSetMafRqs`) for variable-cardinality [`crate::prism::ObservationSchema::ExchangeableSet`].
+//! End-to-end jointly trained `CountAwareDeepSets` v2 (`[mean, min, max, std_safe, PMA_4,
+//! ln(N), 1/sqrt(N)]`) + `MaskedAutoregressiveRqs` (with optional `ConditionalGmmBase`) density
+//! head (`JointSetMafRqs`) for variable-cardinality
+//! [`crate::prism::ObservationSchema::ExchangeableSet`].
 //!
-//! Concatenates a learned permutation-invariant count-aware set embedding (`[mean, max, std_safe,
-//! ln(N), 1/sqrt(N)]` with `std_safe = sqrt(var + 1e-6)` so gradients remain finite at `N = 1`
-//! and on constant sets) onto the baseline frozen `PrismEncoder` summary `s_base`, and trains
-//! both the set encoder and the bijective `MafRqsStack` end-to-end by exact maximum likelihood.
+//! Pre-pooling item representations `h_i = phi1(SiLU(phi0(x_i)))` are strictly linear (no
+//! trailing `SiLU`) so `min` and `max` order statistics are symmetric and unbounded, while
+//! `std_safe = sqrt(var + 1e-6)` and shift-invariant `PMA` softmax attention gradients remain
+//! exact and finite at `N = 1` and on all-identical constant sets.
 
 #![allow(
     clippy::many_single_char_names,
@@ -24,12 +26,15 @@ use crate::nn::{
     shuffle_indices, silu, silu_deriv,
 };
 use crate::prism::maf_rqs::{
+    ConditionalGmmBase, ConditionalGmmGrads, ConditionalGmmWorkspace, GMM_USAGE_REG_INIT,
     MAF_RQS_MAX_AUTO_DIM, MadeMasks, MafRqsStack, MafRqsStackGrads, MafRqsStackWorkspace,
 };
 
 /// Variance floor inside `std_safe = sqrt(var + STD_SAFE_EPS)` so gradients stay bounded at
 /// `N = 1` and on all-identical items (`sqrt(1e-6) = 1e-3`).
 const STD_SAFE_EPS: f64 = 1e-6;
+/// Number of orthogonal softmax-attention pooling heads (PMA).
+const PMA_HEADS: usize = 4;
 
 /// Smooth linear-core tail damping `z` for `|z| <= 6` and logarithmic beyond `6`.
 #[inline]
@@ -71,8 +76,42 @@ fn build_internal_split(n: usize, rng: &mut Substream) -> (Vec<usize>, Vec<usize
     (perm, es)
 }
 
-/// Permutation-invariant, count-aware ragged set encoder (`phi_psi` + `[mean, max, std_safe,
-/// ln(N), 1/sqrt(N)]` + projection head).
+/// Sample `k` orthonormal query vectors in `R^h` via Modified Gram-Schmidt (`[k, h]` row-major).
+fn sample_orthogonal_queries(k: usize, h: usize, rng: &mut Substream) -> Vec<f64> {
+    let mut rows: Vec<Vec<f64>> = Vec::with_capacity(k);
+    for _ in 0..k {
+        let mut v = vec![0.0; h];
+        loop {
+            for x in &mut v {
+                *x = rng.normal_f64();
+            }
+            for _pass in 0..2 {
+                for prev in &rows {
+                    let dot: f64 = prev.iter().zip(&v).map(|(&a, &b)| a * b).sum();
+                    for j in 0..h {
+                        v[j] -= dot * prev[j];
+                    }
+                }
+            }
+            let norm = v.iter().map(|&x| x * x).sum::<f64>().sqrt();
+            if norm > 1e-8 && norm.is_finite() {
+                for x in &mut v {
+                    *x /= norm;
+                }
+                break;
+            }
+        }
+        rows.push(v);
+    }
+    let mut flat = Vec::with_capacity(k * h);
+    for r in rows {
+        flat.extend_from_slice(&r);
+    }
+    flat
+}
+
+/// Permutation-invariant, count-aware ragged set encoder (`phi_psi` with linear pre-pooling
+/// output + `[mean, min, max, std_safe, PMA_4, ln(N), 1/sqrt(N)]` + projection head).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CountAwareDeepSets {
     item_dim: usize,
@@ -82,6 +121,8 @@ pub struct CountAwareDeepSets {
     item_std: Vec<f64>,
     phi0: Linear,
     phi1: Linear,
+    /// Orthogonal-initialized softmax attention query vectors `[PMA_HEADS, hidden_dim]`.
+    attn_q: Vec<f64>,
     proj: Linear,
 }
 
@@ -90,6 +131,7 @@ struct DeepSetsGrads {
     gb0: Vec<f64>,
     gw1: Vec<f64>,
     gb1: Vec<f64>,
+    gq: Vec<f64>,
     gwp: Vec<f64>,
     gbp: Vec<f64>,
 }
@@ -101,6 +143,7 @@ impl DeepSetsGrads {
             gb0: vec![0.0; enc.phi0.b.len()],
             gw1: vec![0.0; enc.phi1.w.len()],
             gb1: vec![0.0; enc.phi1.b.len()],
+            gq: vec![0.0; enc.attn_q.len()],
             gwp: vec![0.0; enc.proj.w.len()],
             gbp: vec![0.0; enc.proj.b.len()],
         }
@@ -111,6 +154,7 @@ impl DeepSetsGrads {
         self.gb0.fill(0.0);
         self.gw1.fill(0.0);
         self.gb1.fill(0.0);
+        self.gq.fill(0.0);
         self.gwp.fill(0.0);
         self.gbp.fill(0.0);
     }
@@ -122,6 +166,7 @@ impl DeepSetsGrads {
             self.gb0.as_slice(),
             self.gw1.as_slice(),
             self.gb1.as_slice(),
+            self.gq.as_slice(),
             self.gwp.as_slice(),
             self.gbp.as_slice(),
         ] {
@@ -138,16 +183,17 @@ struct DeepSetsBatchCache {
     norm_items: Vec<f64>,
     z0: Vec<f64>,
     h0: Vec<f64>,
-    z1: Vec<f64>,
     h1: Vec<f64>,
     pooled: Vec<f64>,
+    argmin: Vec<usize>,
     argmax: Vec<usize>,
+    /// Attention weights `[total_items, PMA_HEADS]`.
+    attn_alpha: Vec<f64>,
     proj_pre: Vec<f64>,
     // Backward scratch buffers
     d_proj_pre: Vec<f64>,
     d_pooled: Vec<f64>,
     d_h1: Vec<f64>,
-    d_z1: Vec<f64>,
     d_h0: Vec<f64>,
     d_z0: Vec<f64>,
     d_items_unused: Vec<f64>,
@@ -163,17 +209,19 @@ impl CountAwareDeepSets {
         item_std: Vec<f64>,
         rng: &mut Substream,
     ) -> Self {
-        let pool_dim = 3 * hidden_dim + 2;
+        let h = hidden_dim.max(PMA_HEADS);
+        let pool_dim = (4 + PMA_HEADS) * h + 2;
         Self {
             item_dim,
-            hidden_dim,
+            hidden_dim: h,
             embed_dim,
             item_mean,
             item_std,
-            phi0: Linear::new_xavier(item_dim, hidden_dim, 1.0, rng),
-            phi1: Linear::new_xavier(hidden_dim, hidden_dim, 0.7, rng),
+            phi0: Linear::new_xavier(item_dim, h, 1.0, rng),
+            phi1: Linear::new_xavier(h, h, 0.7, rng),
+            attn_q: sample_orthogonal_queries(PMA_HEADS, h, rng),
             // Small output scale so joint training starts smoothly near the frozen baseline summary.
-            proj: Linear::new_xavier(pool_dim, embed_dim, 0.15, rng),
+            proj: Linear::new_xavier(pool_dim, embed_dim, 0.12, rng),
         }
     }
 
@@ -184,18 +232,25 @@ impl CountAwareDeepSets {
 
     #[must_use]
     pub(crate) fn param_count(&self) -> usize {
-        self.phi0.param_count() + self.phi1.param_count() + self.proj.param_count()
+        self.phi0.param_count()
+            + self.phi1.param_count()
+            + self.attn_q.len()
+            + self.proj.param_count()
     }
 
     pub(crate) fn append_params(&self, dst: &mut Vec<f64>) {
         self.phi0.append_params(dst);
         self.phi1.append_params(dst);
+        dst.extend_from_slice(&self.attn_q);
         self.proj.append_params(dst);
     }
 
     pub(crate) fn load_params(&mut self, src: &[f64], offset: &mut usize) {
         self.phi0.load_params(src, offset);
         self.phi1.load_params(src, offset);
+        let qn = self.attn_q.len();
+        self.attn_q.copy_from_slice(&src[*offset..*offset + qn]);
+        *offset += qn;
         self.proj.load_params(src, offset);
     }
 
@@ -210,6 +265,7 @@ impl CountAwareDeepSets {
             .adam_step(&grads.gw0, &grads.gb0, adam, offset, step);
         self.phi1
             .adam_step(&grads.gw1, &grads.gb1, adam, offset, step);
+        adam.step_slice(offset, &mut self.attn_q, &grads.gq, step);
         self.proj
             .adam_step(&grads.gwp, &grads.gbp, adam, offset, step);
     }
@@ -223,6 +279,7 @@ impl CountAwareDeepSets {
 
         let d = self.item_dim;
         let h = self.hidden_dim;
+        let inv_sqrt_h = 1.0 / (h as f64).sqrt();
         let mut norm_items = vec![0.0; n_items * d];
         for i in 0..n_items {
             for j in 0..d {
@@ -233,27 +290,28 @@ impl CountAwareDeepSets {
         }
         let mut z0 = vec![0.0; n_items * h];
         let mut h0 = vec![0.0; n_items * h];
-        let mut z1 = vec![0.0; n_items * h];
         let mut h1 = vec![0.0; n_items * h];
         self.phi0.forward_batch_blocked(&norm_items, n_items, &mut z0);
         for i in 0..(n_items * h) {
             h0[i] = silu(z0[i]);
         }
-        self.phi1.forward_batch_blocked(&h0, n_items, &mut z1);
-        for i in 0..(n_items * h) {
-            h1[i] = h0[i] + silu(z1[i]);
-        }
+        // Strictly linear pre-pooling representation so `min` & `max` are symmetric & unbounded.
+        self.phi1.forward_batch_blocked(&h0, n_items, &mut h1);
 
         let n_f = n_items as f64;
         let inv_n = 1.0 / n_f;
-        let pool_dim = 3 * h + 2;
+        let pool_dim = (4 + PMA_HEADS) * h + 2;
         let mut pooled = vec![0.0; pool_dim];
         for k in 0..h {
             let mut sum = 0.0;
+            let mut min_v = f64::INFINITY;
             let mut max_v = f64::NEG_INFINITY;
             for i in 0..n_items {
                 let v = h1[i * h + k];
                 sum += v;
+                if v < min_v {
+                    min_v = v;
+                }
                 if v > max_v {
                     max_v = v;
                 }
@@ -264,13 +322,49 @@ impl CountAwareDeepSets {
                 let diff = h1[i * h + k] - mean;
                 var_sum += diff * diff;
             }
-            let std_safe = (var_sum * inv_n + STD_SAFE_EPS).sqrt();
             pooled[k] = mean;
-            pooled[h + k] = max_v;
-            pooled[2 * h + k] = std_safe;
+            pooled[h + k] = min_v;
+            pooled[2 * h + k] = max_v;
+            pooled[3 * h + k] = (var_sum * inv_n + STD_SAFE_EPS).sqrt();
         }
-        pooled[3 * h] = n_f.ln();
-        pooled[3 * h + 1] = 1.0 / n_f.sqrt();
+
+        // `PMA_HEADS` softmax attention pooling heads (numerically shift-invariant).
+        let mut logits = vec![0.0; n_items];
+        for m in 0..PMA_HEADS {
+            let q_row = &self.attn_q[m * h..(m + 1) * h];
+            let mut max_a = f64::NEG_INFINITY;
+            for i in 0..n_items {
+                let h_row = &h1[i * h..(i + 1) * h];
+                let mut dot = 0.0;
+                for k in 0..h {
+                    dot += q_row[k] * h_row[k];
+                }
+                let a = dot * inv_sqrt_h;
+                logits[i] = a;
+                if a > max_a {
+                    max_a = a;
+                }
+            }
+            let mut sum_exp = 0.0;
+            for i in 0..n_items {
+                let e = (logits[i] - max_a).exp();
+                logits[i] = e;
+                sum_exp += e;
+            }
+            let inv_sum = 1.0 / sum_exp.max(1e-30);
+            let dst = &mut pooled[(4 + m) * h..(5 + m) * h];
+            dst.fill(0.0);
+            for i in 0..n_items {
+                let alpha = logits[i] * inv_sum;
+                let h_row = &h1[i * h..(i + 1) * h];
+                for k in 0..h {
+                    dst[k] += alpha * h_row[k];
+                }
+            }
+        }
+
+        pooled[(4 + PMA_HEADS) * h] = n_f.ln();
+        pooled[(4 + PMA_HEADS) * h + 1] = 1.0 / n_f.sqrt();
 
         let mut pre = vec![0.0; self.embed_dim];
         self.proj.forward(&pooled, &mut pre);
@@ -281,6 +375,7 @@ impl CountAwareDeepSets {
 
     /// Batched forward pass across a CSR mini-batch (`set_offsets.len() == batch + 1`), caching
     /// activations in `cache` for exact reverse-mode backpropagation.
+    #[allow(clippy::too_many_lines)]
     fn forward_batch_cached(
         &self,
         items_flat: &[f64],
@@ -292,7 +387,8 @@ impl CountAwareDeepSets {
         let d = self.item_dim;
         let h = self.hidden_dim;
         let e_dim = self.embed_dim;
-        let pool_dim = 3 * h + 2;
+        let inv_sqrt_h = 1.0 / (h as f64).sqrt();
+        let pool_dim = (4 + PMA_HEADS) * h + 2;
         let total_items = set_offsets[batch];
 
         cache.norm_items.resize(total_items * d, 0.0);
@@ -307,22 +403,26 @@ impl CountAwareDeepSets {
         let nh = total_items * h;
         cache.z0.resize(nh, 0.0);
         cache.h0.resize(nh, 0.0);
-        cache.z1.resize(nh, 0.0);
         cache.h1.resize(nh, 0.0);
 
-        self.phi0
-            .forward_batch(&cache.norm_items[..total_items * d], total_items, &mut cache.z0[..nh]);
+        self.phi0.forward_batch(
+            &cache.norm_items[..total_items * d],
+            total_items,
+            &mut cache.z0[..nh],
+        );
         for i in 0..nh {
             cache.h0[i] = silu(cache.z0[i]);
         }
+        // Strictly linear pre-pooling representation (no trailing SiLU).
         self.phi1
-            .forward_batch(&cache.h0[..nh], total_items, &mut cache.z1[..nh]);
-        for i in 0..nh {
-            cache.h1[i] = cache.h0[i] + silu(cache.z1[i]);
-        }
+            .forward_batch(&cache.h0[..nh], total_items, &mut cache.h1[..nh]);
 
         cache.pooled.resize(batch * pool_dim, 0.0);
+        cache.argmin.resize(batch * h, 0);
         cache.argmax.resize(batch * h, 0);
+        cache.attn_alpha.resize(total_items * PMA_HEADS, 0.0);
+
+        let mut logits_buf = Vec::new();
         for b in 0..batch {
             let s0 = set_offsets[b];
             let s1 = set_offsets[b + 1];
@@ -330,15 +430,22 @@ impl CountAwareDeepSets {
             let n_f = n_items as f64;
             let inv_n = 1.0 / n_f;
             let p_row = &mut cache.pooled[b * pool_dim..(b + 1) * pool_dim];
-            let am_row = &mut cache.argmax[b * h..(b + 1) * h];
+            let amin_row = &mut cache.argmin[b * h..(b + 1) * h];
+            let amax_row = &mut cache.argmax[b * h..(b + 1) * h];
 
             for k in 0..h {
                 let mut sum = 0.0;
+                let mut min_v = f64::INFINITY;
                 let mut max_v = f64::NEG_INFINITY;
+                let mut min_i = s0;
                 let mut max_i = s0;
                 for i in s0..s1 {
                     let v = cache.h1[i * h + k];
                     sum += v;
+                    if v < min_v {
+                        min_v = v;
+                        min_i = i;
+                    }
                     if v > max_v {
                         max_v = v;
                         max_i = i;
@@ -351,12 +458,50 @@ impl CountAwareDeepSets {
                     var_sum += diff * diff;
                 }
                 p_row[k] = mean;
-                p_row[h + k] = max_v;
-                p_row[2 * h + k] = (var_sum * inv_n + STD_SAFE_EPS).sqrt();
-                am_row[k] = max_i;
+                p_row[h + k] = min_v;
+                p_row[2 * h + k] = max_v;
+                p_row[3 * h + k] = (var_sum * inv_n + STD_SAFE_EPS).sqrt();
+                amin_row[k] = min_i;
+                amax_row[k] = max_i;
             }
-            p_row[3 * h] = n_f.ln();
-            p_row[3 * h + 1] = 1.0 / n_f.sqrt();
+
+            logits_buf.resize(n_items, 0.0);
+            for m in 0..PMA_HEADS {
+                let q_row = &self.attn_q[m * h..(m + 1) * h];
+                let mut max_a = f64::NEG_INFINITY;
+                for (loc, i) in (s0..s1).enumerate() {
+                    let h_row = &cache.h1[i * h..(i + 1) * h];
+                    let mut dot = 0.0;
+                    for k in 0..h {
+                        dot += q_row[k] * h_row[k];
+                    }
+                    let a = dot * inv_sqrt_h;
+                    logits_buf[loc] = a;
+                    if a > max_a {
+                        max_a = a;
+                    }
+                }
+                let mut sum_exp = 0.0;
+                for loc in 0..n_items {
+                    let e = (logits_buf[loc] - max_a).exp();
+                    logits_buf[loc] = e;
+                    sum_exp += e;
+                }
+                let inv_sum = 1.0 / sum_exp.max(1e-30);
+                let dst = &mut p_row[(4 + m) * h..(5 + m) * h];
+                dst.fill(0.0);
+                for (loc, i) in (s0..s1).enumerate() {
+                    let alpha = logits_buf[loc] * inv_sum;
+                    cache.attn_alpha[i * PMA_HEADS + m] = alpha;
+                    let h_row = &cache.h1[i * h..(i + 1) * h];
+                    for k in 0..h {
+                        dst[k] += alpha * h_row[k];
+                    }
+                }
+            }
+
+            p_row[(4 + PMA_HEADS) * h] = n_f.ln();
+            p_row[(4 + PMA_HEADS) * h + 1] = 1.0 / n_f.sqrt();
         }
 
         cache.proj_pre.resize(batch * e_dim, 0.0);
@@ -371,6 +516,7 @@ impl CountAwareDeepSets {
     }
 
     /// Exact reverse-mode backpropagation through the CSR mini-batch into `grads`.
+    #[allow(clippy::too_many_lines)]
     fn backward_batch_accum(
         &self,
         set_offsets: &[usize],
@@ -382,14 +528,14 @@ impl CountAwareDeepSets {
         let d = self.item_dim;
         let h = self.hidden_dim;
         let e_dim = self.embed_dim;
-        let pool_dim = 3 * h + 2;
+        let inv_sqrt_h = 1.0 / (h as f64).sqrt();
+        let pool_dim = (4 + PMA_HEADS) * h + 2;
         let total_items = set_offsets[batch];
         let nh = total_items * h;
 
         cache.d_proj_pre.resize(batch * e_dim, 0.0);
         for i in 0..(batch * e_dim) {
             let th = (cache.proj_pre[i] / 3.0).tanh();
-            // d/dx [3 * tanh(x / 3)] = 1 - tanh^2(x / 3)
             cache.d_proj_pre[i] = d_out[i] * (1.0 - th * th);
         }
 
@@ -412,35 +558,63 @@ impl CountAwareDeepSets {
             let inv_n = 1.0 / (n_items as f64);
             let p_row = &cache.pooled[b * pool_dim..(b + 1) * pool_dim];
             let dp_row = &cache.d_pooled[b * pool_dim..(b + 1) * pool_dim];
-            let am_row = &cache.argmax[b * h..(b + 1) * h];
+            let amin_row = &cache.argmin[b * h..(b + 1) * h];
+            let amax_row = &cache.argmax[b * h..(b + 1) * h];
 
+            // 1. Moment + extrema pooling gradients (`mean`, `min`, `max`, `std_safe`).
             for k in 0..h {
                 let mean = p_row[k];
-                let std_safe = p_row[2 * h + k];
+                let std_safe = p_row[3 * h + k];
                 let d_mean = dp_row[k] * inv_n;
-                let d_max = dp_row[h + k];
-                let d_std_coeff = dp_row[2 * h + k] * inv_n / std_safe;
-                let max_i = am_row[k];
+                let d_min = dp_row[h + k];
+                let d_max = dp_row[2 * h + k];
+                let d_std_coeff = dp_row[3 * h + k] * inv_n / std_safe;
+                let min_i = amin_row[k];
+                let max_i = amax_row[k];
 
                 for i in s0..s1 {
                     let v = cache.h1[i * h + k];
                     let mut g = d_mean + d_std_coeff * (v - mean);
+                    if i == min_i {
+                        g += d_min;
+                    }
                     if i == max_i {
                         g += d_max;
                     }
                     cache.d_h1[i * h + k] = g;
                 }
             }
+
+            // 2. Shift-invariant PMA softmax-attention backward:
+            //    `dL/da_{m,i} = alpha_{m,i} * dot(g_m, h_i - h_bar_m)` (strictly 0 at N=1!).
+            for m in 0..PMA_HEADS {
+                let h_bar = &p_row[(4 + m) * h..(5 + m) * h];
+                let g_m = &dp_row[(4 + m) * h..(5 + m) * h];
+                let q_row = &self.attn_q[m * h..(m + 1) * h];
+                let gq_row = &mut grads.gq[m * h..(m + 1) * h];
+
+                for i in s0..s1 {
+                    let alpha = cache.attn_alpha[i * PMA_HEADS + m];
+                    let h_row = &cache.h1[i * h..(i + 1) * h];
+                    let mut dot_diff = 0.0;
+                    for k in 0..h {
+                        dot_diff += g_m[k] * (h_row[k] - h_bar[k]);
+                    }
+                    let d_a = alpha * dot_diff * inv_sqrt_h;
+                    let dh_row = &mut cache.d_h1[i * h..(i + 1) * h];
+                    for k in 0..h {
+                        dh_row[k] += alpha * g_m[k] + d_a * q_row[k];
+                        gq_row[k] += d_a * h_row[k];
+                    }
+                }
+            }
         }
 
-        cache.d_z1.resize(nh, 0.0);
-        for i in 0..nh {
-            cache.d_z1[i] = cache.d_h1[i] * silu_deriv(cache.z1[i]);
-        }
+        // Backprop through linear `phi1` -> `silu` -> `phi0`.
         cache.d_h0.resize(nh, 0.0);
         self.phi1.backward_batch(
             &cache.h0[..nh],
-            &cache.d_z1[..nh],
+            &cache.d_h1[..nh],
             total_items,
             &mut grads.gw1,
             &mut grads.gb1,
@@ -448,7 +622,7 @@ impl CountAwareDeepSets {
         );
         cache.d_z0.resize(nh, 0.0);
         for i in 0..nh {
-            cache.d_z0[i] = (cache.d_h0[i] + cache.d_h1[i]) * silu_deriv(cache.z0[i]);
+            cache.d_z0[i] = cache.d_h0[i] * silu_deriv(cache.z0[i]);
         }
         cache.d_items_unused.resize(total_items * d, 0.0);
         self.phi0.backward_batch(
@@ -464,6 +638,7 @@ impl CountAwareDeepSets {
 
 /// Configuration for [`JointSetMafRqs`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct JointSetMafRqsConfig {
     /// Per-item `CountAwareDeepSets` hidden width (default `24`).
     pub set_hidden_dim: usize,
@@ -475,8 +650,10 @@ pub struct JointSetMafRqsConfig {
     pub n_bins: usize,
     /// Spline domain bound `[-bound, bound]` (`default = 5.0`).
     pub bound: f64,
-    /// Optional Student-$t$ base degrees of freedom (`Some(7.0)` default).
+    /// Optional Student-$t$ base degrees of freedom (`Some(7.0)` default; ignored when `n_base_components >= 2`).
     pub base_df: Option<f64>,
+    /// Number of latent base components (`1` = unimodal, `2..=12` = conditional diagonal GMM base).
+    pub n_base_components: usize,
     /// Flow MADE hidden width.
     pub flow_hidden_dim: usize,
     /// Maximum training epochs.
@@ -500,6 +677,7 @@ impl Default for JointSetMafRqsConfig {
             n_bins: 12,
             bound: 5.0,
             base_df: Some(7.0),
+            n_base_components: 1,
             flow_hidden_dim: 48,
             max_epochs: 90,
             batch_size: 64,
@@ -510,7 +688,8 @@ impl Default for JointSetMafRqsConfig {
     }
 }
 
-/// End-to-end jointly trained `CountAwareDeepSets` + `MaskedAutoregressiveRqs` density head.
+/// End-to-end jointly trained `CountAwareDeepSets` v2 + `MaskedAutoregressiveRqs` (with optional
+/// conditional diagonal-GMM base) density head.
 ///
 /// Always owns its private set encoder while leaving the frozen baseline `PrismEncoder` as the
 /// sole owner of the OOD reference bank.
@@ -519,6 +698,8 @@ pub struct JointSetMafRqs {
     base_summary_dim: usize,
     dim: usize,
     base_df: Option<f64>,
+    #[serde(default)]
+    base_gmm: Option<ConditionalGmmBase>,
     encoder: CountAwareDeepSets,
     flow: MafRqsStack,
 }
@@ -595,19 +776,33 @@ impl JointSetMafRqs {
             &mut rng,
         );
         let joint_s_dim = base_summary_dim + encoder.embed_dim();
+        let base_gmm = if cfg.n_base_components >= 2 {
+            let gmm_h = (cfg.flow_hidden_dim / 2).clamp(24, 48);
+            Some(ConditionalGmmBase::new(
+                joint_s_dim,
+                dim,
+                cfg.n_base_components,
+                gmm_h,
+                cfg.base_df,
+                &mut rng,
+            )?)
+        } else {
+            None
+        };
+        let eff_flow_h = cfg.flow_hidden_dim.max(4 * dim);
         let flow = MafRqsStack::new(
             dim,
             joint_s_dim,
             cfg.n_blocks,
             cfg.n_bins,
             cfg.bound,
-            cfg.flow_hidden_dim.max(4 * dim),
+            eff_flow_h,
             &mut rng,
         )?;
         let masks = MadeMasks::build(
             dim,
             joint_s_dim,
-            cfg.flow_hidden_dim.max(4 * dim),
+            eff_flow_h,
             crate::nn::rqs_params_per_dim(cfg.n_bins),
         );
 
@@ -615,6 +810,7 @@ impl JointSetMafRqs {
             base_summary_dim,
             dim,
             base_df: cfg.base_df,
+            base_gmm,
             encoder,
             flow,
         };
@@ -623,10 +819,20 @@ impl JointSetMafRqs {
         let batch_size = cfg.batch_size.clamp(8, tr_idx.len().max(1));
         let max_epochs = cfg.max_epochs.max(1);
         let patience = (max_epochs / 5).clamp(10, 20);
+        let reg_epochs = (max_epochs / 4).max(1);
 
-        let total_params = model.encoder.param_count() + model.flow.param_count();
+        let gmm_params = model
+            .base_gmm
+            .as_ref()
+            .map_or(0, ConditionalGmmBase::param_count);
+        let total_params = model.encoder.param_count() + gmm_params + model.flow.param_count();
         let mut adam = AdamState::new(total_params);
         let mut enc_grads = DeepSetsGrads::zeros_like(&model.encoder);
+        let mut gmm_grads = model
+            .base_gmm
+            .as_ref()
+            .map(ConditionalGmmGrads::zeros_like);
+        let mut gmm_ws = ConditionalGmmWorkspace::default();
         let mut flow_grads = MafRqsStackGrads::zeros_like(&model.flow);
         let mut enc_cache = DeepSetsBatchCache::default();
         let mut flow_ws = MafRqsStackWorkspace::new(&model.flow);
@@ -647,6 +853,9 @@ impl JointSetMafRqs {
 
         let mut best_params = Vec::with_capacity(total_params);
         model.encoder.append_params(&mut best_params);
+        if let Some(g) = &model.base_gmm {
+            g.append_params(&mut best_params);
+        }
         model.flow.append_params(&mut best_params);
         let mut best_es_nll = if es_idx.is_empty() {
             f64::INFINITY
@@ -660,6 +869,11 @@ impl JointSetMafRqs {
         for epoch in 0..max_epochs {
             shuffle_indices(&mut tr_idx, &mut rng);
             let lr = warmup_cosine_lr(epoch, max_epochs, cfg.learning_rate);
+            let usage_beta = if epoch < reg_epochs {
+                GMM_USAGE_REG_INIT * (1.0 - (epoch as f64) / (reg_epochs as f64))
+            } else {
+                0.0
+            };
 
             for chunk in tr_idx.chunks(batch_size) {
                 let b_len = chunk.len();
@@ -675,7 +889,7 @@ impl JointSetMafRqs {
                         .copy_from_slice(&tr_u[idx * dim..(idx + 1) * dim]);
                 }
 
-                // 1. Forward CountAwareDeepSets on packed CSR mini-batch.
+                // 1. Forward CountAwareDeepSets v2 on packed CSR mini-batch.
                 model.encoder.forward_batch_cached(
                     &batch_items,
                     &batch_offsets,
@@ -705,26 +919,43 @@ impl JointSetMafRqs {
                 );
 
                 let inv_b = 1.0 / (b_len as f64);
-                let d_f = dim as f64;
                 for b in 0..b_len {
-                    let z = &z_batch[b * dim..(b + 1) * dim];
-                    let dz = &mut d_z_batch[b * dim..(b + 1) * dim];
-                    let coeff = match model.base_df {
-                        Some(df) => {
-                            let sq: f64 = z.iter().map(|&v| v * v).sum();
-                            inv_b * (df + d_f) / (df + sq)
-                        }
-                        None => inv_b,
-                    };
-                    for j in 0..dim {
-                        dz[j] = coeff * z[j];
-                    }
                     d_ld_batch[b] = -inv_b;
+                }
+                d_joint_s[..b_len * joint_s_dim].fill(0.0);
+
+                if let (Some(gmm), Some(gg)) = (&model.base_gmm, &mut gmm_grads) {
+                    gg.zero();
+                    let _ = gmm.forward_backward_batch_accum(
+                        &z_batch[..b_len * dim],
+                        &joint_s_batch[..b_len * joint_s_dim],
+                        b_len,
+                        usage_beta,
+                        &mut gmm_ws,
+                        gg,
+                        &mut d_z_batch[..b_len * dim],
+                        Some(&mut d_joint_s[..b_len * joint_s_dim]),
+                    );
+                } else {
+                    let d_f = dim as f64;
+                    for b in 0..b_len {
+                        let z = &z_batch[b * dim..(b + 1) * dim];
+                        let dz = &mut d_z_batch[b * dim..(b + 1) * dim];
+                        let coeff = match model.base_df {
+                            Some(df) => {
+                                let sq: f64 = z.iter().map(|&v| v * v).sum();
+                                inv_b * (df + d_f) / (df + sq)
+                            }
+                            None => inv_b,
+                        };
+                        for j in 0..dim {
+                            dz[j] = coeff * z[j];
+                        }
+                    }
                 }
 
                 // 4. Backward MAF-RQS -> flow_grads + dL/d(joint_s).
                 flow_grads.zero();
-                d_joint_s[..b_len * joint_s_dim].fill(0.0);
                 model.flow.backward_batch_accum(
                     &d_z_batch[..b_len * dim],
                     &d_ld_batch[..b_len],
@@ -736,7 +967,7 @@ impl JointSetMafRqs {
                     Some(&mut d_joint_s[..b_len * joint_s_dim]),
                 );
 
-                // 5. Extract `dL/d(embed)` and backprop through CountAwareDeepSets!
+                // 5. Extract `dL/d(embed)` and backprop through CountAwareDeepSets v2!
                 for b in 0..b_len {
                     d_embed[b * e_dim..(b + 1) * e_dim].copy_from_slice(
                         &d_joint_s[b * joint_s_dim + base_summary_dim..(b + 1) * joint_s_dim],
@@ -753,12 +984,19 @@ impl JointSetMafRqs {
 
                 // 6. Joint AdamW step with global gradient clipping and <=1% skip guard.
                 total_steps += 1;
-                let g_sq = enc_grads.grad_sq_norm() + flow_grads.grad_sq_norm();
+                let g_sq = enc_grads.grad_sq_norm()
+                    + gmm_grads
+                        .as_ref()
+                        .map_or(0.0, ConditionalGmmGrads::grad_sq_norm)
+                    + flow_grads.grad_sq_norm();
                 if let Some(step) = adam.begin_step(g_sq, lr, cfg.weight_decay, 5.0) {
                     let mut off = 0;
                     model
                         .encoder
                         .adam_step(&enc_grads, &mut adam, &mut off, step);
+                    if let (Some(gmm), Some(gg)) = (&mut model.base_gmm, &gmm_grads) {
+                        gmm.adam_step(gg, &mut adam, &mut off, step);
+                    }
                     model
                         .flow
                         .adam_step(&flow_grads, &mut adam, &mut off, step, &masks);
@@ -773,6 +1011,9 @@ impl JointSetMafRqs {
                     best_es_nll = nll;
                     best_params.clear();
                     model.encoder.append_params(&mut best_params);
+                    if let Some(g) = &model.base_gmm {
+                        g.append_params(&mut best_params);
+                    }
                     model.flow.append_params(&mut best_params);
                     epochs_no_improve = 0;
                 } else {
@@ -795,6 +1036,9 @@ impl JointSetMafRqs {
         if !es_idx.is_empty() {
             let mut off = 0;
             model.encoder.load_params(&best_params, &mut off);
+            if let Some(g) = &mut model.base_gmm {
+                g.load_params(&best_params, &mut off);
+            }
             model.flow.load_params(&best_params, &mut off);
         }
         Ok(model)
@@ -818,7 +1062,14 @@ impl JointSetMafRqs {
         joint
     }
 
-    fn base_log_prob(&self, z: &[f64]) -> f64 {
+    /// Precompute raw conditional GMM base parameters from a cached `joint_summary`.
+    pub(crate) fn eval_base_raw_from_joint(&self, joint_summary: &[f64]) -> Option<Vec<f64>> {
+        self.base_gmm
+            .as_ref()
+            .map(|g| g.eval_raw_single(joint_summary))
+    }
+
+    fn base_log_prob_unimodal(&self, z: &[f64]) -> f64 {
         match self.base_df {
             Some(df) => log_pdf_standard_t(z, df),
             None => log_pdf_standard_normal(z),
@@ -857,8 +1108,16 @@ impl JointSetMafRqs {
         let mut lds = vec![0.0; n];
         self.flow.forward_batch(&us, &joint_ss, n, &mut zs, &mut lds);
         let mut nll = 0.0;
-        for i in 0..n {
-            nll -= self.base_log_prob(&zs[i * d..(i + 1) * d]) + lds[i];
+        if let Some(gmm) = &self.base_gmm {
+            let mut blps = vec![0.0; n];
+            gmm.log_prob_pairs_batch(&zs, &joint_ss, n, &mut blps);
+            for i in 0..n {
+                nll -= blps[i] + lds[i];
+            }
+        } else {
+            for i in 0..n {
+                nll -= self.base_log_prob_unimodal(&zs[i * d..(i + 1) * d]) + lds[i];
+            }
         }
         nll / (n as f64)
     }
@@ -893,8 +1152,16 @@ impl JointSetMafRqs {
         let mut zs = vec![0.0; n * d];
         let mut lds = vec![0.0; n];
         self.flow.forward_batch(us, &joint_ss, n, &mut zs, &mut lds);
-        for i in 0..n {
-            out[i] = self.base_log_prob(&zs[i * d..(i + 1) * d]) + lds[i];
+        if let Some(gmm) = &self.base_gmm {
+            let mut blps = vec![0.0; n];
+            gmm.log_prob_pairs_batch(&zs, &joint_ss, n, &mut blps);
+            for i in 0..n {
+                out[i] = blps[i] + lds[i];
+            }
+        } else {
+            for i in 0..n {
+                out[i] = self.base_log_prob_unimodal(&zs[i * d..(i + 1) * d]) + lds[i];
+            }
         }
     }
 
@@ -903,7 +1170,13 @@ impl JointSetMafRqs {
     pub fn log_prob_u_from_joint(&self, u: &[f64], joint_summary: &[f64]) -> f64 {
         let mut z = vec![0.0; self.dim];
         let ld = self.flow.forward_single(u, joint_summary, &mut z);
-        self.base_log_prob(&z) + ld
+        let blp = if let Some(gmm) = &self.base_gmm {
+            let raw = gmm.eval_raw_single(joint_summary);
+            gmm.log_prob_from_raw(&z, &raw)
+        } else {
+            self.base_log_prob_unimodal(&z)
+        };
+        blp + ld
     }
 
     /// Batched exact `log q_u(u_i | joint_summary)` for `n` points sharing a cached joint summary.
@@ -922,18 +1195,35 @@ impl JointSetMafRqs {
         let mut lds = vec![0.0; n];
         self.flow
             .forward_batch_const_cond(us, joint_summary, n, &mut zs, &mut lds);
-        for i in 0..n {
-            out[i] = self.base_log_prob(&zs[i * d..(i + 1) * d]) + lds[i];
+        if let Some(gmm) = &self.base_gmm {
+            let raw = gmm.eval_raw_single(joint_summary);
+            for i in 0..n {
+                out[i] = gmm.log_prob_from_raw(&zs[i * d..(i + 1) * d], &raw) + lds[i];
+            }
+        } else {
+            for i in 0..n {
+                out[i] = self.base_log_prob_unimodal(&zs[i * d..(i + 1) * d]) + lds[i];
+            }
         }
     }
 
-    /// Draw a single base noise vector `z` in deterministic RNG order.
-    pub(crate) fn sample_base_z(&self, rng: &mut Substream, out: &mut [f64]) {
-        match self.base_df {
-            Some(df) => sample_standard_t(df, rng, out),
-            None => {
-                for zi in out.iter_mut() {
-                    *zi = rng.normal_f64();
+    /// Draw a single base noise vector `z` in deterministic RNG order (using precomputed `base_raw`
+    /// when `base_gmm` is active).
+    pub(crate) fn sample_base_z_with_raw(
+        &self,
+        base_raw: Option<&[f64]>,
+        rng: &mut Substream,
+        out: &mut [f64],
+    ) {
+        if let (Some(gmm), Some(raw)) = (&self.base_gmm, base_raw) {
+            gmm.sample_z_from_raw(raw, rng, out);
+        } else {
+            match self.base_df {
+                Some(df) => sample_standard_t(df, rng, out),
+                None => {
+                    for zi in out.iter_mut() {
+                        *zi = rng.normal_f64();
+                    }
                 }
             }
         }
@@ -959,7 +1249,8 @@ impl JointSetMafRqs {
     #[must_use]
     pub fn sample_u_from_joint(&self, joint_summary: &[f64], rng: &mut Substream) -> Vec<f64> {
         let mut z = vec![0.0; self.dim];
-        self.sample_base_z(rng, &mut z);
+        let raw = self.eval_base_raw_from_joint(joint_summary);
+        self.sample_base_z_with_raw(raw.as_deref(), rng, &mut z);
         let mut u = vec![0.0; self.dim];
         let _ = self.flow.inverse_single(&z, joint_summary, &mut u);
         u
@@ -985,7 +1276,7 @@ mod tests {
             &mut rng,
         );
 
-        // 1. Permutation invariance on variable-N set.
+        // 1. Permutation invariance on variable-N set (including min, max, std_safe & PMA heads).
         let set_a = vec![1.0, 0.4, -1.0, 0.9, 1.0, 0.25, -1.0, 1.3];
         let set_b = vec![-1.0, 1.3, 1.0, 0.25, 1.0, 0.4, -1.0, 0.9];
         let mut out_a = vec![0.0; embed_dim];
@@ -995,7 +1286,7 @@ mod tests {
         for k in 0..embed_dim {
             assert!(
                 (out_a[k] - out_b[k]).abs() < 1e-13,
-                "DeepSets permutation invariance failed at {k}: {} vs {}",
+                "DeepSets v2 permutation invariance failed at {k}: {} vs {}",
                 out_a[k],
                 out_b[k]
             );
@@ -1028,6 +1319,7 @@ mod tests {
             &grads.gb0,
             &grads.gw1,
             &grads.gb1,
+            &grads.gq,
             &grads.gwp,
             &grads.gbp,
         ] {
@@ -1035,7 +1327,7 @@ mod tests {
         }
         assert!(
             analytic.iter().all(|g| g.is_finite()),
-            "all DeepSets gradients must be finite even on N=1 and constant sets"
+            "all DeepSets v2 gradients must be finite even on N=1 and constant sets"
         );
 
         let mut params = Vec::new();
@@ -1053,7 +1345,7 @@ mod tests {
         };
 
         let eps = 1e-6;
-        for idx in (0..params.len()).step_by(3) {
+        for idx in (0..params.len()).step_by(5) {
             let mut pp = params.clone();
             let mut pm = params.clone();
             pp[idx] += eps;
@@ -1061,7 +1353,7 @@ mod tests {
             let fd = (eval_loss(&pp) - eval_loss(&pm)) / (2.0 * eps);
             assert!(
                 (fd - analytic[idx]).abs() < 1e-5,
-                "DeepSets grad[{idx}] mismatch: analytic={} fd={fd}",
+                "DeepSets v2 grad[{idx}] mismatch: analytic={} fd={fd}",
                 analytic[idx]
             );
         }

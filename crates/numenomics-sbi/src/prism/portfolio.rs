@@ -83,9 +83,15 @@ pub struct PrismConfig {
     pub enable_haar_rqs: bool,
     /// Enable [`MaskedAutoregressiveRqs`] (MAF-RQS) candidate in portfolio (auto-gated to `d_theta <= 16`).
     pub enable_maf_rqs: bool,
+    /// Enable conditional diagonal-GMM base [`MaskedAutoregressiveRqs`] (`MixtureBaseMafRqs`, `K >= 2`).
+    pub enable_gmm_maf_rqs: bool,
+    /// Number of conditional diagonal-GMM base components for `MixtureBaseMafRqs` (`2..=12`, default `6`).
+    pub gmm_maf_components: usize,
     /// Enable end-to-end jointly trained [`JointSetMafRqs`] (`CountAwareDeepSets` + `MAF-RQS`) on
     /// `ExchangeableSet` observations (`2 <= d_theta <= 16`, `n_tr >= 256`).
     pub enable_joint_deepsets: bool,
+    /// Number of conditional diagonal-GMM base components for joint encoder flows (`1` = unimodal Student-$t$, `2..=12` = GMM base).
+    pub joint_base_components: usize,
     /// Enable [`ChartMixtureRqs`] candidate in portfolio.
     pub enable_cm_rqs: bool,
     /// Enable [`PrismLinearGaussian`] candidate in portfolio.
@@ -119,7 +125,10 @@ impl Default for PrismConfig {
             enable_mdn: true,
             enable_haar_rqs: true,
             enable_maf_rqs: true,
+            enable_gmm_maf_rqs: true,
+            gmm_maf_components: 6,
             enable_joint_deepsets: true,
+            joint_base_components: 6,
             enable_cm_rqs: true,
             enable_linear_gaussian: true,
             enable_local_kde: true,
@@ -135,10 +144,14 @@ impl Default for PrismConfig {
 enum ConditionedMemberCache {
     None,
     MdnRaw(Vec<f64>),
+    MafBaseRaw(Option<Vec<f64>>),
     CmChartRaw(Vec<f64>),
     LinearMean(Vec<f64>),
     LocalKde(LocalKdeQuery),
-    JointSummary(Vec<f64>),
+    JointSummary {
+        summary: Vec<f64>,
+        base_raw: Option<Vec<f64>>,
+    },
 }
 
 /// Active density head member inside a stacked [`PrismArtifact`] portfolio.
@@ -178,7 +191,13 @@ impl PrismMember {
         match self {
             Self::Mdn(_) => "prism_mdn",
             Self::HaarRqs(_) => "prism_haar_rqs",
-            Self::MafRqs(_) => "prism_maf_rqs",
+            Self::MafRqs(f) => {
+                if f.has_gmm_base() {
+                    "prism_gmm_maf_rqs"
+                } else {
+                    "prism_maf_rqs"
+                }
+            }
             Self::JointSetMafRqs(_) => "joint_deepsets_maf_rqs",
             Self::JointDenseMafRqs(_) => "joint_dense_maf_rqs",
             Self::ChartMixtureRqs(_) => "chart_mixture_rqs",
@@ -191,6 +210,7 @@ impl PrismMember {
     fn prepare_cache(&self, summary: &[f64]) -> ConditionedMemberCache {
         match self {
             Self::Mdn(m) => ConditionedMemberCache::MdnRaw(m.eval_raw(summary)),
+            Self::MafRqs(f) => ConditionedMemberCache::MafBaseRaw(f.eval_base_raw(summary)),
             Self::ChartMixtureRqs(cm) => {
                 ConditionedMemberCache::CmChartRaw(cm.eval_chart_raw(summary))
             }
@@ -199,7 +219,6 @@ impl PrismMember {
             }
             Self::LocalKde(kde) => ConditionedMemberCache::LocalKde(kde.query(summary)),
             Self::HaarRqs(_)
-            | Self::MafRqs(_)
             | Self::JointSetMafRqs(_)
             | Self::JointDenseMafRqs(_)
             | Self::DefensivePrior { .. } => ConditionedMemberCache::None,
@@ -213,10 +232,20 @@ impl PrismMember {
     ) -> ConditionedMemberCache {
         match (self, obs) {
             (Self::JointSetMafRqs(j), Some(ObsRef::Ragged(items, n_items))) => {
-                ConditionedMemberCache::JointSummary(j.build_joint_summary(summary, items, n_items))
+                let js = j.build_joint_summary(summary, items, n_items);
+                let base_raw = j.eval_base_raw_from_joint(&js);
+                ConditionedMemberCache::JointSummary {
+                    summary: js,
+                    base_raw,
+                }
             }
             (Self::JointDenseMafRqs(j), Some(ObsRef::Dense(y))) => {
-                ConditionedMemberCache::JointSummary(j.build_joint_summary(summary, y))
+                let js = j.build_joint_summary(summary, y);
+                let base_raw = j.eval_base_raw_from_joint(&js);
+                ConditionedMemberCache::JointSummary {
+                    summary: js,
+                    base_raw,
+                }
             }
             _ => self.prepare_cache(summary),
         }
@@ -231,11 +260,15 @@ impl PrismMember {
             Self::HaarRqs(f) => f.log_prob_u(u, summary),
             Self::MafRqs(f) => f.log_prob_u(u, summary),
             Self::JointSetMafRqs(j) => match cache {
-                ConditionedMemberCache::JointSummary(js) => j.log_prob_u_from_joint(u, js),
+                ConditionedMemberCache::JointSummary { summary: js, .. } => {
+                    j.log_prob_u_from_joint(u, js)
+                }
                 _ => f64::NEG_INFINITY,
             },
             Self::JointDenseMafRqs(j) => match cache {
-                ConditionedMemberCache::JointSummary(js) => j.log_prob_u_from_joint(u, js),
+                ConditionedMemberCache::JointSummary { summary: js, .. } => {
+                    j.log_prob_u_from_joint(u, js)
+                }
                 _ => f64::NEG_INFINITY,
             },
             Self::ChartMixtureRqs(cm) => match cache {
@@ -277,13 +310,13 @@ impl PrismMember {
             Self::HaarRqs(f) => f.log_prob_u_batch(us, summary, n, out),
             Self::MafRqs(f) => f.log_prob_u_batch(us, summary, n, out),
             Self::JointSetMafRqs(j) => match cache {
-                ConditionedMemberCache::JointSummary(js) => {
+                ConditionedMemberCache::JointSummary { summary: js, .. } => {
                     j.log_prob_u_batch_from_joint(us, js, n, out);
                 }
                 _ => out[..n].fill(f64::NEG_INFINITY),
             },
             Self::JointDenseMafRqs(j) => match cache {
-                ConditionedMemberCache::JointSummary(js) => {
+                ConditionedMemberCache::JointSummary { summary: js, .. } => {
                     j.log_prob_u_batch_from_joint(us, js, n, out);
                 }
                 _ => out[..n].fill(f64::NEG_INFINITY),
@@ -345,11 +378,15 @@ impl PrismMember {
             Self::HaarRqs(f) => f.sample_u(summary, rng),
             Self::MafRqs(f) => f.sample_u(summary, rng),
             Self::JointSetMafRqs(j) => match cache {
-                ConditionedMemberCache::JointSummary(js) => j.sample_u_from_joint(js, rng),
+                ConditionedMemberCache::JointSummary { summary: js, .. } => {
+                    j.sample_u_from_joint(js, rng)
+                }
                 _ => vec![0.0; summary.len().min(1)],
             },
             Self::JointDenseMafRqs(j) => match cache {
-                ConditionedMemberCache::JointSummary(js) => j.sample_u_from_joint(js, rng),
+                ConditionedMemberCache::JointSummary { summary: js, .. } => {
+                    j.sample_u_from_joint(js, rng)
+                }
                 _ => vec![0.0; summary.len().min(1)],
             },
             Self::ChartMixtureRqs(cm) => match cache {
@@ -1312,6 +1349,7 @@ fn fit_portfolio_candidate(
             n_bins: config.flow_bins.clamp(8, 14).max(12),
             bound: 5.0,
             base_df: Some(7.0),
+            n_base_components: 1,
             hidden_dim: hidden_dim.max(4 * d_theta),
             max_epochs,
             batch_size: config.batch_size,
@@ -1326,6 +1364,42 @@ fn fit_portfolio_candidate(
         )
     };
 
+    let fit_gmm_maf = || -> Option<Result<PrismMember, String>> {
+        if !config.enable_maf_rqs
+            || !config.enable_gmm_maf_rqs
+            || config.gmm_maf_components < 2
+            || !(2..=MAF_RQS_MAX_AUTO_DIM).contains(&d_theta)
+            || n_tr < 256
+        {
+            return None;
+        }
+        let maf_blocks = if n_tr < 160 {
+            2
+        } else if n_tr < 1200 {
+            4
+        } else {
+            5
+        };
+        let gmm_cfg = MaskedAutoregressiveRqsConfig {
+            n_blocks: maf_blocks,
+            n_bins: config.flow_bins.clamp(8, 14).max(12),
+            bound: 5.0,
+            base_df: Some(7.0),
+            n_base_components: config.gmm_maf_components.clamp(2, 12),
+            hidden_dim: hidden_dim.max(4 * d_theta),
+            max_epochs,
+            batch_size: config.batch_size,
+            learning_rate: config.learning_rate,
+            weight_decay: eff_weight_decay.max(5e-3),
+            seed: config.seed.wrapping_add(289),
+        };
+        Some(
+            MaskedAutoregressiveRqs::fit(tr_s, tr_u, n_tr, s_dim, d_theta, &gmm_cfg)
+                .map(PrismMember::MafRqs)
+                .map_err(|e| e.to_string()),
+        )
+    };
+
     let fit_joint_enc = || -> Option<Result<PrismMember, String>> {
         let (tr_obs, _) = obs_ctx?;
         if !config.enable_joint_deepsets
@@ -1335,6 +1409,11 @@ fn fit_portfolio_candidate(
             return None;
         }
         let j_blocks = if n_tr < 1200 { 4 } else { 5 };
+        let joint_k = if config.joint_base_components >= 2 {
+            config.joint_base_components.clamp(2, 12)
+        } else {
+            1
+        };
         match tr_obs {
             ObsSplit::Ragged {
                 items,
@@ -1348,6 +1427,7 @@ fn fit_portfolio_candidate(
                     n_bins: config.flow_bins.clamp(8, 14).max(12),
                     bound: 5.0,
                     base_df: Some(7.0),
+                    n_base_components: joint_k,
                     flow_hidden_dim: hidden_dim.max(4 * d_theta),
                     max_epochs: max_epochs.min(95),
                     batch_size: config.batch_size,
@@ -1380,6 +1460,7 @@ fn fit_portfolio_candidate(
                     n_bins: config.flow_bins.clamp(8, 14).max(12),
                     bound: 5.0,
                     base_df: Some(7.0),
+                    n_base_components: joint_k,
                     flow_hidden_dim: hidden_dim.max(4 * d_theta),
                     max_epochs: max_epochs.min(95),
                     batch_size: config.batch_size,
@@ -1407,20 +1488,22 @@ fn fit_portfolio_candidate(
     };
 
     #[cfg(feature = "parallel")]
-    let (((mdn_res, flow_t_res), (maf_res, joint_enc_res)), (flow_res, cm_res)) = rayon::join(
-        || {
-            rayon::join(
-                || rayon::join(fit_mdn, fit_flow_t),
-                || rayon::join(fit_maf, fit_joint_enc),
-            )
-        },
-        || rayon::join(fit_flow, fit_cm),
-    );
+    let (((mdn_res, flow_t_res), ((maf_res, gmm_maf_res), joint_enc_res)), (flow_res, cm_res)) =
+        rayon::join(
+            || {
+                rayon::join(
+                    || rayon::join(fit_mdn, fit_flow_t),
+                    || rayon::join(|| rayon::join(fit_maf, fit_gmm_maf), fit_joint_enc),
+                )
+            },
+            || rayon::join(fit_flow, fit_cm),
+        );
     #[cfg(not(feature = "parallel"))]
-    let (mdn_res, flow_t_res, maf_res, joint_enc_res, flow_res, cm_res) = (
+    let (mdn_res, flow_t_res, maf_res, gmm_maf_res, joint_enc_res, flow_res, cm_res) = (
         fit_mdn(),
         fit_flow_t(),
         fit_maf(),
+        fit_gmm_maf(),
         fit_joint_enc(),
         fit_flow(),
         fit_cm(),
@@ -1433,6 +1516,7 @@ fn fit_portfolio_candidate(
         ("prism_haar_rqs", flow_res),
         ("prism_haar_rqs_t7", flow_t_res),
         ("prism_maf_rqs", maf_res),
+        ("prism_gmm_maf_rqs", gmm_maf_res),
         ("joint_encoder_maf_rqs", joint_enc_res),
         ("chart_mixture_rqs", cm_res),
     ] {
@@ -2841,17 +2925,33 @@ impl ConditionedPrism<'_> {
                     haar_zs[m].extend_from_slice(&z_tmp);
                 }
                 PrismMember::MafRqs(f) => {
-                    f.sample_base_z(rng, &mut z_tmp);
+                    let base_raw = match &self.member_caches[m] {
+                        ConditionedMemberCache::MafBaseRaw(r) => r.as_deref(),
+                        _ => None,
+                    };
+                    f.sample_base_z_with_raw(base_raw, rng, &mut z_tmp);
                     maf_indices[m].push(i);
                     maf_zs[m].extend_from_slice(&z_tmp);
                 }
                 PrismMember::JointSetMafRqs(j) => {
-                    j.sample_base_z(rng, &mut z_tmp);
+                    let base_raw = match &self.member_caches[m] {
+                        ConditionedMemberCache::JointSummary { base_raw, .. } => {
+                            base_raw.as_deref()
+                        }
+                        _ => None,
+                    };
+                    j.sample_base_z_with_raw(base_raw, rng, &mut z_tmp);
                     jds_indices[m].push(i);
                     jds_zs[m].extend_from_slice(&z_tmp);
                 }
                 PrismMember::JointDenseMafRqs(j) => {
-                    j.sample_base_z(rng, &mut z_tmp);
+                    let base_raw = match &self.member_caches[m] {
+                        ConditionedMemberCache::JointSummary { base_raw, .. } => {
+                            base_raw.as_deref()
+                        }
+                        _ => None,
+                    };
+                    j.sample_base_z_with_raw(base_raw, rng, &mut z_tmp);
                     jdn_indices[m].push(i);
                     jdn_zs[m].extend_from_slice(&z_tmp);
                 }
@@ -2905,7 +3005,7 @@ impl ConditionedPrism<'_> {
             if !jds_indices[m].is_empty()
                 && let (
                     PrismMember::JointSetMafRqs(j),
-                    ConditionedMemberCache::JointSummary(js),
+                    ConditionedMemberCache::JointSummary { summary: js, .. },
                 ) = (&self.artifact.members[m], &self.member_caches[m])
             {
                 let count = jds_indices[m].len();
@@ -2918,7 +3018,7 @@ impl ConditionedPrism<'_> {
             if !jdn_indices[m].is_empty()
                 && let (
                     PrismMember::JointDenseMafRqs(j),
-                    ConditionedMemberCache::JointSummary(js),
+                    ConditionedMemberCache::JointSummary { summary: js, .. },
                 ) = (&self.artifact.members[m], &self.member_caches[m])
             {
                 let count = jdn_indices[m].len();
