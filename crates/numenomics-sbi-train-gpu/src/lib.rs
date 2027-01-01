@@ -18,6 +18,7 @@ pub mod ema;
 pub mod gmm_coupling;
 pub mod hierarchical;
 pub mod jet_vit;
+pub mod optimizers;
 pub mod parity;
 pub mod rqs;
 pub mod set_transformer;
@@ -30,6 +31,10 @@ pub use gmm_coupling::{
 };
 pub use hierarchical::{HierarchicalFactorizedFlow, HierarchicalFlowConfig};
 pub use jet_vit::{ConditioningRep, JetCouplingConfig, JetCouplingFlow};
+pub use optimizers::{
+    ParamGroupKind, cautious_update_mask, classify_param_group, polar_express_muon_update,
+    soda_anchor_step,
+};
 pub use parity::{
     build_grad_parity_receipt, build_log_density_parity_evidence, quantiles_abs_diff,
 };
