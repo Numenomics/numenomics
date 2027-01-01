@@ -15,7 +15,7 @@ use numenomics_core::special::{HALF_LN_2PI, lgamma, log_sum_exp};
 use numenomics_sbi::rqs_ref::rqs_forward_1d;
 use serde::{Deserialize, Serialize};
 
-use crate::rqs::{rqs_forward_burn, rqs_inverse_burn, rqs_params_per_dim};
+use crate::rqs::{rqs_forward_1d_f32, rqs_forward_burn, rqs_inverse_burn, rqs_params_per_dim};
 
 const GMM_LOG_STD_MID: f32 = -0.25;
 const GMM_LOG_STD_HALF: f32 = 2.25;
@@ -123,11 +123,11 @@ impl CouplingRqsBlock {
         let inp = Tensor::cat(vec![keep.clone(), cond], 1);
         let h0 = silu(self.l0.forward(inp));
         let h1 = silu(self.l1.forward(h0.clone())) + h0;
-        let raw = self
-            .l2
-            .forward(h1)
-            .mul_scalar(0.1)
-            .reshape([batch, out_part, rqs_params_per_dim(self.n_bins)]);
+        let raw = self.l2.forward(h1).mul_scalar(0.1).reshape([
+            batch,
+            out_part,
+            rqs_params_per_dim(self.n_bins),
+        ]);
 
         let (y_trans, ld) = rqs_forward_burn(trans, raw, self.n_bins, self.bound);
         let out = if self.swap {
@@ -150,11 +150,11 @@ impl CouplingRqsBlock {
         let inp = Tensor::cat(vec![keep.clone(), cond], 1);
         let h0 = silu(self.l0.forward(inp));
         let h1 = silu(self.l1.forward(h0.clone())) + h0;
-        let raw = self
-            .l2
-            .forward(h1)
-            .mul_scalar(0.1)
-            .reshape([batch, out_part, rqs_params_per_dim(self.n_bins)]);
+        let raw = self.l2.forward(h1).mul_scalar(0.1).reshape([
+            batch,
+            out_part,
+            rqs_params_per_dim(self.n_bins),
+        ]);
 
         let (u_trans, ld_inv) = rqs_inverse_burn(trans, raw, self.n_bins, self.bound);
         let out = if self.swap {
@@ -230,7 +230,8 @@ impl ConditionalBaseHead {
                 let df64 = f64::from(df);
                 let c = (lgamma(f64::midpoint(df64, d_f))
                     - lgamma(0.5 * df64)
-                    - 0.5 * d_f * (df64 * core::f64::consts::PI).ln()) as f32;
+                    - 0.5 * d_f * (df64 * core::f64::consts::PI).ln())
+                    as f32;
                 let kern = (q.div_scalar(df).add_scalar(1.0))
                     .log()
                     .mul_scalar(-0.5 * (df + dim as f32));
@@ -400,9 +401,8 @@ pub fn fit_gmm_coupling_flow(
         while start < n_train {
             let end = (start + batch_size).min(n_train);
             let bs = end - start;
-            let u_b =
-                Tensor::<1>::from_floats(&train_u[start * cfg.dim..end * cfg.dim], &ad_dev)
-                    .reshape([bs, cfg.dim]);
+            let u_b = Tensor::<1>::from_floats(&train_u[start * cfg.dim..end * cfg.dim], &ad_dev)
+                .reshape([bs, cfg.dim]);
             let s_b = Tensor::<1>::from_floats(
                 &train_s[start * cfg.cond_dim..end * cfg.cond_dim],
                 &ad_dev,
@@ -585,7 +585,12 @@ impl CpuCouplingFlowSnapshot {
                 .zip(h0.iter())
                 .map(|(&a, &b)| silu_f64(a) + b)
                 .collect();
-            let raw_all: Vec<f64> = blk.l2.forward_f64(&h1).into_iter().map(|v| 0.1 * v).collect();
+            let raw_all: Vec<f64> = blk
+                .l2
+                .forward_f64(&h1)
+                .into_iter()
+                .map(|v| 0.1 * v)
+                .collect();
             let p = rqs_params_per_dim(blk.n_bins);
 
             let mut y_trans = vec![0.0_f64; trans.len()];
@@ -673,17 +678,20 @@ impl CpuCouplingFlowSnapshot {
                 .zip(h0.iter())
                 .map(|(&a, &b)| silu_f32(a) + b)
                 .collect();
-            let raw_all: Vec<f32> = blk.l2.forward_f32(&h1).into_iter().map(|v| 0.1 * v).collect();
+            let raw_all: Vec<f32> = blk
+                .l2
+                .forward_f32(&h1)
+                .into_iter()
+                .map(|v| 0.1 * v)
+                .collect();
             let p = rqs_params_per_dim(blk.n_bins);
             let mut y_trans = vec![0.0_f32; trans.len()];
             for j in 0..trans.len() {
-                let raw64: Vec<f64> = raw_all[j * p..(j + 1) * p]
-                    .iter()
-                    .map(|&v| f64::from(v))
-                    .collect();
-                let (yj, ldj) = rqs_forward_1d(f64::from(trans[j]), &raw64, blk.n_bins, blk.bound);
-                y_trans[j] = yj as f32;
-                total_ld += ldj as f32;
+                let raw_slice = &raw_all[j * p..(j + 1) * p];
+                let (yj, ldj) =
+                    rqs_forward_1d_f32(trans[j], raw_slice, blk.n_bins, blk.bound as f32);
+                y_trans[j] = yj;
+                total_ld += ldj;
             }
             let mut next_x = Vec::with_capacity(self.dim);
             if blk.swap {
@@ -704,8 +712,15 @@ impl CpuCouplingFlowSnapshot {
         let raw = self.base_l1.forward_f32(&h);
         let k = self.n_components;
         let d = self.dim;
-        let logits: Vec<f64> = raw[..k].iter().map(|&v| f64::from(v)).collect();
-        let lse_pi = log_sum_exp(&logits) as f32;
+        let lse_f32 = |xs: &[f32]| -> f32 {
+            let m = xs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            if !m.is_finite() {
+                return m;
+            }
+            let sum: f32 = xs.iter().map(|&v| (v - m).exp()).sum();
+            m + sum.ln()
+        };
+        let lse_pi = lse_f32(&raw[..k]);
         let d_f = d as f64;
         let const_term = match self.base_df {
             Some(df) => {
@@ -731,9 +746,9 @@ impl CpuCouplingFlowSnapshot {
                 Some(df) => -0.5 * (df as f32 + d as f32) * (1.0 + q / (df as f32)).ln(),
                 None => -0.5 * q,
             };
-            log_c.push(f64::from((raw[c] - lse_pi) + const_term - sum_ls + kern));
+            log_c.push((raw[c] - lse_pi) + const_term - sum_ls + kern);
         }
-        log_sum_exp(&log_c) + f64::from(total_ld)
+        f64::from(lse_f32(&log_c) + total_ld)
     }
 }
 
@@ -741,11 +756,101 @@ impl CpuCouplingFlowSnapshot {
 mod tests {
     use numenomics_core::rng::{PhaseDomain, Substream};
     use numenomics_sbi::prism::artifact_v1::{ArtifactCapability, TrainBackendKind};
+    use numenomics_sbi::rqs_ref::rqs_backward_1d;
 
     use super::*;
     use crate::parity::{
         build_grad_parity_receipt, build_log_density_parity_evidence, receipts_pass_contract,
     };
+
+    /// Measure per-operation VJP parity on `ad_dev` for both RQS spline transform and dense matmul
+    /// against exact CPU `f64` reference gradients.
+    fn measure_op_family_vjp_parity(ad_dev: &Device) -> (Vec<f64>, Vec<f64>) {
+        let mut rng = Substream::new(2026_1231, PhaseDomain::Pilot, 0x4F50_564A, 0);
+        let n_bins = 6_usize;
+        let bound = 5.0_f32;
+        let p = rqs_params_per_dim(n_bins);
+        let batch = 4_usize;
+        let dim = 2_usize;
+
+        let x_v: Vec<f32> = (0..batch * dim)
+            .map(|_| (1.5 * rng.normal_f64()).clamp(-4.2, 4.2) as f32)
+            .collect();
+        let raw_v: Vec<f32> = (0..batch * dim * p)
+            .map(|_| (0.35 * rng.normal_f64()) as f32)
+            .collect();
+
+        let x_t = Tensor::<1>::from_floats(x_v.as_slice(), ad_dev)
+            .reshape([batch, dim])
+            .require_grad();
+        let raw_t = Tensor::<1>::from_floats(raw_v.as_slice(), ad_dev)
+            .reshape([batch, dim, p])
+            .require_grad();
+        let (y_t, ld_t) = rqs_forward_burn(x_t.clone(), raw_t.clone(), n_bins, bound);
+        let loss = (y_t.mul_scalar(0.7) - ld_t.mul_scalar(1.3)).sum();
+        let grads = loss.backward();
+        let gx: Vec<f32> = x_t.grad(&grads).unwrap().into_data().try_to_vec().unwrap();
+        let graw: Vec<f32> = raw_t
+            .grad(&grads)
+            .unwrap()
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+
+        let mut gpu_grads = Vec::with_capacity(gx.len() + graw.len() + 16);
+        let mut ref_grads = Vec::with_capacity(gx.len() + graw.len() + 16);
+        let mut graw_ref = vec![0.0_f64; p];
+        for idx in 0..(batch * dim) {
+            let raw64: Vec<f64> = raw_v[idx * p..(idx + 1) * p]
+                .iter()
+                .map(|&v| f64::from(v))
+                .collect();
+            let gx_ref = rqs_backward_1d(
+                f64::from(x_v[idx]),
+                &raw64,
+                n_bins,
+                f64::from(bound),
+                0.7,
+                -1.3,
+                &mut graw_ref,
+            );
+            gpu_grads.push(f64::from(gx[idx]));
+            ref_grads.push(gx_ref);
+            for k in 0..p {
+                gpu_grads.push(f64::from(graw[idx * p + k]));
+                ref_grads.push(graw_ref[k]);
+            }
+        }
+
+        // Dense matmul VJP check (`d sum((A @ B) * C) / dA = C @ B^T`)
+        let a_v: Vec<f32> = (0..16).map(|_| rng.normal_f64() as f32).collect();
+        let b_v: Vec<f32> = (0..16).map(|_| rng.normal_f64() as f32).collect();
+        let c_v: Vec<f32> = (0..16).map(|_| rng.normal_f64() as f32).collect();
+        let a_t = Tensor::<1>::from_floats(a_v.as_slice(), ad_dev)
+            .reshape([4, 4])
+            .require_grad();
+        let b_t = Tensor::<1>::from_floats(b_v.as_slice(), ad_dev).reshape([4, 4]);
+        let c_t = Tensor::<1>::from_floats(c_v.as_slice(), ad_dev).reshape([4, 4]);
+        let mm_loss = (a_t.clone().matmul(b_t) * c_t).sum();
+        let mm_grads = mm_loss.backward();
+        let ga: Vec<f32> = a_t
+            .grad(&mm_grads)
+            .unwrap()
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+        for i in 0..4 {
+            for k in 0..4 {
+                let mut ref_ik = 0.0_f64;
+                for j in 0..4 {
+                    ref_ik += f64::from(c_v[i * 4 + j]) * f64::from(b_v[k * 4 + j]);
+                }
+                gpu_grads.push(f64::from(ga[i * 4 + k]));
+                ref_grads.push(ref_ik);
+            }
+        }
+        (gpu_grads, ref_grads)
+    }
 
     #[test]
     fn gmm_coupling_flow_trains_inverts_and_passes_numsbi_v1_parity_contract() {
@@ -796,8 +901,8 @@ mod tests {
 
         let n_probe = 64_usize;
         let ad_dev = device.clone().autodiff();
-        let u_probe = Tensor::<1>::from_floats(&train_u[..n_probe * dim], &ad_dev)
-            .reshape([n_probe, dim]);
+        let u_probe =
+            Tensor::<1>::from_floats(&train_u[..n_probe * dim], &ad_dev).reshape([n_probe, dim]);
         let s_probe = Tensor::<1>::from_floats(&train_s[..n_probe * cond_dim], &ad_dev)
             .reshape([n_probe, cond_dim]);
         let (z_p, ld_fwd) = model.forward_flow(u_probe.clone(), s_probe.clone());
@@ -872,12 +977,18 @@ mod tests {
             up[j] += eps;
             um[j] -= eps;
             fd_du.push(
-                (snap.log_prob_u_f64(&up, &s0_64) - snap.log_prob_u_f64(&um, &s0_64))
-                    / (2.0 * eps),
+                (snap.log_prob_u_f64(&up, &s0_64) - snap.log_prob_u_f64(&um, &s0_64)) / (2.0 * eps),
             );
         }
-        let grad_rec =
-            build_grad_parity_receipt("burn-ndarray-0.22.1", true, true, &burn_du, &fd_du, 5e-3);
+        let (op_gpu, op_ref) = measure_op_family_vjp_parity(&ad_dev);
+        let grad_rec = build_grad_parity_receipt(
+            "burn-ndarray-0.22.1",
+            &op_gpu,
+            &op_ref,
+            &burn_du,
+            &fd_du,
+            5e-3,
+        );
 
         assert!(
             receipts_pass_contract(
@@ -1011,14 +1122,9 @@ mod tests {
                 cpu64_du.push(-(lp_p - lp_m) / (2.0 * eps));
             }
         }
-        let grad_rec = build_grad_parity_receipt(
-            driver_label,
-            true,
-            true,
-            &gpu_du,
-            &cpu64_du,
-            1e-2,
-        );
+        let (op_gpu, op_ref) = measure_op_family_vjp_parity(&ad_dev);
+        let grad_rec =
+            build_grad_parity_receipt(driver_label, &op_gpu, &op_ref, &gpu_du, &cpu64_du, 1e-2);
         assert!(
             receipts_pass_contract(
                 backend_kind,

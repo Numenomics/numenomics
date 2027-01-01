@@ -115,9 +115,19 @@ impl JetCouplingBlock {
         mask: Tensor<2>,
         out_part: usize,
     ) -> Tensor<3> {
-        let [batch, seq_len, _] = tokens.dims();
+        let [batch, seq_len, tok_dim] = tokens.dims();
         let h_dim = self.d_model / self.n_heads;
         let scale = 1.0 / (h_dim as f32).sqrt();
+
+        // Sanitize padded token slots before linear projections so non-finite padding
+        // can never leak into key/value activations or gradients.
+        let valid_bool = mask.greater_scalar(0.0);
+        let valid_3 = valid_bool
+            .clone()
+            .unsqueeze_dim::<3>(2)
+            .expand([batch, seq_len, tok_dim]);
+        let zeros_tok = Tensor::<3>::zeros([batch, seq_len, tok_dim], &tokens.device());
+        let tokens_clean = tokens.mask_where(valid_3.bool_not(), zeros_tok);
 
         // Query: `[B, H, 1, d_head]`; Key/Value: `[B, H, T, d_head]`
         let q = self
@@ -126,36 +136,45 @@ impl JetCouplingBlock {
             .reshape([batch, self.n_heads, 1, h_dim]);
         let k = self
             .k_proj
-            .forward(tokens.clone())
+            .forward(tokens_clean.clone())
             .reshape([batch, seq_len, self.n_heads, h_dim])
             .swap_dims(1, 2);
         let v = self
             .v_proj
-            .forward(tokens)
+            .forward(tokens_clean)
             .reshape([batch, seq_len, self.n_heads, h_dim])
             .swap_dims(1, 2);
 
-        let pad_mask = mask
-            .neg()
-            .add_scalar(1.0)
-            .reshape([batch, 1, 1, seq_len])
-            .expand([batch, self.n_heads, 1, seq_len]);
-        let scores = q.clone().matmul(k.swap_dims(2, 3)).mul_scalar(scale) - pad_mask.mul_scalar(1e9);
-        let attn = softmax(scores, 3); // [B, H, 1, T]
-        let ctx = attn
-            .matmul(v)
-            .reshape([batch, self.d_model]);
+        let valid_4 = valid_bool.float().reshape([batch, 1, 1, seq_len]).expand([
+            batch,
+            self.n_heads,
+            1,
+            seq_len,
+        ]);
+        let pad_mask = valid_4.clone().neg().add_scalar(1.0);
+        let scores =
+            q.clone().matmul(k.swap_dims(2, 3)).mul_scalar(scale) - pad_mask.mul_scalar(1e9);
+        // Zero attention weights on masked positions explicitly so an all-masked row produces
+        // a clean zero context instead of uniform weights over padded slots.
+        let attn = softmax(scores, 3) * valid_4; // [B, H, 1, T]
+        let ctx = attn.matmul(v).reshape([batch, self.d_model]);
         let q_flat = q.reshape([batch, self.d_model]);
         let h = q_flat + self.out_proj.forward(ctx);
         let ff = h.clone() + self.ff1.forward(silu(self.ff0.forward(h)));
-        self.rqs_head
-            .forward(ff)
-            .mul_scalar(0.1)
-            .reshape([batch, out_part, rqs_params_per_dim(self.n_bins)])
+        self.rqs_head.forward(ff).mul_scalar(0.1).reshape([
+            batch,
+            out_part,
+            rqs_params_per_dim(self.n_bins),
+        ])
     }
 
     /// Exact forward transform `(u, tokens, mask) -> (z, log_det: [B])`.
-    pub fn forward(&self, u: Tensor<2>, tokens: Tensor<3>, mask: Tensor<2>) -> (Tensor<2>, Tensor<1>) {
+    pub fn forward(
+        &self,
+        u: Tensor<2>,
+        tokens: Tensor<3>,
+        mask: Tensor<2>,
+    ) -> (Tensor<2>, Tensor<1>) {
         let [batch, dim] = u.dims();
         let u_a = u.clone().slice([0..batch, 0..self.dim_a]);
         let u_b = u.slice([0..batch, self.dim_a..dim]);
@@ -172,7 +191,12 @@ impl JetCouplingBlock {
     }
 
     /// Exact inverse transform `(z, tokens, mask) -> (u, log_det_inv: [B])`.
-    pub fn inverse(&self, z: Tensor<2>, tokens: Tensor<3>, mask: Tensor<2>) -> (Tensor<2>, Tensor<1>) {
+    pub fn inverse(
+        &self,
+        z: Tensor<2>,
+        tokens: Tensor<3>,
+        mask: Tensor<2>,
+    ) -> (Tensor<2>, Tensor<1>) {
         let [batch, dim] = z.dims();
         let z_a = z.clone().slice([0..batch, 0..self.dim_a]);
         let z_b = z.slice([0..batch, self.dim_a..dim]);
@@ -243,9 +267,20 @@ impl JetCouplingFlow {
 
     fn pooled_base_cond(tokens: Tensor<3>, mask: Tensor<2>) -> Tensor<2> {
         let [batch, seq_len, d] = tokens.dims();
-        let m3 = mask.clone().unsqueeze_dim::<3>(2).expand([batch, seq_len, d]);
-        let counts = mask.sum_dim(1).clamp_min(1.0).unsqueeze_dim::<3>(2).expand([batch, 1, d]);
-        ((tokens * m3).sum_dim(1) / counts).squeeze_dim::<2>(1)
+        let valid_bool = mask.greater_scalar(0.0);
+        let valid_3 = valid_bool
+            .clone()
+            .unsqueeze_dim::<3>(2)
+            .expand([batch, seq_len, d]);
+        let zeros = Tensor::<3>::zeros([batch, seq_len, d], &tokens.device());
+        let tokens_clean = tokens.mask_where(valid_3.bool_not(), zeros);
+        let counts = valid_bool
+            .float()
+            .sum_dim(1)
+            .clamp_min(1.0)
+            .unsqueeze_dim::<3>(2)
+            .expand([batch, 1, d]);
+        (tokens_clean.sum_dim(1) / counts).squeeze_dim::<2>(1)
     }
 
     /// Exact forward flow `(u, rep) -> (z, log_det: [B])`.
@@ -293,7 +328,10 @@ mod tests {
 
     #[test]
     fn jet_coupling_vit_is_invertible_and_batch_composition_invariant() {
-        assert_eq!(JetCouplingFlow::capability(), ArtifactCapability::NormalizedPosterior);
+        assert_eq!(
+            JetCouplingFlow::capability(),
+            ArtifactCapability::NormalizedPosterior
+        );
         let cfg = JetCouplingConfig {
             dim: 6,
             token_dim: 8,
@@ -311,7 +349,9 @@ mod tests {
         let batch = 6_usize;
         let seq_len = 10_usize;
         let mut rng = Substream::new(2026_1231, PhaseDomain::Pilot, 0x4A45_5401, 0);
-        let u_v: Vec<f32> = (0..batch * cfg.dim).map(|_| rng.normal_f64() as f32).collect();
+        let u_v: Vec<f32> = (0..batch * cfg.dim)
+            .map(|_| rng.normal_f64() as f32)
+            .collect();
         let tok_v: Vec<f32> = (0..batch * seq_len * cfg.token_dim)
             .map(|_| rng.normal_f64() as f32)
             .collect();
@@ -324,8 +364,11 @@ mod tests {
         }
 
         let u_b = Tensor::<1>::from_floats(u_v.as_slice(), &dev).reshape([batch, cfg.dim]);
-        let tok_b = Tensor::<1>::from_floats(tok_v.as_slice(), &dev)
-            .reshape([batch, seq_len, cfg.token_dim]);
+        let tok_b = Tensor::<1>::from_floats(tok_v.as_slice(), &dev).reshape([
+            batch,
+            seq_len,
+            cfg.token_dim,
+        ]);
         let mask_b = Tensor::<1>::from_floats(mask_v.as_slice(), &dev).reshape([batch, seq_len]);
         let rep_b = ConditioningRep::TokenSequence {
             tokens: tok_b.clone(),
@@ -338,7 +381,10 @@ mod tests {
         let u_rt_v: Vec<f32> = u_rt.into_data().try_to_vec().unwrap();
         let ld_sum: Vec<f32> = (ld_f + ld_i).into_data().try_to_vec().unwrap();
         for i in 0..u_v.len() {
-            assert!((u_rt_v[i] - u_v[i]).abs() < 1e-3, "Jet roundtrip mismatch at {i}");
+            assert!(
+                (u_rt_v[i] - u_v[i]).abs() < 1e-3,
+                "Jet roundtrip mismatch at {i}"
+            );
         }
         for &s in &ld_sum {
             assert!(s.abs() < 1e-3, "Jet log_det mismatch: {s}");
@@ -351,8 +397,11 @@ mod tests {
             .try_to_vec()
             .unwrap();
         let u_0 = Tensor::<1>::from_floats(&u_v[..cfg.dim], &dev).reshape([1, cfg.dim]);
-        let tok_0 = Tensor::<1>::from_floats(&tok_v[..seq_len * cfg.token_dim], &dev)
-            .reshape([1, seq_len, cfg.token_dim]);
+        let tok_0 = Tensor::<1>::from_floats(&tok_v[..seq_len * cfg.token_dim], &dev).reshape([
+            1,
+            seq_len,
+            cfg.token_dim,
+        ]);
         let mask_0 = Tensor::<1>::from_floats(&mask_v[..seq_len], &dev).reshape([1, seq_len]);
         let lp_single: Vec<f32> = model
             .log_prob_u(
@@ -370,6 +419,97 @@ mod tests {
             "Jet batch-composition invariance failed: {} vs {}",
             lp_batch[0],
             lp_single[0]
+        );
+
+        // Masked padding replacement (including NaN / 1e30) and all-masked rows must not leak.
+        let mut tok_corrupt = tok_v[..seq_len * cfg.token_dim].to_vec();
+        let mut mask_partial = vec![0.0_f32; seq_len];
+        for slot in mask_partial.iter_mut().take(3) {
+            *slot = 1.0;
+        }
+        let mut tok_clean = tok_corrupt.clone();
+        for t in 3..seq_len {
+            for d in 0..cfg.token_dim {
+                tok_clean[t * cfg.token_dim + d] = 0.0;
+                tok_corrupt[t * cfg.token_dim + d] = if t == 3 { f32::NAN } else { 1e30 };
+            }
+        }
+        let u_one = Tensor::<1>::from_floats(&u_v[..cfg.dim], &dev).reshape([1, cfg.dim]);
+        let m_part = Tensor::<1>::from_floats(mask_partial.as_slice(), &dev).reshape([1, seq_len]);
+        let lp_clean: Vec<f32> = model
+            .log_prob_u(
+                u_one.clone(),
+                &ConditioningRep::TokenSequence {
+                    tokens: Tensor::<1>::from_floats(tok_clean.as_slice(), &dev).reshape([
+                        1,
+                        seq_len,
+                        cfg.token_dim,
+                    ]),
+                    mask: m_part.clone(),
+                },
+            )
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+        let lp_corrupt: Vec<f32> = model
+            .log_prob_u(
+                u_one.clone(),
+                &ConditioningRep::TokenSequence {
+                    tokens: Tensor::<1>::from_floats(tok_corrupt.as_slice(), &dev).reshape([
+                        1,
+                        seq_len,
+                        cfg.token_dim,
+                    ]),
+                    mask: m_part,
+                },
+            )
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+        assert!(
+            lp_clean[0].is_finite() && (lp_clean[0] - lp_corrupt[0]).abs() < 1e-6,
+            "masked tokens contaminated Jet output: clean={} corrupt={}",
+            lp_clean[0],
+            lp_corrupt[0]
+        );
+
+        let all_zero_mask = Tensor::<2>::zeros([1, seq_len], &dev);
+        let lp_all_masked_clean: Vec<f32> = model
+            .log_prob_u(
+                u_one.clone(),
+                &ConditioningRep::TokenSequence {
+                    tokens: Tensor::<1>::from_floats(tok_clean.as_slice(), &dev).reshape([
+                        1,
+                        seq_len,
+                        cfg.token_dim,
+                    ]),
+                    mask: all_zero_mask.clone(),
+                },
+            )
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+        let lp_all_masked_corrupt: Vec<f32> = model
+            .log_prob_u(
+                u_one,
+                &ConditioningRep::TokenSequence {
+                    tokens: Tensor::<1>::from_floats(tok_corrupt.as_slice(), &dev).reshape([
+                        1,
+                        seq_len,
+                        cfg.token_dim,
+                    ]),
+                    mask: all_zero_mask,
+                },
+            )
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+        assert!(
+            lp_all_masked_clean[0].is_finite()
+                && (lp_all_masked_clean[0] - lp_all_masked_corrupt[0]).abs() < 1e-6,
+            "all-masked row leaked padding: {} vs {}",
+            lp_all_masked_clean[0],
+            lp_all_masked_corrupt[0]
         );
     }
 }

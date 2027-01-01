@@ -53,35 +53,54 @@ pub fn build_log_density_parity_evidence(
     }
 }
 
-/// Build a [`GradParityReceipt`] from Burn `f32` vs CPU `f64` reference gradients.
+/// Build a [`GradParityReceipt`] from separate per-operation VJP parity slices
+/// (`op_gpu_grads` vs `op_cpu64_grads`) and full-model batch VJP parity slices
+/// (`batch_gpu_grads` vs `batch_cpu64_grads`).
+///
+/// Fails closed if either slice pair is empty, contains non-finite entries, has mismatched
+/// lengths, or if `rel_tol` is non-finite / non-positive.
 #[must_use]
 pub fn build_grad_parity_receipt(
     driver_build_id: impl Into<String>,
-    op_families_checked: bool,
-    full_batch_checked: bool,
-    gpu_grads: &[f64],
-    cpu64_grads: &[f64],
+    op_gpu_grads: &[f64],
+    op_cpu64_grads: &[f64],
+    batch_gpu_grads: &[f64],
+    batch_cpu64_grads: &[f64],
     rel_tol: f64,
 ) -> GradParityReceipt {
-    assert_eq!(gpu_grads.len(), cpu64_grads.len());
-    let mut n_nonfinite = 0_usize;
-    let mut max_rel_err = 0.0_f64;
-    for (&g, &r) in gpu_grads.iter().zip(cpu64_grads.iter()) {
-        if !g.is_finite() || !r.is_finite() {
-            n_nonfinite += 1;
-            continue;
+    fn check_slice_pair(gpu: &[f64], cpu64: &[f64], rel_tol: f64) -> (bool, usize, f64) {
+        if gpu.is_empty() || gpu.len() != cpu64.len() || !rel_tol.is_finite() || rel_tol <= 0.0 {
+            return (false, gpu.len().abs_diff(cpu64.len()), f64::INFINITY);
         }
-        let rel = (g - r).abs() / (1.0 + r.abs());
-        if rel > max_rel_err {
-            max_rel_err = rel;
+        let mut n_nonfinite = 0_usize;
+        let mut max_rel_err = 0.0_f64;
+        for (&g, &r) in gpu.iter().zip(cpu64.iter()) {
+            if !g.is_finite() || !r.is_finite() {
+                n_nonfinite += 1;
+                continue;
+            }
+            let rel = (g - r).abs() / (1.0 + r.abs());
+            if rel > max_rel_err {
+                max_rel_err = rel;
+            }
         }
+        let ok = n_nonfinite == 0 && max_rel_err <= rel_tol;
+        (ok, n_nonfinite, max_rel_err)
     }
-    let within_tol = n_nonfinite == 0 && max_rel_err <= rel_tol;
+
+    let (op_ok, op_nf, op_err) = check_slice_pair(op_gpu_grads, op_cpu64_grads, rel_tol);
+    let (batch_ok, batch_nf, batch_err) =
+        check_slice_pair(batch_gpu_grads, batch_cpu64_grads, rel_tol);
+    let max_rel_err = if op_err.is_finite() && batch_err.is_finite() {
+        op_err.max(batch_err)
+    } else {
+        f64::INFINITY
+    };
     GradParityReceipt {
         driver_build_id: driver_build_id.into(),
-        op_families_checked: op_families_checked && within_tol,
-        full_batch_checked: full_batch_checked && within_tol,
-        n_nonfinite,
+        op_families_checked: op_ok,
+        full_batch_checked: batch_ok,
+        n_nonfinite: op_nf + batch_nf,
         max_rel_err,
     }
 }
@@ -95,4 +114,44 @@ pub fn receipts_pass_contract(
     grad: &GradParityReceipt,
 ) -> bool {
     parity_evidence_admissible(backend, cap, ev) && grad_receipt_admissible(backend, grad)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grad_parity_receipt_fails_closed_on_empty_slices_or_invalid_tol() {
+        let empty_op = build_grad_parity_receipt("test", &[], &[], &[1.0], &[1.0], 1e-2);
+        assert!(!empty_op.op_families_checked);
+        assert!(empty_op.full_batch_checked);
+        assert!(!grad_receipt_admissible(
+            TrainBackendKind::BurnWgpuVulkan,
+            &empty_op
+        ));
+
+        let empty_both = build_grad_parity_receipt("test", &[], &[], &[], &[], 1e-2);
+        assert!(!empty_both.op_families_checked && !empty_both.full_batch_checked);
+        assert!(!grad_receipt_admissible(
+            TrainBackendKind::BurnWgpuVulkan,
+            &empty_both
+        ));
+
+        let nan_tol = build_grad_parity_receipt("test", &[1.0], &[1.0], &[1.0], &[1.0], f64::NAN);
+        assert!(!nan_tol.op_families_checked && !nan_tol.full_batch_checked);
+        assert!(!grad_receipt_admissible(
+            TrainBackendKind::BurnWgpuVulkan,
+            &nan_tol
+        ));
+
+        let zero_tol = build_grad_parity_receipt("test", &[1.0], &[1.0], &[1.0], &[1.0], 0.0);
+        assert!(!zero_tol.op_families_checked && !zero_tol.full_batch_checked);
+
+        let valid = build_grad_parity_receipt("test", &[1.0001], &[1.0], &[-0.5001], &[-0.5], 1e-2);
+        assert!(valid.op_families_checked && valid.full_batch_checked);
+        assert!(grad_receipt_admissible(
+            TrainBackendKind::BurnWgpuVulkan,
+            &valid
+        ));
+    }
 }

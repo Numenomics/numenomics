@@ -148,7 +148,10 @@ mod tests {
 
     #[test]
     fn uhfm_flow_map_satisfies_identity_boundary_and_trains_without_jvp() {
-        assert_eq!(UhfmFlowMap::capability(), ArtifactCapability::PosteriorSampler);
+        assert_eq!(
+            UhfmFlowMap::capability(),
+            ArtifactCapability::PosteriorSampler
+        );
         let cfg = UhfmConfig {
             dim: 3,
             cond_dim: 3,
@@ -167,7 +170,9 @@ mod tests {
         let z0_v: Vec<f32> = (0..batch * 3).map(|_| rng.normal_f64() as f32).collect();
         let s_v: Vec<f32> = (0..batch * 3).map(|_| rng.normal_f64() as f32).collect();
         let x1_v: Vec<f32> = s_v.iter().map(|&s| 0.8 * s + 0.1).collect();
-        let r_v: Vec<f32> = (0..batch).map(|i| (i as f32) / (2.0 * batch as f32)).collect();
+        let r_v: Vec<f32> = (0..batch)
+            .map(|i| (i as f32) / (2.0 * batch as f32))
+            .collect();
         let t_v: Vec<f32> = r_v.iter().map(|&r| (r + 0.45).min(1.0)).collect();
 
         let z0 = Tensor::<1>::from_floats(z0_v.as_slice(), &dev).reshape([batch, 3]);
@@ -198,7 +203,10 @@ mod tests {
             let grads = GradientsParams::from_grads(l.backward(), &model);
             model = optim.step(5e-3, model, grads);
         }
-        assert!(last_loss < init_loss, "UHFM loss did not decrease: {init_loss} -> {last_loss}");
+        assert!(
+            last_loss < init_loss,
+            "UHFM loss did not decrease: {init_loss} -> {last_loss}"
+        );
 
         let drawn: Vec<f32> = model
             .sample_steps(z0, s, 2)

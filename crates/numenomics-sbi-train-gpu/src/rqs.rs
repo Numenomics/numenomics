@@ -53,8 +53,12 @@ fn unpack_knots_burn(raw: Tensor<3>, n_bins: usize, bound: f32) -> UnpackedRqs {
     let w_avail = 2.0 * bound - (n_bins as f32) * RQS_MIN_BIN_WIDTH;
     let h_avail = 2.0 * bound - (n_bins as f32) * RQS_MIN_BIN_HEIGHT;
 
-    let widths = softmax(raw_w, 2).mul_scalar(w_avail).add_scalar(RQS_MIN_BIN_WIDTH);
-    let heights = softmax(raw_h, 2).mul_scalar(h_avail).add_scalar(RQS_MIN_BIN_HEIGHT);
+    let widths = softmax(raw_w, 2)
+        .mul_scalar(w_avail)
+        .add_scalar(RQS_MIN_BIN_WIDTH);
+    let heights = softmax(raw_h, 2)
+        .mul_scalar(h_avail)
+        .add_scalar(RQS_MIN_BIN_HEIGHT);
 
     let mut tri_right = vec![0.0_f32; n_bins * n_bins];
     let mut tri_left = vec![0.0_f32; n_bins * n_bins];
@@ -104,19 +108,43 @@ fn bin_indicator_mask(
     n_bins: usize,
 ) -> Tensor<3> {
     let [batch, dim] = val.dims();
-    let val3 = val.unsqueeze_dim::<3>(2).expand([batch, dim, n_bins]);
-    let ge_left = val3.clone().greater_equal(left);
+    let val3 = val
+        .clone()
+        .unsqueeze_dim::<3>(2)
+        .expand([batch, dim, n_bins]);
+    let ge_left = val3.clone().greater_equal(left.clone());
     let lt_right = val3.lower(right);
     let mask = ge_left.bool_and(lt_right).float();
     let hit_sum = mask.clone().sum_dim(2);
     let missed = hit_sum.lower_scalar(0.5);
+
+    // If rounding places a boundary input outside all half-open intervals, route inputs below
+    // the leftmost knot to bin 0 and inputs at/above the rightmost knot to bin `n_bins - 1`.
+    let first_left = left.slice([0..batch, 0..dim, 0..1]);
+    let below_first = val.unsqueeze_dim::<3>(2).lower(first_left);
+    let missed_low = missed
+        .clone()
+        .bool_and(below_first.clone())
+        .expand([batch, dim, n_bins])
+        .float();
+    let missed_high = missed
+        .bool_and(below_first.bool_not())
+        .expand([batch, dim, n_bins])
+        .float();
+
+    let mut first_hot = vec![0.0_f32; n_bins];
+    first_hot[0] = 1.0;
+    let first_t = Tensor::<1>::from_floats(first_hot.as_slice(), &mask.device())
+        .reshape([1, 1, n_bins])
+        .expand([batch, dim, n_bins]);
+
     let mut last_hot = vec![0.0_f32; n_bins];
     last_hot[n_bins - 1] = 1.0;
     let last_t = Tensor::<1>::from_floats(last_hot.as_slice(), &mask.device())
         .reshape([1, 1, n_bins])
         .expand([batch, dim, n_bins]);
-    let missed_3 = missed.expand([batch, dim, n_bins]).float();
-    mask + missed_3 * last_t
+
+    mask + missed_low * first_t + missed_high * last_t
 }
 
 /// Batched differentiable 1D RQS forward transform `x -> (y, log |dy/dx|)`.
@@ -132,14 +160,30 @@ pub fn rqs_forward_burn(
         .clone()
         .greater_equal_scalar(-bound)
         .bool_and(x.clone().lower_scalar(bound));
-    let x_safe = x.clone().clamp(-bound + 1e-6, bound - 1e-6);
+    // Preserve every representable interior float bit-for-bit (preserving exact invertibility
+    // and unit input derivative near `±bound`), substituting `0.0` only for exterior inputs
+    // whose spline branch is discarded by `mask_where` below.
+    let zeros = Tensor::<2>::zeros([batch, dim], &x.device());
+    let x_safe = x
+        .clone()
+        .mask_where(inside.clone().bool_not(), zeros.clone());
 
     let bin_mask = bin_indicator_mask(x_safe.clone(), kn.x_left.clone(), kn.x_right, n_bins);
-    let w = (kn.widths * bin_mask.clone()).sum_dim(2).squeeze_dim::<2>(2);
-    let h = (kn.heights * bin_mask.clone()).sum_dim(2).squeeze_dim::<2>(2);
-    let x0 = (kn.x_left * bin_mask.clone()).sum_dim(2).squeeze_dim::<2>(2);
-    let y0 = (kn.y_left * bin_mask.clone()).sum_dim(2).squeeze_dim::<2>(2);
-    let d0 = (kn.d_left * bin_mask.clone()).sum_dim(2).squeeze_dim::<2>(2);
+    let w = (kn.widths * bin_mask.clone())
+        .sum_dim(2)
+        .squeeze_dim::<2>(2);
+    let h = (kn.heights * bin_mask.clone())
+        .sum_dim(2)
+        .squeeze_dim::<2>(2);
+    let x0 = (kn.x_left * bin_mask.clone())
+        .sum_dim(2)
+        .squeeze_dim::<2>(2);
+    let y0 = (kn.y_left * bin_mask.clone())
+        .sum_dim(2)
+        .squeeze_dim::<2>(2);
+    let d0 = (kn.d_left * bin_mask.clone())
+        .sum_dim(2)
+        .squeeze_dim::<2>(2);
     let d1 = (kn.d_right * bin_mask).sum_dim(2).squeeze_dim::<2>(2);
 
     let s = h.clone() / w.clone();
@@ -151,10 +195,10 @@ pub fn rqs_forward_burn(
     let den = s.clone() + (d1.clone() + d0.clone() - s.clone().mul_scalar(2.0)) * xi_om.clone();
     let y_in = y0 + h * (num / den.clone());
 
-    let deriv_num = d1 * xi.clone() * xi + s.clone().mul_scalar(2.0) * xi_om + d0 * eta.clone() * eta;
+    let deriv_num =
+        d1 * xi.clone() * xi + s.clone().mul_scalar(2.0) * xi_om + d0 * eta.clone() * eta;
     let log_det_in = s.log().mul_scalar(2.0) + deriv_num.log() - den.log().mul_scalar(2.0);
 
-    let zeros = Tensor::<2>::zeros([batch, dim], &x.device());
     let y = y_in.mask_where(inside.clone().bool_not(), x);
     let log_det = log_det_in.mask_where(inside.bool_not(), zeros);
     (y, log_det)
@@ -173,14 +217,27 @@ pub fn rqs_inverse_burn(
         .clone()
         .greater_equal_scalar(-bound)
         .bool_and(y.clone().lower_scalar(bound));
-    let y_safe = y.clone().clamp(-bound + 1e-6, bound - 1e-6);
+    let zeros = Tensor::<2>::zeros([batch, dim], &y.device());
+    let y_safe = y
+        .clone()
+        .mask_where(inside.clone().bool_not(), zeros.clone());
 
     let bin_mask = bin_indicator_mask(y_safe.clone(), kn.y_left.clone(), kn.y_right, n_bins);
-    let w = (kn.widths * bin_mask.clone()).sum_dim(2).squeeze_dim::<2>(2);
-    let h = (kn.heights * bin_mask.clone()).sum_dim(2).squeeze_dim::<2>(2);
-    let x0 = (kn.x_left * bin_mask.clone()).sum_dim(2).squeeze_dim::<2>(2);
-    let y0 = (kn.y_left * bin_mask.clone()).sum_dim(2).squeeze_dim::<2>(2);
-    let d0 = (kn.d_left * bin_mask.clone()).sum_dim(2).squeeze_dim::<2>(2);
+    let w = (kn.widths * bin_mask.clone())
+        .sum_dim(2)
+        .squeeze_dim::<2>(2);
+    let h = (kn.heights * bin_mask.clone())
+        .sum_dim(2)
+        .squeeze_dim::<2>(2);
+    let x0 = (kn.x_left * bin_mask.clone())
+        .sum_dim(2)
+        .squeeze_dim::<2>(2);
+    let y0 = (kn.y_left * bin_mask.clone())
+        .sum_dim(2)
+        .squeeze_dim::<2>(2);
+    let d0 = (kn.d_left * bin_mask.clone())
+        .sum_dim(2)
+        .squeeze_dim::<2>(2);
     let d1 = (kn.d_right * bin_mask).sum_dim(2).squeeze_dim::<2>(2);
 
     let s = h.clone() / w.clone();
@@ -211,20 +268,102 @@ pub fn rqs_inverse_burn(
         Tensor::<2>::ones([batch, dim], &y.device()),
     );
     let xi_neg = (disc - b_s.clone()) / a_safe.mul_scalar(2.0);
-    let xi = xi_pos.mask_where(b_s.lower_scalar(0.0), xi_neg).clamp(0.0, 1.0);
+    let xi = xi_pos
+        .mask_where(b_s.lower_scalar(0.0), xi_neg)
+        .clamp(0.0, 1.0);
 
     let x_in = x0 + w * xi.clone();
     let eta = xi.clone().neg().add_scalar(1.0);
     let xi_om = xi.clone() * eta.clone();
     let den = s.clone() + (d1.clone() + d0.clone() - s.clone().mul_scalar(2.0)) * xi_om.clone();
-    let deriv_num = d1 * xi.clone() * xi + s.clone().mul_scalar(2.0) * xi_om + d0 * eta.clone() * eta;
+    let deriv_num =
+        d1 * xi.clone() * xi + s.clone().mul_scalar(2.0) * xi_om + d0 * eta.clone() * eta;
     let log_det_inv_in =
         (s.log().mul_scalar(2.0) + deriv_num.log() - den.log().mul_scalar(2.0)).neg();
 
-    let zeros = Tensor::<2>::zeros([batch, dim], &y.device());
     let x = x_in.mask_where(inside.clone().bool_not(), y);
     let log_det_inv = log_det_inv_in.mask_where(inside.bool_not(), zeros);
     (x, log_det_inv)
+}
+
+/// Pure IEEE `f32` CPU 1D RQS forward transform `x -> (y, log |dy/dx|)` for intrinsic `f32`
+/// parity calibration against CPU `f64` and GPU `f32`.
+#[must_use]
+pub fn rqs_forward_1d_f32(x: f32, raw: &[f32], n_bins: usize, bound: f32) -> (f32, f32) {
+    assert!(n_bins >= 1, "rqs_forward_1d_f32 requires n_bins >= 1");
+    assert!(
+        bound.is_finite() && 2.0 * bound > (n_bins as f32) * RQS_MIN_BIN_WIDTH,
+        "rqs_forward_1d_f32 requires positive available span"
+    );
+    assert_eq!(raw.len(), rqs_params_per_dim(n_bins));
+    if x < -bound || x >= bound {
+        return (x, 0.0);
+    }
+    let rw = &raw[..n_bins];
+    let rh = &raw[n_bins..2 * n_bins];
+    let rd = &raw[2 * n_bins..];
+
+    let max_w = rw.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let max_h = rh.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut ew = vec![0.0_f32; n_bins];
+    let mut eh = vec![0.0_f32; n_bins];
+    let mut sum_w = 0.0_f32;
+    let mut sum_h = 0.0_f32;
+    for i in 0..n_bins {
+        ew[i] = (rw[i] - max_w).exp();
+        eh[i] = (rh[i] - max_h).exp();
+        sum_w += ew[i];
+        sum_h += eh[i];
+    }
+    let w_avail = 2.0 * bound - (n_bins as f32) * RQS_MIN_BIN_WIDTH;
+    let h_avail = 2.0 * bound - (n_bins as f32) * RQS_MIN_BIN_HEIGHT;
+
+    let mut x_acc = -bound;
+    let mut y_acc = -bound;
+    let mut sel_k = n_bins - 1;
+    let mut sel_x0 = -bound;
+    let mut sel_y0 = -bound;
+    let mut sel_w = RQS_MIN_BIN_WIDTH;
+    let mut sel_h = RQS_MIN_BIN_HEIGHT;
+    for i in 0..n_bins {
+        let wi = RQS_MIN_BIN_WIDTH + w_avail * (ew[i] / sum_w);
+        let hi = RQS_MIN_BIN_HEIGHT + h_avail * (eh[i] / sum_h);
+        let x_next = x_acc + wi;
+        if x < x_next || i == n_bins - 1 {
+            sel_k = i;
+            sel_x0 = x_acc;
+            sel_y0 = y_acc;
+            sel_w = wi;
+            sel_h = hi;
+            break;
+        }
+        x_acc = x_next;
+        y_acc += hi;
+    }
+
+    let softplus_f32 = |a: f32| -> f32 { if a > 20.0 { a } else { a.exp().ln_1p() } };
+    let sp_off = rqs_sp_offset();
+    let d0 = if sel_k > 0 {
+        RQS_MIN_DERIVATIVE + softplus_f32(rd[sel_k - 1] + sp_off)
+    } else {
+        1.0
+    };
+    let d1 = if sel_k + 1 < n_bins {
+        RQS_MIN_DERIVATIVE + softplus_f32(rd[sel_k] + sp_off)
+    } else {
+        1.0
+    };
+
+    let s = sel_h / sel_w;
+    let xi = ((x - sel_x0) / sel_w).clamp(0.0, 1.0);
+    let eta = 1.0 - xi;
+    let xi_om = xi * eta;
+    let num = s * xi * xi + d0 * xi_om;
+    let den = s + (d1 + d0 - 2.0 * s) * xi_om;
+    let y = sel_y0 + sel_h * (num / den);
+    let deriv_num = d1 * xi * xi + 2.0 * s * xi_om + d0 * eta * eta;
+    let ld = 2.0 * s.ln() + deriv_num.ln() - 2.0 * den.ln();
+    (y, ld)
 }
 
 /// Helper matching `numenomics-sbi`'s `sigmoid`.
@@ -319,12 +458,22 @@ pub mod cube_kernel {
         let mut d0 = 1.0_f32.runtime();
         if sel_k > 0usize {
             let arg0 = raw_in[base + 2usize * n_bins + sel_k - 1usize] + sp_off;
-            d0 = min_d + f32::ln(1.0 + f32::exp(arg0));
+            let sp0 = if arg0 > 20.0 {
+                arg0
+            } else {
+                f32::ln(1.0 + f32::exp(arg0))
+            };
+            d0 = min_d + sp0;
         }
         let mut d1 = 1.0_f32.runtime();
         if sel_k + 1usize < n_bins {
             let arg1 = raw_in[base + 2usize * n_bins + sel_k] + sp_off;
-            d1 = min_d + f32::ln(1.0 + f32::exp(arg1));
+            let sp1 = if arg1 > 20.0 {
+                arg1
+            } else {
+                f32::ln(1.0 + f32::exp(arg1))
+            };
+            d1 = min_d + sp1;
         }
 
         let s = sel_h / sel_w;
@@ -346,6 +495,65 @@ pub mod cube_kernel {
 
         out_y[idx] = y;
         out_ld[idx] = ld;
+    }
+
+    /// Validated host wrapper for [`rqs_forward_1d_cube`] checking bin count, spline span,
+    /// and buffer lengths before launching on a CubeCL device.
+    #[must_use]
+    pub fn run_rqs_forward_1d_cube(
+        device: &cubecl::Device,
+        x_host: &[f32],
+        raw_host: &[f32],
+        n_bins: usize,
+        bound: f32,
+    ) -> (Vec<f32>, Vec<f32>) {
+        assert!(n_bins >= 1, "rqs_forward_1d_cube requires n_bins >= 1");
+        assert!(
+            bound.is_finite()
+                && bound > 0.0
+                && 2.0 * bound > (n_bins as f32) * super::RQS_MIN_BIN_WIDTH
+                && 2.0 * bound > (n_bins as f32) * super::RQS_MIN_BIN_HEIGHT,
+            "rqs_forward_1d_cube requires 2*bound > n_bins * min_width/height"
+        );
+        let n_elems = x_host.len();
+        let p = super::rqs_params_per_dim(n_bins);
+        assert_eq!(
+            raw_host.len(),
+            n_elems * p,
+            "raw_host length must equal x_host.len() * (3 * n_bins - 1)"
+        );
+        if n_elems == 0 {
+            return (Vec::new(), Vec::new());
+        }
+
+        let client = device.client();
+        let x_handle = client.create_from_slice(f32::as_bytes(x_host));
+        let raw_handle = client.create_from_slice(f32::as_bytes(raw_host));
+        let y_handle = client.empty(core::mem::size_of_val(x_host));
+        let ld_handle = client.empty(core::mem::size_of_val(x_host));
+
+        let threads = 64_u32.min(n_elems as u32).max(1);
+        let blocks = (n_elems as u32).div_ceil(threads);
+        // SAFETY: Buffer element counts match the allocations created above.
+        rqs_forward_1d_cube::launch(
+            &client,
+            CubeCount::Static(blocks, 1, 1),
+            CubeDim::new_1d(threads),
+            unsafe { BufferArg::from_raw_parts(x_handle, n_elems) },
+            unsafe { BufferArg::from_raw_parts(raw_handle, n_elems * p) },
+            unsafe { BufferArg::from_raw_parts(y_handle.clone(), n_elems) },
+            unsafe { BufferArg::from_raw_parts(ld_handle.clone(), n_elems) },
+            n_bins,
+            bound,
+            super::rqs_sp_offset(),
+        );
+
+        let y_bytes = client.read_one_unchecked(y_handle);
+        let ld_bytes = client.read_one_unchecked(ld_handle);
+        (
+            f32::from_bytes(&y_bytes).to_vec(),
+            f32::from_bytes(&ld_bytes).to_vec(),
+        )
     }
 }
 
@@ -469,11 +677,73 @@ mod tests {
         }
     }
 
+    #[test]
+    fn rqs_preserves_adjacent_boundary_floats_and_extreme_derivatives() {
+        let dev = Device::default().autodiff();
+        let n_bins = 6_usize;
+        let bound = 5.0_f32;
+        let p = rqs_params_per_dim(n_bins);
+        // Adjacent representable f32 values around `-bound` and `+bound` (note ulp(5.0f32) ≈ 4.77e-7).
+        let xs = [
+            -bound,
+            (-bound).next_up(),
+            (-bound).next_up().next_up(),
+            bound.next_down().next_down(),
+            bound.next_down(),
+            bound,
+        ];
+        // Identity-like spline parameters (all zero raw -> uniform widths/heights, unit derivatives)
+        let raw_id = vec![0.0_f32; xs.len() * p];
+        let x_t = Tensor::<1>::from_floats(xs.as_slice(), &dev).reshape([xs.len(), 1]);
+        let raw_t = Tensor::<1>::from_floats(raw_id.as_slice(), &dev).reshape([xs.len(), 1, p]);
+        let (y_t, ld_t) = rqs_forward_burn(x_t, raw_t.clone(), n_bins, bound);
+        let (x_rec_t, ld_inv_t) = rqs_inverse_burn(y_t.clone(), raw_t, n_bins, bound);
+        let y_v: Vec<f32> = y_t.into_data().try_to_vec().unwrap();
+        let ld_v: Vec<f32> = ld_t.into_data().try_to_vec().unwrap();
+        let x_rec: Vec<f32> = x_rec_t.into_data().try_to_vec().unwrap();
+        let ld_inv: Vec<f32> = ld_inv_t.into_data().try_to_vec().unwrap();
+
+        // Adjacent boundary floats must remain distinct (no `1e-6` boundary collapse).
+        assert!(
+            y_v[0] < y_v[1] && y_v[1] < y_v[2],
+            "lower boundary collapsed: {:?}",
+            &y_v[0..3]
+        );
+        assert!(
+            y_v[3] < y_v[4] && y_v[4] < y_v[5],
+            "upper boundary collapsed: {:?}",
+            &y_v[3..6]
+        );
+        for i in 0..xs.len() {
+            assert!(
+                (x_rec[i] - xs[i]).abs() < 1e-5,
+                "roundtrip[{i}]: {} vs {}",
+                x_rec[i],
+                xs[i]
+            );
+            assert!(
+                (ld_v[i] + ld_inv[i]).abs() < 1e-4,
+                "ld sum[{i}]: {}",
+                ld_v[i] + ld_inv[i]
+            );
+            let (y_f32, ld_f32) = rqs_forward_1d_f32(xs[i], &raw_id[..p], n_bins, bound);
+            assert!((y_v[i] - y_f32).abs() < 1e-5, "f32 ref y[{i}] mismatch");
+            assert!((ld_v[i] - ld_f32).abs() < 1e-4, "f32 ref ld[{i}] mismatch");
+        }
+
+        // Extreme raw derivative (+100.0) must stay finite (no f32 exp overflow)
+        let mut raw_ext = vec![0.0_f32; p];
+        raw_ext[(2 * n_bins)..p].fill(100.0);
+        let (y_ext, ld_ext) = rqs_forward_1d_f32(0.15, &raw_ext, n_bins, bound);
+        assert!(
+            y_ext.is_finite() && ld_ext.is_finite(),
+            "extreme deriv overflowed: {y_ext} {ld_ext}"
+        );
+    }
+
     #[cfg(any(feature = "wgpu", feature = "cuda"))]
     fn assert_cube_rqs_forward_matches_cpu_f64(device: cubecl::Device, label: &str) {
-        use cubecl::prelude::*;
-
-        let n_elems = 32_usize;
+        let n_elems = 36_usize;
         let n_bins = 8_usize;
         let bound = 5.0_f32;
         let p = rqs_params_per_dim(n_bins);
@@ -482,57 +752,52 @@ mod tests {
         let mut x_host = Vec::with_capacity(n_elems);
         let mut raw_host = Vec::with_capacity(n_elems * p);
         for i in 0..n_elems {
-            let xv = if i == 0 {
-                -6.2
-            } else if i == 1 {
-                5.9
-            } else {
-                (2.1 * rng.normal_f64()).clamp(-4.7, 4.7)
+            let xv = match i {
+                0 => -6.2,
+                1 => 5.9,
+                2 => f64::from(-bound),
+                3 => f64::from((-bound).next_up()),
+                4 => f64::from(bound.next_down()),
+                5 => 0.15,
+                _ => (2.1 * rng.normal_f64()).clamp(-4.7, 4.7),
             };
             x_host.push(xv as f32);
-            for _ in 0..p {
-                raw_host.push((0.45 * rng.normal_f64()) as f32);
+            for k in 0..p {
+                // Element 5 tests extreme raw derivative `100.0` (verifying stable softplus).
+                let val = if i == 5 && k >= 2 * n_bins {
+                    100.0_f32
+                } else {
+                    (0.45 * rng.normal_f64()) as f32
+                };
+                raw_host.push(val);
             }
         }
 
-        let client = device.client();
-        let x_handle = client.create_from_slice(f32::as_bytes(&x_host));
-        let raw_handle = client.create_from_slice(f32::as_bytes(&raw_host));
-        let y_handle = client.empty(n_elems * core::mem::size_of::<f32>());
-        let ld_handle = client.empty(n_elems * core::mem::size_of::<f32>());
-
-        cube_kernel::rqs_forward_1d_cube::launch(
-            &client,
-            CubeCount::Static(1, 1, 1),
-            CubeDim::new_1d(n_elems as u32),
-            unsafe { BufferArg::from_raw_parts(x_handle, n_elems) },
-            unsafe { BufferArg::from_raw_parts(raw_handle, n_elems * p) },
-            unsafe { BufferArg::from_raw_parts(y_handle.clone(), n_elems) },
-            unsafe { BufferArg::from_raw_parts(ld_handle.clone(), n_elems) },
-            n_bins,
-            bound,
-            rqs_sp_offset(),
-        );
-
-        let y_bytes = client.read_one_unchecked(y_handle);
-        let ld_bytes = client.read_one_unchecked(ld_handle);
-        let y_gpu = f32::from_bytes(&y_bytes);
-        let ld_gpu = f32::from_bytes(&ld_bytes);
+        let (y_gpu, ld_gpu) =
+            cube_kernel::run_rqs_forward_1d_cube(&device, &x_host, &raw_host, n_bins, bound);
 
         for i in 0..n_elems {
+            assert!(
+                y_gpu[i].is_finite() && ld_gpu[i].is_finite(),
+                "{label} #[cube] non-finite output at {i}: y={} ld={}",
+                y_gpu[i],
+                ld_gpu[i]
+            );
             let raw64: Vec<f64> = raw_host[i * p..(i + 1) * p]
                 .iter()
                 .map(|&v| f64::from(v))
                 .collect();
             let (y_ref, ld_ref) =
                 rqs_forward_1d(f64::from(x_host[i]), &raw64, n_bins, f64::from(bound));
+            let y_tol = if i == 5 { 5e-3 } else { 2e-4 };
+            let ld_tol = if i == 5 { 5e-3 } else { 3e-4 };
             assert!(
-                (f64::from(y_gpu[i]) - y_ref).abs() < 2e-4,
+                (f64::from(y_gpu[i]) - y_ref).abs() < y_tol,
                 "{label} #[cube] y[{i}] mismatch: gpu={} ref={y_ref}",
                 y_gpu[i]
             );
             assert!(
-                (f64::from(ld_gpu[i]) - ld_ref).abs() < 3e-4,
+                (f64::from(ld_gpu[i]) - ld_ref).abs() < ld_tol,
                 "{label} #[cube] ld[{i}] mismatch: gpu={} ref={ld_ref}",
                 ld_gpu[i]
             );

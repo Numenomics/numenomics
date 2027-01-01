@@ -131,46 +131,68 @@ impl SetTransformerEncoder {
     }
 
     /// Encode a bucketed set batch `(items: [B, L, D_item], mask: [B, L])` -> `[B, embed_dim]`.
+    ///
+    /// Masked slots (`mask <= 0`) are zeroed before linear/nonlinear layers, and empty sets
+    /// (`sum(mask) == 0`) map cleanly to finite zero pooled statistics.
     pub fn forward(&self, items: Tensor<3>, mask: Tensor<2>) -> Tensor<2> {
-        let [batch, seq_len, _item_dim] = items.dims();
+        let [batch, seq_len, item_dim] = items.dims();
         let h = self.hidden_dim;
         let k = self.n_pma_heads;
 
-        let emb = self.encode_tokens(items);
+        let valid_bool = mask.greater_scalar(0.0);
+        let valid_items = valid_bool
+            .clone()
+            .unsqueeze_dim::<3>(2)
+            .expand([batch, seq_len, item_dim]);
+        let zeros_in = Tensor::<3>::zeros([batch, seq_len, item_dim], &items.device());
+        let items_clean = items.mask_where(valid_items.bool_not(), zeros_in);
 
-        let mask3 = mask.clone().unsqueeze_dim::<3>(2);
+        let emb = self.encode_tokens(items_clean);
+
+        let mask3 = valid_bool.float().unsqueeze_dim::<3>(2);
         let mask3_h = mask3.clone().expand([batch, seq_len, h]);
-        let counts = mask.clone().sum_dim(1).clamp_min(1.0);
+        let raw_counts = mask3.clone().squeeze_dim::<2>(2).sum_dim(1); // [B, 1]
+        let has_any = raw_counts.clone().greater_scalar(0.0).float(); // [B, 1]
+        let has_any_h = has_any.clone().expand([batch, h]);
+        let counts = raw_counts.clamp_min(1.0);
         let counts3 = counts.clone().unsqueeze_dim::<3>(2).expand([batch, 1, h]);
 
         let masked_emb = emb.clone() * mask3_h.clone();
-        let mean = (masked_emb.sum_dim(1) / counts3.clone()).squeeze_dim::<2>(1);
+        let mean =
+            (masked_emb.sum_dim(1) / counts3.clone()).squeeze_dim::<2>(1) * has_any_h.clone();
 
-        let diff = (emb.clone() - mean.clone().unsqueeze_dim::<3>(1).expand([batch, seq_len, h]))
+        let diff = (emb.clone()
+            - mean
+                .clone()
+                .unsqueeze_dim::<3>(1)
+                .expand([batch, seq_len, h]))
             * mask3_h.clone();
         let var = ((diff.clone() * diff).sum_dim(1) / counts3).squeeze_dim::<2>(1);
-        let std_safe = var.add_scalar(1e-6).sqrt();
+        let std_safe = var.add_scalar(1e-6).sqrt() * has_any_h.clone();
 
         let pad_mask = mask3_h.neg().add_scalar(1.0);
         let max_pool = (emb.clone() - pad_mask.clone().mul_scalar(1e9))
             .max_dim(1)
-            .squeeze_dim::<2>(1);
+            .squeeze_dim::<2>(1)
+            * has_any_h.clone();
         let min_pool = (emb.clone() + pad_mask.mul_scalar(1e9))
             .min_dim(1)
-            .squeeze_dim::<2>(1);
+            .squeeze_dim::<2>(1)
+            * has_any_h;
 
         let inv_sqrt_h = 1.0 / (h as f32).sqrt();
-        let pad_k = mask3.neg().add_scalar(1.0).expand([batch, seq_len, k]);
+        let valid_k = mask3.clone().expand([batch, seq_len, k]);
+        let pad_k = valid_k.clone().neg().add_scalar(1.0);
         let attn_logits =
             self.pma_keys.forward(emb.clone()).mul_scalar(inv_sqrt_h) - pad_k.mul_scalar(1e9);
-        let attn_weights = softmax(attn_logits, 1);
+        let attn_weights = softmax(attn_logits, 1) * valid_k;
         let pma = attn_weights
             .swap_dims(1, 2)
             .matmul(emb)
             .reshape([batch, k * h]);
 
-        let log_n = counts.clone().log();
-        let inv_sqrt_n = counts.sqrt().recip();
+        let log_n = counts.clone().log() * has_any.clone();
+        let inv_sqrt_n = counts.sqrt().recip() * has_any;
 
         let pooled = Tensor::cat(
             vec![mean, std_safe, min_pool, max_pool, pma, log_n, inv_sqrt_n],
@@ -203,14 +225,20 @@ mod tests {
         let b2 = BucketedSetBatch::pack(&[&set_a_perm, &set_single], 3);
         assert_eq!(b1.bucket_len, 16);
 
-        let i1 = Tensor::<1>::from_floats(b1.items.as_slice(), &device)
-            .reshape([b1.batch, b1.bucket_len, b1.item_dim]);
-        let m1 =
-            Tensor::<1>::from_floats(b1.mask.as_slice(), &device).reshape([b1.batch, b1.bucket_len]);
-        let i2 = Tensor::<1>::from_floats(b2.items.as_slice(), &device)
-            .reshape([b2.batch, b2.bucket_len, b2.item_dim]);
-        let m2 =
-            Tensor::<1>::from_floats(b2.mask.as_slice(), &device).reshape([b2.batch, b2.bucket_len]);
+        let i1 = Tensor::<1>::from_floats(b1.items.as_slice(), &device).reshape([
+            b1.batch,
+            b1.bucket_len,
+            b1.item_dim,
+        ]);
+        let m1 = Tensor::<1>::from_floats(b1.mask.as_slice(), &device)
+            .reshape([b1.batch, b1.bucket_len]);
+        let i2 = Tensor::<1>::from_floats(b2.items.as_slice(), &device).reshape([
+            b2.batch,
+            b2.bucket_len,
+            b2.item_dim,
+        ]);
+        let m2 = Tensor::<1>::from_floats(b2.mask.as_slice(), &device)
+            .reshape([b2.batch, b2.bucket_len]);
 
         let o1: Vec<f32> = enc.forward(i1, m1).into_data().try_to_vec().unwrap();
         let o2: Vec<f32> = enc.forward(i2, m2).into_data().try_to_vec().unwrap();
@@ -219,6 +247,55 @@ mod tests {
             assert!(
                 (v1 - v2).abs() < 1e-5,
                 "permutation invariance violated at {idx}: {v1} vs {v2}"
+            );
+        }
+
+        // Non-finite values in masked slots and empty sets must stay finite and invariant.
+        let b_empty = BucketedSetBatch::pack(&[&set_a, &[]], 3);
+        let mut items_corrupt = b_empty.items.clone();
+        for slot in 3..b_empty.bucket_len {
+            items_corrupt[slot * 3] = f32::NAN;
+            items_corrupt[slot * 3 + 1] = 1e30;
+        }
+        for slot in 0..b_empty.bucket_len {
+            let base = (b_empty.bucket_len + slot) * 3;
+            items_corrupt[base] = f32::NAN;
+            items_corrupt[base + 1] = -1e30;
+        }
+        let m_e = Tensor::<1>::from_floats(b_empty.mask.as_slice(), &device)
+            .reshape([b_empty.batch, b_empty.bucket_len]);
+        let o_clean: Vec<f32> = enc
+            .forward(
+                Tensor::<1>::from_floats(b_empty.items.as_slice(), &device).reshape([
+                    b_empty.batch,
+                    b_empty.bucket_len,
+                    b_empty.item_dim,
+                ]),
+                m_e.clone(),
+            )
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+        let o_corrupt: Vec<f32> = enc
+            .forward(
+                Tensor::<1>::from_floats(items_corrupt.as_slice(), &device).reshape([
+                    b_empty.batch,
+                    b_empty.bucket_len,
+                    b_empty.item_dim,
+                ]),
+                m_e,
+            )
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+        assert!(
+            o_clean.iter().all(|v| v.is_finite() && v.abs() < 1e4),
+            "empty/masked set produced sentinel-scale output: {o_clean:?}"
+        );
+        for (idx, (&a, &b)) in o_clean.iter().zip(o_corrupt.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-6,
+                "masked padding leaked into SetTransformer at {idx}: {a} vs {b}"
             );
         }
     }

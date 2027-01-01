@@ -1,17 +1,20 @@
-//! Pluggable SBI-scale GPU optimizers with strict parameter-group routing matching
+//! Standalone GPU optimizer building blocks and parameter-group routing helpers aligned with
 //! `prism_optimizer_training_spec.md` (v3):
 //!
-//! 1. **Mandatory parameter-group routing (`ParamGroupKind`):**
-//!    - `Matrix2dHidden`: 2D interior linear/attention weight matrices (eligible for orthogonalized
-//!      matrix updates such as `Muon` / Polar Express Newton–Schulz with exact `0.2 * sqrt(max(m,n))`
-//!      RMS scaling, or `C-AdamW + CWD`).
+//! 1. **Parameter-group routing (`ParamGroupKind`, [`routed_muon_update`]):**
+//!    - `Matrix2dHidden`: 2D interior linear/attention weight matrices eligible for orthogonalized
+//!      matrix updates (`Muon` / Polar Express Newton–Schulz with `0.2 * sqrt(max(m, n))` RMS
+//!      scaling, or `C-AdamW + CWD`).
 //!    - `ScalarOrHead`: 1D biases, norms, `AdaLN-Zero` gates, `Conv1D`, RQS spline output heads,
-//!      and GMM/Student-$t$ base heads — routed strictly to scalar `C-AdamW` (NEVER Muon/Hyperball!).
-//! 2. **Strict `f32` `1.01`-safe Polar Express Newton–Schulz orthogonalization (`polar_express_ns_f32`):**
-//!    Pure GEMMs (zero QR shaders!), never runs in `bf16` (avoiding `arXiv:2612.08388` silent
-//!    small-block divergence).
-//! 3. **Cautious `C-AdamW` + strict `> 0` Cautious Weight Decay (`cautious_mask_and_rescale`)**
-//!    and **`SODA` anchor interpolation (`soda_anchor_step`)**.
+//!      and GMM/Student-$t$ base heads, which must stay on scalar `AdamW`/`C-AdamW`.
+//!    - Note: [`classify_param_group`] is a naming heuristic for diagnostics; callers integrating
+//!      matrix updates into a training loop should bind explicit parameter identities via
+//!      [`ParamGroupKind`] and [`routed_muon_update`]. (`fit_gmm_coupling_flow` currently uses
+//!      Burn's built-in `AdamW` with optional cautious weight decay.)
+//! 2. **`f32` Polar Express / cubic Newton–Schulz orthogonalization ([`polar_express_muon_update`]):**
+//!    Uses pure `f32` matrix multiplications (no QR shaders, no `bf16`).
+//! 3. **Cautious update masking ([`cautious_update_mask`]) and `SODA` anchor interpolation
+//!    ([`soda_anchor_step`]).**
 
 use burn::prelude::*;
 
@@ -48,6 +51,21 @@ pub fn classify_param_group(name: &str, rank: usize) -> ParamGroupKind {
     }
 }
 
+/// Checked entry point applying [`polar_express_muon_update`] only to explicit
+/// [`ParamGroupKind::Matrix2dHidden`] tensors; returns `None` for [`ParamGroupKind::ScalarOrHead`]
+/// so callers route protected heads/norms/biases to a scalar optimizer.
+#[must_use]
+pub fn routed_muon_update(
+    group: ParamGroupKind,
+    g: Tensor<2>,
+    n_steps: usize,
+) -> Option<Tensor<2>> {
+    match group {
+        ParamGroupKind::Matrix2dHidden => Some(polar_express_muon_update(g, n_steps)),
+        ParamGroupKind::ScalarOrHead => None,
+    }
+}
+
 /// 5-step `1.01`-safe Polar Express / Newton–Schulz orthogonalization of a 2D `f32` update matrix
 /// `G: [M, N]` using pure GEMMs (`X_{k+1} = a X_k + (b A + c A^2) X_k`, `A = X_k X_k^T`), scaled
 /// by exact Muon target RMS `0.2 * sqrt(max(M, N))`.
@@ -62,7 +80,10 @@ pub fn polar_express_muon_update(g: Tensor<2>, n_steps: usize) -> Tensor<2> {
 
     // Spectral-safe Frobenius normalization with `1.01` cushion against overshoot
     let frob = (x.clone() * x.clone()).sum().sqrt().clamp_min(1e-7);
-    let scale_f = frob.mul_scalar(1.01).unsqueeze_dim::<2>(0).expand([rows, cols]);
+    let scale_f = frob
+        .mul_scalar(1.01)
+        .unsqueeze_dim::<2>(0)
+        .expand([rows, cols]);
     x = x / scale_f;
 
     // Fast initial lift (Keller Jordan quintic) followed by exact cubic-convergent quintic
@@ -121,11 +142,31 @@ mod tests {
 
     #[test]
     fn param_group_router_protects_rqs_gmm_norms_and_biases() {
-        assert_eq!(classify_param_group("blocks.0.l0.weight", 2), ParamGroupKind::Matrix2dHidden);
-        assert_eq!(classify_param_group("blocks.0.l0.bias", 1), ParamGroupKind::ScalarOrHead);
-        assert_eq!(classify_param_group("blocks.0.rqs_head.weight", 2), ParamGroupKind::ScalarOrHead);
-        assert_eq!(classify_param_group("base.l1.weight", 2), ParamGroupKind::ScalarOrHead);
-        assert_eq!(classify_param_group("blocks.0.l2.weight", 2), ParamGroupKind::ScalarOrHead);
+        assert_eq!(
+            classify_param_group("blocks.0.l0.weight", 2),
+            ParamGroupKind::Matrix2dHidden
+        );
+        assert_eq!(
+            classify_param_group("blocks.0.l0.bias", 1),
+            ParamGroupKind::ScalarOrHead
+        );
+        assert_eq!(
+            classify_param_group("blocks.0.rqs_head.weight", 2),
+            ParamGroupKind::ScalarOrHead
+        );
+        assert_eq!(
+            classify_param_group("base.l1.weight", 2),
+            ParamGroupKind::ScalarOrHead
+        );
+        assert_eq!(
+            classify_param_group("blocks.0.l2.weight", 2),
+            ParamGroupKind::ScalarOrHead
+        );
+
+        let dev = Device::default();
+        let g = Tensor::<2>::ones([4, 4], &dev);
+        assert!(routed_muon_update(ParamGroupKind::ScalarOrHead, g.clone(), 5).is_none());
+        assert!(routed_muon_update(ParamGroupKind::Matrix2dHidden, g, 5).is_some());
     }
 
     #[test]
