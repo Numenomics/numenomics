@@ -944,6 +944,50 @@ impl Program {
         self.batches.iter().map(|b| b.n).sum()
     }
 
+    /// Returns `true` iff any [`UnOp::AssertPosFinite`] domain guard in the last forward pass
+    /// produced a non-finite value (meaning its operand was `<= 0.0` or non-finite), including
+    /// recursively inside taken [`ArrayMap::CondBranch`] / [`Op::CondBranchBatch`] sub-programs
+    /// (never inspecting untaken branches).
+    ///
+    /// Called only on the cold `!lp.is_finite()` path so domain violations classify cleanly as
+    /// `OutsideSupport` (`Some(-inf)`) instead of falling back as arithmetic overflow.
+    #[must_use]
+    pub(crate) fn has_failed_pos_finite_guard(&self, vals: &[f64], aux: &[f64]) -> bool {
+        for b in &self.batches {
+            match &b.op {
+                Op::Un(UnOp::AssertPosFinite, _) => {
+                    if vals[b.out..b.out + b.n].iter().any(|v| !v.is_finite()) {
+                        return true;
+                    }
+                }
+                Op::Un(_, _) | Op::Tanh(_) | Op::Bin(_, _, _) | Op::SelectBatch { .. } => {}
+                Op::Steps(steps) => {
+                    for (k, s) in steps.iter().enumerate() {
+                        if matches!(s.op, OpKind::Un(UnOp::AssertPosFinite))
+                            && !vals[b.out + k].is_finite()
+                        {
+                            return true;
+                        }
+                    }
+                }
+                Op::Map(map, _) | Op::Map2(map, _, _) => {
+                    if map.has_failed_pos_finite_guard(&aux[b.aux..b.aux + map.n_work()]) {
+                        return true;
+                    }
+                }
+                Op::CondBranchBatch {
+                    branch, n_lanes, ..
+                } => {
+                    let nw = branch.batch_work_len(*n_lanes);
+                    if branch.has_failed_pos_finite_guard_batch(*n_lanes, &aux[b.aux..b.aux + nw]) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// Mix all immutable structural content of this [`Program`] (ignoring runtime `id`) into `h`.
     pub(crate) fn mix_fingerprint(&self, h: &mut u64) {
         let Self {
