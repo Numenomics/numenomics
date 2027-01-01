@@ -283,6 +283,9 @@ fn analytic_reverse_args(node: &FactorNode, scale: f64, vals: &[f64], adj: &mut 
             }
         }
         FactorKind::CondBranchExpression(spec) => {
+            if 2usize.checked_add(spec.n_captured) != Some(args.len()) {
+                return f64::NAN;
+            }
             let (av, bv) = (a(0), a(1));
             if av.is_nan() || bv.is_nan() {
                 return f64::NAN;
@@ -904,6 +907,15 @@ pub(crate) fn log_density_from_vals<T: Real>(
         FactorKind::Expression => a(0),
         FactorKind::SelectExpression { cmp } => T::select_cmp(*cmp, &a(0), &a(1), &a(2), &a(3)),
         FactorKind::CondBranchExpression(spec) => {
+            spec.validate(&f.label)?;
+            if 2usize.checked_add(spec.n_captured) != Some(f.args.len()) {
+                return Err(IrError::InvalidGraph(format!(
+                    "factor `{}` (cond_branch_expression) arity mismatch: n_captured={} vs args={}",
+                    f.label,
+                    spec.n_captured,
+                    f.args.len()
+                )));
+            }
             let lhs = a(0);
             let rhs = a(1);
             let caps: Vec<T> = (0..spec.n_captured).map(|j| a(2 + j)).collect();

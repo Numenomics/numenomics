@@ -549,6 +549,12 @@ impl CondBranchFactorSpec {
     /// # Errors
     /// Returns [`IrError::InvalidGraph`] if any structural invariant is violated.
     pub fn validate(&self, label: &str) -> IrResult<()> {
+        if 2usize.checked_add(self.n_captured).is_none() {
+            return Err(IrError::InvalidGraph(format!(
+                "factor `{label}` (cond_branch_expression) n_captured {} overflows arity",
+                self.n_captured
+            )));
+        }
         if !self.scale.is_finite() {
             return Err(IrError::InvalidGraph(format!(
                 "factor `{label}` (cond_branch_expression) scale {} is not finite",
@@ -754,16 +760,16 @@ pub enum FactorKind {
         /// Comparison operator applied to `(lhs, rhs)`.
         cmp: BranchCmp,
     },
-    /// Short-circuiting conditional branch factor `[lhs, rhs, cap_0, ..., cap_{k-1}]`;
-    /// batched into [`crate::array_map::ArrayMap::CondBranchBatch`] in
-    /// [`crate::CompiledDensity`].
-    CondBranchExpression(Box<CondBranchFactorSpec>),
     /// Exact Gaussian marginal of an eliminated log-quadratic block (planner output).
     GaussianMarginal(Box<GaussianMarginalSpec>),
     /// Exact sum-product marginal of a finite discrete block (planner output).
     DiscreteMarginal(Box<DiscreteMarginalSpec>),
     /// Exact ordered-cutpoint prefix integral (planner output).
     OrderedPrefixMarginal(Box<OrderedPrefixSpec>),
+    /// Short-circuiting conditional branch factor `[lhs, rhs, cap_0, ..., cap_{k-1}]`;
+    /// batched into [`crate::array_map::ArrayMap::CondBranchBatch`] in
+    /// [`crate::CompiledDensity`].
+    CondBranchExpression(Box<CondBranchFactorSpec>),
 }
 
 impl FactorKind {
@@ -853,7 +859,7 @@ impl FactorKind {
             Self::FiniteDiscreteTable(t) => Some(t.size()),
             Self::OpaqueLeaf(_) => None,
             Self::CompiledOpaque(s) => s.eval().map(CompiledSubDensity::n_args),
-            Self::CondBranchExpression(s) => Some(2 + s.n_captured),
+            Self::CondBranchExpression(s) => 2usize.checked_add(s.n_captured),
         }
     }
 
@@ -891,6 +897,9 @@ impl FactorNode {
     /// Returns [`IrError::InvalidGraph`] on an argument-count mismatch.
     pub fn new(label: impl Into<String>, kind: FactorKind, args: &[Expr]) -> IrResult<Self> {
         let label = label.into();
+        if let FactorKind::CondBranchExpression(spec) = &kind {
+            spec.validate(&label)?;
+        }
         if let Some(k) = kind.expected_args()
             && k != args.len()
         {
@@ -899,9 +908,6 @@ impl FactorNode {
                 kind.name(),
                 args.len()
             )));
-        }
-        if let FactorKind::CondBranchExpression(spec) = &kind {
-            spec.validate(&label)?;
         }
         let mut tape = LocalTape::new();
         let roots = tape.push_exprs(args);

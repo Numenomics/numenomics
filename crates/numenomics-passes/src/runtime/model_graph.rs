@@ -1447,7 +1447,11 @@ impl FgLowerCtx<'_> {
                 MapOp::Neg => fg_un(elems[0].clone(), |x| -x),
                 MapOp::Exp => fg_un(elems[0].clone(), Expr::exp),
                 MapOp::Log => fg_un(elems[0].clone(), |x| {
-                    if x.as_const().is_some_and(|c| c > 0.0 && c.is_finite()) {
+                    if let Expr::Un(UnOp::Exp, inner) = &x
+                        && matches!(inner.as_ref(), Expr::Un(UnOp::NormalLcdf, _))
+                    {
+                        log_normal_cdf_expr((**inner).clone(), false)
+                    } else if x.as_const().is_some_and(|c| c > 0.0 && c.is_finite()) {
                         x.ln()
                     } else {
                         x.clone().apply(UnOp::AssertPosFinite) + x.ln()
@@ -2608,47 +2612,29 @@ impl FgLowerCtx<'_> {
                 return Ok(false);
             };
             let diff = xv - mv;
-            let diff_sq = diff * diff;
-            // Avoid emitting `UnOp::Square` here so structural extraction passes
-            // (`extract_funnel_edges`, `SchurFactorCache`, `extract_woodbury_blocks`)
-            // skip this constant-outcome varying-scale term in `O(1)` without re-simplifying
-            // deep scan DAGs. When `sig = exp(a)`, `ln(sig) = a` and `(diff / exp(a))^2 =
-            // diff^2 * exp(-2 a)` (exact, with `AssertPosFinite(sig)` guarding overflow/underflow).
-            let term = if let Expr::Un(UnOp::Exp, inner) = sig {
-                let neg_two_a = match inner.as_ref() {
-                    Expr::Bin(BinOp::Mul, c, h)
-                        if c.as_const()
-                            .is_some_and(|v| v.to_bits() == 0.5_f64.to_bits()) =>
-                    {
-                        -(**h).clone()
-                    }
-                    Expr::Bin(BinOp::Mul, h, c)
-                        if c.as_const()
-                            .is_some_and(|v| v.to_bits() == 0.5_f64.to_bits()) =>
-                    {
-                        -(**h).clone()
-                    }
-                    _ => Expr::c(-2.0) * (**inner).clone(),
-                };
-                let quad = if diff_sq == 0.0 {
-                    Expr::c(0.0)
-                } else {
-                    Expr::c(-0.5 * diff_sq) * neg_two_a.exp()
-                };
-                Expr::c(-numenomics_core::special::HALF_LN_2PI) - (**inner).clone()
-                    + quad
-                    + sig.clone().apply(UnOp::AssertPosFinite)
+            if !diff.is_finite() {
+                restore_plates(self, saved);
+                return Ok(false);
+            }
+            // Compute standardized residual `z = (y - mu) / sigma` BEFORE squaring so extreme
+            // matched scales (`y = sigma = 1e-200` or `1e200`) neither underflow nor overflow
+            // `diff^2`. Emit `(-0.5 * z) * z` rather than `UnOp::Square` so structural extraction
+            // passes (`extract_funnel_edges`, `extract_woodbury_blocks`) skip this constant-outcome
+            // varying-scale term in `O(1)` without re-simplifying deep scan DAGs.
+            let quad = if diff == 0.0 {
+                Expr::c(0.0)
             } else {
-                let inv_var = (sig.clone() * sig.clone()).recip();
-                let quad = if diff_sq == 0.0 {
-                    Expr::c(0.0)
-                } else {
-                    Expr::c(-0.5 * diff_sq) * inv_var
-                };
-                Expr::c(-numenomics_core::special::HALF_LN_2PI) - sig.clone().ln()
-                    + quad
-                    + sig.clone().apply(UnOp::AssertPosFinite)
+                let z = Expr::c(diff) / sig.clone();
+                (Expr::c(-0.5) * z.clone()) * z
             };
+            let log_sig = if let Expr::Un(UnOp::Exp, inner) = sig {
+                (**inner).clone()
+            } else {
+                sig.clone().ln()
+            };
+            let term = Expr::c(-numenomics_core::special::HALF_LN_2PI) - log_sig
+                + quad
+                + sig.clone().apply(UnOp::AssertPosFinite);
             terms.push(term);
         }
         restore_plates(self, saved);
@@ -3418,8 +3404,6 @@ impl FgLowerCtx<'_> {
             ExprKind::Map { op, args } => {
                 if *op == MapOp::Log
                     && args.len() == 1
-                    && let Some((ks, lb)) = known_lb
-                    && lb >= -37.0
                     && let Some(ExprKind::Map {
                         op: MapOp::NormalCdf,
                         args: inner_args,
@@ -3434,11 +3418,11 @@ impl FgLowerCtx<'_> {
                         var_caps,
                         memo,
                     )?;
-                    if x == Expr::Slot(ks) {
-                        let e = x.normal_lcdf();
-                        memo.insert(id, e.clone());
-                        return Some(e);
-                    }
+                    let proven_normal =
+                        known_lb.is_some_and(|(ks, lb)| lb >= -37.0 && x == Expr::Slot(ks));
+                    let e = log_normal_cdf_expr(x.normal_lcdf(), proven_normal);
+                    memo.insert(id, e.clone());
+                    return Some(e);
                 }
                 if *op == MapOp::Select && args.len() == 3 {
                     if let Ok(cond_t) = self.lower_expr(args[0])
@@ -3502,7 +3486,11 @@ impl FgLowerCtx<'_> {
                     MapOp::Exp => elems[0].clone().exp(),
                     MapOp::Log => {
                         let x = elems[0].clone();
-                        if x.as_const().is_some_and(|c| c > 0.0 && c.is_finite()) {
+                        if let Expr::Un(UnOp::Exp, inner) = &x
+                            && matches!(inner.as_ref(), Expr::Un(UnOp::NormalLcdf, _))
+                        {
+                            log_normal_cdf_expr((**inner).clone(), false)
+                        } else if x.as_const().is_some_and(|c| c > 0.0 && c.is_finite()) {
                             x.ln()
                         } else {
                             x.clone().apply(UnOp::AssertPosFinite) + x.ln()
@@ -7381,31 +7369,72 @@ fn collapse_tensor_to_opaque(t: &FgTensor) -> FgTensor {
     FgTensor::from_vec(t.dims.clone(), t.shape.clone(), data)
 }
 
+/// Largest IEEE-754 `f64` `v` for which `f64::exp(v) == 0.0` (while `f64::exp(v.next_up())`
+/// is `f64::from_bits(1) > 0.0`, preserving the full subnormal range down to `~-745.133`).
+const LN_HALF_MIN_SUBNORMAL: f64 = -745.133_219_101_941_2;
+
+/// Lowers `log(normal_cdf(x))` directly from `lcdf = NormalLcdf(x)` without going through
+/// `vmath::exp` (which flushes subnormal tails `lcdf < -708.4` to `0.0`). When `proven_normal`
+/// is false, pairs `lcdf` with an exact IEEE-754 subnormal-preserving domain witness
+/// `AssertPosFinite(lcdf - LN_HALF_MIN_SUBNORMAL)` so `lcdf <= -745.1332191019412` still rejects
+/// while representable subnormal tails (`x = -38.4`, `-38.0`, ...) stay finite and smooth.
+fn log_normal_cdf_expr(lcdf: Expr, proven_normal: bool) -> Expr {
+    if proven_normal {
+        lcdf
+    } else {
+        (lcdf.clone() - Expr::c(LN_HALF_MIN_SUBNORMAL)).apply(UnOp::AssertPosFinite) + lcdf
+    }
+}
+
 /// Returns `true` iff the shared `Arc<Expr>` DAG rooted at `root` has at most `max_nodes`
 /// distinct nodes and maximum path depth at most `max_depth`.
 ///
-/// Unlike tree-traversal size checks, this tracks shared `Arc` subtrees by pointer so
-/// nonlinear recurrences that reference `prev` multiple times per step (`a * prev + tanh(prev)`)
-/// remain linear in step count rather than appearing exponentially large.
+/// Computes exact memoized subtree heights in iterative post-order so a shared subtree reachable
+/// via both a short path and a deeper path always reports its true maximum path depth.
 fn expr_dag_within_budget(root: &Expr, max_nodes: usize, max_depth: usize) -> bool {
-    let mut visited: std::collections::HashSet<*const Expr> = std::collections::HashSet::new();
-    let mut stack: Vec<(*const Expr, &Expr, usize)> = vec![(std::ptr::from_ref(root), root, 0)];
-    while let Some((ptr, node, depth)) = stack.pop() {
-        if depth > max_depth {
-            return false;
-        }
-        if !visited.insert(ptr) {
+    let mut heights: std::collections::HashMap<*const Expr, usize> =
+        std::collections::HashMap::new();
+    let mut discovered: std::collections::HashSet<*const Expr> = std::collections::HashSet::new();
+    let mut stack: Vec<(*const Expr, &Expr, bool)> = vec![(std::ptr::from_ref(root), root, false)];
+    while let Some((ptr, node, expanded)) = stack.pop() {
+        if heights.contains_key(&ptr) {
             continue;
         }
-        if visited.len() > max_nodes {
-            return false;
-        }
-        match node {
-            Expr::Const(_) | Expr::Slot(_) | Expr::Hole => {}
-            Expr::Un(_, a) => stack.push((std::sync::Arc::as_ptr(a), a.as_ref(), depth + 1)),
-            Expr::Bin(_, a, b) => {
-                stack.push((std::sync::Arc::as_ptr(a), a.as_ref(), depth + 1));
-                stack.push((std::sync::Arc::as_ptr(b), b.as_ref(), depth + 1));
+        if expanded {
+            let h = match node {
+                Expr::Const(_) | Expr::Slot(_) | Expr::Hole => 0,
+                Expr::Un(_, a) => 1 + heights[&std::sync::Arc::as_ptr(a)],
+                Expr::Bin(_, a, b) => {
+                    1 + heights[&std::sync::Arc::as_ptr(a)].max(heights[&std::sync::Arc::as_ptr(b)])
+                }
+            };
+            if h > max_depth {
+                return false;
+            }
+            heights.insert(ptr, h);
+        } else {
+            if discovered.insert(ptr) && discovered.len() > max_nodes {
+                return false;
+            }
+            stack.push((ptr, node, true));
+            match node {
+                Expr::Const(_) | Expr::Slot(_) | Expr::Hole => {}
+                Expr::Un(_, a) => {
+                    let pa = std::sync::Arc::as_ptr(a);
+                    if !heights.contains_key(&pa) {
+                        stack.push((pa, a.as_ref(), false));
+                    }
+                }
+                Expr::Bin(_, a, b) => {
+                    let pa = std::sync::Arc::as_ptr(a);
+                    let pb = std::sync::Arc::as_ptr(b);
+                    if !heights.contains_key(&pa) {
+                        stack.push((pa, a.as_ref(), false));
+                    }
+                    if !heights.contains_key(&pb) {
+                        stack.push((pb, b.as_ref(), false));
+                    }
+                }
             }
         }
     }
@@ -9722,5 +9751,224 @@ model unc_pot_fail_closed {
             mg_unc.compile_density().is_err(),
             "unconstrained-scale potential must fail compile_density closed"
         );
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss, clippy::similar_names)]
+    fn coalesced_normal_scan_handles_extreme_matched_scales_1e_neg200_and_1e200() {
+        // Astra R1 P1 #1: `try_lower_plated_varying_scale_normal_factor` must standardize
+        // `(y - mu) / sigma` BEFORE squaring so matched extreme scales `y = sigma = 1e-200`
+        // and `y = sigma = 1e200` neither underflow nor overflow `diff^2`.
+        let reg = numenomics_syntax::ModuleRegistry::new();
+        let src = r"
+model extreme_scale_scan[seq T](y: real[T]) {
+    mu ~ normal(0, 10000)
+    h_std: real[T] ~ normal(0, 1)
+    h0 = mu + 0.01 * h_std[0]
+    h = scan_all t in T init h0 with |prev| {
+        select(t == 0, h0, mu + 0.5 * (prev - mu) + 0.01 * h_std[t])
+    }
+    plate t in T {
+        observe y[t] ~ normal(0, exp(0.5 * h[t]))
+    }
+}
+";
+        let t_len = 24usize;
+        let model = numenomics_syntax::compile_source(src, &reg, None).expect("compile");
+        let log10_200 = 200.0 * std::f64::consts::LN_10;
+
+        for (label, y_val, mu_val) in [
+            ("tiny_1e_neg200", 1e-200_f64, -2.0 * log10_200),
+            ("huge_1e200", 1e200_f64, 2.0 * log10_200),
+        ] {
+            let y_vec = vec![y_val; t_len];
+            let bound = BoundData::new()
+                .with_dim("T", t_len)
+                .with_reals("y", y_vec.clone());
+            let plan =
+                crate::compile_plan_with_data(&model, crate::CompileOptions::default(), &bound)
+                    .expect("plan");
+            let post = crate::ReducedPosterior::bind(plan, &bound).expect("bind");
+            let mg = post.build_model_graph(&bound, "num").expect("mg");
+            assert_eq!(mg.lift_level, numenomics_ir::LiftLevel::L2);
+            assert!(!mg.graph.has_opaque());
+            let cd = mg.compile_density().expect("compile_density");
+
+            let dim = post.layout.total_dim;
+            let mut q = vec![0.0_f64; dim];
+            q[0] = mu_val;
+
+            let mut dsc = numenomics_ir::DensityScratch::default();
+            let mut g_cd = vec![0.0; dim];
+            let lp_cd = cd.log_density_grad(&q, &mut g_cd, &mut dsc);
+
+            let ref_data = numenomics_ref::DataEnv::default()
+                .with_dim("T", t_len)
+                .with_reals("y", y_vec);
+            let ref_interp = numenomics_ref::RefInterpreter::new(&model);
+            let eval_ref = |qv: &[f64]| -> f64 {
+                let params = numenomics_ref::ParamEnv::default()
+                    .with_real("mu", qv[0])
+                    .with_reals("h_std", qv[1..].to_vec());
+                match ref_interp.eval_log_density(&ref_data, &params) {
+                    numenomics_model::Outcome::Finite(v) => v,
+                    other => panic!("{label}: unexpected RefInterpreter outcome: {other:?}"),
+                }
+            };
+            let lp_ref = eval_ref(&q);
+            assert!(
+                lp_cd.is_finite() && (lp_cd - lp_ref).abs() < 1e-8 * lp_ref.abs().max(1.0),
+                "{label}: lp_cd={lp_cd} vs lp_ref={lp_ref}"
+            );
+
+            // At `y == sigma = exp(0.5 * mu)` with `h_std == 0`, each likelihood term has
+            // `z = 1` so `d/d(mu) [-0.5*mu - 0.5*z^2] = -0.5 + 0.5*1^2 = 0.0`, leaving only
+            // the prior gradient `-mu / 10000^2`!
+            let expected_dmu = -mu_val / (10000.0 * 10000.0);
+            assert!(
+                (g_cd[0] - expected_dmu).abs() < 1e-9,
+                "{label}: d/d(mu)={:.12e} vs expected={expected_dmu:.12e}",
+                g_cd[0]
+            );
+            // Also verify `d/d(h_std[0])` against central finite differences on `RefInterpreter`.
+            let eps = 1e-6;
+            for j in [0usize, 1, t_len] {
+                let (mut qp, mut qm) = (q.clone(), q.clone());
+                qp[j] += eps;
+                qm[j] -= eps;
+                let fd = (eval_ref(&qp) - eval_ref(&qm)) / (2.0 * eps);
+                assert!(
+                    (g_cd[j] - fd).abs() < 1e-5 * fd.abs().max(1.0),
+                    "{label}[{j}]: g_cd={} vs fd={fd}",
+                    g_cd[j]
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn batched_log_normal_cdf_preserves_ieee_subnormal_tails() {
+        // Astra R1 P1 #2: unbounded / `lb < -37` batched `log(normal_cdf(x))` (>= 8 lanes,
+        // including zero-scaled complementary arms) must preserve representable IEEE subnormal
+        // tails (`x = -38.4`, `-38.0`) instead of flushing `< -708` to `0.0` via `vmath::exp`,
+        // while still rejecting underflow (`x = -40.0`).
+        let reg = numenomics_syntax::ModuleRegistry::new();
+        let src = r"
+model batched_subnormal_cdf[N](y: real[N]) {
+    z: real[N] ~ normal(0, 100)
+    plate n in N {
+        zn = z[n]
+        lp_pos = select(zn >= -50.0, log(normal_cdf(zn)), -1000.0)
+        lp_neg = select(zn >= -50.0, log(normal_cdf(zn)), -1000.0)
+        potential(z) += y[n] * lp_pos + (1.0 - y[n]) * lp_neg
+    }
+}
+";
+        let n = 10usize; // >= 8 lanes exercises the batched vector path
+        let y_vec: Vec<f64> = (0..n).map(|i| if i % 2 == 0 { 1.0 } else { 0.0 }).collect();
+        let model = numenomics_syntax::compile_source(src, &reg, None).expect("compile");
+        let bound = BoundData::new()
+            .with_dim("N", n)
+            .with_reals("y", y_vec.clone());
+        let plan = crate::compile_plan_with_data(&model, crate::CompileOptions::default(), &bound)
+            .expect("plan");
+        let post = crate::ReducedPosterior::bind(plan, &bound).expect("bind");
+        let mg = post.build_model_graph(&bound, "num").expect("mg");
+        assert_eq!(mg.lift_level, numenomics_ir::LiftLevel::L2);
+        assert!(!mg.graph.has_opaque());
+        let cd = mg.compile_density().expect("compile_density");
+        assert!(cd.cond_branch_summary().batch_count >= 1);
+
+        let ref_data = numenomics_ref::DataEnv::default()
+            .with_dim("N", n)
+            .with_reals("y", y_vec);
+        let ref_interp = numenomics_ref::RefInterpreter::new(&model);
+        let mut dsc = numenomics_ir::DensityScratch::default();
+
+        for x in [-40.0_f64, -38.4, -38.0, -37.01, -37.0, -36.99, 0.0, 40.0] {
+            let q = vec![x; n];
+            let mut g_cd = vec![0.0; n];
+            let lp_cd = cd.log_density_grad(&q, &mut g_cd, &mut dsc);
+            let params = numenomics_ref::ParamEnv::default().with_reals("z", q.clone());
+            let ref_out = ref_interp.eval_log_density(&ref_data, &params);
+            match ref_out {
+                numenomics_model::Outcome::Finite(lp_ref) => {
+                    assert!(
+                        lp_cd.is_finite(),
+                        "x={x}: CompiledDensity rejected finite RefInterpreter point (lp_ref={lp_ref})"
+                    );
+                    // Subnormal `exp(normal_lcdf(-38.4))` has ~4-bit mantissa quantization
+                    // (`~0.027` per lane) in `RefInterpreter`'s `log(exp(lcdf))`, while smooth
+                    // `normal_lcdf(x)` is exact to `< 1e-7` everywhere else.
+                    let tol = if x < -38.0 { 0.05 * n as f64 } else { 1e-7 };
+                    assert!(
+                        (lp_cd - lp_ref).abs() < tol,
+                        "x={x}: lp_cd={lp_cd} vs lp_ref={lp_ref} (tol={tol})"
+                    );
+                    let mut g_fg = vec![0.0; n];
+                    let lp_fg = mg
+                        .graph
+                        .eval_log_density_grad(&q, &mut g_fg)
+                        .expect("fg eval");
+                    assert!(
+                        (lp_cd - lp_fg).abs() < 1e-10,
+                        "x={x}: cd={lp_cd} fg={lp_fg}"
+                    );
+                    for j in 0..n {
+                        assert!(
+                            (g_cd[j] - g_fg[j]).abs() < 1e-10,
+                            "x={x} grad[{j}]: cd={} fg={}",
+                            g_cd[j],
+                            g_fg[j]
+                        );
+                    }
+                }
+                _ => {
+                    assert!(
+                        !lp_cd.is_finite(),
+                        "x={x}: CompiledDensity accepted non-finite RefInterpreter point (lp_cd={lp_cd})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn expr_dag_within_budget_tracks_max_depth_on_shared_subtree() {
+        // Astra R1 P2 #6: a shared subtree `S` reachable via both a short path (depth 1 + 3 = 4)
+        // and a deep path (depth 1 + 5 + 3 = 9) MUST report max depth 9 regardless of child order.
+        let mut s = Expr::slot(0);
+        for _ in 0..3 {
+            s = s.sigmoid(); // height 3, 4 distinct nodes
+        }
+        let mut deep = s.clone();
+        for _ in 0..5 {
+            deep = -deep; // height 8, +5 distinct nodes
+        }
+        // `s.clone()` shares its inner `Arc` child (height 2, 3 nodes) while creating a distinct
+        // outer `Arc` in each parent, yielding 3 + 1 + 1 + 5 + 1 = 11 distinct DAG nodes (vs 15
+        // expanded tree nodes) and exact max path depth 9.
+        let root_short_left = s.clone() + deep.clone();
+        let root_short_right = deep + s;
+
+        for root in [&root_short_left, &root_short_right] {
+            assert!(
+                !expr_dag_within_budget(root, 100, 8),
+                "depth 9 DAG must exceed max_depth=8"
+            );
+            assert!(
+                expr_dag_within_budget(root, 100, 9),
+                "depth 9 DAG must fit max_depth=9"
+            );
+            assert!(
+                !expr_dag_within_budget(root, 10, 100),
+                "11-node DAG must exceed max_nodes=10"
+            );
+            assert!(
+                expr_dag_within_budget(root, 11, 100),
+                "11-node DAG must fit max_nodes=11"
+            );
+        }
     }
 }

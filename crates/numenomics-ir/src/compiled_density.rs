@@ -1346,6 +1346,15 @@ impl DensityBuilder {
                     .push((a[0], a[1], a[2], a[3]));
             }
             FactorKind::CondBranchExpression(spec) => {
+                spec.validate("cond_branch_expression")
+                    .map_err(|e| e.to_string())?;
+                if 2usize.checked_add(spec.n_captured) != Some(a.len()) {
+                    return Err(format!(
+                        "cond_branch_expression arity mismatch: n_captured={} vs args={}",
+                        spec.n_captured,
+                        a.len()
+                    ));
+                }
                 self.cond_branch_rows.push(((**spec).clone(), a.to_vec()));
             }
             FactorKind::Normal => {
@@ -4164,6 +4173,38 @@ mod tests {
         bad_cycle.then_root = next_idx;
         assert!(bad_cycle.validate("bad_cycle").is_err());
 
+        // P2 #5: capture-count overflow (`usize::MAX`, `usize::MAX - 1`) must fail cleanly
+        // without panicking in `validate()`, `expected_args()`, `FactorNode::new()`, or
+        // `CompiledDensity::compile()`.
+        for bad_n in [usize::MAX, usize::MAX - 1] {
+            let mut ovf = valid.clone();
+            ovf.n_captured = bad_n;
+            assert!(ovf.validate("ovf").is_err());
+            let kind = FactorKind::CondBranchExpression(Box::new(ovf.clone()));
+            assert_eq!(kind.expected_args(), None);
+            assert!(crate::graph::FactorNode::new("ovf", kind, &[]).is_err());
+
+            // Simulate a malformed deserialized graph bypassing `FactorNode::new`.
+            let mut raw_fg = FactorGraph::new();
+            raw_fg
+                .add_block("x", VarType::Continuous, &[1], false)
+                .unwrap();
+            raw_fg
+                .add_factor(
+                    "ok_cb",
+                    FactorKind::CondBranchExpression(Box::new(valid.clone())),
+                    &[Expr::slot(0), Expr::c(0.0), Expr::slot(0)],
+                )
+                .unwrap();
+            let raw_json = serde_json::to_string(&raw_fg).unwrap();
+            let mut deser_fg: FactorGraph = serde_json::from_str(&raw_json).unwrap();
+            if let FactorKind::CondBranchExpression(spec) = &mut deser_fg.factors_mut()[0].kind {
+                spec.n_captured = bad_n;
+            }
+            assert!(CompiledDensity::compile(&deser_fg).is_err());
+            assert!(deser_fg.eval_log_density(&[0.5]).is_err());
+        }
+
         // 2. Build a 4-param, 20-row graph with both active (`scale=1`) and zero-scaled
         //    complement lanes to exercise `ConstMatMul`, `CondBranchBatch`, all-`then` AVX2
         //    fast paths, mixed `then`/`else` lanes, and `Neg` rewrite in `else_tape`.
@@ -4321,5 +4362,110 @@ mod tests {
         assert!(!lp_nan.is_finite());
         let lp_ovf = cd.log_density_grad(&[1e200, 1e200, 1e200, 1e200], &mut g_bad, &mut sc);
         assert!(!lp_ovf.is_finite());
+    }
+
+    #[test]
+    fn cond_branch_unused_capture_overflow_does_not_poison_reverse_grad() {
+        use crate::density_builder::BranchCmp;
+
+        // Astra R1 P1 #3: an unused capture (`exp(x)` at `x = 800`, so `exp(800) = +inf`) must
+        // NOT poison reverse-mode gradients with `0.0 * inf = NaN`, for both 1-lane `CondBranch`
+        // and 8-lane `CondBranchBatch`.
+        let make_spec = || {
+            let mut then_tape = LocalTape::new();
+            let then_root = then_tape.push_expr(&Expr::c(3.0));
+            let mut else_tape = LocalTape::new();
+            let else_root = else_tape.push_expr(&Expr::slot(0));
+            CondBranchFactorSpec {
+                cmp: BranchCmp::Ge,
+                scale: 1.0,
+                n_captured: 1,
+                then_tape,
+                then_root,
+                else_tape,
+                else_root,
+            }
+        };
+
+        for n_lanes in [1usize, 8usize] {
+            let mut fg = FactorGraph::new();
+            fg.add_block("x", VarType::Continuous, &[n_lanes], false)
+                .unwrap();
+            for i in 0..n_lanes {
+                let cap = Expr::slot(i).exp();
+                fg.add_factor(
+                    format!("cb_{i}"),
+                    FactorKind::CondBranchExpression(Box::new(make_spec())),
+                    &[Expr::slot(i), Expr::c(0.0), cap],
+                )
+                .unwrap();
+            }
+            let cd = CompiledDensity::compile(&fg).expect("compile_density");
+            let mut sc = DensityScratch::default();
+            let u = vec![800.0_f64; n_lanes];
+            #[allow(clippy::cast_precision_loss)]
+            let want_lp = 3.0 * n_lanes as f64;
+            let lp_val = cd.log_density(&u, &mut sc);
+            assert!(
+                (lp_val - want_lp).abs() < 1e-12,
+                "n_lanes={n_lanes}: log_density={lp_val} vs {want_lp}"
+            );
+            let mut g = vec![f64::NAN; n_lanes];
+            let lp_grad = cd.log_density_grad(&u, &mut g, &mut sc);
+            assert!(
+                (lp_grad - want_lp).abs() < 1e-12,
+                "n_lanes={n_lanes}: log_density_grad={lp_grad} vs {want_lp}"
+            );
+            for (i, &gi) in g.iter().enumerate() {
+                assert!(
+                    gi.is_finite() && gi == 0.0,
+                    "n_lanes={n_lanes} grad[{i}]={gi} expected 0.0"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn recurrence_parent_not_reconstructed_via_catastrophic_cancellation() {
+        // Astra R1 P1 #4: 30 iterations of `h[t] = a + b * d[t-1]`, `d[t] = h[t] - s`, `d[0] = 0`,
+        // objective `1e-32 * s^2 + h[30]^2 + d[30] * b` at `(s, b, a) = (1e16, 0, 1)`.
+        // Reconstructing `h[30]` as `d[30] + s = (-1e16) + 1e16 = 0` would drop `h[30] = 1`.
+        let mut fg = FactorGraph::new();
+        fg.add_block("p", VarType::Continuous, &[3], false).unwrap();
+        let s = Expr::slot(0);
+        let b = Expr::slot(1);
+        let a = Expr::slot(2);
+        let mut d = Expr::c(0.0);
+        let mut h = Expr::c(0.0);
+        for _ in 0..30 {
+            h = a.clone() + b.clone() * d;
+            d = h.clone() - s.clone();
+        }
+        let obj = Expr::c(1e-32) * s.square() + h.square() + d * b;
+        fg.add_factor("obj", FactorKind::Expression, &[obj])
+            .unwrap();
+
+        let cd = CompiledDensity::compile(&fg).expect("compile_density");
+        let u = [1e16_f64, 0.0, 1.0];
+        let mut g_fg = [0.0; 3];
+        let lp_fg = fg.eval_log_density_grad(&u, &mut g_fg).expect("fg eval");
+        let mut g_cd = [0.0; 3];
+        let mut sc = DensityScratch::default();
+        let lp_cd = cd.log_density_grad(&u, &mut g_cd, &mut sc);
+
+        assert!((lp_fg - 2.0).abs() < 1e-12, "lp_fg={lp_fg}");
+        assert!(
+            (lp_cd - lp_fg).abs() < 1e-12,
+            "lp_cd={lp_cd} vs lp_fg={lp_fg}"
+        );
+        for j in 0..3 {
+            let scale = g_fg[j].abs().max(1.0);
+            assert!(
+                (g_cd[j] - g_fg[j]).abs() <= 1e-12 * scale,
+                "grad[{j}]: cd={} vs fg={}",
+                g_cd[j],
+                g_fg[j]
+            );
+        }
     }
 }

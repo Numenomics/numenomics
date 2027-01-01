@@ -3898,7 +3898,6 @@ impl ProgramBuilder {
 
     /// Find chains `x_t = a_t + b x_(t-1)`, which offer nothing to batch, and compute each by
     /// one [`ArrayMap::Recurrence`]. Returns the replacement of each `x_t`, `t >= 1`.
-    #[allow(clippy::too_many_lines)]
     fn fuse_recurrences(&mut self) -> HashMap<u32, u32> {
         let n = node_id(self.tape.nodes.len());
         let mut depth: Vec<u32> = Vec::with_capacity(n as usize);
@@ -3944,7 +3943,6 @@ impl ProgramBuilder {
             }
         }
         // Follow every chain from its last element back.
-        let mut emitted_chains: Vec<(Vec<(u32, Link)>, Vec<u32>, Vec<u32>)> = Vec::new();
         while let Some((&end, _)) = links.last_key_value() {
             let mut chain: Vec<(u32, Link)> = Vec::new();
             let mut x = end;
@@ -3973,61 +3971,8 @@ impl ProgramBuilder {
             ];
             let rows = chain.iter().map(|(_, l)| self.materialize(&l.rest));
             args.extend(rows.collect::<Vec<u32>>());
-            let out = self.call(ArrayMap::Recurrence { n: chain.len() }, args.clone());
-            for (&(cx, _), &out_t) in chain.iter().zip(&out) {
-                replaced.insert(cx, out_t);
-            }
-            emitted_chains.push((chain, out, args));
-        }
-
-        // For mean-reverting recurrences `d[t] = h[t] - shift`, also rewrite `h[t] -> out_t + shift`
-        // so downstream users of `h[t]` do not recompute `shift + phi * d[t - 1] + eps[t]` a second
-        // time. Guard against cycles by refusing to rewrite any node reachable from any emitted
-        // recurrence's `args` (e.g. `x[t] = a[t] - b * x[t - 1]` where `a[t]` is an input arg) or
-        // any `shift` node itself.
-        if !emitted_chains.is_empty() {
-            let mut forbidden = vec![false; self.tape.nodes.len()];
-            let mut stack: Vec<u32> = Vec::new();
-            for (chain, _, args) in &emitted_chains {
-                stack.extend(args.iter().copied());
-                for &(cx, _) in chain {
-                    if let TNode::Bin(BinOp::Sub, _, shift) = self.node(cx) {
-                        stack.push(shift);
-                    }
-                }
-            }
-            while let Some(id) = stack.pop() {
-                if forbidden[id as usize] {
-                    continue;
-                }
-                forbidden[id as usize] = true;
-                match self.node(id) {
-                    TNode::Un(_, a) => stack.push(a),
-                    TNode::Bin(_, a, b) => {
-                        stack.push(a);
-                        stack.push(b);
-                    }
-                    TNode::Slot(s) => {
-                        if let Some(c) = self.call_index(s) {
-                            stack.extend(self.calls[c].args.iter().copied());
-                        }
-                    }
-                    TNode::Const(_) | TNode::Hole => {}
-                }
-            }
-            for (chain, out, _) in emitted_chains {
-                for (&(cx, _), &out_t) in chain.iter().zip(&out) {
-                    if let TNode::Bin(BinOp::Sub, parent, shift) = self.node(cx)
-                        && shift < parent
-                        && !forbidden[parent as usize]
-                        && !replaced.contains_key(&parent)
-                        && !replaced.contains_key(&shift)
-                    {
-                        let recon = self.bin(BinOp::Add, out_t, shift);
-                        replaced.insert(parent, recon);
-                    }
-                }
-            }
+            let out = self.call(ArrayMap::Recurrence { n: chain.len() }, args);
+            replaced.extend(chain.into_iter().map(|(x, _)| x).zip(out));
         }
         replaced
     }
@@ -4309,8 +4254,10 @@ impl ProgramBuilder {
                                 .collect();
                             let nw = branch.batch_work_len(n_lanes);
                             let n_out = branch.n_out * n_lanes;
-                            program.has_select_batch |= branch.then_prog.has_select_batch
-                                || branch.else_prog.has_select_batch;
+                            // Any conditional branch can leave captured outer values with zero
+                            // adjoint while their forward values overflow/non-finite in an untaken
+                            // lane, so the enclosing reverse pass must mask `0.0 * non_finite`.
+                            program.has_select_batch = true;
                             program.push(
                                 Op::CondBranchBatch {
                                     branch: Arc::new((**branch).clone()),
@@ -4419,9 +4366,8 @@ impl ProgramBuilder {
                                     Op::Map(Arc::clone(map), row_idx)
                                 }
                             } else {
-                                if let ArrayMap::CondBranch(branch) = &**map {
-                                    program.has_select_batch |= branch.then_prog.has_select_batch
-                                        || branch.else_prog.has_select_batch;
+                                if matches!(&**map, ArrayMap::CondBranch(_)) {
+                                    program.has_select_batch = true;
                                 }
                                 Op::Map(Arc::clone(map), Index::new(&args))
                             };
