@@ -3161,6 +3161,17 @@ thread_local! {
         std::cell::RefCell::new(numenomics_ir::DensityScratch::default());
 }
 
+#[inline]
+fn with_stage0_density_scratch<R>(f: impl FnOnce(&mut numenomics_ir::DensityScratch) -> R) -> R {
+    STAGE0_DENSITY_SCRATCH.with(|cell| {
+        if let Ok(mut sc) = cell.try_borrow_mut() {
+            return f(&mut sc);
+        }
+        let mut fallback = numenomics_ir::DensityScratch::default();
+        f(&mut fallback)
+    })
+}
+
 /// Zero-overhead [`Target`] adapter over the reduced marginal [`FactorGraph`] produced by
 /// Stage-0 exact `GaussianMarginal` elimination.
 struct Stage0ReducedTarget<'a> {
@@ -3195,9 +3206,8 @@ impl Target for Stage0ReducedTarget<'_> {
     #[inline]
     fn log_density(&self, x: &[f64]) -> f64 {
         if let Some((cd, gm_indices)) = &self.compiled_non_gm {
-            let fast = STAGE0_DENSITY_SCRATCH.with(|cell| {
-                let mut sc = cell.borrow_mut();
-                cd.eval_log_density_with_gaussian_marginals(self.graph, gm_indices, x, &mut sc)
+            let fast = with_stage0_density_scratch(|sc| {
+                cd.eval_log_density_with_gaussian_marginals(self.graph, gm_indices, x, sc)
             });
             if let Some(lp) = fast {
                 return lp;
@@ -3209,10 +3219,9 @@ impl Target for Stage0ReducedTarget<'_> {
     #[inline]
     fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
         if let Some((cd, gm_indices)) = &self.compiled_non_gm {
-            let fast = STAGE0_DENSITY_SCRATCH.with(|cell| {
-                let mut sc = cell.borrow_mut();
+            let fast = with_stage0_density_scratch(|sc| {
                 cd.eval_log_density_grad_with_gaussian_marginals(
-                    self.graph, gm_indices, x, grad, &mut sc,
+                    self.graph, gm_indices, x, grad, sc,
                 )
             });
             if let Some(lp) = fast {

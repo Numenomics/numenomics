@@ -2223,3 +2223,718 @@ fn dynamic_block_arrowhead_gdsem_parity_backsample_and_fail_closed_guards() {
         "Schur cancellation fallback mismatch: fast={lp_fast_cancel} vs gen={lp_ref_cancel}"
     );
 }
+
+#[test]
+fn p1_1_mixed_gaussian_factors_coord_scales_both_orders_and_mvn() {
+    // Regression for Astra PR #406 P1 #1:
+    // Mixing a keep-scaled Scalar member (`y_s ~ N(lam * z, sigma)`) with an unscaled
+    // `LinearGaussian` or `MultiNormalPrec` member in the SAME precision group MUST lock unit
+    // scale on `LinearGaussian` / `MultiNormalPrec` coordinates in BOTH member orders so the
+    // unscaled member is never rescaled by `lam`.
+    let pcfg = PlannerConfig {
+        apply_wall_charts: false,
+        hoist_sufficient_statistics: false,
+        contract_discrete: false,
+        integrate_cutpoints: false,
+        eliminate_gaussian: true,
+        ..PlannerConfig::default()
+    };
+
+    // Case A: Scalar(lam * z) + LinearGaussian(z) in the same `const:1` precision group,
+    // tested in BOTH member orders (`scalar_first = true` and `false`).
+    for scalar_first in [true, false] {
+        let mut g = FactorGraph::new();
+        let lam = g.add_block("lam", VarType::Continuous, &[], false).unwrap();
+        let z = g.add_block("z", VarType::Continuous, &[1], false).unwrap();
+        // Non-Gaussian prior on `lam` ensures `lam` stays kept while `z` is eliminated with
+        // BOTH `Scalar(lam * z)` and `LinearGaussian(z)` in the same precision group.
+        g.add_factor(
+            "lam_p",
+            FactorKind::Cauchy,
+            &[g.var(lam, 0), Expr::c(0.0), Expr::c(1.0)],
+        )
+        .unwrap();
+
+        let add_scalar = |g: &mut FactorGraph| {
+            g.add_factor(
+                "y_scalar",
+                FactorKind::Normal,
+                &[Expr::c(1.3), g.var(lam, 0) * g.var(z, 0), Expr::c(1.0)],
+            )
+            .unwrap();
+        };
+        let add_lg = |g: &mut FactorGraph| {
+            // Use `n = 4` so the factor stays `MemberForm::LinearGaussian` (unit-scale Gram sum = 1.0).
+            let lg = LinearGaussianSpec {
+                y: vec![0.4, -0.2, 0.7, 0.1],
+                design: vec![0.5, 0.5, -0.5, -0.5],
+                n: 4,
+                p: 1,
+                offset: OffsetKind::None,
+                noise: NoiseKind::SharedSigma,
+                hoisted: None,
+            };
+            g.add_factor(
+                "y_lg",
+                FactorKind::LinearGaussian(Box::new(lg)),
+                &[g.var(z, 0), Expr::c(1.0)],
+            )
+            .unwrap();
+        };
+        if scalar_first {
+            add_scalar(&mut g);
+            add_lg(&mut g);
+        } else {
+            add_lg(&mut g);
+            add_scalar(&mut g);
+        }
+
+        let plan = compile(&g, &pcfg).unwrap();
+        let red = plan.reduced();
+        assert_eq!(red.dim(), 1);
+        let spec = find_gaussian_spec(red);
+        assert_eq!(
+            fast_path_kind(spec),
+            None,
+            "mixed Scalar(lam*z) + LinearGaussian(z) in same group must reject hoisted coord_scale (scalar_first={scalar_first})"
+        );
+
+        // Check BOTH lam = 2.0 (exact precision = 1 + 4 = 5, var = 0.2) AND lam = 0.0
+        // (exact precision = 1 + 0 = 1, var = 1.0, must NOT be singular!).
+        for (lam_val, expected_prec) in [(2.0_f64, 5.0_f64), (0.0_f64, 1.0_f64)] {
+            let slots = [lam_val];
+            let src = SliceSrc { slots: &slots };
+            let lp = marginal_log_density(spec, &src).unwrap();
+            let lp_gen = marginal_log_density_general(spec, &src).unwrap();
+            assert!(
+                (lp - lp_gen).abs() < 1e-12,
+                "LG scalar_first={scalar_first} lam={lam_val}: lp={lp} vs gen={lp_gen}"
+            );
+            let mut gf = [0.0_f64; 1];
+            let mut gg = [0.0_f64; 1];
+            let _ = marginal_log_density_grad(spec, &src, &mut gf).unwrap();
+            let _ = marginal_log_density_grad_general(spec, &src, &mut gg).unwrap();
+            assert!(
+                (gf[0] - gg[0]).abs() < 1e-12,
+                "LG scalar_first={scalar_first} lam={lam_val}: grad={} vs gen={}",
+                gf[0],
+                gg[0]
+            );
+            let cov = conditional_covariance(spec, &src).unwrap();
+            assert!(
+                (cov[0] - 1.0 / expected_prec).abs() < 1e-12,
+                "LG scalar_first={scalar_first} lam={lam_val}: var={} vs expected {}",
+                cov[0],
+                1.0 / expected_prec
+            );
+            let mut rng = Substream::new(9001, PhaseDomain::Pilot, 0, 0);
+            let draw = sample_conditional(spec, &src, &mut rng).unwrap();
+            assert!(draw[0].is_finite());
+        }
+    }
+
+    // Case B: Scalar(lam * z[0]) + MultiNormalPrec (BOTH Diagonal and DenseScaled) in BOTH orders.
+    for is_dense_mvn in [false, true] {
+        for scalar_first in [true, false] {
+            let mut g = FactorGraph::new();
+            let lam = g.add_block("lam", VarType::Continuous, &[], false).unwrap();
+            let z = g.add_block("z", VarType::Continuous, &[2], false).unwrap();
+            // Non-Gaussian prior on `lam` keeps `lam` active while `z[0..2]` is eliminated with
+            // BOTH `Scalar(lam * z[0])` and `MultiNormalPrec(z)` in the same precision group.
+            g.add_factor(
+                "lam_p",
+                FactorKind::Cauchy,
+                &[g.var(lam, 0), Expr::c(0.0), Expr::c(1.0)],
+            )
+            .unwrap();
+
+            let add_scalar = |g: &mut FactorGraph| {
+                g.add_factor(
+                    "y_scalar",
+                    FactorKind::Normal,
+                    &[Expr::c(1.1), g.var(lam, 0) * g.var(z, 0), Expr::c(1.0)],
+                )
+                .unwrap();
+            };
+            let add_mvn = |g: &mut FactorGraph| {
+                if is_dense_mvn {
+                    let mvn = MvnPrecSpec {
+                        d: 2,
+                        prec: PrecisionKind::DenseScaled {
+                            q0: vec![1.0, 0.0, 0.0, 1.0],
+                            log_det_q0: 0.0,
+                        },
+                    };
+                    g.add_factor(
+                        "y_mvn",
+                        FactorKind::MultiNormalPrec(Box::new(mvn)),
+                        &[
+                            g.var(z, 0),
+                            g.var(z, 1),
+                            Expr::c(0.2),
+                            Expr::c(-0.3),
+                            Expr::c(1.0),
+                        ],
+                    )
+                    .unwrap();
+                } else {
+                    let mvn = MvnPrecSpec {
+                        d: 2,
+                        prec: PrecisionKind::Diagonal,
+                    };
+                    g.add_factor(
+                        "y_mvn",
+                        FactorKind::MultiNormalPrec(Box::new(mvn)),
+                        &[
+                            g.var(z, 0),
+                            g.var(z, 1),
+                            Expr::c(0.2),
+                            Expr::c(-0.3),
+                            Expr::c(1.0),
+                            Expr::c(1.0),
+                        ],
+                    )
+                    .unwrap();
+                }
+            };
+            if scalar_first {
+                add_scalar(&mut g);
+                add_mvn(&mut g);
+            } else {
+                add_mvn(&mut g);
+                add_scalar(&mut g);
+            }
+
+            let plan = compile(&g, &pcfg).unwrap();
+            let red = plan.reduced();
+            assert_eq!(red.dim(), 1);
+            let spec = find_gaussian_spec(red);
+            assert_eq!(
+                fast_path_kind(spec),
+                None,
+                "mixed Scalar(lam*z) + Mvn(dense={is_dense_mvn}) in same group must reject hoisted coord_scale (scalar_first={scalar_first})"
+            );
+
+            for (lam_val, expected_prec0) in [(2.0_f64, 5.0_f64), (0.0_f64, 1.0_f64)] {
+                let slots = [lam_val];
+                let src = SliceSrc { slots: &slots };
+                let lp = marginal_log_density(spec, &src).unwrap();
+                let lp_gen = marginal_log_density_general(spec, &src).unwrap();
+                assert!((lp - lp_gen).abs() < 1e-12);
+                let mut gf = [0.0_f64; 1];
+                let mut gg = [0.0_f64; 1];
+                let _ = marginal_log_density_grad(spec, &src, &mut gf).unwrap();
+                let _ = marginal_log_density_grad_general(spec, &src, &mut gg).unwrap();
+                assert!((gf[0] - gg[0]).abs() < 1e-12);
+                let cov = conditional_covariance(spec, &src).unwrap();
+                assert!(
+                    (cov[0] - 1.0 / expected_prec0).abs() < 1e-12,
+                    "Mvn dense={is_dense_mvn} scalar_first={scalar_first} lam={lam_val}: var0={} vs {}",
+                    cov[0],
+                    1.0 / expected_prec0
+                );
+                assert!(
+                    (cov[3] - 1.0).abs() < 1e-12,
+                    "Mvn dense={is_dense_mvn} var1={} vs 1.0",
+                    cov[3]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn p1_2_dynamic_arrowhead_schur_cancellation_density_grad_and_conditional_sampling() {
+    // Regression for Astra PR #406 P1 #2:
+    // 9 scalar leaves `z[0..9] ~ N(0, 1)` + 1 hub `h ~ N(0, 1)` with observations
+    // `y_j ~ N(x * (h + z_j), 1)` at `x = 5e7`.
+    // Exact hub Schur precision is `1 + 9 * x^2 / (1 + x^2) ≈ 10` (`Var(h | y) ≈ 0.1`), whereas
+    // unguarded sequential Schur subtraction cancels to `1.0` (`Var(h | y) = 1.0`).
+    // Test BOTH hub-first and hub-last variable orderings!
+    let n_leaves = 9usize;
+    let ys: Vec<f64> = (0..n_leaves).map(|j| 0.3 * ((j + 1) as f64)).collect();
+    let x_val = 5e7_f64;
+
+    // Exact closed-form marginal density, gradient d(ln Z)/dx, and hub conditional moments:
+    // Factoring leaf j given h: y_j | h ~ N(x h, 1 + x^2), so
+    //   P_{h|y} = 1 + N * x^2 / (1 + x^2),   b_h = sum_j (x * y_j) / (1 + x^2)
+    //   E[h|y] = b_h / P_{h|y},              Var(h|y) = 1 / P_{h|y}
+    //   ln Z(x) = sum_j ln N(y_j | 0, sqrt(1 + x^2)) - 0.5 ln P_{h|y} + 0.5 b_h^2 / P_{h|y}
+    let nf = n_leaves as f64;
+    let x2 = x_val * x_val;
+    let v_leaf = 1.0 + x2;
+    let p_h_exact = 1.0 + nf * (x2 / v_leaf);
+    let var_h_exact = 1.0 / p_h_exact;
+    let sum_y: f64 = ys.iter().sum();
+    let sum_y2: f64 = ys.iter().map(|y| y * y).sum();
+    let b_h_exact = x_val * sum_y / v_leaf;
+    let mean_h_exact = b_h_exact / p_h_exact;
+    let half_ln_2pi = 0.5 * (2.0 * std::f64::consts::PI).ln();
+    let lp_exact =
+        -nf * half_ln_2pi - 0.5 * nf * v_leaf.ln() - 0.5 * sum_y2 / v_leaf - 0.5 * p_h_exact.ln()
+            + 0.5 * b_h_exact * b_h_exact / p_h_exact;
+
+    // Exact derivative d(ln Z)/dx:
+    //   d(v_leaf)/dx = 2x
+    //   d(p_h)/dx = 2 N x / v_leaf^2
+    //   d(b_h)/dx = sum_y * (1 - x^2) / v_leaf^2
+    let d_prec_h = 2.0 * nf * x_val / (v_leaf * v_leaf);
+    let d_lin_h = sum_y * (1.0 - x2) / (v_leaf * v_leaf);
+    let grad_exact = -nf * x_val / v_leaf + x_val * sum_y2 / (v_leaf * v_leaf)
+        - 0.5 * d_prec_h / p_h_exact
+        + b_h_exact * d_lin_h / p_h_exact
+        - 0.5 * b_h_exact * b_h_exact * d_prec_h / (p_h_exact * p_h_exact);
+
+    let pcfg = PlannerConfig {
+        apply_wall_charts: false,
+        hoist_sufficient_statistics: false,
+        contract_discrete: false,
+        integrate_cutpoints: false,
+        eliminate_gaussian: true,
+        ..PlannerConfig::default()
+    };
+
+    for hub_first in [true, false] {
+        let mut g = FactorGraph::new();
+        let x = g.add_block("x", POS, &[], false).unwrap();
+        let (h, z) = if hub_first {
+            let h = g.add_block("h", VarType::Continuous, &[], false).unwrap();
+            let z = g
+                .add_block("z", VarType::Continuous, &[n_leaves], false)
+                .unwrap();
+            (h, z)
+        } else {
+            let z = g
+                .add_block("z", VarType::Continuous, &[n_leaves], false)
+                .unwrap();
+            let h = g.add_block("h", VarType::Continuous, &[], false).unwrap();
+            (h, z)
+        };
+        let hub_idx = if hub_first { 0 } else { n_leaves };
+
+        g.add_factor("x_p", FactorKind::StdNormal, &[g.var(x, 0)])
+            .unwrap();
+        g.add_factor("h_p", FactorKind::StdNormal, &[g.var(h, 0)])
+            .unwrap();
+        for j in 0..n_leaves {
+            g.add_factor(format!("z_p[{j}]"), FactorKind::StdNormal, &[g.var(z, j)])
+                .unwrap();
+            // Dynamic predictor `x * (h + z_j)` selects DynamicBlockArrowhead!
+            g.add_factor(
+                format!("y[{j}]"),
+                FactorKind::Normal,
+                &[
+                    Expr::c(ys[j]),
+                    g.var(x, 0) * (g.var(h, 0) + g.var(z, j)),
+                    Expr::c(1.0),
+                ],
+            )
+            .unwrap();
+        }
+
+        let plan = compile(&g, &pcfg).unwrap();
+        let red = plan.reduced();
+        assert_eq!(red.dim(), 1);
+        let spec = find_gaussian_spec(red);
+        assert_eq!(
+            fast_path_kind(spec),
+            Some("dynamic_block_arrowhead"),
+            "hub_first={hub_first} must select dynamic_block_arrowhead"
+        );
+
+        let slots = [x_val];
+        let src = SliceSrc { slots: &slots };
+
+        // 1. Log-density & gradient parity against exact analytical truth + general fallback.
+        let lp_fast = marginal_log_density(spec, &src).unwrap();
+        let lp_gen = marginal_log_density_general(spec, &src).unwrap();
+        assert!(
+            (lp_fast - lp_exact).abs() <= 1e-6 * lp_exact.abs(),
+            "hub_first={hub_first}: lp_fast={lp_fast} vs exact={lp_exact}"
+        );
+        assert!(
+            (lp_fast - lp_gen).abs() <= 1e-10 * lp_gen.abs().max(1.0),
+            "hub_first={hub_first}: lp_fast={lp_fast} vs lp_gen={lp_gen}"
+        );
+
+        let mut g_fast = [0.0_f64; 1];
+        let mut g_gen = [0.0_f64; 1];
+        let lp_grad_fast = marginal_log_density_grad(spec, &src, &mut g_fast).unwrap();
+        let lp_grad_gen = marginal_log_density_grad_general(spec, &src, &mut g_gen).unwrap();
+        assert!((lp_grad_fast - lp_exact).abs() <= 1e-6 * lp_exact.abs());
+        assert!((lp_grad_fast - lp_grad_gen).abs() <= 1e-10 * lp_grad_gen.abs().max(1.0));
+        assert!(
+            (g_fast[0] - grad_exact).abs() <= 1e-5 * grad_exact.abs().max(1e-12),
+            "hub_first={hub_first}: grad_fast={} vs exact={grad_exact}",
+            g_fast[0]
+        );
+        assert!(
+            (g_fast[0] - g_gen[0]).abs() <= 1e-10 * g_gen[0].abs().max(1e-12),
+            "hub_first={hub_first}: grad_fast={} vs gen={}",
+            g_fast[0],
+            g_gen[0]
+        );
+
+        // 2. Exact conditional mean & covariance (must give Var(h) ≈ 0.1, NOT 1.0 or 0.25!).
+        let (cond_mean, _) = conditional(spec, &src).unwrap();
+        let cond_cov = conditional_covariance(spec, &src).unwrap();
+        let d_blk = spec.dim;
+        assert!(
+            (cond_mean[hub_idx] - mean_h_exact).abs() <= 1e-6,
+            "hub_first={hub_first}: cond_mean[h]={} vs exact={mean_h_exact}",
+            cond_mean[hub_idx]
+        );
+        assert!(
+            (cond_cov[hub_idx * d_blk + hub_idx] - var_h_exact).abs() <= 1e-6,
+            "hub_first={hub_first}: cond_var[h]={} vs exact={var_h_exact}",
+            cond_cov[hub_idx * d_blk + hub_idx]
+        );
+
+        // 3. Exact RNG non-consumption before fallback + empirical conditional sampling parity.
+        let mut rng_fast = Substream::new(0x3910_0001, PhaseDomain::Production, 0, 0);
+        let draw_fast = sample_conditional(spec, &src, &mut rng_fast).unwrap();
+        let mut rng_ref = Substream::new(0x3910_0001, PhaseDomain::Production, 0, 0);
+        let (m_ref, l_ref) = conditional(spec, &src).unwrap();
+        let mut draw_ref: Vec<f64> = (0..d_blk).map(|_| rng_ref.normal_f64()).collect();
+        // Verify bit-identical draw from fallback (proving ZERO RNG consumed before guard).
+        for i in (0..d_blk).rev() {
+            let mut s = draw_ref[i];
+            for j in (i + 1)..d_blk {
+                s -= l_ref[j * d_blk + i] * draw_ref[j];
+            }
+            draw_ref[i] = s / l_ref[i * d_blk + i];
+        }
+        for (a, b) in draw_ref.iter_mut().zip(&m_ref) {
+            *a += *b;
+        }
+        for k in 0..d_blk {
+            assert_eq!(
+                draw_fast[k].to_bits(),
+                draw_ref[k].to_bits(),
+                "hub_first={hub_first}: RNG stream mismatch at coord {k} (RNG consumed before fallback!)"
+            );
+        }
+
+        let n_mc = 6_000usize;
+        let mut acc_h = 0.0_f64;
+        let mut acc_h_sq = 0.0_f64;
+        let mut mc_rng = Substream::new(0x3910_0002, PhaseDomain::Production, 0, 0);
+        for _ in 0..n_mc {
+            let w = sample_conditional(spec, &src, &mut mc_rng).unwrap();
+            acc_h += w[hub_idx];
+            acc_h_sq += w[hub_idx] * w[hub_idx];
+        }
+        let emp_mean = acc_h / (n_mc as f64);
+        let emp_var = acc_h_sq / (n_mc as f64) - emp_mean * emp_mean;
+        let se = (var_h_exact / (n_mc as f64)).sqrt();
+        assert!(
+            (emp_mean - mean_h_exact).abs() < 5.0 * se,
+            "hub_first={hub_first}: empirical mean={emp_mean} vs exact={mean_h_exact}"
+        );
+        assert!(
+            (emp_var - var_h_exact).abs() < 0.08 * var_h_exact,
+            "hub_first={hub_first}: empirical var={emp_var} vs exact={var_h_exact} (must be ~0.1, NOT 1.0!)"
+        );
+    }
+}
+
+#[test]
+fn p1_3_dynamic_arrowhead_matched_extreme_scales_1e155_and_1e200() {
+    // Regression for Astra PR #406 P1 #3:
+    // Dynamic block-arrowhead with matched extreme observation scale `sigma = s` and predictor
+    // coefficient `c = s`, observation `y_j = s * y0_j`:
+    //   (y_j - s * (h + z_j)) / s = y0_j - (h + z_j)
+    // is mathematically scale-invariant in `(h, z)` and shifts `ln Z(s) = ln Z(1) - N * ln(s)`,
+    // `d(ln Z)/ds = -N / s`!
+    // Unstandardized `1 / s^2` underflows to `0` at `s = 1e155` and `s = 1e200`, destroying the
+    // likelihood; standardized `(c / s, r0 / s)` preserves full 53-bit precision across density,
+    // reverse-mode AD, and conditional sampling.
+    // Two observations per leaf with distinct keep-dependent coefficients in the same `inv_sq:s`
+    // precision group (`s * (h + z_j)` and `s * (h + (1 + alpha) * z_j)`) ensure
+    // `DynamicBlockArrowhead` is selected while keeping `(r0/s, c/s)` strictly invariant to `s`!
+    let n_leaves = 10usize;
+    let y0: Vec<f64> = (0..n_leaves).map(|j| 0.4 * ((j as f64) - 4.5)).collect();
+    let y1: Vec<f64> = (0..n_leaves).map(|j| -0.3 * ((j as f64) - 3.0)).collect();
+
+    let mut g = FactorGraph::new();
+    let s = g.add_block("s", POS, &[], false).unwrap();
+    let alpha = g.add_block("alpha", POS, &[], false).unwrap();
+    let h = g.add_block("h", VarType::Continuous, &[], false).unwrap();
+    let z = g
+        .add_block("z", VarType::Continuous, &[n_leaves], false)
+        .unwrap();
+    g.add_factor("s_p", FactorKind::StdNormal, &[g.var(s, 0)])
+        .unwrap();
+    g.add_factor("alpha_p", FactorKind::StdNormal, &[g.var(alpha, 0)])
+        .unwrap();
+    g.add_factor("h_p", FactorKind::StdNormal, &[g.var(h, 0)])
+        .unwrap();
+    for j in 0..n_leaves {
+        g.add_factor(format!("z_p[{j}]"), FactorKind::StdNormal, &[g.var(z, j)])
+            .unwrap();
+        g.add_factor(
+            format!("y0[{j}]"),
+            FactorKind::Normal,
+            &[
+                Expr::c(y0[j]) * g.var(s, 0),
+                g.var(s, 0) * (g.var(h, 0) + g.var(z, j)),
+                g.var(s, 0),
+            ],
+        )
+        .unwrap();
+        g.add_factor(
+            format!("y1[{j}]"),
+            FactorKind::Normal,
+            &[
+                Expr::c(y1[j]) * g.var(s, 0),
+                g.var(s, 0) * (g.var(h, 0) + (Expr::c(1.0) + g.var(alpha, 0)) * g.var(z, j)),
+                g.var(s, 0),
+            ],
+        )
+        .unwrap();
+    }
+
+    let pcfg = PlannerConfig {
+        apply_wall_charts: false,
+        hoist_sufficient_statistics: false,
+        contract_discrete: false,
+        integrate_cutpoints: false,
+        eliminate_gaussian: true,
+        ..PlannerConfig::default()
+    };
+    let plan = compile(&g, &pcfg).unwrap();
+    let red = plan.reduced();
+    assert_eq!(red.dim(), 2);
+    let spec = find_gaussian_spec(red);
+    assert_eq!(
+        fast_path_kind(spec),
+        Some("dynamic_block_arrowhead"),
+        "matched-scale arrowhead must select dynamic_block_arrowhead"
+    );
+
+    // Exact baseline at s = 1.0, alpha = 0.6.
+    let alpha_val = 0.6_f64;
+    let src_1 = SliceSrc {
+        slots: &[1.0, alpha_val],
+    };
+    let lp_1 = marginal_log_density(spec, &src_1).unwrap();
+    let mut g_1 = [0.0_f64; 2];
+    let _ = marginal_log_density_grad(spec, &src_1, &mut g_1).unwrap();
+    let (mean_1, _) = conditional(spec, &src_1).unwrap();
+    let cov_1 = conditional_covariance(spec, &src_1).unwrap();
+    let d_blk = spec.dim;
+    let n_obs = (2 * n_leaves) as f64;
+
+    for s_val in [1e155_f64, 1e200_f64] {
+        let slots = [s_val, alpha_val];
+        let src = SliceSrc { slots: &slots };
+        let expected_lp = lp_1 - n_obs * s_val.ln();
+        let expected_grad_s = -n_obs / s_val;
+        let expected_grad_alpha = g_1[1];
+
+        let lp_fast = marginal_log_density(spec, &src).unwrap();
+        let lp_gen = marginal_log_density_general(spec, &src).unwrap();
+        assert!(
+            (lp_fast - expected_lp).abs() <= 1e-11 * expected_lp.abs(),
+            "s={s_val:e}: lp_fast={lp_fast} vs expected={expected_lp}"
+        );
+        assert!(
+            (lp_fast - lp_gen).abs() <= 1e-11 * lp_gen.abs(),
+            "s={s_val:e}: lp_fast={lp_fast} vs lp_gen={lp_gen}"
+        );
+
+        let mut g_fast = [0.0_f64; 2];
+        let mut g_gen = [0.0_f64; 2];
+        let lp_grad_fast = marginal_log_density_grad(spec, &src, &mut g_fast).unwrap();
+        let lp_grad_gen = marginal_log_density_grad_general(spec, &src, &mut g_gen).unwrap();
+        assert!((lp_grad_fast - lp_fast).abs() <= 1e-12 * lp_fast.abs());
+        assert!((lp_grad_fast - lp_grad_gen).abs() <= 1e-11 * lp_grad_gen.abs());
+        assert!(
+            (g_fast[0] - expected_grad_s).abs() <= 1e-11 * expected_grad_s.abs(),
+            "s={s_val:e}: g_fast[s]={:e} vs expected={expected_grad_s:e}",
+            g_fast[0]
+        );
+        assert!(
+            (g_fast[1] - expected_grad_alpha).abs() <= 1e-11 * expected_grad_alpha.abs().max(1.0),
+            "s={s_val:e}: g_fast[alpha]={} vs expected={expected_grad_alpha}",
+            g_fast[1]
+        );
+        assert!(
+            (g_gen[0] - expected_grad_s).abs() <= 1e-11 * expected_grad_s.abs(),
+            "s={s_val:e}: g_gen[s]={:e} vs expected={expected_grad_s:e}",
+            g_gen[0]
+        );
+        assert!(
+            (g_gen[1] - expected_grad_alpha).abs() <= 1e-11 * expected_grad_alpha.abs().max(1.0),
+            "s={s_val:e}: g_gen[alpha]={} vs expected={expected_grad_alpha}",
+            g_gen[1]
+        );
+
+        // Conditional sampling at extreme scale MUST match the exact s = 1.0 draw
+        // and exact mean & variance!
+        let mut rng_s = Substream::new(0x1E20_0001, PhaseDomain::Production, 0, 0);
+        let mut rng_1 = Substream::new(0x1E20_0001, PhaseDomain::Production, 0, 0);
+        let w_s = sample_conditional(spec, &src, &mut rng_s).unwrap();
+        let w_1 = sample_conditional(spec, &src_1, &mut rng_1).unwrap();
+        for k in 0..d_blk {
+            assert!(
+                (w_s[k] - w_1[k]).abs() <= 1e-12 * (1.0 + w_1[k].abs()),
+                "s={s_val:e} coord {k}: draw={} vs s=1 draw={}",
+                w_s[k],
+                w_1[k]
+            );
+        }
+
+        let n_mc = 4_000usize;
+        let mut sum = vec![0.0_f64; d_blk];
+        let mut sum_sq = vec![0.0_f64; d_blk];
+        let mut mc_rng = Substream::new(0x1E20_0002, PhaseDomain::Production, 0, 0);
+        for _ in 0..n_mc {
+            let w = sample_conditional(spec, &src, &mut mc_rng).unwrap();
+            for k in 0..d_blk {
+                sum[k] += w[k];
+                sum_sq[k] += w[k] * w[k];
+            }
+        }
+        for k in 0..d_blk {
+            let emp_mean = sum[k] / (n_mc as f64);
+            let emp_var = sum_sq[k] / (n_mc as f64) - emp_mean * emp_mean;
+            let ex_var = cov_1[k * d_blk + k];
+            let se = (ex_var / (n_mc as f64)).sqrt();
+            assert!(
+                (emp_mean - mean_1[k]).abs() < 5.0 * se,
+                "s={s_val:e} coord {k}: emp_mean={emp_mean} vs exact={}",
+                mean_1[k]
+            );
+            assert!(
+                (emp_var - ex_var).abs() < 0.12 * ex_var,
+                "s={s_val:e} coord {k}: emp_var={emp_var} vs exact={ex_var}"
+            );
+        }
+    }
+
+    // Fail-closed on non-positive and non-finite sigma in both eval and sampling.
+    for bad_s in [0.0_f64, -1.0_f64, f64::INFINITY, f64::NAN] {
+        let bad_src = SliceSrc {
+            slots: &[bad_s, alpha_val],
+        };
+        assert_eq!(
+            marginal_log_density(spec, &bad_src).unwrap(),
+            f64::NEG_INFINITY
+        );
+        let mut g_bad = [0.0_f64; 2];
+        assert_eq!(
+            marginal_log_density_grad(spec, &bad_src, &mut g_bad).unwrap(),
+            f64::NEG_INFINITY
+        );
+        assert!(g_bad.iter().all(|&v| v == 0.0));
+        let mut rng = Substream::new(0x1E20_0003, PhaseDomain::Pilot, 0, 0);
+        assert!(sample_conditional(spec, &bad_src, &mut rng).is_err());
+    }
+}
+
+#[test]
+fn p2_4_reentrant_dynamic_arrowhead_and_fast_scratch_do_not_panic() {
+    // Regression for Astra PR #406 P2 #4:
+    // Reentrant evaluation of the SAME DynamicBlockArrowhead spec (or FAST_SCRATCH-backed spec)
+    // on the same thread from inside `SlotSource::slot` must fall back to a temporary scratch
+    // buffer instead of panicking with `RefCell already mutably borrowed`.
+    use std::cell::Cell;
+
+    struct ReentrantSrc<'a> {
+        slots: &'a [f64],
+        spec: &'a GaussianMarginalSpec,
+        depth: Cell<usize>,
+        nested_lp: Cell<f64>,
+        nested_grad: Cell<f64>,
+        nested_draw0: Cell<f64>,
+    }
+    impl SlotSource<f64> for ReentrantSrc<'_> {
+        fn slot(&self, s: usize) -> f64 {
+            if self.depth.get() == 0 {
+                self.depth.set(1);
+                let inner = SliceSrc { slots: self.slots };
+                let lp = marginal_log_density(self.spec, &inner).unwrap();
+                let mut gr = [0.0_f64; 1];
+                let _ = marginal_log_density_grad(self.spec, &inner, &mut gr).unwrap();
+                let mut rng = Substream::new(0x4242, PhaseDomain::Pilot, 0, 0);
+                let w = sample_conditional(self.spec, &inner, &mut rng).unwrap();
+                self.nested_lp.set(lp);
+                self.nested_grad.set(gr[0]);
+                self.nested_draw0.set(w[0]);
+                self.depth.set(0);
+            }
+            self.slots[s]
+        }
+        fn disc(&self, _s: usize) -> i64 {
+            0
+        }
+    }
+
+    let mut g = FactorGraph::new();
+    let x = g.add_block("x", POS, &[], false).unwrap();
+    let h = g.add_block("h", VarType::Continuous, &[], false).unwrap();
+    let z = g.add_block("z", VarType::Continuous, &[10], false).unwrap();
+    g.add_factor("x_p", FactorKind::StdNormal, &[g.var(x, 0)])
+        .unwrap();
+    g.add_factor("h_p", FactorKind::StdNormal, &[g.var(h, 0)])
+        .unwrap();
+    for j in 0..10 {
+        g.add_factor(format!("z_p[{j}]"), FactorKind::StdNormal, &[g.var(z, j)])
+            .unwrap();
+        g.add_factor(
+            format!("y[{j}]"),
+            FactorKind::Normal,
+            &[
+                Expr::c(0.2 * (j as f64)),
+                g.var(x, 0) * (g.var(h, 0) + g.var(z, j)),
+                Expr::c(1.0),
+            ],
+        )
+        .unwrap();
+    }
+    let pcfg = PlannerConfig {
+        apply_wall_charts: false,
+        hoist_sufficient_statistics: false,
+        contract_discrete: false,
+        integrate_cutpoints: false,
+        eliminate_gaussian: true,
+        ..PlannerConfig::default()
+    };
+    let plan = compile(&g, &pcfg).unwrap();
+    let spec = find_gaussian_spec(plan.reduced());
+    assert_eq!(fast_path_kind(spec), Some("dynamic_block_arrowhead"));
+
+    let slots = [1.7_f64];
+    let direct_src = SliceSrc { slots: &slots };
+    let expected_lp = marginal_log_density(spec, &direct_src).unwrap();
+    let mut expected_g = [0.0_f64; 1];
+    let expected_lp_g = marginal_log_density_grad(spec, &direct_src, &mut expected_g).unwrap();
+    let mut rng_plain = Substream::new(0x4242, PhaseDomain::Pilot, 0, 0);
+    let expected_w = sample_conditional(spec, &direct_src, &mut rng_plain).unwrap();
+
+    let reent = ReentrantSrc {
+        slots: &slots,
+        spec,
+        depth: Cell::new(0),
+        nested_lp: Cell::new(f64::NAN),
+        nested_grad: Cell::new(f64::NAN),
+        nested_draw0: Cell::new(f64::NAN),
+    };
+
+    // Exercise reentrancy through eval_generic, eval_val_grad, AND sample_conditional!
+    let lp_reent = marginal_log_density(spec, &reent).unwrap();
+    assert_eq!(lp_reent.to_bits(), expected_lp.to_bits());
+    assert_eq!(reent.nested_lp.get().to_bits(), expected_lp.to_bits());
+    assert_eq!(reent.nested_grad.get().to_bits(), expected_g[0].to_bits());
+    assert_eq!(reent.nested_draw0.get().to_bits(), expected_w[0].to_bits());
+
+    let mut g_reent = [0.0_f64; 1];
+    let lp_g_reent = marginal_log_density_grad(spec, &reent, &mut g_reent).unwrap();
+    assert_eq!(lp_g_reent.to_bits(), expected_lp_g.to_bits());
+    assert_eq!(g_reent[0].to_bits(), expected_g[0].to_bits());
+
+    let mut rng_reent = Substream::new(0x4242, PhaseDomain::Pilot, 0, 0);
+    let w_reent = sample_conditional(spec, &reent, &mut rng_reent).unwrap();
+    assert_eq!(w_reent[0].to_bits(), expected_w[0].to_bits());
+}
