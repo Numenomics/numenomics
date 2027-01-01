@@ -3314,3 +3314,253 @@ fn r2_p1_3_general_assembly_invalid_sigma_fails_closed() {
         );
     }
 }
+
+#[test]
+fn r3_p1_1_hoisted_multigroup_sample_conditional_relative_pivot_guard() {
+    // Regression for Astra PR #406 R3 P1 #1:
+    // A `HoistedMultiGroup` (`fast_path_kind == Some("multigroup_hoisted")`) whose precision
+    // collapses to rank-1 `P = [[5, 5], [5, 5]]` (roundoff-positive Cholesky pivot `~4.2e-8`)
+    // MUST fail closed in `sample_conditional` without consuming any RNG, matching `conditional`,
+    // `marginal_log_density`, and `marginal_log_density_grad`.
+    let mut g = FactorGraph::new();
+    let s = g.add_block("s", POS, &[], false).unwrap();
+    let sig = g.add_block("sig", POS, &[], false).unwrap();
+    let w = g.add_block("w", VarType::Continuous, &[2], false).unwrap();
+    g.add_factor(
+        "s_p",
+        FactorKind::Cauchy,
+        &[g.var(s, 0), Expr::c(0.0), Expr::c(1.0)],
+    )
+    .unwrap();
+    g.add_factor(
+        "sig_p",
+        FactorKind::Cauchy,
+        &[g.var(sig, 0), Expr::c(0.0), Expr::c(1.0)],
+    )
+    .unwrap();
+    // Group 0 (`const:1`): identical columns `[1, 2]^T` -> `P_0 = [[5, 5], [5, 5]]`.
+    g.add_factor(
+        "y0",
+        FactorKind::Normal,
+        &[Expr::c(0.7), g.var(w, 0) + g.var(w, 1), Expr::c(1.0)],
+    )
+    .unwrap();
+    g.add_factor(
+        "y1",
+        FactorKind::Normal,
+        &[
+            Expr::c(1.4),
+            Expr::c(2.0) * (g.var(w, 0) + g.var(w, 1)),
+            Expr::c(1.0),
+        ],
+    )
+    .unwrap();
+    // Group 1 (`inv_sq:sig`) with coord-scale `s` on `w[1]` forces `multigroup_hoisted`
+    // (full-rank at origin `s = 1, sig = 1`, singular `[1, 2, 0]^T` at `s = 0`).
+    g.add_factor(
+        "y2",
+        FactorKind::Normal,
+        &[Expr::c(0.3), g.var(s, 0) * g.var(w, 1), g.var(sig, 0)],
+    )
+    .unwrap();
+
+    let pcfg = PlannerConfig {
+        apply_wall_charts: false,
+        hoist_sufficient_statistics: false,
+        contract_discrete: false,
+        integrate_cutpoints: false,
+        eliminate_gaussian: true,
+        ..PlannerConfig::default()
+    };
+    let plan = compile(&g, &pcfg).unwrap();
+    let spec = find_gaussian_spec(plan.reduced());
+    assert_eq!(
+        fast_path_kind(spec),
+        Some("multigroup_hoisted"),
+        "must exercise HoistedMultiGroup directly"
+    );
+
+    // Full-rank at `s = 1.0, sig = 1.0` succeeds cleanly.
+    let ok_src = SliceSrc {
+        slots: &[1.0_f64, 1.0_f64],
+    };
+    assert!(marginal_log_density(spec, &ok_src).unwrap().is_finite());
+
+    // Singular at `s = 0.0, sig = 1.0`: MUST fail closed everywhere AND consume zero RNG!
+    let bad_src = SliceSrc {
+        slots: &[0.0_f64, 1.0_f64],
+    };
+    assert!(marginal_log_density(spec, &bad_src).is_err());
+    let mut grad_buf = [0.0_f64; 2];
+    assert!(marginal_log_density_grad(spec, &bad_src, &mut grad_buf).is_err());
+    assert!(conditional(spec, &bad_src).is_err());
+    assert!(conditional_covariance(spec, &bad_src).is_err());
+
+    let mut rng_after = Substream::new(0x0301, PhaseDomain::Production, 0, 0);
+    assert!(
+        sample_conditional(spec, &bad_src, &mut rng_after).is_err(),
+        "HoistedMultiGroup::sample_conditional must fail closed on rank-deficient roundoff pivot"
+    );
+    let mut rng_fresh = Substream::new(0x0301, PhaseDomain::Production, 0, 0);
+    assert_eq!(
+        rng_after.normal_f64().to_bits(),
+        rng_fresh.normal_f64().to_bits(),
+        "HoistedMultiGroup::sample_conditional must not consume RNG before relative pivot check"
+    );
+}
+
+#[test]
+fn r3_p1_2_hoisted_multigroup_negative_and_nonfinite_sigma_fails_closed() {
+    // Regression for Astra PR #406 R3 P1 #2:
+    // `HoistedMultiGroup` (both `eval_val_grad_small_d2` with `coord_scales` AND general
+    // `d >= 3` crossed-group `HoistedMultiGroup`) MUST validate raw `sigma > 0 && sigma.is_finite()`
+    // BEFORE squaring to precision across density, gradient, `conditional`, and `sample_conditional`.
+    let pcfg = PlannerConfig {
+        apply_wall_charts: false,
+        hoist_sufficient_statistics: false,
+        contract_discrete: false,
+        integrate_cutpoints: false,
+        eliminate_gaussian: true,
+        ..PlannerConfig::default()
+    };
+
+    // Build BOTH:
+    // (a) `d = 2` coord-scaled `HoistedMultiGroup` (`eval_val_grad_small_d2` + `assemble_f64_into`),
+    // (b) `d = 3` unscaled 3-group dense `HoistedMultiGroup` (`eval_val_grad_with_scratch` + `assemble_f64_into`).
+    let mut specs: Vec<(&'static str, GaussianMarginalSpec, Vec<f64>)> = Vec::new();
+    {
+        let mut g = FactorGraph::new();
+        let s = g.add_block("s", POS, &[], false).unwrap();
+        let sig = g.add_block("sig", POS, &[], false).unwrap();
+        let w = g.add_block("w", VarType::Continuous, &[2], false).unwrap();
+        g.add_factor(
+            "s_p",
+            FactorKind::Cauchy,
+            &[g.var(s, 0), Expr::c(0.0), Expr::c(1.0)],
+        )
+        .unwrap();
+        g.add_factor(
+            "sig_p",
+            FactorKind::Cauchy,
+            &[g.var(sig, 0), Expr::c(0.0), Expr::c(1.0)],
+        )
+        .unwrap();
+        g.add_factor("w0_p", FactorKind::StdNormal, &[g.var(w, 0)])
+            .unwrap();
+        g.add_factor("w1_p", FactorKind::StdNormal, &[g.var(w, 1)])
+            .unwrap();
+        g.add_factor(
+            "y",
+            FactorKind::Normal,
+            &[
+                Expr::c(0.8),
+                g.var(s, 0) * g.var(w, 0) + g.var(w, 1),
+                g.var(sig, 0),
+            ],
+        )
+        .unwrap();
+        let plan = compile(&g, &pcfg).unwrap();
+        let sp = find_gaussian_spec(plan.reduced()).clone();
+        assert_eq!(fast_path_kind(&sp), Some("multigroup_hoisted"));
+        specs.push(("small_d2_coord_scaled", sp, vec![1.2, 1.0]));
+    }
+    {
+        let mut g = FactorGraph::new();
+        let sig1 = g.add_block("sig1", POS, &[], false).unwrap();
+        let sig2 = g.add_block("sig2", POS, &[], false).unwrap();
+        let w = g.add_block("w", VarType::Continuous, &[3], false).unwrap();
+        g.add_factor(
+            "sig1_p",
+            FactorKind::Cauchy,
+            &[g.var(sig1, 0), Expr::c(0.0), Expr::c(1.0)],
+        )
+        .unwrap();
+        g.add_factor(
+            "sig2_p",
+            FactorKind::Cauchy,
+            &[g.var(sig2, 0), Expr::c(0.0), Expr::c(1.0)],
+        )
+        .unwrap();
+        for k in 0..3 {
+            g.add_factor(format!("wp[{k}]"), FactorKind::StdNormal, &[g.var(w, k)])
+                .unwrap();
+        }
+        // Dense clique across all 3 coords in two dynamic groups + const prior -> 3-group
+        // `HoistedMultiGroup` (not 2-group spectral, not arrowhead).
+        g.add_factor(
+            "y1",
+            FactorKind::Normal,
+            &[
+                Expr::c(0.5),
+                g.var(w, 0) + g.var(w, 1) + g.var(w, 2),
+                g.var(sig1, 0),
+            ],
+        )
+        .unwrap();
+        g.add_factor(
+            "y2",
+            FactorKind::Normal,
+            &[
+                Expr::c(-0.4),
+                g.var(w, 0) - g.var(w, 1) + Expr::c(2.0) * g.var(w, 2),
+                g.var(sig2, 0),
+            ],
+        )
+        .unwrap();
+        let plan = compile(&g, &pcfg).unwrap();
+        let sp = find_gaussian_spec(plan.reduced()).clone();
+        assert_eq!(fast_path_kind(&sp), Some("multigroup_hoisted"));
+        specs.push(("dense_d3_3group", sp, vec![1.0, 1.0]));
+    }
+
+    for (label, spec, base_slots) in &specs {
+        for bad_sig in [
+            -1.0_f64,
+            0.0_f64,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NAN,
+        ] {
+            let mut slots = base_slots.clone();
+            slots[1] = bad_sig;
+            let src = SliceSrc { slots: &slots };
+
+            let lp = marginal_log_density(spec, &src).unwrap();
+            assert_eq!(
+                lp,
+                f64::NEG_INFINITY,
+                "{label} bad_sig={bad_sig}: marginal_log_density must be -inf"
+            );
+            let mut grad_buf = vec![0.0_f64; slots.len()];
+            let lp_g = marginal_log_density_grad(spec, &src, &mut grad_buf).unwrap();
+            assert_eq!(
+                lp_g,
+                f64::NEG_INFINITY,
+                "{label} bad_sig={bad_sig}: marginal_log_density_grad must be -inf"
+            );
+            assert!(
+                grad_buf.iter().all(|&v| v == 0.0),
+                "{label} bad_sig={bad_sig}: grad must be zero, got {grad_buf:?}"
+            );
+            assert!(
+                conditional(spec, &src).is_err(),
+                "{label} bad_sig={bad_sig}: conditional must fail closed"
+            );
+            assert!(
+                conditional_covariance(spec, &src).is_err(),
+                "{label} bad_sig={bad_sig}: conditional_covariance must fail closed"
+            );
+            let mut rng_after = Substream::new(0x0302, PhaseDomain::Production, 0, 0);
+            assert!(
+                sample_conditional(spec, &src, &mut rng_after).is_err(),
+                "{label} bad_sig={bad_sig}: sample_conditional must fail closed"
+            );
+            let mut rng_fresh = Substream::new(0x0302, PhaseDomain::Production, 0, 0);
+            assert_eq!(
+                rng_after.normal_f64().to_bits(),
+                rng_fresh.normal_f64().to_bits(),
+                "{label} bad_sig={bad_sig}: sample_conditional must not consume RNG"
+            );
+        }
+    }
+}

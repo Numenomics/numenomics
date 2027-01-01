@@ -877,19 +877,54 @@ impl GroupPrec {
         }
     }
 
-    /// Evaluate `(tau, log_norm, raw_val)` in `f64`.
+    /// Evaluate `(tau, log_norm, raw_val)` for generic `T: Real`, failing closed on non-positive
+    /// or non-finite raw scales for non-enclosure types.
+    #[inline]
+    fn eval_with_raw<T: Real>(&self, src: &dyn SlotSource<T>) -> IrResult<(T, T, f64)> {
+        match self {
+            Self::Const { tau } => Ok((T::cst(*tau), T::cst(0.0), *tau)),
+            Self::InvSqSigma { expr, rank } => {
+                let sigma = expr.eval(src)?;
+                let raw = sigma.value();
+                if !T::is_enclosure() && (!raw.is_finite() || raw <= 0.0) {
+                    return Ok((T::cst(0.0), T::cst(f64::NEG_INFINITY), raw));
+                }
+                let tau = sigma.sq().recip();
+                let ln_norm = -sigma.ln().scale(*rank);
+                Ok((tau, ln_norm, raw))
+            }
+            Self::DirectPrec { expr, rank } => {
+                let s = expr.eval(src)?;
+                let raw = s.value();
+                if !T::is_enclosure() && (!raw.is_finite() || raw <= 0.0) {
+                    return Ok((T::cst(0.0), T::cst(f64::NEG_INFINITY), raw));
+                }
+                let ln_norm = s.ln().scale(0.5 * *rank);
+                Ok((s, ln_norm, raw))
+            }
+        }
+    }
+
+    /// Evaluate `(tau, log_norm, raw_val)` in `f64`, rejecting non-positive or non-finite raw
+    /// scales before squaring so negative `sigma` never becomes positive precision.
     #[inline]
     fn eval_f64(&self, src: &dyn SlotSource<f64>) -> IrResult<(f64, f64, f64)> {
         match self {
             Self::Const { tau } => Ok((*tau, 0.0, *tau)),
             Self::InvSqSigma { expr, rank } => {
                 let sigma = expr.eval(src)?;
+                if !sigma.is_finite() || sigma <= 0.0 {
+                    return Ok((0.0, f64::NEG_INFINITY, sigma));
+                }
                 let tau = (sigma * sigma).recip();
                 let ln_norm = -sigma.ln() * *rank;
                 Ok((tau, ln_norm, sigma))
             }
             Self::DirectPrec { expr, rank } => {
                 let s = expr.eval(src)?;
+                if !s.is_finite() || s <= 0.0 {
+                    return Ok((0.0, f64::NEG_INFINITY, s));
+                }
                 let ln_norm = s.ln() * (0.5 * *rank);
                 Ok((s, ln_norm, s))
             }
@@ -4259,7 +4294,12 @@ impl BlockArrowhead {
             scratch.us.clear();
             scratch.coefs.clear();
             for hdr in &self.headers {
-                let (tau, _, _) = hdr.prec.eval_f64(src)?;
+                let (tau, _, raw) = hdr.prec.eval_f64(src)?;
+                if !raw.is_finite() || raw <= 0.0 {
+                    return Err(IrError::NotPositiveDefinite(
+                        "invalid or non-finite scale in block arrowhead conditional sample".into(),
+                    ));
+                }
                 let mut u_buf = [0.0_f64; MAX_GROUP_OFFSETS + 1];
                 let nu = hdr.eval_u_f64_buf(src, &mut u_buf)?;
                 let mut cu = [0.0_f64; MAX_GROUP_OFFSETS + 1];
@@ -4712,12 +4752,18 @@ fn pinv_entry_from_li(li: &[f64], d: usize, i: usize, j: usize) -> f64 {
 }
 
 impl HoistedMultiGroup {
+    /// Assemble `(P, b)` in `f64`.
+    ///
+    /// Returns `Err(NotPositiveDefinite)` immediately if any group has a non-positive or
+    /// non-finite raw scale/precision (preventing negative `sigma` from squaring into positive
+    /// precision), `Ok(false)` if a valid positive extreme scale overflowed/underflowed `tau`
+    /// (signaling `FastEval::Fallback` to QR), or `Ok(true)` on normal assembly.
     fn assemble_f64_into(
         &self,
         src: &dyn SlotSource<f64>,
         p: &mut [f64],
         b: &mut [f64],
-    ) -> IrResult<()> {
+    ) -> IrResult<bool> {
         let d = self.dim;
         p[..d * d].fill(0.0);
         b[..d].fill(0.0);
@@ -4728,7 +4774,15 @@ impl HoistedMultiGroup {
             Vec::new()
         };
         for g in &self.groups {
-            let (tau, _, _) = g.header.prec.eval_f64(src)?;
+            let (tau, _, raw) = g.header.prec.eval_f64(src)?;
+            if !raw.is_finite() || raw <= 0.0 {
+                return Err(IrError::NotPositiveDefinite(
+                    "invalid or non-finite scale in hoisted multi-group".into(),
+                ));
+            }
+            if !tau.is_finite() || tau <= 0.0 {
+                return Ok(false);
+            }
             let nu = g.header.eval_u_f64_buf(src, &mut u_buf)?;
             if g.coord_scales.is_empty() {
                 match &g.mat {
@@ -4769,7 +4823,13 @@ impl HoistedMultiGroup {
             } else {
                 s_buf.fill(1.0);
                 for (k, expr) in &g.coord_scales {
-                    s_buf[*k] = expr.eval::<f64>(src)?;
+                    let sv = expr.eval::<f64>(src)?;
+                    if !sv.is_finite() {
+                        return Err(IrError::NotPositiveDefinite(
+                            "non-finite coordinate scale in hoisted multi-group".into(),
+                        ));
+                    }
+                    s_buf[*k] = sv;
                 }
                 match &g.mat {
                     GroupMat::Diagonal(diag) => {
@@ -4811,7 +4871,7 @@ impl HoistedMultiGroup {
                 }
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     fn eval_generic<T: Real>(&self, src: &dyn SlotSource<T>) -> IrResult<FastEval<T>> {
@@ -4824,7 +4884,13 @@ impl HoistedMultiGroup {
         let mut c = T::cst(0.0);
 
         for g in &self.groups {
-            let (tau, ln_norm) = g.header.prec.eval(src)?;
+            let (tau, ln_norm, raw) = g.header.prec.eval_with_raw(src)?;
+            if !T::is_enclosure() && (!raw.is_finite() || raw <= 0.0) {
+                return Ok(FastEval::Ok(T::cst(f64::NEG_INFINITY)));
+            }
+            if !T::is_enclosure() && (!tau.value().is_finite() || tau.value() <= 0.0) {
+                return Ok(FastEval::Fallback);
+            }
             let u = g.header.eval_u(src)?;
             let Some(rest) = g.header.eval_rest_checked(&tau, &u) else {
                 return Ok(FastEval::Fallback);
@@ -4927,7 +4993,19 @@ impl HoistedMultiGroup {
         if !c.value().is_finite() {
             return Ok(FastEval::Ok(c));
         }
-        T::cholesky(&mut p, d)?;
+        let p_diag: Vec<f64> = (0..d)
+            .map(|i| p[i * d + i].value().abs().max(1.0))
+            .collect();
+        let chol_res = T::cholesky(&mut p, d);
+        let cancelled = chol_res.is_err()
+            || (0..d).any(|i| {
+                let lv = p[i * d + i].value();
+                !lv.is_finite() || lv * lv <= 1e-12 * p_diag[i]
+            });
+        if cancelled && !T::is_enclosure() {
+            return Ok(FastEval::Fallback);
+        }
+        chol_res?;
         linalg::solve_lower(&p, d, &mut b);
         Ok(FastEval::Ok(log_z_from_factor(c, &b, &p, d)))
     }
@@ -4978,6 +5056,12 @@ impl HoistedMultiGroup {
 
         for (gi, g) in self.groups.iter().enumerate() {
             let (tau, ln_norm, raw) = g.header.prec.eval_f64(src)?;
+            if !raw.is_finite() || raw <= 0.0 {
+                return Ok(FastEval::Ok(f64::NEG_INFINITY));
+            }
+            if !tau.is_finite() || tau <= 0.0 {
+                return Ok(FastEval::Fallback);
+            }
             let mut u_buf = [0.0_f64; MAX_GROUP_OFFSETS + 1];
             let nu = g.header.eval_u_f64_buf(src, &mut u_buf)?;
             let mut qu = [0.0_f64; MAX_GROUP_OFFSETS + 1];
@@ -5068,10 +5152,8 @@ impl HoistedMultiGroup {
             let l00 = p00.sqrt();
             let l10 = p10 / l00;
             let d11 = p11 - l10 * l10;
-            if !(d11 > 0.0 && d11.is_finite()) {
-                return Err(IrError::NotPositiveDefinite(
-                    "non-positive 2x2 precision in hoisted multi-group".into(),
-                ));
+            if !d11.is_finite() || d11 <= 1e-12 * p11.abs().max(1.0) {
+                return Ok(FastEval::Fallback);
             }
             let l11 = d11.sqrt();
             let y0 = b[0] / l00;
@@ -5231,6 +5313,12 @@ impl HoistedMultiGroup {
 
         for (gi, g) in self.groups.iter().enumerate() {
             let (tau, ln_norm, raw) = g.header.prec.eval_f64(src)?;
+            if !raw.is_finite() || raw <= 0.0 {
+                return Ok(FastEval::Ok(f64::NEG_INFINITY));
+            }
+            if !tau.is_finite() || tau <= 0.0 {
+                return Ok(FastEval::Fallback);
+            }
             let mut u_buf = [0.0_f64; MAX_GROUP_OFFSETS + 1];
             let nu = g.header.eval_u_f64_buf(src, &mut u_buf)?;
             let mut qu = [0.0_f64; MAX_GROUP_OFFSETS + 1];
@@ -5399,7 +5487,20 @@ impl HoistedMultiGroup {
                 let quad = y0 * y0 + y1 * y1;
                 c + 0.5 * quad + 2.0 * HALF_LN_2PI - (l00.ln() + l11.ln())
             } else {
-                fast_cholesky_f64(p, d)?;
+                if scratch.mg_diag.len() < d {
+                    scratch.mg_diag.resize(d, 0.0);
+                }
+                for i in 0..d {
+                    scratch.mg_diag[i] = p[i * d + i].abs().max(1.0);
+                }
+                if fast_cholesky_f64(p, d).is_err()
+                    || (0..d).any(|i| {
+                        let lv = p[i * d + i];
+                        !lv.is_finite() || lv * lv <= 1e-12 * scratch.mg_diag[i]
+                    })
+                {
+                    return Ok(FastEval::Fallback);
+                }
                 linalg::solve_lower(p, d, b);
                 let v = log_z_from_factor(c, b, p, d);
                 linalg::solve_upper_t(p, d, b);
@@ -5518,7 +5619,20 @@ impl HoistedMultiGroup {
             return Ok(FastEval::Ok(value));
         }
 
-        fast_cholesky_f64(p, d)?;
+        if scratch.mg_diag.len() < d {
+            scratch.mg_diag.resize(d, 0.0);
+        }
+        for i in 0..d {
+            scratch.mg_diag[i] = p[i * d + i].abs().max(1.0);
+        }
+        if fast_cholesky_f64(p, d).is_err()
+            || (0..d).any(|i| {
+                let lv = p[i * d + i];
+                !lv.is_finite() || lv * lv <= 1e-12 * scratch.mg_diag[i]
+            })
+        {
+            return Ok(FastEval::Fallback);
+        }
         linalg::solve_lower(p, d, b);
         let value = log_z_from_factor(c, b, p, d);
         linalg::solve_upper_t(p, d, b);
@@ -5676,7 +5790,9 @@ impl HoistedMultiGroup {
         let d = self.dim;
         let mut p = vec![0.0; d * d];
         let mut mean = vec![0.0; d];
-        self.assemble_f64_into(src, &mut p, &mut mean)?;
+        if !self.assemble_f64_into(src, &mut p, &mut mean)? {
+            return Ok(FastEval::Fallback);
+        }
         let p_diag: Vec<f64> = (0..d).map(|i| p[i * d + i].abs().max(1.0)).collect();
         if linalg::cholesky_f64(&mut p, d).is_err()
             || (0..d).any(|i| {
@@ -5702,9 +5818,24 @@ impl HoistedMultiGroup {
             if scratch.mg_p.len() < dd {
                 scratch.mg_p.resize(dd, 0.0);
             }
+            if scratch.mg_diag.len() < d {
+                scratch.mg_diag.resize(d, 0.0);
+            }
             let mut y = vec![0.0; d];
-            self.assemble_f64_into(src, &mut scratch.mg_p[..dd], &mut y)?;
-            if fast_cholesky_f64(&mut scratch.mg_p[..dd], d).is_err() {
+            if !self.assemble_f64_into(src, &mut scratch.mg_p[..dd], &mut y)? {
+                return Ok(FastEval::Fallback);
+            }
+            for i in 0..d {
+                scratch.mg_diag[i] = scratch.mg_p[i * d + i].abs().max(1.0);
+            }
+            // Relative pivot guard BEFORE consuming RNG so rank-deficient / cancelled precision
+            // matrices route cleanly through QR / fallback instead of sampling from roundoff noise.
+            if fast_cholesky_f64(&mut scratch.mg_p[..dd], d).is_err()
+                || (0..d).any(|i| {
+                    let lv = scratch.mg_p[i * d + i];
+                    !lv.is_finite() || lv * lv <= 1e-12 * scratch.mg_diag[i]
+                })
+            {
                 return Ok(FastEval::Fallback);
             }
             linalg::solve_lower(&scratch.mg_p[..dd], d, &mut y);
