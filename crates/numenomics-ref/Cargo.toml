@@ -14,11 +14,11 @@ documentation.workspace = true
 readme.workspace = true
 
 [dependencies]
-numenomics-model = { version = "0.9.1", path = "../numenomics-model" }
+numenomics-model = { version = "0.10.0", path = "../numenomics-model" }
 thiserror.workspace = true
 
 [dev-dependencies]
-numenomics-syntax = { version = "0.9.1", path = "../numenomics-syntax" }
+numenomics-syntax = { version = "0.10.0", path = "../numenomics-syntax" }
 
 [lints]
 workspace = true

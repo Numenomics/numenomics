@@ -1,7 +1,7 @@
 [package]
 name = "numenomics-r"
 description = "R bindings for the Numenomics PPL and Cascade Bayesian inference engine"
-version = "0.9.1"
+version = "0.10.0"
 edition = "2024"
 rust-version = "1.101"
 license = "Apache-2.0"

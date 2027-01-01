@@ -27,21 +27,21 @@ pkg-url = "{ repo }/releases/download/v{ version }/numenomics-v{ version }-{ tar
 pkg-fmt = "zip"
 
 [dependencies]
-numenomics-cert = { version = "0.9.1", path = "../numenomics-cert" }
-numenomics-core = { version = "0.9.1", path = "../numenomics-core" }
-numenomics-lower = { version = "0.9.1", path = "../numenomics-lower" }
-numenomics-model = { version = "0.9.1", path = "../numenomics-model" }
-numenomics-passes = { version = "0.9.1", path = "../numenomics-passes" }
-numenomics-ref = { version = "0.9.1", path = "../numenomics-ref" }
-numenomics-stan-import = { version = "0.9.1", path = "../numenomics-stan-import" }
-numenomics-syntax = { version = "0.9.1", path = "../numenomics-syntax" }
+numenomics-cert = { version = "0.10.0", path = "../numenomics-cert" }
+numenomics-core = { version = "0.10.0", path = "../numenomics-core" }
+numenomics-lower = { version = "0.10.0", path = "../numenomics-lower" }
+numenomics-model = { version = "0.10.0", path = "../numenomics-model" }
+numenomics-passes = { version = "0.10.0", path = "../numenomics-passes" }
+numenomics-ref = { version = "0.10.0", path = "../numenomics-ref" }
+numenomics-stan-import = { version = "0.10.0", path = "../numenomics-stan-import" }
+numenomics-syntax = { version = "0.10.0", path = "../numenomics-syntax" }
 parquet = { version = "54", default-features = false, features = ["snap", "flate2", "zstd"] }
 serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-numenomics-algo = { version = "0.9.1", path = "../numenomics-algo", default-features = false }
-numenomics-kernels = { version = "0.9.1", path = "../numenomics-kernels" }
+numenomics-algo = { version = "0.10.0", path = "../numenomics-algo", default-features = false }
+numenomics-kernels = { version = "0.10.0", path = "../numenomics-kernels" }
 
 [lints]
 workspace = true

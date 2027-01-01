@@ -992,7 +992,7 @@ dependencies = [
 
 [[package]]
 name = "numenomics-algo"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "faer",
  "numenomics-core",
@@ -1005,7 +1005,7 @@ dependencies = [
 
 [[package]]
 name = "numenomics-cascade"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "faer",
  "numenomics-algo",
@@ -1023,7 +1023,7 @@ dependencies = [
 
 [[package]]
 name = "numenomics-cert"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "numenomics-core",
  "numenomics-kernels",
@@ -1035,7 +1035,7 @@ dependencies = [
 
 [[package]]
 name = "numenomics-cli"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "numenomics-algo",
  "numenomics-cert",
@@ -1054,7 +1054,7 @@ dependencies = [
 
 [[package]]
 name = "numenomics-core"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "numenomics-kernels",
  "serde",
@@ -1064,7 +1064,7 @@ dependencies = [
 
 [[package]]
 name = "numenomics-diag"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "numenomics-core",
  "serde",
@@ -1074,7 +1074,7 @@ dependencies = [
 
 [[package]]
 name = "numenomics-engine"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "libc",
  "numenomics-algo",
@@ -1097,7 +1097,7 @@ dependencies = [
 
 [[package]]
 name = "numenomics-ffi"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "libc",
  "numenomics-algo",
@@ -1119,7 +1119,7 @@ dependencies = [
 
 [[package]]
 name = "numenomics-gpu"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "numenomics-core",
  "numenomics-diag",
@@ -1132,7 +1132,7 @@ dependencies = [
 
 [[package]]
 name = "numenomics-ir"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "faer",
  "numenomics-core",
@@ -1144,11 +1144,11 @@ dependencies = [
 
 [[package]]
 name = "numenomics-kernels"
-version = "0.9.1"
+version = "0.10.0"
 
 [[package]]
 name = "numenomics-lower"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "numenomics-algo",
  "numenomics-cascade",
@@ -1166,7 +1166,7 @@ dependencies = [
 
 [[package]]
 name = "numenomics-lsp"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "numenomics-model",
  "numenomics-passes",
@@ -1176,7 +1176,7 @@ dependencies = [
 
 [[package]]
 name = "numenomics-model"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "serde",
  "thiserror 2.0.24",
@@ -1184,7 +1184,7 @@ dependencies = [
 
 [[package]]
 name = "numenomics-passes"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "numenomics-algo",
  "numenomics-cert",
@@ -1198,7 +1198,7 @@ dependencies = [
 
 [[package]]
 name = "numenomics-ref"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "numenomics-model",
  "numenomics-syntax",
@@ -1207,7 +1207,7 @@ dependencies = [
 
 [[package]]
 name = "numenomics-sbi"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "faer",
  "libm",
@@ -1222,7 +1222,7 @@ dependencies = [
 
 [[package]]
 name = "numenomics-stan"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "libloading 0.9.1",
  "numenomics-core",
@@ -1233,7 +1233,7 @@ dependencies = [
 
 [[package]]
 name = "numenomics-stan-import"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "numenomics-core",
  "numenomics-model",
@@ -1245,7 +1245,7 @@ dependencies = [
 
 [[package]]
 name = "numenomics-syntax"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "numenomics-model",
  "thiserror 2.0.24",
@@ -1253,7 +1253,7 @@ dependencies = [
 
 [[package]]
 name = "numenomics-wasm"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "numenomics-algo",
  "numenomics-cascade",

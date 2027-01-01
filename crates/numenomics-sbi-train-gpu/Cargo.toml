@@ -3,7 +3,7 @@
 [package]
 name = "numenomics-sbi-train-gpu"
 description = "Decoupled Burn + CubeCL GPU training crate for Numenomics Prism SBI exporting portable .numsbi/v1 artifacts"
-version = "0.9.1"
+version = "0.10.0"
 edition = "2024"
 rust-version = "1.101"
 license = "Apache-2.0"
