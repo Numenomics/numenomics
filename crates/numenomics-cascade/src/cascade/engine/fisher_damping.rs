@@ -41,7 +41,9 @@
 //!      (`warmup_terminates_bounded`, `warmup_no_overhead_when_clean`,
 //!      `end_to_end_fisher_damped_warmup_invariant`).
 
-use faer::{Accum, Mat, MatRef, Par};
+use faer::linalg::matmul::triangular::{self as tri_matmul, BlockStructure};
+use faer::linalg::triangular_inverse::invert_lower_triangular as faer_invert_lower;
+use faer::{Accum, Mat, MatMut, MatRef, Par};
 use numenomics_algo::nuts::{LowRankDiagMetric, MAX_DENSE_SPD_DIM, PooledChainState};
 use numenomics_core::simd;
 
@@ -66,6 +68,12 @@ pub const DEFAULT_DAMPING_GAMMA: f64 = 0.5;
 
 /// Minimum Ledoit-Wolf shrinkage intensity floor ensuring `α > 0` strictly.
 pub const DEFAULT_MIN_SHRINKAGE_ALPHA: f64 = 1e-4;
+
+/// Dimension threshold above which [`empirical_fisher`], [`invert_lower_triangular`],
+/// [`gram_cct`], and whitened Fisher congruence dispatch to `faer` triangular BLAS-3
+/// (`Par::Seq`). Below `64`, scalar loops cost `< 20 µs` and stay bit-identical to the
+/// reference path across all low/medium-D targets.
+const FAER_FISHER_MIN_DIM: usize = 64;
 
 /// Configuration for certified statistical Fisher shrinkage & generalized-eigenvalue
 /// spectral damping (`Cascade.Metrics.FisherDamping`).
@@ -290,6 +298,80 @@ pub struct WarmupDisagreementMetrics {
     pub metric_shift_ratio: f64,
 }
 
+/// Compute symmetric empirical Fisher `F = (1 / m) G^T G` from a contiguous row-major
+/// `m x dim` slice of finite vectors using `faer` triangular SYRK (`Par::Seq`) for
+/// `dim >= FAER_FISHER_MIN_DIM`, `faer` full matmul for `16 <= dim < FAER_FISHER_MIN_DIM`,
+/// and scalar loops for `dim < 16`.
+fn empirical_fisher_from_flat(g_flat: &[f64], m: usize, dim: usize) -> Vec<f64> {
+    if dim == 0 || m == 0 {
+        return vec![0.0_f64; dim * dim];
+    }
+    let inv_m = (m as f64).recip();
+    let mut f = vec![0.0_f64; dim * dim];
+    if dim >= FAER_FISHER_MIN_DIM && m >= 16 {
+        let g_mat = MatRef::from_row_major_slice(g_flat, m, dim);
+        let mut out = Mat::<f64>::zeros(dim, dim);
+        tri_matmul::matmul(
+            out.as_mut(),
+            BlockStructure::TriangularLower,
+            Accum::Replace,
+            g_mat.transpose(),
+            BlockStructure::Rectangular,
+            g_mat,
+            BlockStructure::Rectangular,
+            inv_m,
+            Par::Seq,
+        );
+        simd::vzeroupper();
+        for i in 0..dim {
+            f[i * dim + i] = out[(i, i)].max(0.0);
+            for j in 0..i {
+                let v = out[(i, j)];
+                f[i * dim + j] = v;
+                f[j * dim + i] = v;
+            }
+        }
+    } else if dim >= 16 && m >= 16 {
+        let g_mat = MatRef::from_row_major_slice(g_flat, m, dim);
+        let mut out = Mat::<f64>::zeros(dim, dim);
+        faer::linalg::matmul::matmul(
+            out.as_mut(),
+            Accum::Replace,
+            g_mat.transpose(),
+            g_mat,
+            inv_m,
+            Par::Seq,
+        );
+        for i in 0..dim {
+            f[i * dim + i] = out[(i, i)].max(0.0);
+            for j in 0..i {
+                let v = 0.5 * (out[(i, j)] + out[(j, i)]);
+                f[i * dim + j] = v;
+                f[j * dim + i] = v;
+            }
+        }
+    } else {
+        for g in g_flat.chunks_exact(dim) {
+            for i in 0..dim {
+                let gi = g[i];
+                let row = i * dim;
+                for j in 0..=i {
+                    f[row + j] += gi * g[j];
+                }
+            }
+        }
+        for i in 0..dim {
+            f[i * dim + i] = (f[i * dim + i] * inv_m).max(0.0);
+            for j in 0..i {
+                let v = f[i * dim + j] * inv_m;
+                f[i * dim + j] = v;
+                f[j * dim + i] = v;
+            }
+        }
+    }
+    f
+}
+
 /// Compute the empirical Fisher score-covariance matrix `F = (1 / m) ∑_k g_k g_kᵀ`
 /// (`empiricalFisher` in Lean) over all finite `dim`-length gradient vectors.
 ///
@@ -310,48 +392,30 @@ pub fn empirical_fisher(grads: &[Vec<f64>], dim: usize) -> (Vec<f64>, usize) {
     if m == 0 {
         return (vec![0.0; dim * dim], 0);
     }
-    let inv_m = (m as f64).recip();
-    let mut f = vec![0.0_f64; dim * dim];
     if dim >= 16 && m >= 16 {
         let mut g_flat = Vec::with_capacity(m * dim);
         for g in &valid {
             g_flat.extend_from_slice(g);
         }
-        let g_mat = MatRef::from_row_major_slice(&g_flat, m, dim);
-        let mut out = Mat::<f64>::zeros(dim, dim);
-        faer::linalg::matmul::matmul(
-            out.as_mut(),
-            Accum::Replace,
-            g_mat.transpose(),
-            g_mat,
-            inv_m,
-            Par::Seq,
-        );
+        return (empirical_fisher_from_flat(&g_flat, m, dim), m);
+    }
+    let inv_m = (m as f64).recip();
+    let mut f = vec![0.0_f64; dim * dim];
+    for g in &valid {
         for i in 0..dim {
-            f[i * dim + i] = out[(i, i)].max(0.0);
-            for j in 0..i {
-                let v = 0.5 * (out[(i, j)] + out[(j, i)]);
-                f[i * dim + j] = v;
-                f[j * dim + i] = v;
+            let gi = g[i];
+            let row = i * dim;
+            for j in 0..=i {
+                f[row + j] += gi * g[j];
             }
         }
-    } else {
-        for g in &valid {
-            for i in 0..dim {
-                let gi = g[i];
-                let row = i * dim;
-                for j in 0..=i {
-                    f[row + j] += gi * g[j];
-                }
-            }
-        }
-        for i in 0..dim {
-            f[i * dim + i] = (f[i * dim + i] * inv_m).max(0.0);
-            for j in 0..i {
-                let v = f[i * dim + j] * inv_m;
-                f[i * dim + j] = v;
-                f[j * dim + i] = v;
-            }
+    }
+    for i in 0..dim {
+        f[i * dim + i] = (f[i * dim + i] * inv_m).max(0.0);
+        for j in 0..i {
+            let v = f[i * dim + j] * inv_m;
+            f[i * dim + j] = v;
+            f[j * dim + i] = v;
         }
     }
     (f, m)
@@ -578,6 +642,69 @@ pub fn clamp_eigen(lo: f64, hi: f64, gamma: f64, lam: f64) -> f64 {
     }
 }
 
+/// Flat-slice counterpart to [`ledoit_wolf_shrunk_fisher_to_identity`] avoiding `m` inner `Vec`
+/// allocations for contiguous `m x dim` finite row-major buffers.
+fn ledoit_wolf_shrunk_fisher_to_identity_flat(
+    g_flat: &[f64],
+    m: usize,
+    dim: usize,
+    min_alpha: f64,
+) -> ShrunkFisher {
+    let alpha_floor = if min_alpha.is_finite() {
+        min_alpha.clamp(1e-6, 1.0)
+    } else {
+        DEFAULT_MIN_SHRINKAGE_ALPHA
+    };
+    if dim == 0 {
+        return ShrunkFisher {
+            matrix: Vec::new(),
+            dim: 0,
+            n_samples: 0,
+            alpha: 1.0,
+            tau: 1.0,
+            raw_trace: 0.0,
+            shrunk_trace: 0.0,
+        };
+    }
+
+    let f = empirical_fisher_from_flat(g_flat, m, dim);
+    let raw_trace: f64 = (0..dim).map(|i| f[i * dim + i]).sum();
+    let d_f = dim as f64;
+
+    let alpha = if m <= 1 || !raw_trace.is_finite() || raw_trace <= 0.0 {
+        1.0
+    } else {
+        let m_f = m as f64;
+        let norm_f_sq: f64 = f.iter().map(|&v| v * v).sum();
+        let mut sum_norm4 = 0.0_f64;
+        for row in g_flat.chunks_exact(dim) {
+            let n2 = simd::dot(row, row);
+            sum_norm4 += n2 * n2;
+        }
+        let phi_hat = ((sum_norm4 / m_f) - norm_f_sq).max(0.0) / m_f;
+        let gamma_hat = (norm_f_sq - 2.0 * raw_trace + d_f).max(0.0);
+        if !phi_hat.is_finite() || !gamma_hat.is_finite() || gamma_hat <= 1e-30 * norm_f_sq.max(1.0)
+        {
+            1.0
+        } else {
+            (phi_hat / gamma_hat).clamp(alpha_floor, 1.0)
+        }
+    };
+
+    let matrix = shrunk_fisher(&f, dim, alpha, 1.0);
+    let shrunk_trace: f64 = (0..dim).map(|i| matrix[i * dim + i]).sum();
+
+    ShrunkFisher {
+        matrix,
+        dim,
+        n_samples: m,
+        alpha,
+        tau: 1.0,
+        raw_trace,
+        shrunk_trace,
+    }
+}
+
 /// Invert a row-major lower-triangular matrix `L` (`L_{ii} > 0`), returning row-major `L⁻¹`.
 fn invert_lower_triangular(l: &[f64], dim: usize) -> Option<Vec<f64>> {
     if dim == 0 || l.len() != dim * dim {
@@ -593,6 +720,21 @@ fn invert_lower_triangular(l: &[f64], dim: usize) -> Option<Vec<f64>> {
                 return None;
             }
         }
+    }
+    if dim >= FAER_FISHER_MIN_DIM {
+        let mut l_inv = vec![0.0_f64; dim * dim];
+        faer_invert_lower(
+            MatMut::from_row_major_slice_mut(&mut l_inv, dim, dim),
+            MatRef::from_row_major_slice(l, dim, dim),
+            Par::Seq,
+        );
+        simd::vzeroupper();
+        for i in 0..dim {
+            for j in (i + 1)..dim {
+                l_inv[i * dim + j] = 0.0;
+            }
+        }
+        return simd::all_finite(&l_inv).then_some(l_inv);
     }
     let mut l_inv = vec![0.0_f64; dim * dim];
     let mut col = vec![0.0_f64; dim];
@@ -643,7 +785,30 @@ fn matmul_sq(a: &[f64], b: &[f64], dim: usize) -> Vec<f64> {
 /// Compute symmetric Gram matrix `C * Cᵀ` for row-major `dim x dim` matrix `C` (`Par::Seq`).
 fn gram_cct(c: &[f64], dim: usize) -> Vec<f64> {
     let mut out = vec![0.0_f64; dim * dim];
-    if dim >= 16 {
+    if dim >= FAER_FISHER_MIN_DIM {
+        let c_ref = MatRef::from_row_major_slice(c, dim, dim);
+        let mut g_mat = Mat::<f64>::zeros(dim, dim);
+        tri_matmul::matmul(
+            g_mat.as_mut(),
+            BlockStructure::TriangularLower,
+            Accum::Replace,
+            c_ref,
+            BlockStructure::Rectangular,
+            c_ref.transpose(),
+            BlockStructure::Rectangular,
+            1.0,
+            Par::Seq,
+        );
+        simd::vzeroupper();
+        for i in 0..dim {
+            out[i * dim + i] = g_mat[(i, i)];
+            for j in 0..i {
+                let v = g_mat[(i, j)];
+                out[i * dim + j] = v;
+                out[j * dim + i] = v;
+            }
+        }
+    } else if dim >= 16 {
         let c_ref = MatRef::from_row_major_slice(c, dim, dim);
         let mut g_mat = Mat::<f64>::zeros(dim, dim);
         faer::linalg::matmul::matmul(
@@ -677,27 +842,17 @@ fn gram_cct(c: &[f64], dim: usize) -> Vec<f64> {
     out
 }
 
-/// Compute the pulled-back generalized-eigenvalue spectrally damped precision metric
-/// `M_full = L * dampedMatrix(L⁻¹ F L⁻ᵀ, lo, hi, γ) * Lᵀ` and its exact inverse
-/// `M_full⁻¹ = L⁻ᵀ * dampedMatrixInv(L⁻¹ F L⁻ᵀ, lo, hi, γ) * L⁻¹`
-/// (`generalizedDampedMetric` in Lean).
-///
-/// Arguments:
-/// - `base_chol_l`: row-major `dim x dim` invertible lower-triangular Cholesky factor `L`
-///   of the base SPD precision metric `B = L Lᵀ` (`L_{ii} > 0`).
-/// - `fisher`: row-major `dim x dim` symmetric Fisher matrix `F`.
-/// - `lo`, `hi`, `gamma`: spectral damping bounds (`0 < lo <= hi`, `gamma >= 0`).
-///
-/// Returns `None` if dimensions mismatch, parameters violate preconditions, `L` is singular,
-/// or any intermediate value is non-finite.
-#[must_use]
-pub fn generalized_damped_metric(
+/// Shared implementation of [`generalized_damped_metric`] with optional `precision` Gram skip
+/// (used by [`fit_whitened_fisher_damped_metric`], which only consumes `inv_mass` and `damped_eigs`).
+#[allow(clippy::too_many_lines)]
+fn generalized_damped_metric_impl(
     base_chol_l: &[f64],
     fisher: &[f64],
     dim: usize,
     lo: f64,
     hi: f64,
     gamma: f64,
+    compute_precision: bool,
 ) -> Option<GeneralizedDampedMetric> {
     if dim == 0
         || base_chol_l.len() != dim * dim
@@ -753,15 +908,56 @@ pub fn generalized_damped_metric(
         }
         t
     };
-    let tmp = matmul_sq(&l_inv, &f_sym, dim);
-    let mut a = matmul_sq(&tmp, &l_inv_t, dim);
-    for i in 0..dim {
-        for j in 0..i {
-            let v = 0.5 * (a[i * dim + j] + a[j * dim + i]);
-            a[i * dim + j] = v;
-            a[j * dim + i] = v;
+    let a = if dim >= FAER_FISHER_MIN_DIM {
+        let l_inv_ref = MatRef::from_row_major_slice(&l_inv, dim, dim);
+        let f_ref = MatRef::from_row_major_slice(&f_sym, dim, dim);
+        let mut tmp = Mat::<f64>::zeros(dim, dim);
+        tri_matmul::matmul(
+            tmp.as_mut(),
+            BlockStructure::Rectangular,
+            Accum::Replace,
+            l_inv_ref,
+            BlockStructure::TriangularLower,
+            f_ref,
+            BlockStructure::Rectangular,
+            1.0,
+            Par::Seq,
+        );
+        let mut a_mat = Mat::<f64>::zeros(dim, dim);
+        tri_matmul::matmul(
+            a_mat.as_mut(),
+            BlockStructure::TriangularLower,
+            Accum::Replace,
+            tmp.as_ref(),
+            BlockStructure::Rectangular,
+            l_inv_ref.transpose(),
+            BlockStructure::TriangularUpper,
+            1.0,
+            Par::Seq,
+        );
+        simd::vzeroupper();
+        let mut a_row = vec![0.0_f64; dim * dim];
+        for i in 0..dim {
+            a_row[i * dim + i] = a_mat[(i, i)];
+            for j in 0..i {
+                let v = a_mat[(i, j)];
+                a_row[i * dim + j] = v;
+                a_row[j * dim + i] = v;
+            }
         }
-    }
+        a_row
+    } else {
+        let tmp = matmul_sq(&l_inv, &f_sym, dim);
+        let mut a_row = matmul_sq(&tmp, &l_inv_t, dim);
+        for i in 0..dim {
+            for j in 0..i {
+                let v = 0.5 * (a_row[i * dim + j] + a_row[j * dim + i]);
+                a_row[i * dim + j] = v;
+                a_row[j * dim + i] = v;
+            }
+        }
+        a_row
+    };
     if !simd::all_finite(&a) {
         return None;
     }
@@ -795,17 +991,29 @@ pub fn generalized_damped_metric(
     // Factorized congruence reconstruction:
     // - `C_fwd = L Q diag(φ^{1/2})`  => `M_full    = C_fwd C_fwdᵀ = L D Lᵀ`
     // - `C_inv = L⁻ᵀ Q diag(φ^{-1/2})` => `M_full⁻¹ = C_inv C_invᵀ = L⁻ᵀ D⁻¹ L⁻¹`
-    let mut c_fwd = matmul_sq(&l_clean, &q, dim);
+    let precision = if compute_precision {
+        let mut c_fwd = matmul_sq(&l_clean, &q, dim);
+        for i in 0..dim {
+            for k in 0..dim {
+                c_fwd[i * dim + k] *= sqrt_damped[k];
+            }
+        }
+        let p = gram_cct(&c_fwd, dim);
+        if !simd::all_finite(&p) {
+            return None;
+        }
+        p
+    } else {
+        Vec::new()
+    };
     let mut c_inv = matmul_sq(&l_inv_t, &q, dim);
     for i in 0..dim {
         for k in 0..dim {
-            c_fwd[i * dim + k] *= sqrt_damped[k];
             c_inv[i * dim + k] *= inv_sqrt_damped[k];
         }
     }
-    let precision = gram_cct(&c_fwd, dim);
     let inv_mass = gram_cct(&c_inv, dim);
-    if !simd::all_finite(&precision) || !simd::all_finite(&inv_mass) {
+    if !simd::all_finite(&inv_mass) {
         return None;
     }
 
@@ -818,6 +1026,31 @@ pub fn generalized_damped_metric(
         log_det_base,
         log_det_precision: log_det_base + log_det_damped,
     })
+}
+
+/// Compute the pulled-back generalized-eigenvalue spectrally damped precision metric
+/// `M_full = L * dampedMatrix(L⁻¹ F L⁻ᵀ, lo, hi, γ) * Lᵀ` and its exact inverse
+/// `M_full⁻¹ = L⁻ᵀ * dampedMatrixInv(L⁻¹ F L⁻ᵀ, lo, hi, γ) * L⁻¹`
+/// (`generalizedDampedMetric` in Lean).
+///
+/// Arguments:
+/// - `base_chol_l`: row-major `dim x dim` invertible lower-triangular Cholesky factor `L`
+///   of the base SPD precision metric `B = L Lᵀ` (`L_{ii} > 0`).
+/// - `fisher`: row-major `dim x dim` symmetric Fisher matrix `F`.
+/// - `lo`, `hi`, `gamma`: spectral damping bounds (`0 < lo <= hi`, `gamma >= 0`).
+///
+/// Returns `None` if dimensions mismatch, parameters violate preconditions, `L` is singular,
+/// or any intermediate value is non-finite.
+#[must_use]
+pub fn generalized_damped_metric(
+    base_chol_l: &[f64],
+    fisher: &[f64],
+    dim: usize,
+    lo: f64,
+    hi: f64,
+    gamma: f64,
+) -> Option<GeneralizedDampedMetric> {
+    generalized_damped_metric_impl(base_chol_l, fisher, dim, lo, hi, gamma, true)
 }
 
 /// Extract the row-major lower-triangular Cholesky factor `L` of the base SPD precision
@@ -1084,32 +1317,32 @@ pub fn fit_whitened_fisher_damped_metric(
     let sqrt_d: Vec<f64> = inv_mass_diag.iter().map(|v| v.sqrt()).collect();
     let inv_sqrt_d: Vec<f64> = sqrt_d.iter().map(|s| s.recip()).collect();
 
-    let mut u_samples: Vec<Vec<f64>> = Vec::with_capacity(n);
-    let mut v_samples: Vec<Vec<f64>> = Vec::with_capacity(n);
-    for &t in &valid_idx {
-        let mut u = vec![0.0_f64; dim];
-        let mut v = vec![0.0_f64; dim];
+    let mut u_flat = vec![0.0_f64; n * dim];
+    let mut v_flat = vec![0.0_f64; n * dim];
+    for (row_idx, &t) in valid_idx.iter().enumerate() {
+        let q_row = &positions[t];
+        let g_row = &grads[t];
+        let u_row = &mut u_flat[row_idx * dim..(row_idx + 1) * dim];
+        let v_row = &mut v_flat[row_idx * dim..(row_idx + 1) * dim];
         for j in 0..dim {
             let qj = match q_bounds[j] {
-                Some((lo_b, hi_b)) => positions[t][j].clamp(lo_b, hi_b),
-                None => positions[t][j],
+                Some((lo_b, hi_b)) => q_row[j].clamp(lo_b, hi_b),
+                None => q_row[j],
             };
             let gj = match g_bounds[j] {
-                Some((lo_b, hi_b)) => grads[t][j].clamp(lo_b, hi_b),
-                None => grads[t][j],
+                Some((lo_b, hi_b)) => g_row[j].clamp(lo_b, hi_b),
+                None => g_row[j],
             };
-            u[j] = (qj - mean_q[j]) * inv_sqrt_d[j];
-            v[j] = (gj - mean_g[j]) * sqrt_d[j];
+            u_row[j] = (qj - mean_q[j]) * inv_sqrt_d[j];
+            v_row[j] = (gj - mean_g[j]) * sqrt_d[j];
         }
-        u_samples.push(u);
-        v_samples.push(v);
     }
 
     // Shrink toward unit identity `τ = 1.0` in `D`-whitened space (`shrunkFisher_posDef`
     // holds for every `τ > 0`): prevents `tr/d ≫ 1` on strongly correlated targets from
     // inflating the narrow eigenvalue, while retaining exact primal/inverse Rayleigh sandwiches.
-    let shrunk_u = ledoit_wolf_shrunk_fisher_to_identity(&u_samples, dim, cfg.min_alpha);
-    let shrunk_v = ledoit_wolf_shrunk_fisher_to_identity(&v_samples, dim, cfg.min_alpha);
+    let shrunk_u = ledoit_wolf_shrunk_fisher_to_identity_flat(&u_flat, n, dim, cfg.min_alpha);
+    let shrunk_v = ledoit_wolf_shrunk_fisher_to_identity_flat(&v_flat, n, dim, cfg.min_alpha);
     if !shrunk_u.raw_trace.is_finite()
         || shrunk_u.raw_trace <= 0.0
         || !shrunk_v.raw_trace.is_finite()
@@ -1119,7 +1352,7 @@ pub fn fit_whitened_fisher_damped_metric(
     }
 
     // Factor `C_u = L_cu L_cuᵀ`, invert to `B_u = C_u⁻¹`, and Cholesky-factor `B_u = L_u L_uᵀ`.
-    let mut l_cu = shrunk_u.matrix.clone();
+    let mut l_cu = shrunk_u.matrix;
     numenomics_ir::linalg::cholesky_f64(&mut l_cu, dim).ok()?;
     for i in 0..dim {
         if !l_cu[i * dim + i].is_finite() || l_cu[i * dim + i] <= 1e-15 {
@@ -1140,7 +1373,15 @@ pub fn fit_whitened_fisher_damped_metric(
         }
     }
 
-    let damped = generalized_damped_metric(&b_u, &shrunk_v.matrix, dim, cfg.lo, cfg.hi, cfg.gamma)?;
+    let damped = generalized_damped_metric_impl(
+        &b_u,
+        &shrunk_v.matrix,
+        dim,
+        cfg.lo,
+        cfg.hi,
+        cfg.gamma,
+        false,
+    )?;
 
     let mut min_eig = f64::INFINITY;
     let mut max_eig = 0.0_f64;
@@ -1148,11 +1389,12 @@ pub fn fit_whitened_fisher_damped_metric(
         min_eig = min_eig.min(phi);
         max_eig = max_eig.max(phi);
     }
+    let m_u_inv = damped.inv_mass;
 
     // Pull back to original coordinates: `M⁻¹ = D^{1/2} M_{u,inv} D^{1/2}`.
     // If `M_{u,inv}` is already close to identity (max eigenvalue deviation < 0.05), keep
     // the zero-overhead diagonal fast path.
-    let m_u_eigs = linalg::sym_eigvals(&damped.inv_mass, dim);
+    let m_u_eigs = linalg::sym_eigvals(&m_u_inv, dim);
     let max_m_u_dev = m_u_eigs
         .iter()
         .map(|&e| (e - 1.0).abs())
@@ -1163,7 +1405,7 @@ pub fn fit_whitened_fisher_damped_metric(
         let mut inv_mass_orig = vec![0.0_f64; dim * dim];
         for i in 0..dim {
             for j in 0..=i {
-                let val = sqrt_d[i] * damped.inv_mass[i * dim + j] * sqrt_d[j];
+                let val = sqrt_d[i] * m_u_inv[i * dim + j] * sqrt_d[j];
                 inv_mass_orig[i * dim + j] = val;
                 inv_mass_orig[j * dim + i] = val;
             }
@@ -1968,5 +2210,142 @@ mod tests {
     #[should_panic(expected = "shrunk_fisher requires finite alpha in (0, 1]")]
     fn shrunk_fisher_rejects_nan_alpha() {
         let _ = shrunk_fisher(&[1.0, 0.0, 0.0, 1.0], 2, f64::NAN, 1.0);
+    }
+
+    #[test]
+    fn high_dim_cholesky_congruence_matches_reference_generalized_damped_metric() {
+        // Verify `fit_whitened_fisher_damped_metric` (`faer` SYRK + triangular congruence)
+        // matches the reference `generalized_damped_metric(chol(C_u^{-1}), F_v)` contract to
+        // `< 1e-10` across `dim = 8` (scalar path) and `dim = 64` (`faer` high-D path), and
+        // verify `invert_lower_triangular` and SYRK `empirical_fisher`.
+        let cfg = FisherDampingConfig::default();
+        for &dim in &[8_usize, 64_usize] {
+            let n = 6 * dim;
+            let mut rng = sampling::stream(
+                0xF15E_0020 + dim as u64,
+                PhaseDomain::Pilot,
+                dim as u64,
+                StreamTag::Proposal,
+                7,
+            );
+            let inv_mass_diag: Vec<f64> = (0..dim).map(|j| 0.5 + 0.1 * ((j % 5) as f64)).collect();
+            let mut pos = Vec::with_capacity(n);
+            let mut grad = Vec::with_capacity(n);
+            for _ in 0..n {
+                let z0 = rng.normal_f64();
+                let q: Vec<f64> = (0..dim)
+                    .map(|_j| 0.4 * z0 + 0.5 * rng.normal_f64())
+                    .collect();
+                let g: Vec<f64> = (0..dim)
+                    .map(|j| -q[j] - 0.25 * q[(j + 1) % dim] + 0.15 * rng.normal_f64())
+                    .collect();
+                pos.push(q);
+                grad.push(g);
+            }
+
+            // 1. Verify `empirical_fisher` SYRK vs direct outer-product sum.
+            let (f_syrk, m_cnt) = empirical_fisher(&grad, dim);
+            assert_eq!(m_cnt, n);
+            let mut f_ref = vec![0.0_f64; dim * dim];
+            for g in &grad {
+                for i in 0..dim {
+                    for j in 0..dim {
+                        f_ref[i * dim + j] += g[i] * g[j];
+                    }
+                }
+            }
+            for v in &mut f_ref {
+                *v /= n as f64;
+            }
+            for k in 0..dim * dim {
+                assert!(
+                    (f_syrk[k] - f_ref[k]).abs() <= 1e-12 * f_ref[k].abs().max(1.0),
+                    "dim={dim}: empirical_fisher SYRK mismatch at {k}: {} vs {}",
+                    f_syrk[k],
+                    f_ref[k]
+                );
+            }
+
+            // 2. Verify `invert_lower_triangular` satisfies `L * L^{-1} == I`.
+            let shrunk_f = ledoit_wolf_shrunk_fisher_to_identity(&grad, dim, cfg.min_alpha);
+            let mut l_f = shrunk_f.matrix.clone();
+            numenomics_ir::linalg::cholesky_f64(&mut l_f, dim).unwrap();
+            let l_inv = invert_lower_triangular(&l_f, dim).expect("invert_lower_triangular");
+            let prod = matmul_sq(&l_f, &l_inv, dim);
+            for i in 0..dim {
+                for j in 0..dim {
+                    let want = if i == j { 1.0 } else { 0.0 };
+                    assert!(
+                        (prod[i * dim + j] - want).abs() < 1e-11,
+                        "dim={dim}: L * L^-1 mismatch at ({i},{j}): {}",
+                        prod[i * dim + j]
+                    );
+                }
+            }
+
+            // 3. Verify `fit_whitened_fisher_damped_metric` matches explicit
+            //    `generalized_damped_metric(chol(C_u^{-1}), F_v)` reference on random vectors.
+            let promoted =
+                fit_whitened_fisher_damped_metric(&pos, &grad, &inv_mass_diag, &cfg, 100)
+                    .expect("promoted fit");
+
+            // Reference computation via explicit `chol_inverse(C_u) -> chol(B_u) -> generalized_damped_metric`.
+            let sqrt_d: Vec<f64> = inv_mass_diag.iter().map(|v| v.sqrt()).collect();
+            let inv_sqrt_d: Vec<f64> = sqrt_d.iter().map(|s| s.recip()).collect();
+            let mut mean_q = vec![0.0_f64; dim];
+            let mut mean_g = vec![0.0_f64; dim];
+            for t in 0..n {
+                for j in 0..dim {
+                    mean_q[j] += pos[t][j] / n as f64;
+                    mean_g[j] += grad[t][j] / n as f64;
+                }
+            }
+            let u_rows: Vec<Vec<f64>> = (0..n)
+                .map(|t| {
+                    (0..dim)
+                        .map(|j| (pos[t][j] - mean_q[j]) * inv_sqrt_d[j])
+                        .collect()
+                })
+                .collect();
+            let v_rows: Vec<Vec<f64>> = (0..n)
+                .map(|t| {
+                    (0..dim)
+                        .map(|j| (grad[t][j] - mean_g[j]) * sqrt_d[j])
+                        .collect()
+                })
+                .collect();
+            let su = ledoit_wolf_shrunk_fisher_to_identity(&u_rows, dim, cfg.min_alpha);
+            let sv = ledoit_wolf_shrunk_fisher_to_identity(&v_rows, dim, cfg.min_alpha);
+            let mut l_cu = su.matrix.clone();
+            numenomics_ir::linalg::cholesky_f64(&mut l_cu, dim).unwrap();
+            let mut b_u = linalg::chol_inverse(&l_cu, dim);
+            numenomics_ir::linalg::cholesky_f64(&mut b_u, dim).unwrap();
+            let ref_damped =
+                generalized_damped_metric(&b_u, &sv.matrix, dim, cfg.lo, cfg.hi, cfg.gamma)
+                    .expect("reference damped");
+            let mut ref_full = vec![0.0_f64; dim * dim];
+            for i in 0..dim {
+                for j in 0..dim {
+                    ref_full[i * dim + j] =
+                        sqrt_d[i] * ref_damped.inv_mass[i * dim + j] * sqrt_d[j];
+                }
+            }
+
+            let mut got_v = vec![0.0_f64; dim];
+            for _ in 0..16 {
+                let x: Vec<f64> = (0..dim).map(|_| rng.normal_f64()).collect();
+                promoted.metric.apply_inv_mass(&x, &mut got_v);
+                for i in 0..dim {
+                    let want = simd::dot(&ref_full[i * dim..(i + 1) * dim], &x);
+                    let diff = (got_v[i] - want).abs();
+                    assert!(
+                        diff <= 1e-10 * want.abs().max(1.0),
+                        "dim={dim} coord {i}: Cholesky congruence {} vs ref {} (diff {diff:.3e})",
+                        got_v[i],
+                        want
+                    );
+                }
+            }
+        }
     }
 }

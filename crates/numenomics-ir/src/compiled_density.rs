@@ -27,8 +27,9 @@ use crate::array_map::{ArrayMap, CmpOp, CondBranch, ConstMatrix};
 use crate::fused_mlp::{DenseHead, FusedDenseMlp};
 use crate::graph::{
     BinOp, CondBranchFactorSpec, Expr, FactorGraph, FactorKind, LinearGaussianSpec, LocalTape,
-    NoiseKind, OffsetKind, TNode, UnOp,
+    NoiseKind, OffsetKind, SlotSource, TNode, UnOp,
 };
+use crate::planner::gaussian::FastEval;
 use crate::program::{
     HvpScratch, Index, Program, ProgramBuilder, ProgramScratch, Row, arrange, node_id,
 };
@@ -39,6 +40,23 @@ use numenomics_core::special::{self, HALF_LN_2PI};
 const MAX_QR_ATOMS: usize = 512;
 /// Largest number of atoms per row for which rows of equal width run side by side.
 const MAX_COLUMN_WIDTH: usize = 4;
+
+/// Zero-allocation slice-backed [`SlotSource`] over constrained slots in [`ProgramScratch::vals`].
+struct SliceSlotSource<'a> {
+    slots: &'a [f64],
+}
+
+impl SlotSource<f64> for SliceSlotSource<'_> {
+    #[inline]
+    fn slot(&self, s: usize) -> f64 {
+        self.slots[s]
+    }
+
+    #[inline]
+    fn disc(&self, _s: usize) -> i64 {
+        0
+    }
+}
 
 /// Domain of scales, rates, shapes and positive outcomes.
 const POSITIVE: (f64, f64) = (0.0, f64::INFINITY);
@@ -263,6 +281,29 @@ impl CompiledDensity {
         b.finish()
     }
 
+    /// Compile all non-[`FactorKind::GaussianMarginal`] factors (together with all elementwise
+    /// parameter transforms and log-Jacobians) into a [`CompiledDensity`].
+    ///
+    /// Used by Stage-0 reduced-graph evaluation to execute every non-marginal factor in batched
+    /// SIMD while dispatching each [`FactorKind::GaussianMarginal`] directly to its precompiled
+    /// fast path with zero per-call heap allocation.
+    ///
+    /// # Errors
+    /// Returns the reason if any variable transform or non-marginal factor kind is not covered.
+    pub fn compile_non_gaussian_marginals(graph: &FactorGraph) -> Result<Self, String> {
+        let mut b = DensityBuilder::new(graph)?;
+        for f in graph.factors() {
+            if matches!(f.kind, FactorKind::GaussianMarginal(_)) {
+                continue;
+            }
+            let map = b.program.import(&f.tape)?;
+            let args: Vec<u32> = f.args.iter().map(|&a| map[a as usize]).collect();
+            b.factor(&f.kind, &args)
+                .map_err(|e| format!("factor `{}`: {e}", f.label))?;
+        }
+        b.finish()
+    }
+
     /// Number of unconstrained coordinates.
     #[must_use]
     pub const fn dim(&self) -> usize {
@@ -463,6 +504,121 @@ impl CompiledDensity {
         } else {
             grad.fill(0.0);
             f64::NEG_INFINITY
+        }
+    }
+
+    /// Evaluate the combined log-density of this compiled non-marginal density plus the
+    /// [`FactorKind::GaussianMarginal`] factors at `gm_indices` in `red`.
+    ///
+    /// Returns `None` if any marginal factor has no compiled fast path, requests a fail-closed
+    /// fallback (e.g., `#391` Schur SPD cancellation), or raises an evaluation error; the caller
+    /// must then fall back to [`FactorGraph::eval_log_density`].
+    #[must_use]
+    pub fn eval_log_density_with_gaussian_marginals(
+        &self,
+        red: &FactorGraph,
+        gm_indices: &[usize],
+        theta: &[f64],
+        scratch: &mut DensityScratch,
+    ) -> Option<f64> {
+        if theta.len() != self.dim
+            || red.dim() != self.dim
+            || red.n_discrete() != 0
+            || red.n_slots() != self.dim
+        {
+            return None;
+        }
+        if !simd::all_finite(theta) {
+            return Some(f64::NEG_INFINITY);
+        }
+        let lj = self.forward::<false>(theta, scratch);
+        let mut lp = finite_or_rejected(self.objective::<false>(lj, scratch));
+        if lp == f64::NEG_INFINITY {
+            return Some(f64::NEG_INFINITY);
+        }
+        let src = SliceSlotSource {
+            slots: &scratch.program.vals[..self.dim],
+        };
+        for &fi in gm_indices {
+            let fp = red.gaussian_fast_path(fi)?;
+            match fp.eval_val_f64(&src).ok()? {
+                FastEval::Ok(v) => {
+                    if !v.is_finite() {
+                        return Some(f64::NEG_INFINITY);
+                    }
+                    lp += v;
+                }
+                FastEval::Fallback => return None,
+            }
+        }
+        Some(finite_or_rejected(lp))
+    }
+
+    /// Evaluate the combined log-density and exact gradient of this compiled non-marginal density
+    /// plus the [`FactorKind::GaussianMarginal`] factors at `gm_indices` in `red`, with zero
+    /// per-evaluation heap allocation.
+    ///
+    /// Returns `None` if any marginal factor has no compiled fast path, requests a fail-closed
+    /// fallback (e.g., `#391` Schur SPD cancellation), or raises an evaluation error; the caller
+    /// must then fall back to [`FactorGraph::eval_log_density_grad`].
+    pub fn eval_log_density_grad_with_gaussian_marginals(
+        &self,
+        red: &FactorGraph,
+        gm_indices: &[usize],
+        theta: &[f64],
+        grad: &mut [f64],
+        scratch: &mut DensityScratch,
+    ) -> Option<f64> {
+        if theta.len() != self.dim
+            || grad.len() != self.dim
+            || red.dim() != self.dim
+            || red.n_discrete() != 0
+            || red.n_slots() != self.dim
+        {
+            return None;
+        }
+        if !simd::all_finite(theta) {
+            grad.fill(0.0);
+            return Some(f64::NEG_INFINITY);
+        }
+        let lj = self.forward::<true>(theta, scratch);
+        self.program.clear_adjoints(&mut scratch.program);
+        let mut lp = finite_or_rejected(self.objective::<true>(lj, scratch));
+        if lp == f64::NEG_INFINITY {
+            grad.fill(0.0);
+            return Some(f64::NEG_INFINITY);
+        }
+        self.program.reverse(&mut scratch.program);
+        {
+            let ProgramScratch { vals, adj, .. } = &mut scratch.program;
+            let src = SliceSlotSource {
+                slots: &vals[..self.dim],
+            };
+            let slot_adj = &mut adj[..self.dim];
+            for &fi in gm_indices {
+                let fp = red.gaussian_fast_path(fi)?;
+                match fp.eval_val_grad_into(&src, slot_adj).ok()? {
+                    FastEval::Ok(v) => {
+                        if !v.is_finite() {
+                            grad.fill(0.0);
+                            return Some(f64::NEG_INFINITY);
+                        }
+                        lp += v;
+                    }
+                    FastEval::Fallback => return None,
+                }
+            }
+        }
+        grad.copy_from_slice(&scratch.program.adj[..self.dim]);
+        for (&(c, _), &(dx, dlj)) in self.transforms.iter().zip(&scratch.transform_derivs) {
+            let c = c as usize;
+            grad[c] = grad[c] * dx + dlj;
+        }
+        if lp.is_finite() && simd::all_finite(grad) {
+            Some(lp)
+        } else {
+            grad.fill(0.0);
+            Some(f64::NEG_INFINITY)
         }
     }
 
@@ -691,12 +847,38 @@ impl CompiledDensity {
                     rss += rows.accumulate::<GRAD>(prec, vals, adj, ta, tb);
                 }
                 for row in &g.wide {
-                    let z = row.atoms.slice(vals, row.coefs.len(), ta);
-                    let res = row.c + simd::dot(&row.coefs, z);
-                    rss += res * res;
-                    if GRAD {
-                        row.atoms
-                            .scatter_add(adj, &row.coefs, Operand::Same(-prec * res));
+                    match &row.atoms {
+                        Index::List(ids) => {
+                            let mut dot = 0.0_f64;
+                            for (&id, &coef) in ids.iter().zip(&row.coefs) {
+                                dot += coef * vals[id as usize];
+                            }
+                            let res = row.c + dot;
+                            rss += res * res;
+                            if GRAD {
+                                let scale = -prec * res;
+                                for (&id, &coef) in ids.iter().zip(&row.coefs) {
+                                    adj[id as usize] += coef * scale;
+                                }
+                            }
+                        }
+                        Index::Run(s) => {
+                            let len = row.coefs.len();
+                            let z = &vals[*s..*s + len];
+                            let res = row.c + simd::dot(&row.coefs, z);
+                            rss += res * res;
+                            if GRAD {
+                                simd::axpy(&mut adj[*s..*s + len], -prec * res, &row.coefs);
+                            }
+                        }
+                        Index::Same(i) => {
+                            let sum_c: f64 = row.coefs.iter().sum();
+                            let res = row.c + sum_c * vals[*i];
+                            rss += res * res;
+                            if GRAD {
+                                adj[*i] += sum_c * (-prec * res);
+                            }
+                        }
                     }
                 }
                 for d in &g.dense {

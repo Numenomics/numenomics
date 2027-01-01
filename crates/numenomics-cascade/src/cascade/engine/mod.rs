@@ -3218,10 +3218,45 @@ fn bym2_transport_env_enabled() -> bool {
     true
 }
 
+thread_local! {
+    static STAGE0_DENSITY_SCRATCH: std::cell::RefCell<numenomics_ir::DensityScratch> =
+        std::cell::RefCell::new(numenomics_ir::DensityScratch::default());
+}
+
+#[inline]
+fn with_stage0_density_scratch<R>(f: impl FnOnce(&mut numenomics_ir::DensityScratch) -> R) -> R {
+    STAGE0_DENSITY_SCRATCH.with(|cell| {
+        if let Ok(mut sc) = cell.try_borrow_mut() {
+            return f(&mut sc);
+        }
+        let mut fallback = numenomics_ir::DensityScratch::default();
+        f(&mut fallback)
+    })
+}
+
 /// Zero-overhead [`Target`] adapter over the reduced marginal [`FactorGraph`] produced by
 /// Stage-0 exact `GaussianMarginal` elimination.
 struct Stage0ReducedTarget<'a> {
     graph: &'a FactorGraph,
+    compiled_non_gm: Option<(numenomics_ir::CompiledDensity, Vec<usize>)>,
+}
+
+impl<'a> Stage0ReducedTarget<'a> {
+    fn new(graph: &'a FactorGraph) -> Self {
+        let gm_indices: Vec<usize> = graph
+            .factors()
+            .iter()
+            .enumerate()
+            .filter_map(|(fi, f)| matches!(f.kind, FactorKind::GaussianMarginal(_)).then_some(fi))
+            .collect();
+        let compiled_non_gm = numenomics_ir::CompiledDensity::compile_non_gaussian_marginals(graph)
+            .ok()
+            .map(|cd| (cd, gm_indices));
+        Self {
+            graph,
+            compiled_non_gm,
+        }
+    }
 }
 
 impl Target for Stage0ReducedTarget<'_> {
@@ -3232,11 +3267,29 @@ impl Target for Stage0ReducedTarget<'_> {
 
     #[inline]
     fn log_density(&self, x: &[f64]) -> f64 {
+        if let Some((cd, gm_indices)) = &self.compiled_non_gm {
+            let fast = with_stage0_density_scratch(|sc| {
+                cd.eval_log_density_with_gaussian_marginals(self.graph, gm_indices, x, sc)
+            });
+            if let Some(lp) = fast {
+                return lp;
+            }
+        }
         self.graph.eval_log_density(x).unwrap_or(f64::NEG_INFINITY)
     }
 
     #[inline]
     fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+        if let Some((cd, gm_indices)) = &self.compiled_non_gm {
+            let fast = with_stage0_density_scratch(|sc| {
+                cd.eval_log_density_grad_with_gaussian_marginals(
+                    self.graph, gm_indices, x, grad, sc,
+                )
+            });
+            if let Some(lp) = fast {
+                return lp;
+            }
+        }
         match self.graph.eval_log_density_grad(x, grad) {
             Ok(lp) if lp.is_finite() => lp,
             _ => {
@@ -4072,7 +4125,7 @@ fn try_run_stage0_gaussian_collapse(
                         n_gauss_blocks,
                         fast_path_tags.join(",")
                     ));
-                    let reduced_target = Stage0ReducedTarget { graph: red };
+                    let reduced_target = Stage0ReducedTarget::new(red);
                     run_cascade_core(&reduced_target, cfg, &budget, None, clock, diag).into_tuple()
                 }
             }
@@ -4095,7 +4148,7 @@ fn try_run_stage0_gaussian_collapse(
                 n_gauss_blocks,
                 fast_path_tags.join(",")
             ));
-            let reduced_target = Stage0ReducedTarget { graph: red };
+            let reduced_target = Stage0ReducedTarget::new(red);
             run_cascade_core(&reduced_target, cfg, &budget, None, clock, diag).into_tuple()
         }
     } else {
@@ -4125,7 +4178,7 @@ fn try_run_stage0_gaussian_collapse(
             n_gauss_blocks,
             fast_path_tags.join(",")
         ));
-        let reduced_target = Stage0ReducedTarget { graph: red };
+        let reduced_target = Stage0ReducedTarget::new(red);
         run_cascade_core(&reduced_target, cfg, &budget, None, clock, diag).into_tuple()
     };
     let spent_so_far = budget.used().max(diag.total_evals);
@@ -9398,14 +9451,16 @@ mod tests {
             "non-Gaussian elim_dim < 4",
         );
 
-        // 5. Missing pre-hoisted fast path (keep-dependent linear coefficient on eliminated coords,
-        //    matching r2d2m2 / mv_regression_lkj idiom where planner discovers GaussianMarginal
-        //    but `fast_path_kind` returns None).
+        // 5. Missing pre-hoisted fast path (keep-dependent dense 25-clique on eliminated coords:
+        //    compiles cleanly with `CompiledDensity`, planner discovers `GaussianMarginal`, but
+        //    inconsistent per-coord keep-dependent scales reject `HoistedMultiGroup` and a
+        //    25-clique exceeds `DynamicBlockArrowhead`'s `b_j <= 8, H <= 16` bound, so
+        //    `fast_path_kind` returns None).
         let mut g_keep_dep = FactorGraph::new();
         let pos = VarType::Constrained(SupportConstraint::LowerBound(0.0));
         let lam = g_keep_dep.add_block("lam", pos, &[], false).unwrap();
         let z = g_keep_dep
-            .add_block("z", VarType::Continuous, &[5], false)
+            .add_block("z", VarType::Continuous, &[25], false)
             .unwrap();
         g_keep_dep
             .add_factor(
@@ -9414,7 +9469,7 @@ mod tests {
                 &[g_keep_dep.var(lam, 0), Expr::c(0.0), Expr::c(1.0)],
             )
             .unwrap();
-        for k in 0..5 {
+        for k in 0..25 {
             g_keep_dep
                 .add_factor(
                     format!("zp[{k}]"),
@@ -9422,23 +9477,37 @@ mod tests {
                     &[g_keep_dep.var(z, k)],
                 )
                 .unwrap();
-            // y_k ~ normal(lam * z_k, 1.0): linear in z_k with keep-dependent coefficient `lam`.
-            g_keep_dep
-                .add_factor(
-                    format!("y[{k}]"),
-                    FactorKind::Normal,
-                    &[
-                        Expr::c(0.3 * (k as f64 + 1.0)),
-                        g_keep_dep.var(lam, 0) * g_keep_dep.var(z, k),
-                        Expr::c(1.0),
-                    ],
-                )
-                .unwrap();
         }
+        let mut lin1 = g_keep_dep.var(lam, 0) * g_keep_dep.var(z, 0);
+        let mut lin2 = g_keep_dep.var(z, 0);
+        for k in 1..25 {
+            lin1 = lin1 + g_keep_dep.var(z, k);
+            lin2 = lin2 + g_keep_dep.var(lam, 0) * g_keep_dep.var(z, k);
+        }
+        g_keep_dep
+            .add_factor(
+                "y1",
+                FactorKind::Normal,
+                &[Expr::c(0.5), lin1, Expr::c(1.0)],
+            )
+            .unwrap();
+        g_keep_dep
+            .add_factor(
+                "y2",
+                FactorKind::Normal,
+                &[Expr::c(-0.3), lin2, Expr::c(1.0)],
+            )
+            .unwrap();
         let mg_keep_dep = ModelGraph::from_factor_graph("test", g_keep_dep);
+        let t_keep = GraphTarget(mg_keep_dep.graph.clone());
+        let mut c_keep = CompiledTarget::new(
+            &t_keep,
+            CompiledDensity::compile(&mg_keep_dep.graph).unwrap(),
+        );
+        c_keep.certify(3).unwrap();
         assert_declined_with(
             try_run_stage0_gaussian_collapse(
-                &c6,
+                &c_keep,
                 &mg_keep_dep,
                 &base_cfg,
                 Stopwatch::start(),
@@ -9450,7 +9519,6 @@ mod tests {
 
         // 6. End-to-end check: run_cascade_with_model surfaces Stage-0 decline reason in
         //    `out.diagnostics.notes` on a negative-control model.
-        let t_keep = GraphTarget(mg_keep_dep.graph.clone());
         let e2e_cfg = CascadeConfig {
             n_chains: 2,
             draws_per_chain: 20,

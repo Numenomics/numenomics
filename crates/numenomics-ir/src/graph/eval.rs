@@ -142,6 +142,31 @@ impl FactorGraph {
         Ok((slots, lj))
     }
 
+    fn eval_factor_f64(&self, fi: usize, src: &dyn SlotSource<f64>) -> IrResult<f64> {
+        let f = &self.factors[fi];
+        if let FactorKind::GaussianMarginal(spec) = &f.kind {
+            return crate::planner::gaussian::marginal_log_density_f64_with_fast_path(
+                spec,
+                self.gaussian_fast_path(fi),
+                src,
+            );
+        }
+        factor::log_density(f, src)
+    }
+
+    fn sum_factors_f64(&self, slots: &[f64], disc: &[i64], start: f64) -> IrResult<f64> {
+        let src = VecSource {
+            slots,
+            disc,
+            graph: self,
+        };
+        let mut total = start;
+        for fi in 0..self.factors.len() {
+            total += self.eval_factor_f64(fi, &src)?;
+        }
+        Ok(total)
+    }
+
     fn eval_factor<T: Real>(&self, fi: usize, src: &dyn SlotSource<T>) -> IrResult<T> {
         let f = &self.factors[fi];
         if let FactorKind::GaussianMarginal(spec) = &f.kind {
@@ -187,7 +212,7 @@ impl FactorGraph {
         if !self.discrete_in_support(disc) {
             return Ok(f64::NEG_INFINITY);
         }
-        self.sum_factors(&slots, disc, lj)
+        self.sum_factors_f64(&slots, disc, lj)
     }
 
     /// Log-density restricted to a subset of factors (plus no Jacobian); used by planners.
@@ -208,7 +233,7 @@ impl FactorGraph {
         };
         let mut total = 0.0;
         for &f in factors {
-            total += self.eval_factor(f, &src)?;
+            total += self.eval_factor_f64(f, &src)?;
         }
         Ok(total)
     }
@@ -302,7 +327,7 @@ impl FactorGraph {
             // Value-first contract: outside the support the gradient is zero and
             // derivative-only failures (e.g. a leaf without a gradient) are moot.
             Err(err) => {
-                let val = self.sum_factors(&base, disc, lj)?;
+                let val = self.sum_factors_f64(&base, disc, lj)?;
                 if val.is_finite() {
                     Err(err)
                 } else {
@@ -444,12 +469,12 @@ impl FactorGraph {
             }
             *o = d;
         }
-        // Same summation order as `sum_factors`: the value matches `eval_log_density`.
+        // Same summation order as `sum_factors_f64`: the value matches `eval_log_density`.
         let mut total = lj;
         for (fi, v) in vals.iter().enumerate() {
             total += match v {
                 Some(v) => *v,
-                None => self.eval_factor(fi, &f64_src)?,
+                None => self.eval_factor_f64(fi, &f64_src)?,
             };
         }
         Ok(total)

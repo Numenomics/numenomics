@@ -3352,25 +3352,53 @@ impl LowRankDiagMetric {
         let v_mat = faer::MatRef::from_row_major_slice(&g_flat, n, dim);
         let mut c_q = Mat::zeros(dim, dim);
         let mut c_g = Mat::zeros(dim, dim);
-        faer::linalg::matmul::matmul(
-            c_q.as_mut(),
-            faer::Accum::Replace,
-            u_mat.transpose(),
-            u_mat,
-            inv_denom,
-            faer::Par::Seq,
-        );
-        faer::linalg::matmul::matmul(
-            c_g.as_mut(),
-            faer::Accum::Replace,
-            v_mat.transpose(),
-            v_mat,
-            inv_denom,
-            faer::Par::Seq,
-        );
-        simd::vzeroupper();
-        symmetrize_mat_in_place(&mut c_q);
-        symmetrize_mat_in_place(&mut c_g);
+        if dim >= 64 {
+            tri_matmul::matmul(
+                c_q.as_mut(),
+                BlockStructure::TriangularLower,
+                faer::Accum::Replace,
+                u_mat.transpose(),
+                BlockStructure::Rectangular,
+                u_mat,
+                BlockStructure::Rectangular,
+                inv_denom,
+                faer::Par::Seq,
+            );
+            tri_matmul::matmul(
+                c_g.as_mut(),
+                BlockStructure::TriangularLower,
+                faer::Accum::Replace,
+                v_mat.transpose(),
+                BlockStructure::Rectangular,
+                v_mat,
+                BlockStructure::Rectangular,
+                inv_denom,
+                faer::Par::Seq,
+            );
+            simd::vzeroupper();
+            mirror_lower_mat_in_place(&mut c_q);
+            mirror_lower_mat_in_place(&mut c_g);
+        } else {
+            faer::linalg::matmul::matmul(
+                c_q.as_mut(),
+                faer::Accum::Replace,
+                u_mat.transpose(),
+                u_mat,
+                inv_denom,
+                faer::Par::Seq,
+            );
+            faer::linalg::matmul::matmul(
+                c_g.as_mut(),
+                faer::Accum::Replace,
+                v_mat.transpose(),
+                v_mat,
+                inv_denom,
+                faer::Par::Seq,
+            );
+            simd::vzeroupper();
+            symmetrize_mat_in_place(&mut c_q);
+            symmetrize_mat_in_place(&mut c_g);
+        }
         if !all_finite_mat(&c_q) || !all_finite_mat(&c_g) {
             return Self::fit_block_diag_low_rank_from_history(positions, grads, inv_mass_diag);
         }
@@ -3579,22 +3607,47 @@ impl LowRankDiagMetric {
 
                     let mut tu = tile_u.submatrix_mut(0, 0, ni, nj);
                     let mut tv = tile_v.submatrix_mut(0, 0, ni, nj);
-                    faer::linalg::matmul::matmul(
-                        tu.as_mut(),
-                        faer::Accum::Replace,
-                        u_bi.transpose(),
-                        u_bj,
-                        1.0,
-                        faer::Par::Seq,
-                    );
-                    faer::linalg::matmul::matmul(
-                        tv.as_mut(),
-                        faer::Accum::Replace,
-                        v_bi.transpose(),
-                        v_bj,
-                        1.0,
-                        faer::Par::Seq,
-                    );
+                    if bi == bj {
+                        tri_matmul::matmul(
+                            tu.as_mut(),
+                            BlockStructure::TriangularLower,
+                            faer::Accum::Replace,
+                            u_bi.transpose(),
+                            BlockStructure::Rectangular,
+                            u_bi,
+                            BlockStructure::Rectangular,
+                            1.0,
+                            faer::Par::Seq,
+                        );
+                        tri_matmul::matmul(
+                            tv.as_mut(),
+                            BlockStructure::TriangularLower,
+                            faer::Accum::Replace,
+                            v_bi.transpose(),
+                            BlockStructure::Rectangular,
+                            v_bi,
+                            BlockStructure::Rectangular,
+                            1.0,
+                            faer::Par::Seq,
+                        );
+                    } else {
+                        faer::linalg::matmul::matmul(
+                            tu.as_mut(),
+                            faer::Accum::Replace,
+                            u_bi.transpose(),
+                            u_bj,
+                            1.0,
+                            faer::Par::Seq,
+                        );
+                        faer::linalg::matmul::matmul(
+                            tv.as_mut(),
+                            faer::Accum::Replace,
+                            v_bi.transpose(),
+                            v_bj,
+                            1.0,
+                            faer::Par::Seq,
+                        );
+                    }
                     simd::vzeroupper();
 
                     for li in 0..ni {
@@ -3608,8 +3661,11 @@ impl LowRankDiagMetric {
                             if !valid_col[j] {
                                 continue;
                             }
-                            let ru = tu[(li, lj)];
-                            let rv = tv[(li, lj)];
+                            let (ru, rv) = if bi == bj {
+                                (tu[(lj, li)], tv[(lj, li)])
+                            } else {
+                                (tu[(li, lj)], tv[(li, lj)])
+                            };
                             if ru.is_finite()
                                 && rv.is_finite()
                                 && ru.abs() > corr_thresh

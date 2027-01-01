@@ -46,7 +46,7 @@ thread_local! {
 ///
 /// Bump it whenever a change to the sampler, its adaptation, or the reconstruction alters the draws
 /// for a fixed posterior, configuration, and seed.
-pub const SAMPLER_ABI_VERSION: u32 = 2;
+pub const SAMPLER_ABI_VERSION: u32 = 3;
 
 /// Version of the random streams behind sampling and simulation, keyed into persistent caches.
 ///
