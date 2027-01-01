@@ -271,11 +271,21 @@ fn tensor_max_abs_checked(t: &Tensor<2>) -> Option<f32> {
     Some(max_a)
 }
 
+/// Minimum allowed `init_scale` so `init_scale^4` remains safely above `f32` subnormal underflow.
+const PSGD_MIN_INIT_SCALE: f32 = 1e-3;
+/// Maximum allowed `init_scale` so `init_scale^4` remains safely below `f32` overflow.
+const PSGD_MAX_INIT_SCALE: f32 = 1e3;
+/// Maximum allowed `max_factor_abs` ceiling so `Q_L^T (Q_L G Q_R^T) Q_R` has safe `f32` headroom.
+const PSGD_MAX_FACTOR_ABS_CEILING: f32 = 1e4;
+/// Minimum allowed factor magnitude before the reset guard restores `init_scale * I`.
+const PSGD_MIN_FACTOR_ABS_FLOOR: f32 = 1e-4;
+
 impl PsgdKronPreconditioner {
     /// Construct a new Kronecker whitening preconditioner for `[m, n]` matrices on `device`.
     ///
     /// # Panics
-    /// Panics if `m == 0`, `n == 0`, or any `cfg` field violates its valid domain.
+    /// Panics if `m == 0`, `n == 0`, or any `cfg` field violates its valid domain
+    /// (`init_scale` in `[1e-3, 1e3]`, `max_factor_abs` in `[init_scale, 1e4]`).
     #[must_use]
     pub fn new(m: usize, n: usize, cfg: PsgdKronConfig, device: &Device) -> Self {
         assert!(
@@ -292,12 +302,15 @@ impl PsgdKronPreconditioner {
             "damping must be finite >= 0"
         );
         assert!(
-            cfg.init_scale.is_finite() && cfg.init_scale > 0.0,
-            "init_scale must be finite > 0"
+            cfg.init_scale.is_finite()
+                && (PSGD_MIN_INIT_SCALE..=PSGD_MAX_INIT_SCALE).contains(&cfg.init_scale),
+            "init_scale must be finite and lie in [{PSGD_MIN_INIT_SCALE}, {PSGD_MAX_INIT_SCALE}]"
         );
         assert!(
-            cfg.max_factor_abs.is_finite() && cfg.max_factor_abs >= cfg.init_scale,
-            "max_factor_abs must be finite >= init_scale"
+            cfg.max_factor_abs.is_finite()
+                && cfg.max_factor_abs >= cfg.init_scale
+                && cfg.max_factor_abs <= PSGD_MAX_FACTOR_ABS_CEILING,
+            "max_factor_abs must be finite and lie in [init_scale, {PSGD_MAX_FACTOR_ABS_CEILING}]"
         );
         Self {
             q_l: identity_scaled(m, cfg.init_scale, device),
@@ -344,7 +357,11 @@ impl PsgdKronPreconditioner {
 
     /// Checked step: updates `(Q_L, Q_R)` when `step_count % update_freq == 0` and returns the
     /// SPD-preconditioned gradient `Q_L^T (Q_L G Q_R^T) Q_R` strictly for
-    /// [`ParamGroupKind::Matrix2dHidden`]. Returns `None` for [`ParamGroupKind::ScalarOrHead`].
+    /// [`ParamGroupKind::Matrix2dHidden`].
+    ///
+    /// Returns `None` (without advancing `step_count`) for [`ParamGroupKind::ScalarOrHead`],
+    /// for non-finite `grad` / active `noise`, or if the preconditioned output overflows to
+    /// non-finite values on either an update or off-cadence step.
     #[must_use]
     pub fn step_and_precondition(
         &mut self,
@@ -360,29 +377,32 @@ impl PsgdKronPreconditioner {
             [self.m, self.n],
             "gradient shape mismatch for PsgdKronPreconditioner"
         );
+        tensor_max_abs_checked(&grad)?;
         if self.step_count.is_multiple_of(self.cfg.update_freq) {
             let g_damped = match noise {
                 Some(z) if self.cfg.damping > 0.0 => {
                     assert_eq!(z.dims(), [self.m, self.n], "noise shape mismatch");
+                    tensor_max_abs_checked(&z)?;
                     grad.clone() + z.mul_scalar(self.cfg.damping)
                 }
                 _ => grad.clone(),
             };
             self.update_factors(&g_damped);
         }
-        self.step_count += 1;
         let a = self
             .q_l
             .clone()
             .matmul(grad)
             .matmul(self.q_r.clone().transpose());
-        Some(
-            self.q_l
-                .clone()
-                .transpose()
-                .matmul(a)
-                .matmul(self.q_r.clone()),
-        )
+        let precond = self
+            .q_l
+            .clone()
+            .transpose()
+            .matmul(a)
+            .matmul(self.q_r.clone());
+        tensor_max_abs_checked(&precond)?;
+        self.step_count += 1;
+        Some(precond)
     }
 
     fn update_factors(&mut self, g_damped: &Tensor<2>) {
@@ -415,7 +435,11 @@ impl PsgdKronPreconditioner {
             self.reset();
             return;
         };
-        if ml > self.cfg.max_factor_abs || mr > self.cfg.max_factor_abs || ml <= 0.0 || mr <= 0.0 {
+        if ml > self.cfg.max_factor_abs
+            || mr > self.cfg.max_factor_abs
+            || ml < PSGD_MIN_FACTOR_ABS_FLOOR
+            || mr < PSGD_MIN_FACTOR_ABS_FLOOR
+        {
             self.reset();
             return;
         }
@@ -424,6 +448,10 @@ impl PsgdKronPreconditioner {
         if ratio.is_finite() && ratio > 0.0 {
             next_l = next_l.mul_scalar(ratio);
             next_r = next_r.div_scalar(ratio);
+        }
+        if tensor_max_abs_checked(&next_l).is_none() || tensor_max_abs_checked(&next_r).is_none() {
+            self.reset();
+            return;
         }
         self.q_l = next_l;
         self.q_r = next_r;
@@ -976,13 +1004,121 @@ mod tests {
             "PSGD-Kron did not attenuate high-variance row 0 relative to row 3: {norm_row0} vs {norm_row3}"
         );
 
-        // NaN gradient on an update step triggers reset guard cleanly without poisoning Q_L/Q_R
+        // 1. On-cadence (step_count = 45, 45 % 5 == 0): NaN gradient is rejected cleanly (returns None)
         let mut bad_g = vec![0.0_f32; m * n];
         bad_g[0] = f32::NAN;
         let bad_t = Tensor::<1>::from_floats(bad_g.as_slice(), &dev).reshape([m, n]);
-        let _ = pre.step_and_precondition(ParamGroupKind::Matrix2dHidden, bad_t, None);
+        assert_eq!(pre.step_count() % 5, 0);
+        assert!(
+            pre.step_and_precondition(ParamGroupKind::Matrix2dHidden, bad_t.clone(), None)
+                .is_none(),
+            "on-cadence NaN gradient must be rejected"
+        );
+        assert_eq!(pre.step_count(), 45);
+
+        // 2. Finite overflow gradient on an update step triggers factor reset cleanly
+        let huge_g = Tensor::<2>::ones([m, n], &dev).mul_scalar(1e25_f32);
+        let res_huge = pre.step_and_precondition(ParamGroupKind::Matrix2dHidden, huge_g, None);
         assert!(pre.reset_count() >= 1);
+        let out_huge: Vec<f32> = res_huge
+            .expect("finite 1e25 gradient after reset to I remains finite")
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+        assert!(out_huge.iter().all(|v| v.is_finite()));
+        assert_eq!(pre.step_count(), 46); // now off-cadence (46 % 5 == 1)
+
+        // 3. Off-cadence (46 % 5 != 0): NaN gradient is also rejected cleanly (never returns Some(NaN))
+        assert_ne!(pre.step_count() % 5, 0);
+        assert!(
+            pre.step_and_precondition(ParamGroupKind::Matrix2dHidden, bad_t, None)
+                .is_none(),
+            "off-cadence NaN gradient must be rejected"
+        );
+        assert_eq!(pre.step_count(), 46);
+
+        // 4. Final output overflow guard rejects preconditioned overflow on both cadences
+        let mut pre_hi = PsgdKronPreconditioner::new(
+            2,
+            2,
+            PsgdKronConfig {
+                init_scale: 10.0,
+                update_freq: 3,
+                ..PsgdKronConfig::default()
+            },
+            &dev,
+        );
+        let ovf_g = Tensor::<2>::ones([2, 2], &dev).mul_scalar(1e36_f32);
+        // On-cadence (step 0): 10^4 * 1e36 overflows f32 -> rejected
+        assert!(
+            pre_hi
+                .step_and_precondition(ParamGroupKind::Matrix2dHidden, ovf_g.clone(), None)
+                .is_none(),
+            "on-cadence output overflow must be rejected"
+        );
+        // Advance one healthy step to move off-cadence (step 1)
+        let ok_g = Tensor::<2>::ones([2, 2], &dev);
+        assert!(
+            pre_hi
+                .step_and_precondition(ParamGroupKind::Matrix2dHidden, ok_g, None)
+                .is_some()
+        );
+        assert_eq!(pre_hi.step_count(), 1);
+        assert!(
+            pre_hi
+                .step_and_precondition(ParamGroupKind::Matrix2dHidden, ovf_g, None)
+                .is_none(),
+            "off-cadence output overflow must be rejected"
+        );
+
         let ql_after: Vec<f32> = pre.q_left().clone().into_data().try_to_vec().unwrap();
         assert!(ql_after.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    #[should_panic(expected = "init_scale must be finite")]
+    fn psgd_kron_rejects_underflowing_init_scale() {
+        let dev = Device::default();
+        let _ = PsgdKronPreconditioner::new(
+            2,
+            2,
+            PsgdKronConfig {
+                init_scale: 1e-15,
+                ..PsgdKronConfig::default()
+            },
+            &dev,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "init_scale must be finite")]
+    fn psgd_kron_rejects_overflowing_init_scale() {
+        let dev = Device::default();
+        let _ = PsgdKronPreconditioner::new(
+            2,
+            2,
+            PsgdKronConfig {
+                init_scale: 1e10,
+                max_factor_abs: 1e10,
+                ..PsgdKronConfig::default()
+            },
+            &dev,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "max_factor_abs must be finite")]
+    fn psgd_kron_rejects_excessive_max_factor_abs() {
+        let dev = Device::default();
+        let _ = PsgdKronPreconditioner::new(
+            2,
+            2,
+            PsgdKronConfig {
+                init_scale: 1.0,
+                max_factor_abs: 1e10,
+                ..PsgdKronConfig::default()
+            },
+            &dev,
+        );
     }
 }
