@@ -46,8 +46,8 @@ use crate::cascade::engine::cond_gaussian::CondGaussianTransport;
 #[doc(hidden)]
 pub use crate::cascade::engine::coordinate_symmetry::{CoordinateSymmetry, SignedPermutation};
 use crate::cascade::engine::fisher_damping::{
-    FisherDampingConfig, fit_whitened_fisher_damped_metric, measure_warmup_disagreement,
-    warmup_disagrees,
+    FisherDampingConfig, WarmupDisagreementMetrics, fit_whitened_fisher_damped_metric,
+    measure_warmup_disagreement, warmup_disagrees,
 };
 use crate::cascade::engine::frozen_transport::{
     AdaptingTransport, FrozenDiffeomorphism, FrozenTransport, FrozenTransportCoords,
@@ -1445,14 +1445,6 @@ fn align_states(
     }
 }
 
-/// Minimum local log-mass deficit (in nats, `log Z_bulk - log Z_cand >= 10.0`, i.e. `> 22,000x`
-/// smaller posterior mass) required before rescuing a collapsed high-density singularity chain.
-const COLLAPSED_SINGULARITY_MASS_DEFICIT_NATS: f64 = 10.0;
-/// Maximum dimension for exact `O(d)` central-difference Hessian Laplace verification inside
-/// [`augment_plan_with_collapsed_singularity_rescues`] (only invoked when the zero-eval pre-screen
-/// flags a strict-minority candidate chain).
-const COLLAPSED_LAPLACE_MAX_DIM: usize = 320;
-
 /// Whether Phase-0 scouting certified a strictly single surviving basin with zero converged pruned
 /// modes (`basins.len() == 1 && !pruned_basins.iter().any(|b| b.converged)`). Unconverged tail
 /// stalls in `pruned_basins` match [`basins_to_weigh`]'s convention and do not indicate a second
@@ -1465,799 +1457,114 @@ fn is_strictly_unimodal_scout(
     basins.len() == 1 && !pruned_basins.iter().any(|b| b.converged)
 }
 
-/// Asymptotic digamma function `psi(x)` for `x > 0` (accurate to `< 1e-11` via recurrence shift
-/// to `x >= 8` followed by the Euler-Maclaurin expansion).
-fn digamma_approx(mut x: f64) -> f64 {
-    let mut acc = 0.0_f64;
-    while x < 8.0 {
-        acc -= 1.0 / x;
-        x += 1.0;
-    }
-    let inv = 1.0 / x;
-    let inv2 = inv * inv;
-    acc + x.ln() - 0.5 * inv - inv2 * (1.0 / 12.0 - inv2 * (1.0 / 120.0 - inv2 / 252.0))
-}
-
-/// Antithetic variational ELBO lower bound `E_q[log p_tilde(x) - log q(x)] - 2.5 * SE` under a
-/// `LowRankDiagMetric` Gaussian proposal `q = N(mu, metric.inv_mass)` using `M = 16` antithetic
-/// pairs (`32` evaluations).
-///
-/// By Jensen's inequality, `ELBO(q) <= log Z` for any target distribution (Gaussian, skewed or
-/// bounded like InvGamma, Student-t, or indefinite bilinear SEM). Fails closed (`None`) if any
-/// probe hits a non-finite value or if `metric.log_det_inv_mass()` is non-finite.
-#[allow(clippy::cast_precision_loss)]
-fn elbo_antithetic_metric(
-    eval_grad: &mut dyn FnMut(&[f64], &mut [f64]) -> f64,
-    exhausted: &dyn Fn() -> bool,
-    mu: &[f64],
-    q_metric: &LowRankDiagMetric,
-    scale: f64,
-    seed: u64,
-    tag: u32,
-) -> Option<f64> {
-    const N_PAIRS: usize = 16;
-    let d = mu.len();
-    let ld_half = 0.5 * q_metric.log_det_inv_mass() + (d as f64) * scale.ln();
-    if d == 0 || !scale.is_finite() || scale <= 0.0 || !ld_half.is_finite() || exhausted() {
-        return None;
-    }
-    let mut rng = numenomics_core::rng::Substream::new(
-        seed ^ 0x454C_424F_4D45_5452_u64,
-        PhaseDomain::Pilot,
-        tag,
-        d as u64,
-    );
-    let mut z = vec![0.0_f64; d];
-    let mut lz = vec![0.0_f64; d];
-    let mut x_pos = vec![0.0_f64; d];
-    let mut x_neg = vec![0.0_f64; d];
-    let mut g_tmp = vec![0.0_f64; d];
-    let half_log_2pi = 0.5 * (2.0 * std::f64::consts::PI).ln();
-    let const_term = (d as f64) * half_log_2pi + ld_half;
-
-    let mut pair_vals = [0.0_f64; N_PAIRS];
-    for pv in &mut pair_vals {
-        if exhausted() {
-            return None;
-        }
-        rng.fill_normal_f64(&mut z);
-        q_metric.apply_whiten_forward(&z, &mut lz);
-        let mut z_sq = 0.0_f64;
-        for i in 0..d {
-            z_sq += z[i] * z[i];
-            let step_i = scale * lz[i];
-            x_pos[i] = mu[i] + step_i;
-            x_neg[i] = mu[i] - step_i;
-        }
-        if !x_pos.iter().all(|v| v.is_finite()) || !x_neg.iter().all(|v| v.is_finite()) {
-            return None;
-        }
-        let lp_pos = eval_grad(&x_pos, &mut g_tmp);
-        if exhausted() || !lp_pos.is_finite() {
-            return None;
-        }
-        let lp_neg = eval_grad(&x_neg, &mut g_tmp);
-        if exhausted() || !lp_neg.is_finite() {
-            return None;
-        }
-        // `-log q(mu +/- L z) = (d/2) ln(2*pi) + 0.5 * ln det(Sigma) + 0.5 * ||z||^2`.
-        *pv = 0.5 * (lp_pos + lp_neg) + const_term + 0.5 * z_sq;
-    }
-
-    let n_f = N_PAIRS as f64;
-    let mean = pair_vals.iter().sum::<f64>() / n_f;
-    let var = pair_vals.iter().map(|&v| (v - mean).powi(2)).sum::<f64>() / (n_f - 1.0);
-    let se = (var.max(0.0) / n_f).sqrt();
-    let lb = mean - 2.5 * se;
-    lb.is_finite().then_some(lb)
-}
-
-/// Variational ELBO lower bound `L_donor <= log Z_donor` fitted strictly to the pooled healthy
-/// donor chains' settled draws: evaluates both a diagonal proposal `N(mu, diag(s^2))` (zero
-/// sample-correlation overfitting in small-`n` regimes) and a Fisher-structured proposal
-/// `fit_structured_metric(donor_pos, donor_grad)` (capturing block/low-rank correlations in
-/// high-D hierarchical/SEM posteriors such as `D = 220`), keeping the tighter valid lower bound.
-///
-/// Each proposal satisfies `ELBO(q) <= log Z_donor` by Jensen's inequality (with `-2.5 * SE`
-/// finite-sample margin across antithetic pairs), costs `32..96` target evaluations, and fails
-/// closed (`None`) if probes are non-finite.
-#[allow(clippy::cast_precision_loss)]
-fn donor_elbo_lower_bound(
-    eval_grad: &mut dyn FnMut(&[f64], &mut [f64]) -> f64,
-    exhausted: &dyn Fn() -> bool,
-    donor_tail_pos: &[Vec<f64>],
-    donor_all_pos: &[Vec<f64>],
-    donor_all_grad: &[Vec<f64>],
-    incumbent_metric: &LowRankDiagMetric,
-    seed: u64,
-) -> Option<f64> {
-    let n = donor_tail_pos.len();
-    let d = incumbent_metric.dim();
-    if n < 8
-        || donor_all_pos.len() < 8
-        || donor_all_grad.len() != donor_all_pos.len()
-        || d == 0
-        || d > COLLAPSED_LAPLACE_MAX_DIM
-        || exhausted()
-    {
-        return None;
-    }
-    let inv_n = 1.0 / (n as f64);
-    let inv_nm1 = 1.0 / ((n - 1) as f64);
-    let mut mu = vec![0.0_f64; d];
-    for x in donor_tail_pos {
-        for (m, &xj) in mu.iter_mut().zip(x) {
-            *m += xj;
-        }
-    }
-    for m in &mut mu {
-        *m *= inv_n;
-        if !m.is_finite() {
-            return None;
-        }
-    }
-    let mut diag_var = vec![0.0_f64; d];
-    for j in 0..d {
-        let var_j = donor_tail_pos
-            .iter()
-            .map(|x| (x[j] - mu[j]).powi(2))
-            .sum::<f64>()
-            * inv_nm1;
-        if !var_j.is_finite() || var_j <= 1e-30 {
-            return None;
-        }
-        diag_var[j] = var_j;
-    }
-
-    // 1. Diagonal Gaussian proposal `q_diag = N(mu, diag(var))` (no correlation overfitting).
-    let diag_metric = LowRankDiagMetric::diagonal(&diag_var);
-    let mut best_elbo =
-        elbo_antithetic_metric(eval_grad, exhausted, &mu, &diag_metric, 1.0, seed, 1);
-
-    // 2. Fisher-structured donor-only proposal fitted strictly from donor `(pos, grad)` draws
-    //    (captures dense / block-diagonal / low-rank correlations without candidate contamination),
-    //    evaluated at `scale in {1.0, 0.85}` (both valid Jensen lower bounds; `0.85` avoids tail
-    //    overshoot in curved/indefinite high-D posteriors).
-    let fisher_diag = fit_fisher_diagonal_from_history(
-        donor_all_pos,
-        donor_all_grad,
-        incumbent_metric.inv_mass_diag(),
-    );
-    let structured_metric = fit_structured_metric(
-        donor_all_pos,
-        donor_all_grad,
-        &fisher_diag,
-        true,
-        COLLAPSED_LAPLACE_MAX_DIM,
-        None,
-        None,
-        None,
-    );
-    if structured_metric.has_dense()
-        || structured_metric.has_plate()
-        || structured_metric.rank() > 0
-    {
-        for (tag, scale) in [(2_u32, 1.0_f64), (3_u32, 0.85_f64)] {
-            if let Some(lb) = elbo_antithetic_metric(
-                eval_grad,
-                exhausted,
-                &mu,
-                &structured_metric,
-                scale,
-                seed,
-                tag,
-            ) {
-                best_elbo = Some(best_elbo.map_or(lb, |prev| prev.max(lb)));
-            }
-        }
-    }
-
-    best_elbo
-}
-
-/// Out-of-sample split-half unit-triangular Maximum-Entropy upper bound on `H(p_c)`.
-///
-/// Fits a fixed unit-determinant lower-triangular linear residual map `y_{order[r]} = x_{order[r]}
-/// - b_r^T x_{S_r}` (`|S_r| <= 3`, `|corr| >= 0.35`, mild ridge damping `1e-2`) strictly on the
-/// first half `fit = pos[..n/2]`, then evaluates the residual variances `Var(y_j)` strictly
-/// out-of-sample on the second half `eval = pos[n/2..]`. Because `|det A| == 1` identically and
-/// `A` is fixed independently of `eval`, `H(p_c) = H(A p_c) <= sum_j H_Gauss(Var_{p_c}(y_j))`
-/// holds for any distribution (Gaussian, Student-t, Cauchy, rotated, or indefinite) while
-/// capturing low-dimensional strong correlations such as Heywood necks `xi[i] ~ (X_i - nu)/lambda`.
-#[allow(clippy::cast_precision_loss)]
-fn split_half_unit_triangular_log_var_sum(
-    fit: &[Vec<f64>],
-    eval: &[Vec<f64>],
-    d: usize,
-) -> Option<f64> {
-    const MAX_PARENTS_CAP: usize = 4;
-    const MIN_ABS_CORR: f64 = 0.35;
-    let nf = fit.len();
-    let ne = eval.len();
-    if nf < 8 || ne < 8 || d == 0 {
-        return None;
-    }
-    let max_parents = (nf / 8).clamp(1, MAX_PARENTS_CAP);
-    let inv_nf = 1.0 / (nf as f64);
-    let inv_nfm1 = 1.0 / ((nf - 1) as f64);
-    let mut mu_f = vec![0.0_f64; d];
-    let mut sd_f = vec![0.0_f64; d];
-    for j in 0..d {
-        let m = fit.iter().map(|x| x[j]).sum::<f64>() * inv_nf;
-        let v = fit.iter().map(|x| (x[j] - m).powi(2)).sum::<f64>() * inv_nfm1;
-        if !m.is_finite() || !v.is_finite() || v <= 1e-30 {
-            return None;
-        }
-        mu_f[j] = m;
-        sd_f[j] = v.sqrt();
-    }
-    let mut z_fit = vec![0.0_f64; d * nf];
-    for j in 0..d {
-        let m = mu_f[j];
-        let inv_s = sd_f[j].recip();
-        let col = &mut z_fit[j * nf..(j + 1) * nf];
-        for (t, x) in fit.iter().enumerate() {
-            col[t] = (x[j] - m) * inv_s;
-        }
-    }
-    let mut corr = vec![0.0_f64; d * d];
-    let mut scores = vec![0.0_f64; d];
-    for i in 0..d {
-        corr[i * d + i] = 1.0;
-        let ci = &z_fit[i * nf..(i + 1) * nf];
-        for j in (i + 1)..d {
-            let cj = &z_fit[j * nf..(j + 1) * nf];
-            let r = (simd::dot(ci, cj) * inv_nfm1).clamp(-1.0, 1.0);
-            corr[i * d + j] = r;
-            corr[j * d + i] = r;
-            let r2 = r * r;
-            scores[i] += r2;
-            scores[j] += r2;
-        }
-    }
-    let mut order: Vec<usize> = (0..d).collect();
-    order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(&b)));
-
-    let inv_ne = 1.0 / (ne as f64);
-    let inv_nem1 = 1.0 / ((ne - 1) as f64);
-    let mut res = vec![0.0_f64; ne];
-    let mut res_fit = vec![0.0_f64; nf];
-    let mut sum_log_var = 0.0_f64;
-    for pos_r in 0..d {
-        let j = order[pos_r];
-        // Orthogonal Matching Pursuit (OMP) over `order[..pos_r]` on `fit`: pick up to
-        // `max_parents` non-collinear earlier coordinates (`|partial_corr| >= MIN_ABS_CORR`) so
-        // multi-driver manifolds like `xi[i] = (X_i - nu_x) / lambda_x` span all active drivers
-        // rather than picking redundant collinear copies of a single coordinate.
-        let mut parents: Vec<usize> = Vec::with_capacity(max_parents);
-        res_fit.copy_from_slice(&z_fit[j * nf..(j + 1) * nf]);
-        let mut orth_basis: Vec<Vec<f64>> = Vec::with_capacity(max_parents);
-        for _ in 0..max_parents {
-            let res_norm_sq = simd::dot(&res_fit, &res_fit);
-            if res_norm_sq <= 1e-12 {
-                break;
-            }
-            let res_norm = res_norm_sq.sqrt();
-            let mut best_p = None;
-            let mut best_abs_c = MIN_ABS_CORR;
-            for &p in &order[..pos_r] {
-                if parents.contains(&p) {
-                    continue;
-                }
-                let cp = &z_fit[p * nf..(p + 1) * nf];
-                let c = (simd::dot(&res_fit, cp) / (res_norm * ((nf - 1) as f64).sqrt())).abs();
-                if c > best_abs_c {
-                    best_abs_c = c;
-                    best_p = Some(p);
-                }
-            }
-            let Some(p_sel) = best_p else {
-                break;
+/// Whether any chain currently has a collapsed step size (`min_eps < 0.25 * median_eps`) using
+/// `min(final_step_size(), eps)` (must be evaluated BEFORE `refresh_steps_across_chains` clamps
+/// step sizes upward).
+fn has_collapsed_warmup_step(states: &[PooledChainState]) -> bool {
+    let mut es: Vec<f64> = states
+        .iter()
+        .filter_map(|s| {
+            let e = if s.eps.is_finite() && s.eps > 0.0 {
+                s.final_step_size().min(s.eps)
+            } else {
+                s.final_step_size()
             };
-            parents.push(p_sel);
-            // Gram-Schmidt orthogonalize `z_fit[p_sel]` against prior basis and project out `res_fit`.
-            let mut v = z_fit[p_sel * nf..(p_sel + 1) * nf].to_vec();
-            for q in &orth_basis {
-                let proj = simd::dot(&v, q);
-                for (vi, &qi) in v.iter_mut().zip(q) {
-                    *vi -= proj * qi;
-                }
-            }
-            let v_norm = simd::dot(&v, &v).sqrt();
-            if v_norm <= 1e-10 {
-                parents.pop();
-                break;
-            }
-            for vi in &mut v {
-                *vi /= v_norm;
-            }
-            let r_proj = simd::dot(&res_fit, &v);
-            for (ri, &vi) in res_fit.iter_mut().zip(&v) {
-                *ri -= r_proj * vi;
-            }
-            orth_basis.push(v);
-        }
-
-        let k = parents.len();
-        if k == 0 {
-            let m = eval.iter().map(|x| x[j]).sum::<f64>() * inv_ne;
-            let v = eval.iter().map(|x| (x[j] - m).powi(2)).sum::<f64>() * inv_nem1;
-            if !v.is_finite() || v <= 1e-30 {
-                return None;
-            }
-            sum_log_var += v.ln();
-            continue;
-        }
-
-        let mut a_mat = vec![0.0_f64; k * k];
-        let mut rhs = vec![0.0_f64; k];
-        for a in 0..k {
-            let pa = parents[a];
-            rhs[a] = corr[j * d + pa];
-            for b in 0..k {
-                let pb = parents[b];
-                a_mat[a * k + b] = corr[pa * d + pb] + if a == b { 1e-6 } else { 0.0 };
-            }
-        }
-        let mut beta_raw = [0.0_f64; MAX_PARENTS_CAP];
-        if numenomics_ir::linalg::cholesky_f64(&mut a_mat, k).is_ok() {
-            let beta_std = crate::linalg::chol_solve(&a_mat, k, &rhs);
-            for a in 0..k {
-                let br = beta_std[a] * (sd_f[j] / sd_f[parents[a]]);
-                if !br.is_finite() {
-                    return None;
-                }
-                beta_raw[a] = br;
-            }
-        }
-
-        let mut m_res = 0.0_f64;
-        for (t, x) in eval.iter().enumerate() {
-            let mut val = x[j];
-            for a in 0..k {
-                val -= beta_raw[a] * x[parents[a]];
-            }
-            res[t] = val;
-            m_res += val;
-        }
-        m_res *= inv_ne;
-        let v_res = res.iter().map(|&v| (v - m_res).powi(2)).sum::<f64>() * inv_nem1;
-        if !v_res.is_finite() || v_res <= 1e-30 {
-            return None;
-        }
-        sum_log_var += v_res.ln();
-    }
-    sum_log_var.is_finite().then_some(sum_log_var)
-}
-
-/// Candidate Maximum-Entropy upper bound `U_maxent >= log Z_cand` (exact `2*pi` normalization)
-/// estimated from the candidate chain's adapter history:
-/// `E[log p_tilde(x)] + (d/2) ln(2*pi*e) + 0.5 * sum_j ln(var_j) + digamma_bias + 2*SE`.
-///
-/// Evaluates both the coordinate-wise diagonal bound (`max(var_full_j, var_tail_j)`) and the
-/// out-of-sample split-half unit-triangular bound (`|det A| == 1`, capturing correlated Heywood
-/// necks where `xi[i]` collapses onto `(X_i - nu)/lambda` while marginal variances stay large),
-/// taking their minimum (both are valid upper bounds on `log Z_cand` under equilibrium draws).
-/// Applies exact chi-squared/digamma log-variance bias correction and a `2 * sqrt(d / (2*(m-1)))`
-/// upper margin. Fails closed (`None`) if `window_moves < 4` or any coordinate variance is
-/// degenerate/non-finite.
-#[allow(clippy::cast_precision_loss)]
-fn candidate_maxent_upper_bound(
-    pos: &[Vec<f64>],
-    lps_tail: &[f64],
-    window_moves: usize,
-) -> Option<f64> {
-    let n = pos.len();
-    if n < 16 || window_moves < 4 {
-        return None;
-    }
-    let d = pos[0].len();
-    if d == 0 {
-        return None;
-    }
-    let tail_start = n / 2;
-    let fit_pos = &pos[..tail_start];
-    let tail_pos = &pos[tail_start..];
-    let m = tail_pos.len();
-    if m < 8 {
-        return None;
-    }
-    let mut finite_lps: Vec<f64> = lps_tail.iter().copied().filter(|v| v.is_finite()).collect();
-    if finite_lps.len() < 4 {
-        return None;
-    }
-    let mean_lp = finite_lps.iter().sum::<f64>() / (finite_lps.len() as f64);
-    finite_lps.sort_by(f64::total_cmp);
-    let mid = finite_lps.len() / 2;
-    let med_lp = if finite_lps.len().is_multiple_of(2) {
-        0.5 * (finite_lps[mid - 1] + finite_lps[mid])
-    } else {
-        finite_lps[mid]
-    };
-    let lp_bar = mean_lp.max(med_lp);
-
-    let inv_n = 1.0 / (n as f64);
-    let inv_nm1 = 1.0 / ((n - 1) as f64);
-    let inv_m = 1.0 / (m as f64);
-    let inv_mm1 = 1.0 / ((m - 1) as f64);
-    let mut sum_log_var_diag = 0.0_f64;
-    for j in 0..d {
-        let mean_full = pos.iter().map(|p| p[j]).sum::<f64>() * inv_n;
-        let var_full = pos.iter().map(|p| (p[j] - mean_full).powi(2)).sum::<f64>() * inv_nm1;
-        let mean_tail = tail_pos.iter().map(|p| p[j]).sum::<f64>() * inv_m;
-        let var_tail = tail_pos
-            .iter()
-            .map(|p| (p[j] - mean_tail).powi(2))
-            .sum::<f64>()
-            * inv_mm1;
-        let vj = var_full.max(var_tail);
-        if !vj.is_finite() || vj <= 1e-30 {
-            return None;
-        }
-        sum_log_var_diag += vj.ln();
-    }
-
-    let best_sum_log_var =
-        if let Some(sum_tri) = split_half_unit_triangular_log_var_sum(fit_pos, tail_pos, d) {
-            sum_log_var_diag.min(sum_tri)
-        } else {
-            sum_log_var_diag
-        };
-
-    let dof = 0.5 * ((m - 1) as f64);
-    let digamma_bias = 0.5 * (d as f64) * (dof.ln() - digamma_approx(dof)).max(0.0);
-    let se_margin = 2.0 * ((d as f64) / (2.0 * ((m - 1) as f64))).sqrt();
-    let half_log_2pi_e = 0.5 * (2.0 * std::f64::consts::PI * std::f64::consts::E).ln();
-    let u_maxent =
-        lp_bar + (d as f64) * half_log_2pi_e + 0.5 * best_sum_log_var + digamma_bias + se_margin;
-    u_maxent.is_finite().then_some(u_maxent)
-}
-
-/// Uncapped exact Gaussian Laplace log-mass at `x` (exact `2*pi` normalization) used solely as a
-/// secondary upper guard for SPD candidates (`max(U_maxent, U_laplace_spd)`), so off-mode
-/// Gaussian starts are still bounded accurately before their draws span the mode.
-///
-/// Strictly returns `None` when `-H(x)` is non-SPD, `d > COLLAPSED_LAPLACE_MAX_DIM`, or budget
-/// is exhausted; never falls back to indefinite eigendecomposition or diagonal heuristics.
-#[allow(clippy::cast_precision_loss)]
-fn candidate_spd_laplace_upper_bound(
-    eval_grad: &mut dyn FnMut(&[f64], &mut [f64]) -> f64,
-    exhausted: &dyn Fn() -> bool,
-    x: &[f64],
-    scales: &[f64],
-) -> Option<f64> {
-    let d = x.len();
-    if d == 0 || d > COLLAPSED_LAPLACE_MAX_DIM || exhausted() {
-        return None;
-    }
-    let mut g0 = vec![0.0_f64; d];
-    let lp0 = eval_grad(x, &mut g0);
-    if exhausted() || !lp0.is_finite() || !g0.iter().all(|v| v.is_finite()) {
-        return None;
-    }
-    let mut p = vec![0.0_f64; d * d];
-    let mut xp = x.to_vec();
-    let mut gp = vec![0.0_f64; d];
-    let mut gm = vec![0.0_f64; d];
-    for j in 0..d {
-        let h = (1e-4 * scales[j].clamp(1e-4, 1e2)).max(1e-6);
-        xp[j] = x[j] + h;
-        let lpp = eval_grad(&xp, &mut gp);
-        xp[j] = x[j] - h;
-        let lpm = eval_grad(&xp, &mut gm);
-        xp[j] = x[j];
-        if exhausted()
-            || !lpp.is_finite()
-            || !lpm.is_finite()
-            || !gp.iter().all(|v| v.is_finite())
-            || !gm.iter().all(|v| v.is_finite())
-        {
-            return None;
-        }
-        let inv_2h = 0.5 / h;
-        for i in 0..d {
-            p[i * d + j] = (gm[i] - gp[i]) * inv_2h;
-        }
-    }
-    for i in 0..d {
-        for j in 0..i {
-            let v = f64::midpoint(p[i * d + j], p[j * d + i]);
-            p[i * d + j] = v;
-            p[j * d + i] = v;
-        }
-    }
-    let mut chol = p;
-    if numenomics_ir::linalg::cholesky_f64(&mut chol, d).is_err() {
-        return None;
-    }
-    let log_det_p: f64 = (0..d).map(|i| 2.0 * chol[i * d + i].ln()).sum();
-    let delta = crate::linalg::chol_solve(&chol, d, &g0);
-    let raw_quad = g0
-        .iter()
-        .zip(&delta)
-        .map(|(a, b)| a * b)
-        .sum::<f64>()
-        .max(0.0);
-    let half_log_2pi = 0.5 * (2.0 * std::f64::consts::PI).ln();
-    let log_z = lp0 + 0.5 * raw_quad - 0.5 * log_det_p + (d as f64) * half_log_2pi;
-    log_z.is_finite().then_some(log_z)
-}
-
-/// Detect and schedule warmup-only rescues for strict-minority chains trapped in a
-/// vanishing-volume, high-density singularity neck (e.g., Heywood zero-variance collapse in
-/// factor analysis / SEM where `sigma -> 0` drives point `log p` sharply upward while local
-/// curvature blows up, step size collapses, and posterior volume vanishes).
-///
-/// Strictly warmup-only (before metric/step-size freeze), zero extra target evaluations unless the
-/// cheap pre-screen flags a strict-minority candidate chain, and fail-closed on:
-/// - non-unimodal scouts (`basins.len() != 1` or any converged pruned basin),
-/// - empty/short adapter histories (e.g. Stage 3 — requires `>= 16` paired `(pos, grad)` draws),
-/// - small chain counts (`C < 3`) or low dimensions (`d < 4`), and
-/// - equal-mass narrow modes, heavy-tailed modes, Neal's funnel necks, or heavier narrow modes:
-///   requires `L_donor - U_cand >= 10.0` nats comparing a donor Gaussian variational ELBO lower
-///   bound (`donor_elbo_lower_bound`) against the candidate's Maximum-Entropy + optional SPD
-///   Laplace upper bound (`max(candidate_maxent_upper_bound, candidate_spd_laplace_upper_bound)`),
-///   both using exact `2*pi` normalization. Note that the MaxEnt bound relies on near-equilibrium
-///   finite-sample draws with chi-squared/digamma bias and SE margins.
-#[allow(clippy::cast_precision_loss, clippy::too_many_arguments)]
-fn augment_plan_with_collapsed_singularity_rescues(
-    states: &[PooledChainState],
-    metric: &LowRankDiagMetric,
-    plan: &mut [Option<(usize, Vec<f64>)>],
-    is_unimodal_scout: bool,
-    seed: u64,
-    barrier_idx: u64,
-    eval_grad: Option<&mut dyn FnMut(&[f64], &mut [f64]) -> f64>,
-    exhausted: &dyn Fn() -> bool,
-) {
-    let c = states.len();
-    let d = metric.dim();
-    if !is_unimodal_scout || c < 3 || d < 4 {
-        return;
-    }
-
-    let median_val = |xs: &mut [f64]| -> Option<f64> {
-        if xs.is_empty() {
-            return None;
-        }
-        xs.sort_by(f64::total_cmp);
-        let mid = xs.len() / 2;
-        Some(if xs.len().is_multiple_of(2) {
-            0.5 * (xs[mid - 1] + xs[mid])
-        } else {
-            xs[mid]
+            (e.is_finite() && e > 0.0).then_some(e)
         })
-    };
-
-    let mut eps_vals = vec![f64::NAN; c];
-    let mut med_lps = vec![f64::NAN; c];
-    let mut log_vol_gs = vec![f64::NAN; c];
-    let mut rms_wgs = vec![f64::NAN; c];
-    let mut chain_means: Vec<Option<Vec<f64>>> = vec![None; c];
-    let mut chain_scales: Vec<Option<Vec<f64>>> = vec![None; c];
-    let mut wg_buf = vec![0.0_f64; d];
-
-    for (i, st) in states.iter().enumerate() {
-        if plan[i].is_some() {
-            continue;
-        }
-        let eps_i = if st.eps.is_finite() && st.eps > 0.0 {
-            st.final_step_size().min(st.eps)
-        } else {
-            st.final_step_size()
-        };
-        if !(eps_i.is_finite() && eps_i > 0.0) {
-            continue;
-        }
-        // Strictly require paired `(pos, grad)` adapter histories (`n >= 16`): fail closed when
-        // adapter histories are empty (e.g. Stage 3) so we NEVER rescue without volume evidence.
-        let (pos, grads) = st.adapter_histories();
-        if pos.len() < 16 || grads.len() != pos.len() {
-            continue;
-        }
-        let lp_hist = st.adapter_lp_hist();
-        let mut lps: Vec<f64> = if lp_hist.len() == pos.len() {
-            lp_hist.iter().copied().filter(|v| v.is_finite()).collect()
-        } else {
-            st.window_lps
-                .iter()
-                .copied()
-                .filter(|v| v.is_finite())
-                .collect()
-        };
-        let med_lp = median_val(&mut lps)
-            .or_else(|| st.lp.is_finite().then_some(st.lp))
-            .unwrap_or(f64::NAN);
-        if !med_lp.is_finite() {
-            continue;
-        }
-
-        let n = grads.len();
-        let inv_n = 1.0 / (n as f64);
-        // Evaluate local Laplace at the settled second-half mean (`tail_n >= 8`) so early
-        // off-mode burn-in transients do not pull the evaluation point off the local mode or
-        // inflate finite-difference scales.
-        let tail_start = n / 2;
-        let tail_pos = &pos[tail_start..];
-        let tail_grads = &grads[tail_start..];
-        let tail_n = tail_grads.len();
-        let inv_tail_n = 1.0 / (tail_n as f64);
-        let inv_tail_nm1 = 1.0 / ((tail_n - 1) as f64);
-        let mut lvg = 0.0_f64;
-        let mut mean = vec![0.0_f64; d];
-        let mut scales = vec![0.0_f64; d];
-        for j in 0..d {
-            let mean_x = tail_pos.iter().map(|p| p[j]).sum::<f64>() * inv_tail_n;
-            let mean_g = tail_grads.iter().map(|g| g[j]).sum::<f64>() * inv_tail_n;
-            let var_g = tail_grads
-                .iter()
-                .map(|g| (g[j] - mean_g).powi(2))
-                .sum::<f64>()
-                * inv_tail_nm1;
-            let vg = var_g.max(1e-30);
-            mean[j] = mean_x;
-            scales[j] = vg.sqrt().recip();
-            lvg -= 0.5 * vg.ln();
-        }
-        let mut wg_sq_sum = 0.0_f64;
-        for g in grads {
-            metric.apply_whiten_force(g, &mut wg_buf);
-            wg_sq_sum += simd::dot(&wg_buf, &wg_buf);
-        }
-        let rms_wg = (wg_sq_sum * inv_n).sqrt();
-        if !lvg.is_finite() || !rms_wg.is_finite() {
-            continue;
-        }
-        eps_vals[i] = eps_i;
-        med_lps[i] = med_lp;
-        log_vol_gs[i] = lvg;
-        rms_wgs[i] = rms_wg;
-        chain_means[i] = Some(mean);
-        chain_scales[i] = Some(scales);
-    }
-
-    let mut valid_eps: Vec<f64> = eps_vals.iter().copied().filter(|v| v.is_finite()).collect();
-    let mut valid_lps: Vec<f64> = med_lps.iter().copied().filter(|v| v.is_finite()).collect();
-    let mut valid_lvg: Vec<f64> = log_vol_gs
-        .iter()
-        .copied()
-        .filter(|v| v.is_finite())
         .collect();
-    let mut valid_wgs: Vec<f64> = rms_wgs.iter().copied().filter(|v| v.is_finite()).collect();
-    if valid_eps.len() < 3 || valid_lps.len() < 3 || valid_lvg.len() < 3 || valid_wgs.len() < 3 {
-        return;
+    if es.len() < 2 {
+        return false;
     }
-    let Some(ref_eps) = median_val(&mut valid_eps) else {
-        return;
-    };
-    let Some(ref_lp) = median_val(&mut valid_lps) else {
-        return;
-    };
-    let Some(ref_lvg) = median_val(&mut valid_lvg) else {
-        return;
-    };
-    let Some(ref_wg) = median_val(&mut valid_wgs) else {
-        return;
-    };
+    es.sort_by(f64::total_cmp);
+    let med = es[es.len() / 2];
+    es[0] < 0.25 * med
+}
 
-    let lp_surge_thresh = 20.0_f64.max(0.25 * (d as f64));
-    let mut candidates = Vec::new();
-    let mut donors = Vec::new();
-    for i in 0..c {
-        if plan[i].is_some() || !eps_vals[i].is_finite() {
-            continue;
-        }
-        let eps_ratio = eps_vals[i] / ref_eps.max(1e-12);
-        let lp_surge = med_lps[i] - ref_lp;
-        let diag_vol_drop = ref_lvg - log_vol_gs[i];
-        let wg_ratio = rms_wgs[i] / ref_wg.max(1e-12);
+/// Outcome of a pooled extra-window metric refit shared by the opt-in warmup disagreement guard
+/// and the pure-MCMC collapsed-neck warmup continuation loop.
+struct ExtraWindowMetricOutcome {
+    metric: LowRankDiagMetric,
+    best_metric_samples: usize,
+    fisher_alpha: Option<f64>,
+    dis_metrics: Option<WarmupDisagreementMetrics>,
+    /// `Some((scale, struct_changed))` when `metric` was updated and step sizes should refresh;
+    /// `None` when the incumbent metric was preserved to prevent a dense/plate/sample downgrade.
+    refresh: Option<(f64, bool)>,
+}
 
-        // Zero-eval pre-screen: collapsed step size, runaway high point log-density, substantial
-        // curvature-volume collapse, and whitened gradient blow-up.
-        let pre_flagged = eps_ratio <= 0.40
-            && lp_surge >= lp_surge_thresh
-            && diag_vol_drop >= 0.5 * lp_surge_thresh
-            && wg_ratio >= 1.5;
+/// Pool newly collected draws from `states` into `(pooled_pos, pooled_grad)` and refit a metric
+/// without ever downgrading an incumbent dense/plate metric or replacing a metric fitted on
+/// strictly more draws (e.g. under a budget/deadline-truncated extra window).
+#[allow(clippy::too_many_arguments)]
+fn refit_extra_window_pooled_metric(
+    states: &[PooledChainState],
+    incumbent: &LowRankDiagMetric,
+    pooled_pos: &mut Vec<Vec<f64>>,
+    pooled_grad: &mut Vec<Vec<f64>>,
+    hist_cap: usize,
+    best_metric_samples: usize,
+    allow_dense_metric: bool,
+    max_dense_dim: usize,
+    corr_override: Option<f64>,
+    max_rank_override: Option<usize>,
+    plate_blocks: Option<&[Vec<usize>]>,
+    fisher_damping: &FisherDampingConfig,
+    symmetry_connected: bool,
+    sym: Option<&CoordinateSymmetry>,
+) -> ExtraWindowMetricOutcome {
+    let d = incumbent.dim();
+    let (ex_pos, ex_grad) = collect_pooled_histories(states, hist_cap);
+    merge_pooled_histories(pooled_pos, pooled_grad, ex_pos, ex_grad, hist_cap);
 
-        if pre_flagged {
-            candidates.push(i);
-        } else if eps_ratio >= 0.50 && states[i].window_moves >= 3 {
-            donors.push(i);
-        }
-    }
-
-    if candidates.is_empty() || donors.len() < 2 || candidates.len() >= donors.len() {
-        return;
-    }
-
-    // Mass-deficit verification via Donor ELBO Lower Bound vs. Candidate MaxEnt (+ optional SPD
-    // Laplace) Upper Bound, both in exact `2*pi`-normalized log-evidence units:
-    //   `L_donor <= log Z_donor` (variational ELBO lower bound on pooled settled donor draws)
-    //   `U_cand  >= log Z_cand`  (MaxEnt upper bound from candidate draws, guarded above by exact
-    //                             uncapped SPD Laplace when `-H(c_mean)` is SPD).
-    // Fails closed if `eval_grad` is absent, ELBO fails, or `U_maxent` fails.
-    let Some(eval_fn) = eval_grad else {
-        return;
+    let old_ld = incumbent.log_det_inv_mass();
+    let old_dense = incumbent.has_dense();
+    let old_plate = incumbent.has_plate();
+    let old_rank = incumbent.rank();
+    let pooled_diag = if pooled_pos.len() >= 8 {
+        fit_fisher_diagonal_from_history(pooled_pos, pooled_grad, incumbent.inv_mass_diag())
+    } else {
+        pooled_fisher_diag_with_incumbent(states, d, Some(incumbent.inv_mass_diag()))
     };
-    let mut donor_tail_pos: Vec<Vec<f64>> = Vec::new();
-    let mut donor_all_pos: Vec<Vec<f64>> = Vec::new();
-    let mut donor_all_grad: Vec<Vec<f64>> = Vec::new();
-    for &d_idx in &donors {
-        let (pos, grads) = states[d_idx].adapter_histories();
-        let tail_start = pos.len() / 2;
-        for x in &pos[tail_start..] {
-            donor_tail_pos.push(x.clone());
-        }
-        for (x, g) in pos.iter().zip(grads) {
-            donor_all_pos.push(x.clone());
-            donor_all_grad.push(g.clone());
-        }
-    }
-    let Some(l_donor) = donor_elbo_lower_bound(
-        eval_fn,
-        exhausted,
-        &donor_tail_pos,
-        &donor_all_pos,
-        &donor_all_grad,
-        metric,
-        seed ^ barrier_idx,
-    ) else {
-        return;
-    };
-
-    let mut flagged = Vec::new();
-    for idx in candidates {
-        let (pos, _) = states[idx].adapter_histories();
-        let tail_start = pos.len() / 2;
-        let lp_hist = states[idx].adapter_lp_hist();
-        let lps_tail: &[f64] = if lp_hist.len() == pos.len() {
-            &lp_hist[tail_start..]
-        } else {
-            &states[idx].window_lps
-        };
-        let Some(u_maxent) = candidate_maxent_upper_bound(pos, lps_tail, states[idx].window_moves)
-        else {
-            continue;
-        };
-        let u_laplace = if let (Some(c_mean), Some(c_scales)) =
-            (chain_means[idx].as_deref(), chain_scales[idx].as_deref())
-        {
-            candidate_spd_laplace_upper_bound(eval_fn, exhausted, c_mean, c_scales)
-        } else {
-            None
-        };
-        let u_cand = u_laplace.map_or(u_maxent, |u_lap| u_maxent.max(u_lap));
-        if (l_donor - u_cand) >= COLLAPSED_SINGULARITY_MASS_DEFICIT_NATS {
-            flagged.push(idx);
-        }
+    let (mut next_metric, next_alpha) = fit_metric_from_pooled_histories(
+        pooled_pos,
+        pooled_grad,
+        &pooled_diag,
+        allow_dense_metric,
+        max_dense_dim,
+        corr_override,
+        max_rank_override,
+        plate_blocks,
+        fisher_damping,
+    );
+    if symmetry_connected && let Some(s) = sym {
+        next_metric = symmetrize_metric(next_metric, s, allow_dense_metric, plate_blocks);
     }
 
-    if flagged.is_empty() || flagged.len() >= donors.len() {
-        return;
-    }
-
-    let mut z = vec![0.0_f64; d];
-    let mut jitter = vec![0.0_f64; d];
-    for idx in flagged {
-        let donor_idx = donors[(idx + (barrier_idx as usize)) % donors.len()];
-        let donor_theta = &states[donor_idx].theta;
-        let mut rng = numenomics_core::rng::Substream::new(
-            seed ^ 0x5349_4E47_5245_5343_u64,
-            PhaseDomain::Pilot,
-            states[idx].chain_id,
-            barrier_idx,
-        );
-        rng.fill_normal_f64(&mut z);
-        metric.apply_whiten_forward(&z, &mut jitter);
-        let mut proposed: Vec<f64> = donor_theta
-            .iter()
-            .zip(&jitter)
-            .map(|(t, j)| t + 0.15 * j)
-            .collect();
-        if !proposed.iter().all(|v| v.is_finite()) {
-            proposed.clone_from(donor_theta);
+    let would_downgrade = (old_dense && !next_metric.has_dense())
+        || (old_plate && !next_metric.has_plate() && !next_metric.has_dense())
+        || pooled_pos.len() < best_metric_samples;
+    if would_downgrade {
+        ExtraWindowMetricOutcome {
+            metric: incumbent.clone(),
+            best_metric_samples,
+            fisher_alpha: None,
+            dis_metrics: measure_warmup_disagreement(states, sym, 1.0),
+            refresh: None,
         }
-        plan[idx] = Some((donor_idx, proposed));
+    } else {
+        let ex_scale = metric_scale_ratio(old_ld, next_metric.log_det_inv_mass(), d);
+        let ex_shift = ex_scale.max(ex_scale.recip());
+        let ex_struct_changed = old_dense != next_metric.has_dense()
+            || old_plate != next_metric.has_plate()
+            || (old_rank == 0) != (next_metric.rank() == 0)
+            || !(0.35..=3.0).contains(&ex_scale);
+        ExtraWindowMetricOutcome {
+            metric: next_metric,
+            best_metric_samples: pooled_pos.len(),
+            fisher_alpha: next_alpha,
+            dis_metrics: measure_warmup_disagreement(states, sym, ex_shift),
+            refresh: Some((ex_scale, ex_struct_changed)),
+        }
     }
 }
 
@@ -4036,7 +3343,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         let rplan = {
             let guard = LocalBudgetGuard::new(&*target, budget, warm_stop, u64::MAX, warm_deadline);
             let mut eval = CascadeTargetEval::with_guard(&guard, cond_gaussian.as_ref(), &funnels);
-            let mut plan = rescue_plan(
+            rescue_plan(
                 &states,
                 &metric,
                 warm_seed,
@@ -4044,22 +3351,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 ln_copies,
                 |w| eval.log_density_or_neg_inf(w),
                 || guard.exhausted(),
-            );
-            let mut eval_g = |w: &[f64], g: &mut [f64]| match eval.log_density_grad(w, g) {
-                Ok(EvalOutcome::Finite(lp)) => lp,
-                _ => f64::NEG_INFINITY,
-            };
-            augment_plan_with_collapsed_singularity_rescues(
-                &states,
-                &metric,
-                &mut plan,
-                is_strictly_unimodal_scout(basins, pruned_basins),
-                warm_seed,
-                1,
-                Some(&mut eval_g),
-                &|| guard.exhausted(),
-            );
-            plan
+            )
         };
         n_rescues += execute_rescue_plan(
             &*target,
@@ -4825,7 +4117,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                     LocalBudgetGuard::new(&*target, budget, warm_stop, u64::MAX, warm_deadline);
                 let mut eval =
                     CascadeTargetEval::with_guard(&guard, cond_gaussian.as_ref(), &funnels);
-                let mut plan = rescue_plan(
+                rescue_plan(
                     &states,
                     &metric,
                     warm_seed,
@@ -4833,22 +4125,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                     ln_copies,
                     |w| eval.log_density_or_neg_inf(w),
                     || guard.exhausted(),
-                );
-                let mut eval_g = |w: &[f64], g: &mut [f64]| match eval.log_density_grad(w, g) {
-                    Ok(EvalOutcome::Finite(lp)) => lp,
-                    _ => f64::NEG_INFINITY,
-                };
-                augment_plan_with_collapsed_singularity_rescues(
-                    &states,
-                    &metric,
-                    &mut plan,
-                    is_strictly_unimodal_scout(basins, pruned_basins),
-                    warm_seed,
-                    2,
-                    Some(&mut eval_g),
-                    &|| guard.exhausted(),
-                );
-                plan
+                )
             };
             n_rescues += execute_rescue_plan(
                 &*target,
@@ -5191,13 +4468,21 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             } else {
                 None
             };
+            let mut stage2_collapsed_step = has_collapsed_warmup_step(&states);
             let mut dis_metrics =
                 measure_warmup_disagreement(&states, s2_dis_sym, scale.max(scale.recip()));
             let guard_cfg = &cfg.warmup_disagreement_guard;
-            // Snapshot Stage-2 histories ONLY when the opt-in disagreement guard is enabled,
-            // so extra windows pool Stage-2 + extra draws rather than discarding Stage-2 data.
+            let opt_in_guard_active =
+                guard_cfg.enabled && guard_cfg.max_extra_windows > 0 && c >= 2;
+            let neck_continuation_eligible = is_strictly_unimodal_scout(basins, pruned_basins)
+                && c >= 2
+                && dis_metrics.is_some_and(|dm| dm.max_rhat > 1.20)
+                && stage2_collapsed_step;
+            // Snapshot Stage-2 histories whenever either the opt-in disagreement guard or the
+            // collapsed-neck continuation loop can run, so extra windows pool Stage-2 + extra
+            // draws rather than discarding Stage-2 data.
             let (mut guard_pooled_pos, mut guard_pooled_grad) =
-                if guard_cfg.enabled && guard_cfg.max_extra_windows > 0 && c >= 2 {
+                if opt_in_guard_active || neck_continuation_eligible {
                     if let Some((ref r_pos, ref r_grad)) = np_refined_histories
                         && r_pos.len() >= 8
                     {
@@ -5222,26 +4507,6 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 st.reset_adapter_after_reparam();
                 st.clear_late_divergences();
             }
-            let has_collapsed_step = |sts: &[PooledChainState]| -> bool {
-                let mut es: Vec<f64> = sts
-                    .iter()
-                    .filter_map(|s| {
-                        let e = if s.eps.is_finite() && s.eps > 0.0 {
-                            s.final_step_size().min(s.eps)
-                        } else {
-                            s.final_step_size()
-                        };
-                        (e.is_finite() && e > 0.0).then_some(e)
-                    })
-                    .collect();
-                if es.len() < 2 {
-                    return false;
-                }
-                es.sort_by(f64::total_cmp);
-                let med = es[es.len() / 2];
-                es[0] < 0.25 * med
-            };
-            let mut stage2_collapsed_step = has_collapsed_step(&states);
             refresh_steps_across_chains(
                 &*target,
                 cond_gaussian.as_ref(),
@@ -5287,7 +4552,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             // when `rhat > rhat_max || scale_ratio > scale_ratio_max`, run at most
             // `max_extra_windows` bounded adaptation windows, pooling Stage 2 + extra draws
             // and never downgrading an incumbent dense/plate metric before permanent freeze.
-            if guard_cfg.enabled && guard_cfg.max_extra_windows > 0 && c >= 2 {
+            if opt_in_guard_active {
                 let extra_steps = guard_cfg.extra_window_steps.max(32);
                 let min_extra_evals = (c as u64) * 32;
                 while warmup_extra_windows < guard_cfg.max_extra_windows
@@ -5337,6 +4602,9 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                     if budget.is_aborted() {
                         return aborted_output(diag);
                     }
+                    // Refresh `stage2_collapsed_step` before any step-size clamp so the
+                    // downstream neck continuation loop never sees stale Stage-2 step sizes.
+                    stage2_collapsed_step = has_collapsed_warmup_step(&states);
                     let extra_divs: u64 = ws_extra.iter().map(|w| w.stats.divergences).sum();
                     let extra_elig: u64 =
                         ws_extra.iter().map(|w| w.stats.eligible_transitions).sum();
@@ -5355,85 +4623,36 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                         })
                     });
 
-                    // Pool Stage-2 and extra-window draws so refitting never loses sample count.
-                    let (ex_pos, ex_grad) = collect_pooled_histories(&states, hist_cap);
-                    merge_pooled_histories(
+                    let outcome = refit_extra_window_pooled_metric(
+                        &states,
+                        &metric,
                         &mut guard_pooled_pos,
                         &mut guard_pooled_grad,
-                        ex_pos,
-                        ex_grad,
                         hist_cap,
-                    );
-
-                    let ex_old_ld = metric.log_det_inv_mass();
-                    let ex_old_dense = metric.has_dense();
-                    let ex_old_plate = metric.has_plate();
-                    let ex_old_rank = metric.rank();
-                    let pooled_diag = if guard_pooled_pos.len() >= 8 {
-                        fit_fisher_diagonal_from_history(
-                            &guard_pooled_pos,
-                            &guard_pooled_grad,
-                            metric.inv_mass_diag(),
-                        )
-                    } else {
-                        pooled_fisher_diag_with_incumbent(&states, d, Some(metric.inv_mass_diag()))
-                    };
-                    let (mut next_metric, next_alpha) = fit_metric_from_pooled_histories(
-                        &guard_pooled_pos,
-                        &guard_pooled_grad,
-                        &pooled_diag,
+                        best_metric_samples,
                         cfg.allow_dense_metric,
                         cfg.max_dense_dim,
                         corr_override,
                         max_rank_override,
                         plate_blocks,
                         &cfg.fisher_damping,
+                        symmetry_connected,
+                        s2_dis_sym,
                     );
-                    if symmetry_connected
-                        && cond_gaussian.is_none()
-                        && funnels.is_empty()
-                        && let Some(sym) = symmetry
-                    {
-                        next_metric = symmetrize_metric(
-                            next_metric,
-                            sym,
-                            cfg.allow_dense_metric,
-                            plate_blocks,
-                        );
+                    dis_metrics = outcome.dis_metrics;
+                    for st in &mut states {
+                        st.reset_adapter_after_reparam();
+                        st.clear_late_divergences();
                     }
-
-                    // Never downgrade an incumbent dense/plate metric or replace a metric
-                    // fitted on strictly more draws (e.g. under a short capped extra window).
-                    let would_downgrade = (ex_old_dense && !next_metric.has_dense())
-                        || (ex_old_plate && !next_metric.has_plate() && !next_metric.has_dense())
-                        || guard_pooled_pos.len() < best_metric_samples;
-                    if would_downgrade {
-                        dis_metrics = measure_warmup_disagreement(&states, s2_dis_sym, 1.0);
-                        for st in &mut states {
-                            st.reset_adapter_after_reparam();
-                            st.clear_late_divergences();
-                        }
-                    } else {
-                        let ex_scale =
-                            metric_scale_ratio(ex_old_ld, next_metric.log_det_inv_mass(), d);
-                        let ex_shift = ex_scale.max(ex_scale.recip());
-                        dis_metrics = measure_warmup_disagreement(&states, s2_dis_sym, ex_shift);
-                        let ex_struct_changed = ex_old_dense != next_metric.has_dense()
-                            || ex_old_plate != next_metric.has_plate()
-                            || (ex_old_rank == 0) != (next_metric.rank() == 0)
-                            || !(0.35..=3.0).contains(&ex_scale);
-                        metric = next_metric;
-                        best_metric_samples = guard_pooled_pos.len();
-                        if let Some(alpha) = next_alpha {
+                    if let Some((ex_scale, ex_struct_changed)) = outcome.refresh {
+                        metric = outcome.metric;
+                        best_metric_samples = outcome.best_metric_samples;
+                        if let Some(alpha) = outcome.fisher_alpha {
                             fisher_damping_active = true;
                             fisher_shrinkage_alpha = alpha;
                         } else {
                             fisher_damping_active = false;
                             fisher_shrinkage_alpha = 0.0;
-                        }
-                        for st in &mut states {
-                            st.reset_adapter_after_reparam();
-                            st.clear_late_divergences();
                         }
                         refresh_steps_across_chains(
                             &*target,
@@ -5459,8 +4678,9 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             // disagreement (`rhat > 1.20`) AND a collapsed-step chain (`min_eps < 0.25 * med_eps`),
             // run up to 3 bounded WALNUTS adaptation windows (128 steps each) so a chain slowly
             // climbing out of a high-curvature neck (e.g. Heywood `sigma -> 0` in hierarchical
-            // SEM) can escape naturally while dual averaging grows its step size, then refit the
-            // metric cleanly before permanent freeze. Never teleports chains or alters genuine modes.
+            // SEM) can escape naturally while dual averaging grows its step size, then pool
+            // histories and refit without downgrading any dense/plate incumbent metric before
+            // permanent freeze.
             if is_strictly_unimodal_scout(basins, pruned_basins)
                 && c >= 2
                 && !warm_deadline.is_some_and(|dl| dl.passed())
@@ -5481,6 +4701,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                     && dis_metrics.is_some_and(|dm| dm.max_rhat > 1.20)
                     && stage2_collapsed_step
                 {
+                    let prev_rhat = dis_metrics.map_or(f64::NAN, |dm| dm.max_rhat);
                     let n_start = step_cursor;
                     let n_end = n_start + NECK_WINDOW_STEPS;
                     let allow_neck = if uncapped {
@@ -5515,70 +4736,72 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                     if budget.is_aborted() {
                         return aborted_output(diag);
                     }
-                    stage2_collapsed_step = has_collapsed_step(&states);
-                    let neck_old_ld = metric.log_det_inv_mass();
-                    let neck_old_dense = metric.has_dense();
-                    let neck_old_plate = metric.has_plate();
-                    let neck_old_rank = metric.rank();
-                    let (mut next_metric, next_alpha) = fit_cascade_metric_with_damping(
+                    stage2_collapsed_step = has_collapsed_warmup_step(&states);
+                    let neck_divs: u64 = ws_neck.iter().map(|w| w.stats.divergences).sum();
+                    let neck_elig: u64 = ws_neck.iter().map(|w| w.stats.eligible_transitions).sum();
+                    stage2_post_divs = stage2_post_divs.saturating_add(neck_divs);
+                    if divergences_escalate_exact(neck_divs, neck_elig) {
+                        stage2_rough = true;
+                    }
+                    trace::event(cfg.trace.as_ref(), "stage2_neck_continuation", || {
+                        serde_json::json!({
+                            "neck_window": neck_wins,
+                            "extra_window": warmup_extra_windows,
+                            "prev_rhat": prev_rhat,
+                            "transitions": ws_neck.iter().map(|w| w.stats.completed).collect::<Vec<_>>(),
+                            "divergences": neck_divs,
+                            "evals": ws_neck.iter().map(|w| w.evals).sum::<u64>(),
+                        })
+                    });
+
+                    let outcome = refit_extra_window_pooled_metric(
                         &states,
                         &metric,
+                        &mut guard_pooled_pos,
+                        &mut guard_pooled_grad,
+                        hist_cap,
+                        best_metric_samples,
                         cfg.allow_dense_metric,
                         cfg.max_dense_dim,
-                        false,
                         corr_override,
                         max_rank_override,
                         plate_blocks,
                         &cfg.fisher_damping,
+                        symmetry_connected,
+                        s2_dis_sym,
                     );
-                    if symmetry_connected
-                        && cond_gaussian.is_none()
-                        && funnels.is_empty()
-                        && let Some(sym) = symmetry
-                    {
-                        next_metric = symmetrize_metric(
-                            next_metric,
-                            sym,
-                            cfg.allow_dense_metric,
-                            plate_blocks,
-                        );
-                    }
-                    let neck_scale =
-                        metric_scale_ratio(neck_old_ld, next_metric.log_det_inv_mass(), d);
-                    let neck_shift = neck_scale.max(neck_scale.recip());
-                    dis_metrics = measure_warmup_disagreement(&states, s2_dis_sym, neck_shift);
-                    let neck_struct_changed = neck_old_dense != next_metric.has_dense()
-                        || neck_old_plate != next_metric.has_plate()
-                        || (neck_old_rank == 0) != (next_metric.rank() == 0)
-                        || !(0.35..=3.0).contains(&neck_scale);
-                    metric = next_metric;
-                    if let Some(alpha) = next_alpha {
-                        fisher_damping_active = true;
-                        fisher_shrinkage_alpha = alpha;
-                    } else {
-                        fisher_damping_active = false;
-                        fisher_shrinkage_alpha = 0.0;
-                    }
+                    dis_metrics = outcome.dis_metrics;
                     for st in &mut states {
                         st.reset_adapter_after_reparam();
                         st.clear_late_divergences();
                     }
-                    refresh_steps_across_chains(
-                        &*target,
-                        cond_gaussian.as_ref(),
-                        &funnels,
-                        &mut states,
-                        &metric,
-                        neck_scale,
-                        neck_struct_changed,
-                        warm_seed,
-                        60 + neck_wins as u64,
-                        &base_cfg,
-                        budget,
-                        warm_stop,
-                        warm_deadline,
-                        parallel,
-                    );
+                    if let Some((neck_scale, neck_struct_changed)) = outcome.refresh {
+                        metric = outcome.metric;
+                        best_metric_samples = outcome.best_metric_samples;
+                        if let Some(alpha) = outcome.fisher_alpha {
+                            fisher_damping_active = true;
+                            fisher_shrinkage_alpha = alpha;
+                        } else {
+                            fisher_damping_active = false;
+                            fisher_shrinkage_alpha = 0.0;
+                        }
+                        refresh_steps_across_chains(
+                            &*target,
+                            cond_gaussian.as_ref(),
+                            &funnels,
+                            &mut states,
+                            &metric,
+                            neck_scale,
+                            neck_struct_changed,
+                            warm_seed,
+                            60 + neck_wins as u64,
+                            &base_cfg,
+                            budget,
+                            warm_stop,
+                            warm_deadline,
+                            parallel,
+                        );
+                    }
                 }
             }
             if let Some(dm) = dis_metrics {
@@ -7506,301 +6729,6 @@ mod tests {
     }
 
     #[test]
-    fn collapsed_singularity_rescue_catches_heywood_neck_and_guards_multimodal_and_dominant_modes()
-    {
-        // Synthetic `d = 24` Heywood/zero-variance singularity & multimodal/dominant-mode suite:
-        // Exact analytical Gaussian mass is:
-        //   `log Z = offset_lp + 0.5 * d * ln(2*pi) - 0.5 * d * ln(prec)`
-        // So relative to a unit-scale bulk (`prec = 1`, `offset_lp = 0`), a narrow mode with
-        // precision `prec = sigma^{-2}` and peak offset `offset_lp` has exact log-mass ratio:
-        //   `log(M_narrow / M_bulk) = offset_lp - 0.5 * d * ln(prec)`.
-        struct ShiftedIsoTarget {
-            dim: usize,
-            prec: f64,
-            offset_lp: f64,
-            center_shift: f64,
-        }
-        impl Target for ShiftedIsoTarget {
-            fn dim(&self) -> usize {
-                self.dim
-            }
-            fn log_density(&self, x: &[f64]) -> f64 {
-                let sq: f64 = x
-                    .iter()
-                    .enumerate()
-                    .map(|(j, &v)| {
-                        let d = if j == 0 { v - self.center_shift } else { v };
-                        d * d
-                    })
-                    .sum();
-                self.offset_lp - 0.5 * self.prec * sq
-            }
-            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
-                for (j, (g, &v)) in grad.iter_mut().zip(x).enumerate() {
-                    let d = if j == 0 { v - self.center_shift } else { v };
-                    *g = -self.prec * d;
-                }
-                self.log_density(x)
-            }
-        }
-
-        // Two-well analytical oracle: `x[0] < 50` evaluates bulk (`prec=1`, `offset_lp=0`, center 0),
-        // `x[0] >= 50` evaluates narrow mode (`prec=narrow_prec`, `offset_lp=narrow_offset`, center 100).
-        let make_two_well_eval = |narrow_prec: f64, narrow_offset: f64| {
-            move |x: &[f64], grad: &mut [f64]| -> f64 {
-                let (prec, offset, shift) = if x[0] >= 50.0 {
-                    (narrow_prec, narrow_offset, 100.0)
-                } else {
-                    (1.0, 0.0, 0.0)
-                };
-                let mut sq = 0.0_f64;
-                for (j, (g, &v)) in grad.iter_mut().zip(x).enumerate() {
-                    let diff = if j == 0 { v - shift } else { v };
-                    sq += diff * diff;
-                    *g = -prec * diff;
-                }
-                offset - 0.5 * prec * sq
-            }
-        };
-
-        let cfg = NutsConfig::default();
-
-        let make_chain = |d: usize,
-                          chain_id: u32,
-                          prec: f64,
-                          offset_lp: f64,
-                          center_shift: f64,
-                          init_scale_k: f64,
-                          clear_adapter: bool| {
-            let target = ShiftedIsoTarget {
-                dim: d,
-                prec,
-                offset_lp,
-                center_shift,
-            };
-            let metric = LowRankDiagMetric::diagonal(&vec![1.0; d]);
-            let mut eval = CascadeTargetEval::new(&target, None, &[]);
-            let mut init = vec![init_scale_k / prec.sqrt(); d];
-            init[0] += center_shift;
-            let starts: [&[f64]; 1] = [&init];
-            let mut st =
-                init_pooled_chain_with_metric(&mut eval, d, chain_id, 777, &cfg, &starts, &metric)
-                    .expect("init chain");
-            let _ = run_pooled_warmup_window_stats_until(
-                &mut st,
-                &mut eval,
-                &metric,
-                0,
-                32,
-                0,
-                32,
-                0,
-                777,
-                &cfg,
-                |_, _| {},
-                || false,
-            )
-            .expect("warmup window");
-            if clear_adapter {
-                st.reset_adapter_after_reparam();
-            }
-            st
-        };
-
-        // 0. Scout unimodality helper (`is_strictly_unimodal_scout`):
-        let mk_basin = |converged: bool| DiscoveredBasin {
-            mode: vec![0.0; 4],
-            diag_scale: vec![1.0; 4],
-            mode_lp: 0.0,
-            elbo: 0.0,
-            weight: 1.0,
-            hit_count: 1,
-            converged,
-            local_chol: None,
-        };
-        assert!(
-            !is_strictly_unimodal_scout(&[], &[]),
-            "empty surviving basins must fail closed"
-        );
-        assert!(
-            !is_strictly_unimodal_scout(&[mk_basin(true), mk_basin(true)], &[]),
-            "multiple surviving basins must fail closed"
-        );
-        assert!(
-            !is_strictly_unimodal_scout(&[mk_basin(true)], &[mk_basin(true)]),
-            "converged pruned basin must fail closed"
-        );
-        assert!(
-            is_strictly_unimodal_scout(&[mk_basin(true)], &[]),
-            "strictly single basin with no pruned basins passes"
-        );
-        assert!(
-            is_strictly_unimodal_scout(&[mk_basin(false)], &[mk_basin(false), mk_basin(false)]),
-            "single surviving basin with only unconverged tail stalls passes"
-        );
-
-        // 1. Genuine Heywood singularity neck (`d = 24`, `prec = 1600`, `vol_drop = 88.53` nats,
-        //    `lp_surge = +68.53` nats -> exact mass deficit `log Z_bulk - log Z_neck = +20.0` nats
-        //    `>= 10.0`): MUST be rescued with exact Laplace `eval_grad`, and MUST fail closed when
-        //    exact Laplace is unavailable (`eval_grad = None`).
-        let d24 = 24_usize;
-        let metric24 = LowRankDiagMetric::diagonal(&vec![1.0; d24]);
-        let prec_neck = 1600.0_f64;
-        let vol_drop_24 = 0.5 * (d24 as f64) * prec_neck.ln(); // 88.53 nats
-        let offset_deficit = vol_drop_24 - 20.0; // log(M_narrow/M_bulk) = -20.0 nats
-        let states_heywood = vec![
-            make_chain(d24, 0, 1.0, 0.0, 0.0, 0.1, false),
-            make_chain(d24, 1, 1.0, 0.0, 0.0, 0.1, false),
-            make_chain(d24, 2, prec_neck, offset_deficit, 100.0, 0.1, false),
-            make_chain(d24, 3, 1.0, 0.0, 0.0, 0.1, false),
-        ];
-        let mut plan_laplace: Vec<Option<(usize, Vec<f64>)>> = vec![None; 4];
-        let mut eval_heywood = make_two_well_eval(prec_neck, offset_deficit);
-        augment_plan_with_collapsed_singularity_rescues(
-            &states_heywood,
-            &metric24,
-            &mut plan_laplace,
-            true,
-            123,
-            1,
-            Some(&mut eval_heywood),
-            &|| false,
-        );
-        assert!(
-            plan_laplace[2].is_some(),
-            "collapsed Heywood neck chain 2 (20-nat mass deficit) must be rescued"
-        );
-        assert!(
-            plan_laplace[0].is_none() && plan_laplace[1].is_none() && plan_laplace[3].is_none(),
-            "healthy bulk chains must never be rescued"
-        );
-        let (donor, _) = plan_laplace[2].as_ref().unwrap();
-        assert_ne!(*donor, 2, "donor must be a healthy bulk chain");
-
-        // Fallback path (`eval_grad = None`) MUST fail closed (never rely on transient diagonal var_g).
-        let mut plan_no_eval: Vec<Option<(usize, Vec<f64>)>> = vec![None; 4];
-        augment_plan_with_collapsed_singularity_rescues(
-            &states_heywood,
-            &metric24,
-            &mut plan_no_eval,
-            true,
-            123,
-            1,
-            None,
-            &|| false,
-        );
-        assert!(
-            plan_no_eval.iter().all(Option::is_none),
-            "missing exact Laplace evaluator must fail closed (0 rescues)"
-        );
-
-        // 2. Multimodal scout guard (`is_unimodal_scout == false`): must fail closed (0 rescues).
-        let mut multi_plan: Vec<Option<(usize, Vec<f64>)>> = vec![None; 4];
-        augment_plan_with_collapsed_singularity_rescues(
-            &states_heywood,
-            &metric24,
-            &mut multi_plan,
-            false,
-            123,
-            1,
-            Some(&mut eval_heywood),
-            &|| false,
-        );
-        assert!(
-            multi_plan.iter().all(Option::is_none),
-            "multimodal scout targets must never trigger collapsed-singularity rescue"
-        );
-
-        // 3. Opus R1/R2 adversarial suite: equal-mass narrow mode (`log(M_narrow/M_bulk) = 0`),
-        //    3,000x heavier narrow mode (`+8` at `d = 24`), `e^20` heavier mode (`+20` at `d = 48`),
-        //    and `+145`-nat dominant mode (`+145` at `d = 24`), across near-mode (`k = 0.1`) AND
-        //    off-mode / bulk-scale starts (`k = 20, 40`), must NEVER be rescued at Barrier 1/2
-        //    (with exact Laplace OR fallback `None`) AND must NEVER be rescued at Stage 3 (empty
-        //    adapter histories)!
-        let opus_cases: [(usize, f64, f64, &str); 4] = [
-            (24, 1600.0, 0.0, "equal-mass narrow mode (Delta = 0)"),
-            (24, 1600.0, 8.0, "3000x heavier narrow mode (Delta = +8)"),
-            (48, 1600.0, 20.0, "e^20 heavier narrow mode (Delta = +20)"),
-            (
-                24,
-                1600.0,
-                145.0,
-                "dominant +145-nat narrow mode (Delta = +145)",
-            ),
-        ];
-        for (d, narrow_prec, log_mass_ratio, label) in opus_cases {
-            let metric = LowRankDiagMetric::diagonal(&vec![1.0; d]);
-            let vol_drop = 0.5 * (d as f64) * narrow_prec.ln();
-            let narrow_offset = vol_drop + log_mass_ratio;
-
-            for init_k in [0.1_f64, 20.0, 40.0] {
-                // Barrier 1/2 (full adapter histories):
-                let states_b = vec![
-                    make_chain(d, 0, 1.0, 0.0, 0.0, 0.1, false),
-                    make_chain(d, 1, 1.0, 0.0, 0.0, 0.1, false),
-                    make_chain(d, 2, narrow_prec, narrow_offset, 100.0, init_k, false),
-                    make_chain(d, 3, 1.0, 0.0, 0.0, 0.1, false),
-                ];
-                let mut eval_case = make_two_well_eval(narrow_prec, narrow_offset);
-                let mut plan_b_laplace: Vec<Option<(usize, Vec<f64>)>> = vec![None; 4];
-                augment_plan_with_collapsed_singularity_rescues(
-                    &states_b,
-                    &metric,
-                    &mut plan_b_laplace,
-                    true,
-                    123,
-                    1,
-                    Some(&mut eval_case),
-                    &|| false,
-                );
-                assert!(
-                    plan_b_laplace.iter().all(Option::is_none),
-                    "Barrier 1/2 Laplace must NEVER rescue {label} at init_k={init_k}"
-                );
-
-                let mut plan_b_fallback: Vec<Option<(usize, Vec<f64>)>> = vec![None; 4];
-                augment_plan_with_collapsed_singularity_rescues(
-                    &states_b,
-                    &metric,
-                    &mut plan_b_fallback,
-                    true,
-                    123,
-                    1,
-                    None,
-                    &|| false,
-                );
-                assert!(
-                    plan_b_fallback.iter().all(Option::is_none),
-                    "Barrier 1/2 fallback (eval_grad=None) must NEVER rescue {label} at init_k={init_k}"
-                );
-
-                // Stage 3 (empty adapter histories after `reset_adapter_after_reparam()`):
-                let states_s3 = vec![
-                    make_chain(d, 0, 1.0, 0.0, 0.0, 0.1, true),
-                    make_chain(d, 1, 1.0, 0.0, 0.0, 0.1, true),
-                    make_chain(d, 2, narrow_prec, narrow_offset, 100.0, init_k, true),
-                    make_chain(d, 3, 1.0, 0.0, 0.0, 0.1, true),
-                ];
-                let mut plan_s3: Vec<Option<(usize, Vec<f64>)>> = vec![None; 4];
-                augment_plan_with_collapsed_singularity_rescues(
-                    &states_s3,
-                    &metric,
-                    &mut plan_s3,
-                    true,
-                    123,
-                    3,
-                    Some(&mut eval_case),
-                    &|| false,
-                );
-                assert!(
-                    plan_s3.iter().all(Option::is_none),
-                    "Stage 3 (empty adapter histories) must fail closed on {label} at init_k={init_k}"
-                );
-            }
-        }
-    }
-
-    #[test]
     fn post_stage3_step_size_clamp_caps_upper_outliers_without_forcing_collapsed_chain_upward() {
         struct IsoTarget4;
         impl Target for IsoTarget4 {
@@ -7895,535 +6823,247 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::cast_precision_loss)]
-    fn elbo_donor_lower_bound_and_candidate_maxent_spd_upper_bounds() {
-        fn ln_gamma_stirling(mut x: f64) -> f64 {
-            let mut s = 0.0;
-            while x < 20.0 {
-                s -= x.ln();
-                x += 1.0;
-            }
-            s + (x - 0.5) * x.ln() - x + 0.5 * (2.0 * std::f64::consts::PI).ln() + 1.0 / (12.0 * x)
-                - 1.0 / (360.0 * x.powi(3))
-        }
-
-        // 1. Direct off-mode Gaussian check for `candidate_spd_laplace_upper_bound`:
-        //    must recover exact `2*pi`-normalized `log Z` even far off-mode (`g^T P^-1 g = 200`).
-        let d8 = 8_usize;
-        let prec = 1600.0_f64;
-        let offset = 50.0_f64;
-        let x = vec![5.0 / prec.sqrt(); d8];
-        let scales = vec![prec.sqrt().recip(); d8];
-        let mut gauss_eval = |q: &[f64], g: &mut [f64]| -> f64 {
-            let mut sq = 0.0_f64;
-            for (gi, &qi) in g.iter_mut().zip(q) {
-                sq += qi * qi;
-                *gi = -prec * qi;
-            }
-            offset - 0.5 * prec * sq
+    fn is_strictly_unimodal_scout_guards_empty_multimodal_and_converged_pruned() {
+        let mk_basin = |converged: bool| DiscoveredBasin {
+            mode: vec![0.0; 4],
+            diag_scale: vec![1.0; 4],
+            mode_lp: 0.0,
+            elbo: 0.0,
+            weight: 1.0,
+            hit_count: 1,
+            converged,
+            local_chol: None,
         };
-        let exact_log_z = offset + 0.5 * (d8 as f64) * (2.0 * std::f64::consts::PI).ln()
-            - 0.5 * (d8 as f64) * prec.ln();
-        let cand_lap = candidate_spd_laplace_upper_bound(&mut gauss_eval, &|| false, &x, &scales)
-            .expect("SPD Gaussian candidate must succeed");
         assert!(
-            (cand_lap - exact_log_z).abs() < 1e-4,
-            "uncapped SPD candidate Laplace must recover exact 2pi-normalized log Z={exact_log_z:.4}, got {cand_lap:.4}"
+            !is_strictly_unimodal_scout(&[], &[]),
+            "empty surviving basins must fail closed"
         );
-
-        // 2. Non-SPD point (Student-t `df = 5` at `k = 20`): `candidate_spd_laplace_upper_bound`
-        //    MUST return `None` (strictly fail closed, no indefinite fallback).
-        let df = 5.0_f64;
-        let x_tail = vec![20.0 / prec.sqrt(); d8];
-        let mut t_eval = |q: &[f64], g: &mut [f64]| -> f64 {
-            let r2: f64 = q.iter().map(|v| v * v).sum();
-            let u = prec * r2 / df;
-            let coeff = -((df + d8 as f64) / df) * prec / (1.0 + u);
-            for (gi, &qi) in g.iter_mut().zip(q) {
-                *gi = coeff * qi;
-            }
-            -0.5 * (df + d8 as f64) * (1.0 + u).ln()
-        };
         assert!(
-            candidate_spd_laplace_upper_bound(&mut t_eval, &|| false, &x_tail, &scales).is_none(),
-            "non-SPD candidate must return None from candidate_spd_laplace_upper_bound"
+            !is_strictly_unimodal_scout(&[mk_basin(true), mk_basin(true)], &[]),
+            "multiple surviving basins must fail closed"
         );
-
-        // 3. Opus R4 `d = 40` `Gaussian^{39} x InvGamma(2.5, 1)` unimodal bulk:
-        //    Exact `log Z_true = 39/2 ln(2*pi) + ln Gamma(2.5)`. `donor_elbo_lower_bound` must
-        //    stay `<= log Z_true` (or fail closed `None` if a probe hits the `y <= 0` wall) —
-        //    never inflating by `+2*d` at a near-inflection point!
-        let d40 = 40_usize;
-        let ig_true_z =
-            0.5 * ((d40 - 1) as f64) * (2.0 * std::f64::consts::PI).ln() + ln_gamma_stirling(2.5);
-        let mut ig_eval = |q: &[f64], g: &mut [f64]| -> f64 {
-            let y = q[1];
-            if y <= 1e-6 {
-                g.fill(0.0);
-                return f64::NEG_INFINITY;
-            }
-            let mut l = 0.0;
-            for (gi, &v) in g.iter_mut().zip(q) {
-                *gi = -v;
-                l -= 0.5 * v * v;
-            }
-            g[1] = -3.5 / y + 1.0 / (y * y);
-            l + 0.5 * y * y - 3.5 * y.ln() - 1.0 / y
-        };
-        let mut rng = numenomics_core::rng::Substream::new(2026_0399, PhaseDomain::Pilot, 1, 0);
-        let mut draws: Vec<Vec<f64>> = Vec::with_capacity(64);
-        let mut grads: Vec<Vec<f64>> = Vec::with_capacity(64);
-        for _ in 0..64 {
-            let mut v = vec![0.0_f64; d40];
-            rng.fill_normal_f64(&mut v);
-            // Positive InvGamma-like draws around the mode/mean (`0.25..1.5`).
-            v[1] = (0.65 + 0.20 * v[1]).clamp(0.15, 2.0);
-            let mut g = vec![0.0_f64; d40];
-            ig_eval(&v, &mut g);
-            draws.push(v);
-            grads.push(g);
-        }
-        let metric40 = LowRankDiagMetric::diagonal(&vec![1.0; d40]);
-        if let Some(elbo) = donor_elbo_lower_bound(
-            &mut ig_eval,
-            &|| false,
-            &draws,
-            &draws,
-            &grads,
-            &metric40,
-            99,
-        ) {
-            assert!(
-                elbo <= ig_true_z + 0.5,
-                "InvGamma donor ELBO must respect Jensen's lower bound (true={ig_true_z:.3}), got {elbo:.3}"
-            );
-        }
-
-        // 4. `candidate_maxent_upper_bound` fails closed when chain has `< 4` moves.
-        let dummy_pos = vec![vec![0.1_f64; d8]; 16];
-        let dummy_lps = vec![-10.0_f64; 8];
         assert!(
-            candidate_maxent_upper_bound(&dummy_pos, &dummy_lps, 2).is_none(),
-            "stuck chain (< 4 moves) must fail closed in candidate_maxent_upper_bound"
+            !is_strictly_unimodal_scout(&[mk_basin(true)], &[mk_basin(true)]),
+            "converged pruned basin must fail closed"
+        );
+        assert!(
+            is_strictly_unimodal_scout(&[mk_basin(true)], &[]),
+            "strictly single basin with no pruned basins passes"
+        );
+        assert!(
+            is_strictly_unimodal_scout(&[mk_basin(false)], &[mk_basin(false), mk_basin(false)]),
+            "single surviving basin with only unconverged tail stalls passes"
         );
     }
 
     #[test]
-    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
-    fn collapsed_singularity_rescue_rejects_heavy_tailed_invgamma_and_rotated_modes() {
-        // Comprehensive regression suite covering all Opus R4 probes:
-        // 1. High-D SPD Student-t (`d in {24, 50, 100, 200}`, `df in {3, 5, 10}`, 32- & 100-step
-        //    windows, equal-mass & `e^5` heavier).
-        // 2. `d = 40` `Gaussian^{39} x InvGamma(2.5, 1)` unimodal bulk vs purely Gaussian
-        //    `e^5`-heavier candidate AND rotated Student-t candidates.
-        // 3. Rotated ill-conditioned Student-t (`d in {24, 40, 100}`, `df in {1, 5}`,
-        //    `kappa in {1e2, 1e4, 1e6}`, equal-mass & `e^5` heavier) under both Gaussian and
-        //    indefinite Student-t bulks (verifying indefinite bulk actually occurs).
-        fn ln_gamma_stirling(mut x: f64) -> f64 {
-            let mut s = 0.0;
-            while x < 20.0 {
-                s -= x.ln();
-                x += 1.0;
-            }
-            s + (x - 0.5) * x.ln() - x + 0.5 * (2.0 * std::f64::consts::PI).ln() + 1.0 / (12.0 * x)
-                - 1.0 / (360.0 * x.powi(3))
-        }
-
-        // Student-t (or Gaussian when `df = inf`) with rotated precision
-        // `prec * (I - (1 - 1/kappa) w w^T)`, `w = 1/sqrt(d)`, centered at `center * e_0`.
-        struct RotatedT {
-            d: usize,
-            df: f64,
-            prec: f64,
-            kappa: f64,
-            off: f64,
-            center: f64,
-        }
-        impl RotatedT {
-            fn eval(&self, x: &[f64], g: &mut [f64]) -> f64 {
-                let d = self.d;
-                let sd = (d as f64).sqrt();
-                let mut y = x.to_vec();
-                y[0] -= self.center;
-                let pr = y.iter().sum::<f64>() / sd;
-                let a = (1.0 - 1.0 / self.kappa) * pr / sd;
-                let py: Vec<f64> = y.iter().map(|v| self.prec * (v - a)).collect();
-                let q: f64 = py.iter().zip(&y).map(|(a, b)| a * b).sum();
-                if self.df.is_infinite() {
-                    for (gi, p) in g.iter_mut().zip(&py) {
-                        *gi = -p;
-                    }
-                    return self.off - 0.5 * q;
-                }
-                let u = q / self.df;
-                let n = self.df + d as f64;
-                for (gi, p) in g.iter_mut().zip(&py) {
-                    *gi = -n / self.df * p / (1.0 + u);
-                }
-                self.off - 0.5 * n * u.ln_1p()
-            }
-            // Exact `log Z` minus `(d/2) ln(2*pi)` when `off = 0`.
-            fn lz0(&self) -> f64 {
-                let d = self.d as f64;
-                let ld = d * self.prec.ln() - self.kappa.ln();
-                if self.df.is_infinite() {
-                    return -0.5 * ld;
-                }
-                0.5 * d * (self.df / 2.0).ln() + ln_gamma_stirling(self.df / 2.0)
-                    - ln_gamma_stirling((self.df + d) / 2.0)
-                    - 0.5 * ld
-            }
-        }
-        impl Target for RotatedT {
-            fn dim(&self) -> usize {
-                self.d
-            }
-            fn log_density(&self, x: &[f64]) -> f64 {
-                let mut g = vec![0.0; self.d];
-                self.eval(x, &mut g)
-            }
-            fn log_density_grad(&self, x: &[f64], g: &mut [f64]) -> f64 {
-                self.eval(x, g)
-            }
-        }
-
-        struct GaussInvGamma(usize);
-        impl GaussInvGamma {
-            fn eval(x: &[f64], g: &mut [f64]) -> f64 {
-                let y = x[1];
-                if y <= 1e-6 {
-                    g.fill(0.0);
-                    return f64::NEG_INFINITY;
-                }
-                let mut l = 0.0;
-                for (gi, &v) in g.iter_mut().zip(x) {
-                    *gi = -v;
-                    l -= 0.5 * v * v;
-                }
-                g[1] = -3.5 / y + 1.0 / (y * y);
-                l + 0.5 * y * y - 3.5 * y.ln() - 1.0 / y
-            }
-        }
-        impl Target for GaussInvGamma {
+    #[allow(clippy::too_many_lines)]
+    fn neck_continuation_pooled_metric_refit_preserves_dense_incumbent_across_full_and_truncated_windows()
+     {
+        // Regression for Opus R5 Blocking #2: neck-continuation metric refit must pool Stage-2
+        // + neck-window histories AND preserve any dense incumbent metric (`!would_downgrade`) on
+        // both full 128-step windows (`d = 64, 90`, where `4 * 128 = 512` alone can be below the
+        // `6 * d` dense threshold at `d = 90`!) and budget/deadline-truncated windows (`0, 2, 8`
+        // steps).
+        struct IsoGauss(usize);
+        impl Target for IsoGauss {
             fn dim(&self) -> usize {
                 self.0
             }
             fn log_density(&self, x: &[f64]) -> f64 {
-                let mut g = vec![0.0; self.0];
-                Self::eval(x, &mut g)
+                -0.5 * x.iter().map(|v| v * v).sum::<f64>()
             }
-            fn log_density_grad(&self, x: &[f64], g: &mut [f64]) -> f64 {
-                Self::eval(x, g)
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                for (g, &v) in grad.iter_mut().zip(x) {
+                    *g = -v;
+                }
+                self.log_density(x)
             }
         }
-
-        let typical = |t: &RotatedT, k: f64, seed: u64| -> Vec<f64> {
-            let d = t.d;
-            let sd = (d as f64).sqrt();
-            let mut x = vec![0.0; d];
-            if k < 0.0 {
-                let mut r = numenomics_core::rng::Substream::new(seed, PhaseDomain::Pilot, 77, 0);
-                r.fill_normal_f64(&mut x);
-                let pr = x.iter().sum::<f64>() / sd;
-                for v in &mut x {
-                    *v = (*v + (t.kappa.sqrt() - 1.0) * pr / sd) / t.prec.sqrt();
-                }
-            } else {
-                for v in &mut x {
-                    *v = k * (t.kappa / t.prec).sqrt() / sd;
-                }
-            }
-            x[0] += t.center;
-            x
-        };
 
         let cfg = NutsConfig::default();
-        let run_chain = |target: &dyn Target,
-                         chain_id: u32,
-                         init: &[f64],
-                         seed: u64,
-                         steps: usize|
-         -> PooledChainState {
-            let d = target.dim();
-            let m = LowRankDiagMetric::diagonal(&vec![1.0; d]);
-            let mut eval = CascadeTargetEval::new(target, None, &[]);
-            let starts: [&[f64]; 1] = [init];
-            let mut st =
-                init_pooled_chain_with_metric(&mut eval, d, chain_id, seed, &cfg, &starts, &m)
-                    .expect("init chain");
-            let _ = run_pooled_warmup_window_stats_until(
-                &mut st,
-                &mut eval,
-                &m,
-                0,
-                steps,
-                0,
-                steps,
-                0,
-                seed,
-                &cfg,
-                |_, _| {},
-                || false,
-            )
-            .expect("warmup window");
-            st
-        };
+        let damping = FisherDampingConfig::disabled();
 
-        // 1. High-D SPD Student-t (`d in {24, 50, 100, 200}`, `df in {3, 5, 10}`, 32- & 100-step
-        //    windows, equal-mass & `e^5` heavier): 0 false rescues.
-        for &(d, df, steps, delta) in &[
-            (24_usize, 3.0_f64, 32_usize, 0.0_f64),
-            (50, 5.0, 32, 0.0),
-            (100, 3.0, 32, 0.0),
-            (100, 5.0, 100, 5.0),
-            (200, 3.0, 32, 0.0),
-            (200, 5.0, 100, 0.0),
-            (200, 10.0, 32, 5.0),
-        ] {
-            let bulk = RotatedT {
-                d,
-                df: f64::INFINITY,
-                prec: 1.0,
-                kappa: 1.0,
-                off: 0.0,
-                center: 0.0,
-            };
-            let mut narrow = RotatedT {
-                d,
-                df,
-                prec: 1600.0,
-                kappa: 1.0,
-                off: 0.0,
-                center: 1000.0,
-            };
-            narrow.off = bulk.lz0() - narrow.lz0() + delta;
-            let metric = LowRankDiagMetric::diagonal(&vec![1.0; d]);
-            for seed in 0..3_u64 {
-                let states = vec![
-                    run_chain(
-                        &bulk,
-                        0,
-                        &typical(&bulk, -1.0, 1000 * seed),
-                        1000 + seed,
-                        steps,
-                    ),
-                    run_chain(
-                        &bulk,
-                        1,
-                        &typical(&bulk, -1.0, 1000 * seed + 1),
-                        1000 + seed,
-                        steps,
-                    ),
-                    run_chain(
-                        &narrow,
-                        2,
-                        &typical(&narrow, -1.0, 1000 * seed + 2),
-                        1000 + seed,
-                        steps,
-                    ),
-                    run_chain(
-                        &bulk,
-                        3,
-                        &typical(&bulk, -1.0, 1000 * seed + 3),
-                        1000 + seed,
-                        steps,
-                    ),
-                ];
-                let mut two_well = |x: &[f64], g: &mut [f64]| {
-                    if x[0] > 500.0 {
-                        narrow.eval(x, g)
-                    } else {
-                        bulk.eval(x, g)
-                    }
-                };
-                let mut plan = vec![None; 4];
-                augment_plan_with_collapsed_singularity_rescues(
-                    &states,
-                    &metric,
-                    &mut plan,
-                    true,
-                    123 + seed,
-                    1,
-                    Some(&mut two_well),
-                    &|| false,
-                );
-                assert!(
-                    plan.iter().all(Option::is_none),
-                    "High-D Student-t (d={d}, df={df}, steps={steps}, delta={delta}, seed={seed}) must not be falsely rescued"
-                );
-            }
-        }
-
-        // 2. Opus R4 `d = 40` `Gaussian^{39} x InvGamma(2.5, 1)` unimodal bulk vs purely Gaussian
-        //    `e^5`-heavier candidate AND rotated ill-conditioned Cauchy/Student-t candidates:
-        //    0 false rescues across 10 seeds!
-        let d40 = 40_usize;
-        let ig_bulk = GaussInvGamma(d40);
-        let lzb_ig = ln_gamma_stirling(2.5) - 0.5 * (2.0 * std::f64::consts::PI).ln();
-        let metric40 = LowRankDiagMetric::diagonal(&vec![1.0; d40]);
-        for &(df, kappa, nk, delta) in &[
-            (f64::INFINITY, 1.0_f64, -1.0_f64, 5.0_f64),
-            (f64::INFINITY, 1.0, 20.0, 0.0),
-            (1.0, 1e6, 50.0, 0.0),
-            (5.0, 1e4, 20.0, 5.0),
-        ] {
-            let mut narrow = RotatedT {
-                d: d40,
-                df,
-                prec: 1600.0,
-                kappa,
-                off: 0.0,
-                center: 1000.0,
-            };
-            narrow.off = lzb_ig - narrow.lz0() + delta;
-            for seed in 0..5_u64 {
-                let mk_ig_init = |j: u64| {
-                    let mut r = numenomics_core::rng::Substream::new(
-                        seed * 10 + j,
-                        PhaseDomain::Pilot,
-                        78,
-                        0,
-                    );
-                    let mut x = vec![0.0; d40];
-                    r.fill_normal_f64(&mut x);
-                    x[1] = 0.6;
-                    x
-                };
-                let states = vec![
-                    run_chain(&ig_bulk, 0, &mk_ig_init(0), 1000 + seed, 32),
-                    run_chain(&ig_bulk, 1, &mk_ig_init(1), 1000 + seed, 32),
-                    run_chain(
-                        &narrow,
-                        2,
-                        &typical(&narrow, nk, 1000 * seed + 2),
-                        1000 + seed,
-                        32,
-                    ),
-                    run_chain(&ig_bulk, 3, &mk_ig_init(3), 1000 + seed, 32),
-                ];
-                let mut two_well = |x: &[f64], g: &mut [f64]| {
-                    if x[0] > 500.0 {
-                        narrow.eval(x, g)
-                    } else {
-                        GaussInvGamma::eval(x, g)
-                    }
-                };
-                let mut plan = vec![None; 4];
-                augment_plan_with_collapsed_singularity_rescues(
-                    &states,
-                    &metric40,
-                    &mut plan,
-                    true,
-                    123 + seed,
-                    1,
-                    Some(&mut two_well),
-                    &|| false,
-                );
-                assert!(
-                    plan.iter().all(Option::is_none),
-                    "InvGamma bulk (d=40, df={df}, kappa={kappa}, nk={nk}, delta={delta}, seed={seed}) must not falsely rescue"
-                );
-            }
-        }
-
-        // 3. Indefinite Student-t bulk (`df = 5`, `bk = 5.0`) + rotated ill-conditioned Student-t
-        //    / Cauchy candidate (`d in {24, 40, 100}`, `df in {1, 5}`, `kappa in {1e2, 1e4, 1e6}`,
-        //    `nk in {20, 50}`, `delta in {0, 5}`): 0 false rescues. Also verifies the donor bulk is
-        //    genuinely indefinite (`candidate_spd_laplace_upper_bound == None` on donor mean) so
-        //    the indefinite-bulk regime is actually exercised!
-        let mut saw_indefinite_donor = false;
-        for &(d, df, kappa, nk, delta) in &[
-            (24_usize, 1.0_f64, 1e4_f64, 20.0_f64, 0.0_f64),
-            (24, 5.0, 1e2, 20.0, 5.0),
-            (40, 1.0, 1e6, 50.0, 0.0),
-            (100, 5.0, 1e4, 20.0, 0.0),
-        ] {
-            let bulk = RotatedT {
-                d,
-                df: 5.0,
-                prec: 1.0,
-                kappa: 1.0,
-                off: 0.0,
-                center: 0.0,
-            };
-            let mut narrow = RotatedT {
-                d,
-                df,
-                prec: 1600.0,
-                kappa,
-                off: 0.0,
-                center: 1000.0,
-            };
-            narrow.off = bulk.lz0() - narrow.lz0() + delta;
-            let metric = LowRankDiagMetric::diagonal(&vec![1.0; d]);
-            for seed in 0..3_u64 {
-                let states = vec![
-                    run_chain(&bulk, 0, &typical(&bulk, 5.0, 1000 * seed), 1000 + seed, 32),
-                    run_chain(
-                        &bulk,
-                        1,
-                        &typical(&bulk, 5.0, 1000 * seed + 1),
-                        1000 + seed,
-                        32,
-                    ),
-                    run_chain(
-                        &narrow,
-                        2,
-                        &typical(&narrow, nk, 1000 * seed + 2),
-                        1000 + seed,
-                        32,
-                    ),
-                    run_chain(
-                        &bulk,
-                        3,
-                        &typical(&bulk, 5.0, 1000 * seed + 3),
-                        1000 + seed,
-                        32,
-                    ),
-                ];
-                let (dpos, _) = states[0].adapter_histories();
-                let tail = &dpos[dpos.len() / 2..];
-                let dmean: Vec<f64> = (0..d)
-                    .map(|j| tail.iter().map(|q| q[j]).sum::<f64>() / (tail.len() as f64))
-                    .collect();
-                let mut bulk_eval = |x: &[f64], g: &mut [f64]| bulk.eval(x, g);
-                if candidate_spd_laplace_upper_bound(
-                    &mut bulk_eval,
-                    &|| false,
-                    &dmean,
-                    &vec![1.0; d],
-                )
-                .is_none()
-                {
-                    saw_indefinite_donor = true;
+        for d in [64_usize, 90] {
+            let target = IsoGauss(d);
+            let hist_cap = cascade_hist_cap(d);
+            // Build a valid dense incumbent metric (correlated SPD factor L_inc = I + 0.05 subdiag).
+            let mut l_dense = vec![0.0_f64; d * d];
+            for i in 0..d {
+                l_dense[i * d + i] = 1.0;
+                if i > 0 {
+                    l_dense[i * d + (i - 1)] = 0.05;
                 }
-                let mut two_well = |x: &[f64], g: &mut [f64]| {
-                    if x[0] > 500.0 {
-                        narrow.eval(x, g)
-                    } else {
-                        bulk.eval(x, g)
-                    }
-                };
-                let mut plan = vec![None; 4];
-                augment_plan_with_collapsed_singularity_rescues(
+            }
+            let dense_incumbent = LowRankDiagMetric::from_dense_cholesky(&vec![1.0; d], &l_dense);
+            assert!(
+                dense_incumbent.has_dense(),
+                "setup precondition: incumbent must be dense at d={d}"
+            );
+
+            // Seed Stage-2 pooled history with `6 * d` synthetic draws (the dense threshold).
+            let mut rng = numenomics_core::rng::Substream::new(2026_0399, PhaseDomain::Pilot, 1, 0);
+            let stage2_n = (6 * d).min(hist_cap);
+            let mut stage2_pos = Vec::with_capacity(stage2_n);
+            let mut stage2_grad = Vec::with_capacity(stage2_n);
+            for _ in 0..stage2_n {
+                let mut x = vec![0.0_f64; d];
+                rng.fill_normal_f64(&mut x);
+                let g: Vec<f64> = x.iter().map(|&v| -v).collect();
+                stage2_pos.push(x);
+                stage2_grad.push(g);
+            }
+
+            // Test truncated windows (`0, 2, 8` steps) AND full 128-step windows (`128` steps).
+            for extra_steps in [0_usize, 2, 8, 128] {
+                let init = vec![0.0_f64; d];
+                let starts: [&[f64]; 1] = [&init];
+                let mut states: Vec<PooledChainState> = (0..4_u32)
+                    .map(|cid| {
+                        let mut eval = CascadeTargetEval::new(&target, None, &[]);
+                        let mut st = init_pooled_chain_with_metric(
+                            &mut eval,
+                            d,
+                            cid,
+                            77,
+                            &cfg,
+                            &starts,
+                            &dense_incumbent,
+                        )
+                        .expect("init");
+                        if extra_steps > 0 {
+                            let _ = run_pooled_warmup_window_stats_until(
+                                &mut st,
+                                &mut eval,
+                                &dense_incumbent,
+                                0,
+                                extra_steps,
+                                0,
+                                extra_steps,
+                                0,
+                                77,
+                                &cfg,
+                                |_, _| {},
+                                || false,
+                            )
+                            .expect("extra window");
+                        }
+                        st
+                    })
+                    .collect();
+
+                let mut pooled_pos = stage2_pos.clone();
+                let mut pooled_grad = stage2_grad.clone();
+                let outcome = refit_extra_window_pooled_metric(
                     &states,
-                    &metric,
-                    &mut plan,
+                    &dense_incumbent,
+                    &mut pooled_pos,
+                    &mut pooled_grad,
+                    hist_cap,
+                    stage2_n,
                     true,
-                    123 + seed,
-                    1,
-                    Some(&mut two_well),
-                    &|| false,
+                    100,
+                    None,
+                    None,
+                    None,
+                    &damping,
+                    false,
+                    None,
                 );
                 assert!(
-                    plan.iter().all(Option::is_none),
-                    "Indefinite Student-t bulk + rotated narrow (d={d}, df={df}, kappa={kappa}, nk={nk}, delta={delta}, seed={seed}) must not falsely rescue"
+                    outcome.metric.has_dense(),
+                    "dense incumbent at d={d} must NEVER be downgraded on extra_steps={extra_steps}"
                 );
+                assert!(
+                    outcome.best_metric_samples >= stage2_n,
+                    "pooled sample count at d={d}, extra_steps={extra_steps} must not shrink below Stage-2 ({stage2_n}): got {}",
+                    outcome.best_metric_samples
+                );
+
+                // Also test truncated window when pooled history is BELOW the dense threshold
+                // (`pooled_pos` empty, e.g. if `extra_steps` alone ran with `0, 2, 8` steps):
+                // `would_downgrade` must still protect the dense incumbent!
+                if extra_steps < 128 {
+                    let mut empty_pos = Vec::new();
+                    let mut empty_grad = Vec::new();
+                    let trunc_out = refit_extra_window_pooled_metric(
+                        &states,
+                        &dense_incumbent,
+                        &mut empty_pos,
+                        &mut empty_grad,
+                        hist_cap,
+                        stage2_n,
+                        true,
+                        100,
+                        None,
+                        None,
+                        None,
+                        &damping,
+                        false,
+                        None,
+                    );
+                    assert!(
+                        trunc_out.metric.has_dense() && trunc_out.refresh.is_none(),
+                        "truncated window (d={d}, extra_steps={extra_steps}) must preserve dense incumbent without refresh"
+                    );
+                }
+                for st in &mut states {
+                    st.reset_adapter_after_reparam();
+                }
             }
         }
-        assert!(
-            saw_indefinite_donor,
-            "indefinite Student-t bulk test must actually exercise non-SPD donor states"
-        );
+    }
+
+    #[test]
+    fn neck_continuation_step_collapse_recomputation_and_divergence_escalation() {
+        struct IsoTarget4;
+        impl Target for IsoTarget4 {
+            fn dim(&self) -> usize {
+                4
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                -0.5 * x.iter().map(|v| v * v).sum::<f64>()
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                for (g, &v) in grad.iter_mut().zip(x) {
+                    *g = -v;
+                }
+                self.log_density(x)
+            }
+        }
+
+        let target = IsoTarget4;
+        let metric = LowRankDiagMetric::diagonal(&[1.0; 4]);
+        let cfg = NutsConfig::default();
+        let init = [0.0_f64; 4];
+        let starts: [&[f64]; 1] = [&init];
+        let mut states: Vec<PooledChainState> = [0.28, 0.30, 0.02, 0.29]
+            .iter()
+            .enumerate()
+            .map(|(i, &eps)| {
+                let mut eval = CascadeTargetEval::new(&target, None, &[]);
+                let mut st = init_pooled_chain_with_metric(
+                    &mut eval, 4, i as u32, 99, &cfg, &starts, &metric,
+                )
+                .expect("init");
+                st.soft_recenter_step_size(eps);
+                st.eps = eps;
+                st
+            })
+            .collect();
+
+        // Initially chain 2 (`eps = 0.02 < 0.25 * 0.29`) triggers `has_collapsed_warmup_step`.
+        assert!(has_collapsed_warmup_step(&states));
+
+        // After an opt-in guard window resolves chain 2 (`eps = 0.27`), recomputing
+        // `has_collapsed_warmup_step` flips to `false` so the neck continuation loop is skipped.
+        states[2].soft_recenter_step_size(0.27);
+        states[2].eps = 0.27;
+        assert!(!has_collapsed_warmup_step(&states));
+
+        // Neck-window divergence accounting escalates `stage2_rough` when divergences occur
+        // (so smooth-disable and `OmelyanMn2` gates never treat a rough neck run as clean).
+        assert!(!divergences_escalate_exact(0, 512));
+        assert!(divergences_escalate_exact(12, 512));
     }
 }
