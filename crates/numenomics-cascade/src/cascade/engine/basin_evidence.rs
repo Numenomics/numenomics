@@ -1430,19 +1430,24 @@ fn saturate(x: f64) -> u32 {
 }
 
 /// Assign `n_chains` chains to basins in proportion to their mass, by systematic resampling
-/// with offset `u` in `(0, 1)`: basin `i` with share `w_i` gets `n w_i` chains, rounded up or
+/// with offset `u` in `[0, 1)`: basin `i` with share `w_i` gets `n w_i` chains, rounded up or
 /// down so that the expected number is exact. Basins without a mass get none.
 ///
-/// Uncalibrated wide-interval basins (`!is_calibrated_mass`, i.e., `upper - value > 25.0`,
-/// `upper - lower > 35.0`, or non-finite bounds) are never allowed to starve well-calibrated
-/// basins: whenever at least one basin is well-calibrated, the combined mass of all
-/// uncalibrated basins is capped at the combined mass of the well-calibrated basins (so
-/// well-calibrated basins always receive at least half the weight).
+/// Uncalibrated wide-interval basins (`!is_calibrated_mass`, i.e., `upper - lower > 35.0` or
+/// non-finite bounds) are never allowed to starve well-calibrated basins: whenever at least one
+/// basin is well-calibrated, the combined mass of all uncalibrated basins is capped so
+/// calibrated basins receive at least `ceil(n_chains / 2) / n_chains` of the total weight, and
+/// calibrated basins are placed contiguously before uncalibrated basins in the systematic
+/// resampling CDF (mapped back to original basin indices) so interleaved basin orderings can
+/// never starve calibrated basins for any `u` in `[0, 1)`.
 ///
 /// All normalization subtracts `max_log_mass` before calling `log_sum_exp` / `exp` so large
 /// common offsets (e.g., `1e16`) never suffer `x + ln(2) == x` cancellation.
 #[allow(clippy::cast_precision_loss)]
 pub(crate) fn assign_chains(masses: &[Option<LogMass>], n_chains: usize, u: f64) -> Vec<usize> {
+    if n_chains == 0 {
+        return Vec::new();
+    }
     let max_cal = masses
         .iter()
         .flatten()
@@ -1458,7 +1463,12 @@ pub(crate) fn assign_chains(masses: &[Option<LogMass>], n_chains: usize, u: f64)
 
     // Express every basin's effective log-weight relative to `anchor` before calling
     // `log_sum_exp` so huge common offsets (e.g., `1e16`) never lose `ln(k)` precision.
+    // Place all calibrated basins contiguously ahead of uncalibrated basins so systematic
+    // resampling over the CDF guarantees calibrated basins receive at least `ceil(n_chains / 2)`
+    // chains regardless of slice interleaving or offset `u` in `[0, 1)`.
     let mut shifted: Vec<(usize, f64)> = Vec::new();
+    let n_cal_min = n_chains.div_ceil(2);
+    let n_cal_entries: usize;
     match (max_cal, max_wide) {
         (None, None) => return Vec::new(),
         (Some(mc), None) => {
@@ -1469,6 +1479,7 @@ pub(crate) fn assign_chains(masses: &[Option<LogMass>], n_chains: usize, u: f64)
                     shifted.push((i, m.value - mc));
                 }
             }
+            n_cal_entries = shifted.len();
         }
         (None, Some(mw)) => {
             for (i, m) in masses.iter().enumerate() {
@@ -1478,26 +1489,20 @@ pub(crate) fn assign_chains(masses: &[Option<LogMass>], n_chains: usize, u: f64)
                     shifted.push((i, m.value - mw));
                 }
             }
+            n_cal_entries = 0;
         }
         (Some(mc), Some(mw)) => {
-            let max_uncal = n_chains / 2;
-            if max_uncal == 0 {
-                // With a single chain (`n_chains <= 1`), never let an uncalibrated basin starve a
-                // well-calibrated basin.
-                for (i, m) in masses.iter().enumerate() {
-                    if let Some(m) = m
-                        && is_calibrated_mass(*m)
-                    {
-                        shifted.push((i, m.value - mc));
-                    }
+            for (i, m) in masses.iter().enumerate() {
+                if let Some(m) = m
+                    && is_calibrated_mass(*m)
+                {
+                    shifted.push((i, m.value - mc));
                 }
-            } else {
-                let cal_rel: Vec<f64> = masses
-                    .iter()
-                    .flatten()
-                    .filter(|&&m| is_calibrated_mass(m))
-                    .map(|m| m.value - mc)
-                    .collect();
+            }
+            n_cal_entries = shifted.len();
+            let max_uncal = n_chains / 2;
+            if max_uncal > 0 {
+                let cal_rel: Vec<f64> = shifted.iter().map(|&(_, v)| v).collect();
                 let wide_rel: Vec<f64> = masses
                     .iter()
                     .flatten()
@@ -1506,17 +1511,15 @@ pub(crate) fn assign_chains(masses: &[Option<LogMass>], n_chains: usize, u: f64)
                     .collect();
                 let log_z_cal = log_sum_exp(&cal_rel);
                 let log_z_wide = log_sum_exp(&wide_rel);
-                let log_cap_ratio = (max_uncal as f64 / (n_chains - max_uncal) as f64).ln();
+                let log_cap_ratio = (max_uncal as f64 / n_cal_min as f64).ln();
                 let wide_exceeds_cal = (mw - mc) + (log_z_wide - log_z_cal) > log_cap_ratio;
                 for (i, m) in masses.iter().enumerate() {
                     let Some(m) = m else { continue };
-                    if is_calibrated_mass(*m) {
-                        shifted.push((i, m.value - mc));
-                    } else if m.value.is_finite() {
+                    if !is_calibrated_mass(*m) && m.value.is_finite() {
                         let v = if wide_exceeds_cal {
                             // Scale the uncalibrated group's total mass down to at most
-                            // `max_uncal / (n_chains - max_uncal)` of `log_z_cal` relative to `mc`
-                            // without subtracting huge raw offsets directly.
+                            // `max_uncal / n_cal_min` of `log_z_cal` relative to `mc` without
+                            // subtracting huge raw offsets directly.
                             (m.value - mw) + (log_z_cal - log_z_wide) + log_cap_ratio
                         } else {
                             m.value - mc
@@ -1540,8 +1543,13 @@ pub(crate) fn assign_chains(masses: &[Option<LogMass>], n_chains: usize, u: f64)
     let mut assigned = Vec::with_capacity(n_chains);
     let mut cumulative = 0.0;
     let mut last = None;
-    for (&(i, _), &nv) in shifted.iter().zip(&normalized) {
+    for (pos, (&(i, _), &nv)) in shifted.iter().zip(&normalized).enumerate() {
         cumulative += (nv - total).exp() * n_chains as f64;
+        // Guard against 1-ULP underflow right at the end of the contiguous calibrated prefix
+        // so `u` arbitrarily close to `1.0` still assigns at least `n_cal_min` calibrated chains.
+        if n_cal_entries > 0 && pos + 1 == n_cal_entries {
+            cumulative = cumulative.max(n_cal_min as f64);
+        }
         while assigned.len() < n_chains && (assigned.len() as f64) + u < cumulative {
             assigned.push(i);
         }
@@ -3598,6 +3606,61 @@ mod tests {
                     );
                     assert_eq!(c1, n_chains / 2);
                 }
+            }
+        }
+    }
+
+    /// Regression test for Astra R2 P1: interleaved calibrated/uncalibrated basins of equal log
+    /// mass must NEVER starve calibrated basins under systematic resampling for any `u` in
+    /// `[0, 1)` (including `n_chains = 3, u = 0.9` across 3 alternating calibrated/uncalibrated
+    /// pairs, where slice-order resampling previously sent all 3 chains to uncalibrated basins).
+    #[test]
+    fn assign_chains_interleaved_calibrated_and_uncalibrated_never_starves_calibrated() {
+        let cal = Some(LogMass {
+            value: -10.0,
+            lower: -11.0,
+            upper: -9.0,
+        });
+        let uncal = Some(LogMass {
+            value: -10.0,
+            lower: -15.0,
+            upper: f64::INFINITY,
+        });
+        let interleaved = [cal, uncal, cal, uncal, cal, uncal];
+        let rev_interleaved = [uncal, cal, uncal, cal, uncal, cal];
+        let u_grid = [
+            0.0,
+            0.01,
+            0.1,
+            0.25,
+            0.5,
+            0.75,
+            0.89,
+            0.9,
+            0.95,
+            0.99,
+            1.0 - 1e-12,
+        ];
+        for n_chains in [1_usize, 2, 3, 4, 5, 8] {
+            let min_cal = n_chains.div_ceil(2);
+            for &u in &u_grid {
+                let a = assign_chains(&interleaved, n_chains, u);
+                assert_eq!(a.len(), n_chains);
+                let n_cal_a = a.iter().filter(|&&idx| idx % 2 == 0).count();
+                assert!(
+                    n_cal_a >= min_cal,
+                    "interleaved calibrated basins starved at n_chains={n_chains}, u={u}: \
+                     got {n_cal_a} < {min_cal} ({a:?})"
+                );
+
+                let b = assign_chains(&rev_interleaved, n_chains, u);
+                assert_eq!(b.len(), n_chains);
+                let n_cal_b = b.iter().filter(|&&idx| idx % 2 == 1).count();
+                assert!(
+                    n_cal_b >= min_cal,
+                    "reverse-interleaved calibrated basins starved at n_chains={n_chains}, u={u}: \
+                     got {n_cal_b} < {min_cal} ({b:?})"
+                );
             }
         }
     }
