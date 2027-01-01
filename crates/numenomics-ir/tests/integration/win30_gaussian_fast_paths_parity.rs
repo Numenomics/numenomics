@@ -2938,3 +2938,379 @@ fn p2_4_reentrant_dynamic_arrowhead_and_fast_scratch_do_not_panic() {
     let w_reent = sample_conditional(spec, &reent, &mut rng_reent).unwrap();
     assert_eq!(w_reent[0].to_bits(), expected_w[0].to_bits());
 }
+
+#[test]
+fn r2_p1_1_qr_rejects_rank_deficient_identical_columns() {
+    // Regression for Astra PR #406 R2 P1 #1:
+    // Identical columns `[1, 2]^T` (`y0 ~ N(a*(w0 + w1), 1)`, `y1 ~ N(2*a*(w0 + w1), 1)`) produce
+    // rank-1 normal matrix `P = [[5, 5], [5, 5]]` where naive Cholesky yields a positive roundoff
+    // pivot `~4.2e-8` and naive QR leaves a roundoff second pivot `~2.22e-16`.
+    // Both `qr_scalar_factor` AND fast/general density, grad, conditional, and conditional
+    // sampling MUST fail closed (`Err(NotPositiveDefinite)`), never returning a finite density.
+    // Keep `b` positive: at the unconstrained origin `b = exp(0) = 1.0` the system is full-rank
+    // (so `compile` eliminates `w[0..2]`); evaluating at slot `b = 0.0` collapses the design to
+    // identical columns `[1, 2, 0]^T` (`P = [[5, 5], [5, 5]]`)!
+    let mut g = FactorGraph::new();
+    let b = g.add_block("b", POS, &[], false).unwrap();
+    let w = g.add_block("w", VarType::Continuous, &[2], false).unwrap();
+    g.add_factor(
+        "b_p",
+        FactorKind::Cauchy,
+        &[g.var(b, 0), Expr::c(0.0), Expr::c(1.0)],
+    )
+    .unwrap();
+    g.add_factor(
+        "y0",
+        FactorKind::Normal,
+        &[Expr::c(0.7), g.var(w, 0) + g.var(w, 1), Expr::c(1.0)],
+    )
+    .unwrap();
+    g.add_factor(
+        "y1",
+        FactorKind::Normal,
+        &[
+            Expr::c(1.4),
+            Expr::c(2.0) * (g.var(w, 0) + g.var(w, 1)),
+            Expr::c(1.0),
+        ],
+    )
+    .unwrap();
+    g.add_factor(
+        "y2",
+        FactorKind::Normal,
+        &[Expr::c(0.3), g.var(b, 0) * g.var(w, 1), Expr::c(1.0)],
+    )
+    .unwrap();
+
+    let pcfg = PlannerConfig {
+        apply_wall_charts: false,
+        hoist_sufficient_statistics: false,
+        contract_discrete: false,
+        integrate_cutpoints: false,
+        eliminate_gaussian: true,
+        ..PlannerConfig::default()
+    };
+    let plan = compile(&g, &pcfg).unwrap();
+    let red = plan.reduced();
+    assert_eq!(red.dim(), 1);
+    let spec = find_gaussian_spec(red);
+    assert_eq!(spec.dim, 2);
+
+    // Sanity check: full-rank at `b = 1.0` succeeds cleanly.
+    let ok_src = SliceSrc { slots: &[1.0_f64] };
+    assert!(marginal_log_density(spec, &ok_src).unwrap().is_finite());
+
+    // Singular identical columns `[1, 2, 0]^T` at `b = 0.0` MUST fail closed everywhere!
+    let slots = [0.0_f64];
+    let src = SliceSrc { slots: &slots };
+    assert!(
+        marginal_log_density_general(spec, &src).is_err(),
+        "rank-deficient [1, 2]^T columns must fail closed in marginal_log_density_general"
+    );
+    assert!(
+        marginal_log_density(spec, &src).is_err(),
+        "rank-deficient [1, 2]^T columns must fail closed in marginal_log_density"
+    );
+    let mut g_buf = [0.0_f64; 1];
+    assert!(
+        marginal_log_density_grad_general(spec, &src, &mut g_buf).is_err(),
+        "rank-deficient [1, 2]^T columns must fail closed in marginal_log_density_grad_general"
+    );
+    assert!(
+        marginal_log_density_grad(spec, &src, &mut g_buf).is_err(),
+        "rank-deficient [1, 2]^T columns must fail closed in marginal_log_density_grad"
+    );
+    assert!(
+        conditional(spec, &src).is_err(),
+        "rank-deficient [1, 2]^T columns must fail closed in conditional"
+    );
+    assert!(
+        conditional_covariance(spec, &src).is_err(),
+        "rank-deficient [1, 2]^T columns must fail closed in conditional_covariance"
+    );
+    let mut rng = Substream::new(0x0201, PhaseDomain::Pilot, 0, 0);
+    assert!(
+        sample_conditional(spec, &src, &mut rng).is_err(),
+        "rank-deficient [1, 2]^T columns must fail closed in sample_conditional"
+    );
+}
+
+#[test]
+fn r2_p1_2_qr_unit_norm_reflectors_at_extreme_scales_1e_pm_155_and_1e_pm_200() {
+    // Regression for Astra PR #406 R2 P1 #2:
+    // Unit-norm scaled Householder reflectors in `qr_scalar_factor` must neither overflow at
+    // column scale `1e155`/`1e200` nor underflow `v^T v` at column scale `1e-155`/`1e-200`.
+    let pcfg = PlannerConfig {
+        apply_wall_charts: false,
+        hoist_sufficient_statistics: false,
+        contract_discrete: false,
+        integrate_cutpoints: false,
+        eliminate_gaussian: true,
+        ..PlannerConfig::default()
+    };
+    let half_ln_2pi = 0.5 * (2.0 * std::f64::consts::PI).ln();
+
+    // Case A: Large column scale `1e155` and `1e200` (`x = 1e155` and `1e200`, `sigma = 1.0`).
+    //   w0, w1 ~ N(0, 1)
+    //   y0 = 0.5 ~ N(x * (w0 + w1), 1.0)
+    //   y1 = -0.3 ~ N(x * (w0 - 2*w1), 1.0)
+    // Normal matrix `P = A^T A` overflows to `+inf`, forcing `qr_scalar_factor`!
+    // Exact limit for large x: w* = (7/30, 4/15) / x, det(x * [[1, 1], [1, -2]]) = -3 x^2;
+    //   ln Z(x) = -ln(2*pi) - ln(3) - 2 * ln(x) + O(1 / x^2)
+    //   d(ln Z)/dx = -2 / x + O(1 / x^3).
+    {
+        let mut g = FactorGraph::new();
+        let x = g.add_block("x", POS, &[], false).unwrap();
+        let w = g.add_block("w", VarType::Continuous, &[2], false).unwrap();
+        g.add_factor(
+            "x_p",
+            FactorKind::Cauchy,
+            &[g.var(x, 0), Expr::c(0.0), Expr::c(1.0)],
+        )
+        .unwrap();
+        g.add_factor("w0_p", FactorKind::StdNormal, &[g.var(w, 0)])
+            .unwrap();
+        g.add_factor("w1_p", FactorKind::StdNormal, &[g.var(w, 1)])
+            .unwrap();
+        g.add_factor(
+            "y0",
+            FactorKind::Normal,
+            &[
+                Expr::c(0.5),
+                g.var(x, 0) * (g.var(w, 0) + g.var(w, 1)),
+                Expr::c(1.0),
+            ],
+        )
+        .unwrap();
+        g.add_factor(
+            "y1",
+            FactorKind::Normal,
+            &[
+                Expr::c(-0.3),
+                g.var(x, 0) * (g.var(w, 0) - Expr::c(2.0) * g.var(w, 1)),
+                Expr::c(1.0),
+            ],
+        )
+        .unwrap();
+
+        let plan = compile(&g, &pcfg).unwrap();
+        let spec = find_gaussian_spec(plan.reduced());
+
+        for x_val in [1e155_f64, 1e200_f64] {
+            let slots = [x_val];
+            let src = SliceSrc { slots: &slots };
+            let w0_ex = (7.0_f64 / 30.0) / x_val;
+            let w1_ex = (4.0_f64 / 15.0) / x_val;
+            let lp_ex = -2.0 * half_ln_2pi - 3.0_f64.ln() - 2.0 * x_val.ln();
+            let grad_ex = -2.0 / x_val;
+
+            let lp = marginal_log_density_general(spec, &src).unwrap();
+            assert!(
+                lp.is_finite() && (lp - lp_ex).abs() <= 1e-10 * lp_ex.abs(),
+                "large-col QR x={x_val:e}: lp={lp} vs exact={lp_ex}"
+            );
+            let mut grad = [0.0_f64; 1];
+            let lp_g = marginal_log_density_grad_general(spec, &src, &mut grad).unwrap();
+            assert!(
+                lp_g.is_finite() && (lp_g - lp_ex).abs() <= 1e-10 * lp_ex.abs(),
+                "large-col QR grad primal x={x_val:e}: lp_g={lp_g} vs exact={lp_ex}"
+            );
+            assert!(
+                grad[0].is_finite() && (grad[0] - grad_ex).abs() <= 1e-10 * grad_ex.abs(),
+                "large-col QR grad x={x_val:e}: {:e} vs exact={grad_ex:e}",
+                grad[0]
+            );
+            let (mean, _) = conditional(spec, &src).unwrap();
+            assert!(
+                (mean[0] - w0_ex).abs() <= 1e-12 * w0_ex.abs()
+                    && (mean[1] - w1_ex).abs() <= 1e-12 * w1_ex.abs(),
+                "large-col QR mean x={x_val:e}: {mean:?} vs [{w0_ex:e}, {w1_ex:e}]"
+            );
+            let mut rng = Substream::new(0x0202, PhaseDomain::Pilot, 0, 0);
+            let draw = sample_conditional(spec, &src, &mut rng).unwrap();
+            assert!(draw[0].is_finite() && draw[1].is_finite());
+        }
+    }
+
+    // Case B: Column scale `1e-155` and `1e-200` (`sigma = 1e155` and `1e200`).
+    //   w0 ~ N(0, sigma), w1 ~ N(0, sigma)
+    //   y0 = 0.5 ~ N(w0 + 2*w1, sigma)
+    // Exact marginal: y0 ~ N(0, sqrt(6) * sigma), so
+    //   ln Z(sigma) = -0.5 ln(2*pi) - 0.5 ln(6) - ln(sigma) - 0.5 * (0.5 / (sqrt(6)*sigma))^2
+    //   d(ln Z)/d(sigma) = -1 / sigma + O(1 / sigma^3).
+    {
+        let mut g = FactorGraph::new();
+        let sig = g.add_block("sig", POS, &[], false).unwrap();
+        let w = g.add_block("w", VarType::Continuous, &[2], false).unwrap();
+        g.add_factor(
+            "sig_p",
+            FactorKind::Cauchy,
+            &[g.var(sig, 0), Expr::c(0.0), Expr::c(1.0)],
+        )
+        .unwrap();
+        g.add_factor(
+            "w0_p",
+            FactorKind::Normal,
+            &[g.var(w, 0), Expr::c(0.0), g.var(sig, 0)],
+        )
+        .unwrap();
+        g.add_factor(
+            "w1_p",
+            FactorKind::Normal,
+            &[g.var(w, 1), Expr::c(0.0), g.var(sig, 0)],
+        )
+        .unwrap();
+        g.add_factor(
+            "y0",
+            FactorKind::Normal,
+            &[
+                Expr::c(0.5),
+                g.var(w, 0) + Expr::c(2.0) * g.var(w, 1),
+                g.var(sig, 0),
+            ],
+        )
+        .unwrap();
+
+        let plan = compile(&g, &pcfg).unwrap();
+        let spec = find_gaussian_spec(plan.reduced());
+
+        for sig_val in [1e155_f64, 1e200_f64] {
+            let slots = [sig_val];
+            let src = SliceSrc { slots: &slots };
+            let lp_ex = -half_ln_2pi - 0.5 * 6.0_f64.ln() - sig_val.ln();
+            let grad_ex = -1.0 / sig_val;
+
+            let lp = marginal_log_density_general(spec, &src).unwrap();
+            assert!(
+                lp.is_finite() && (lp - lp_ex).abs() <= 1e-10 * lp_ex.abs(),
+                "tiny-col QR sig={sig_val:e}: lp={lp} vs exact={lp_ex}"
+            );
+            let mut grad = [0.0_f64; 1];
+            let lp_g = marginal_log_density_grad_general(spec, &src, &mut grad).unwrap();
+            assert!(lp_g.is_finite() && (lp_g - lp_ex).abs() <= 1e-10 * lp_ex.abs());
+            assert!(
+                grad[0].is_finite() && (grad[0] - grad_ex).abs() <= 1e-10 * grad_ex.abs(),
+                "tiny-col QR grad sig={sig_val:e}: {:e} vs exact={grad_ex:e}",
+                grad[0]
+            );
+            let (mean, _) = conditional(spec, &src).unwrap();
+            // Exact conditional mean: (w0, w1) = (1/12, 1/6) for y0 = 0.5, invariant to sigma!
+            assert!(
+                (mean[0] - 1.0 / 12.0).abs() <= 1e-12 && (mean[1] - 1.0 / 6.0).abs() <= 1e-12,
+                "tiny-col QR mean sig={sig_val:e}: {mean:?}"
+            );
+            let mut rng = Substream::new(0x0203, PhaseDomain::Pilot, 0, 0);
+            let draw = sample_conditional(spec, &src, &mut rng).unwrap();
+            assert!(draw[0].is_finite() && draw[1].is_finite());
+        }
+    }
+}
+
+#[test]
+fn r2_p1_3_general_assembly_invalid_sigma_fails_closed() {
+    // Regression for Astra PR #406 R2 P1 #3:
+    // On the general assembly path (`fast_path_kind == None`), non-positive or non-finite `sigma`
+    // MUST fail closed immediately without falling through to `1 / sigma^2` (which would square a
+    // negative `sigma` into a positive precision and allow `conditional`/`sample_conditional` to
+    // succeed!), AND non-finite standardized residuals/coefficients must also fail closed.
+    let mut g = FactorGraph::new();
+    let lam = g.add_block("lam", VarType::Continuous, &[], false).unwrap();
+    let sig = g.add_block("sig", POS, &[], false).unwrap();
+    let z = g.add_block("z", VarType::Continuous, &[1], false).unwrap();
+    g.add_factor(
+        "lam_p",
+        FactorKind::Cauchy,
+        &[g.var(lam, 0), Expr::c(0.0), Expr::c(1.0)],
+    )
+    .unwrap();
+    g.add_factor(
+        "sig_p",
+        FactorKind::Cauchy,
+        &[g.var(sig, 0), Expr::c(0.0), Expr::c(1.0)],
+    )
+    .unwrap();
+    g.add_factor(
+        "y_scalar",
+        FactorKind::Normal,
+        &[Expr::c(1.2), g.var(lam, 0) * g.var(z, 0), g.var(sig, 0)],
+    )
+    .unwrap();
+    let lg = LinearGaussianSpec {
+        y: vec![0.4, -0.2, 0.7, 0.1],
+        design: vec![0.5, 0.5, -0.5, -0.5],
+        n: 4,
+        p: 1,
+        offset: OffsetKind::None,
+        noise: NoiseKind::SharedSigma,
+        hoisted: None,
+    };
+    g.add_factor(
+        "y_lg",
+        FactorKind::LinearGaussian(Box::new(lg)),
+        &[g.var(z, 0), g.var(sig, 0)],
+    )
+    .unwrap();
+
+    let pcfg = PlannerConfig {
+        apply_wall_charts: false,
+        hoist_sufficient_statistics: false,
+        contract_discrete: false,
+        integrate_cutpoints: false,
+        eliminate_gaussian: true,
+        ..PlannerConfig::default()
+    };
+    let plan = compile(&g, &pcfg).unwrap();
+    let spec = find_gaussian_spec(plan.reduced());
+    assert_eq!(
+        fast_path_kind(spec),
+        None,
+        "test must exercise general assembly path directly"
+    );
+
+    // Non-positive, infinite, NaN sigma + overflowing standardized coefficient (`1e200 / 1e-200`).
+    let bad_cases = [
+        (1.5_f64, -1.0_f64),
+        (1.5_f64, 0.0_f64),
+        (1.5_f64, f64::NEG_INFINITY),
+        (1.5_f64, f64::INFINITY),
+        (1.5_f64, f64::NAN),
+        (1e200_f64, 1e-200_f64),
+    ];
+    for (lam_val, sig_val) in bad_cases {
+        let slots = [lam_val, sig_val];
+        let src = SliceSrc { slots: &slots };
+        let lp = marginal_log_density(spec, &src).unwrap();
+        let lp_gen = marginal_log_density_general(spec, &src).unwrap();
+        assert_eq!(
+            lp,
+            f64::NEG_INFINITY,
+            "lam={lam_val:e} sig={sig_val:e}: marginal_log_density must be -inf"
+        );
+        assert_eq!(
+            lp_gen,
+            f64::NEG_INFINITY,
+            "lam={lam_val:e} sig={sig_val:e}: marginal_log_density_general must be -inf"
+        );
+        let mut g_fast = [0.0_f64; 2];
+        let mut g_gen = [0.0_f64; 2];
+        let lp_grad_fast = marginal_log_density_grad(spec, &src, &mut g_fast).unwrap();
+        let lp_grad_gen = marginal_log_density_grad_general(spec, &src, &mut g_gen).unwrap();
+        assert_eq!(lp_grad_fast, f64::NEG_INFINITY);
+        assert_eq!(lp_grad_gen, f64::NEG_INFINITY);
+        assert!(g_fast.iter().all(|&v| v == 0.0));
+        assert!(g_gen.iter().all(|&v| v == 0.0));
+        assert!(
+            conditional(spec, &src).is_err(),
+            "lam={lam_val:e} sig={sig_val:e}: conditional must fail closed"
+        );
+        assert!(
+            conditional_covariance(spec, &src).is_err(),
+            "lam={lam_val:e} sig={sig_val:e}: conditional_covariance must fail closed"
+        );
+        let mut rng = Substream::new(0x0204, PhaseDomain::Pilot, 0, 0);
+        assert!(
+            sample_conditional(spec, &src, &mut rng).is_err(),
+            "lam={lam_val:e} sig={sig_val:e}: sample_conditional must fail closed"
+        );
+    }
+}

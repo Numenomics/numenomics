@@ -104,6 +104,8 @@ pub(crate) struct Quadratic<T> {
     pub(crate) p: Vec<T>,
     pub(crate) b: Vec<T>,
     pub(crate) c: T,
+    /// `true` if assembly encountered an out-of-support or non-finite scale/standardized term.
+    pub(crate) invalid: bool,
 }
 
 /// `true` if the factor kind can be log-quadratic in some coordinates.
@@ -218,6 +220,9 @@ pub(crate) trait QuadSink<T> {
     fn add_b(&mut self, k: usize, x: T);
     /// `c += x`.
     fn add_c(&mut self, x: T);
+    /// Mark the quadratic form as invalid (e.g. non-positive/non-finite scale or non-finite
+    /// standardized term), poisoning `c` to `-inf` so callers fail closed.
+    fn mark_invalid(&mut self) {}
     /// Scalar term `alpha + beta r - gamma r^2 / 2` with affine `r = r0 + sum_k c_k w_k`:
     /// `c += alpha + beta r0 - gamma r0^2 / 2`, `b += (beta - gamma r0) c`,
     /// `P += gamma c c^T`.
@@ -234,6 +239,10 @@ impl<T: Real> QuadSink<T> for Quadratic<T> {
     }
     fn add_c(&mut self, x: T) {
         self.c = self.c.clone() + x;
+    }
+    fn mark_invalid(&mut self) {
+        self.invalid = true;
+        self.c = T::cst(f64::NEG_INFINITY);
     }
     fn add_scalar(&mut self, coefs: &[(usize, T)], r0: &T, alpha: T, beta: &T, gamma: &T) {
         let d = self.b.len();
@@ -270,6 +279,7 @@ pub(crate) fn assemble<T: Real>(
         p: vec![T::cst(0.0); d * d],
         b: vec![T::cst(0.0); d],
         c: T::cst(0.0),
+        invalid: false,
     };
     assemble_into(spec, src, None, &mut q)?;
     Ok(q)
@@ -309,20 +319,32 @@ pub(crate) fn assemble_into<T: Real, S: QuadSink<T>>(
                     ScalarFamily::Normal => {
                         let sigma = arg(2);
                         let sv = sigma.value();
+                        if !T::is_enclosure() && (!sv.is_finite() || sv <= 0.0) {
+                            // Out-of-support or non-finite scale: fail closed immediately without
+                            // falling through to `1 / sigma^2` (which would square negative
+                            // `sigma` into a positive precision!).
+                            q.mark_invalid();
+                            return Ok(());
+                        }
                         // Standardize residual & coefficients by `sigma` when `sigma^2` would
                         // overflow or underflow (`|sigma| > 1e150` or `< 1e-150`, e.g. matched
                         // scales `sigma = 1e155, 1e200`); keep exact `sigma.sq().recip()` in the
                         // normal square range to preserve bit-identical normal-range behavior.
-                        if !T::is_enclosure()
-                            && sv > 0.0
-                            && sv.is_finite()
-                            && !(1e-150..=1e150).contains(&sv)
-                        {
+                        if !T::is_enclosure() && !(1e-150..=1e150).contains(&sv) {
                             let r0_std = r0 / sigma.clone();
-                            let coefs_std: Vec<(usize, T)> = coefs
-                                .into_iter()
-                                .map(|(k, c)| (k, c / sigma.clone()))
-                                .collect();
+                            if !r0_std.value().is_finite() {
+                                q.mark_invalid();
+                                return Ok(());
+                            }
+                            let mut coefs_std: Vec<(usize, T)> = Vec::with_capacity(coefs.len());
+                            for (k, c) in coefs {
+                                let c_std = c / sigma.clone();
+                                if !c_std.value().is_finite() {
+                                    q.mark_invalid();
+                                    return Ok(());
+                                }
+                                coefs_std.push((k, c_std));
+                            }
                             let mut alpha = -sigma.ln() - T::cst(HALF_LN_2PI);
                             let mut gamma = T::cst(1.0);
                             if mult.to_bits() != 1.0_f64.to_bits() {
@@ -331,6 +353,13 @@ pub(crate) fn assemble_into<T: Real, S: QuadSink<T>>(
                             }
                             q.add_scalar(&coefs_std, &r0_std, alpha, &T::cst(0.0), &gamma);
                         } else {
+                            if !T::is_enclosure()
+                                && (!r0.value().is_finite()
+                                    || coefs.iter().any(|(_, c)| !c.value().is_finite()))
+                            {
+                                q.mark_invalid();
+                                return Ok(());
+                            }
                             let mut alpha = -sigma.ln() - T::cst(HALF_LN_2PI);
                             let mut gamma = sigma.sq().recip();
                             if mult.to_bits() != 1.0_f64.to_bits() {
@@ -4241,6 +4270,9 @@ impl BlockArrowhead {
                 scratch.us.push((u_buf, nu));
                 scratch.coefs.push(cu);
             }
+            if scratch.taus.iter().any(|&t| !(t > 0.0 && t.is_finite())) {
+                return Ok(FastEval::Fallback);
+            }
             let taus = &scratch.taus;
             let us = &scratch.us;
             let coefs = &scratch.coefs;
@@ -5640,22 +5672,30 @@ impl HoistedMultiGroup {
         Ok(FastEval::Ok(value))
     }
 
-    fn conditional(&self, src: &dyn SlotSource<f64>) -> IrResult<(Vec<f64>, Vec<f64>)> {
+    fn conditional(&self, src: &dyn SlotSource<f64>) -> IrResult<FastEval<(Vec<f64>, Vec<f64>)>> {
         let d = self.dim;
         let mut p = vec![0.0; d * d];
         let mut mean = vec![0.0; d];
         self.assemble_f64_into(src, &mut p, &mut mean)?;
-        linalg::cholesky_f64(&mut p, d)?;
+        let p_diag: Vec<f64> = (0..d).map(|i| p[i * d + i].abs().max(1.0)).collect();
+        if linalg::cholesky_f64(&mut p, d).is_err()
+            || (0..d).any(|i| {
+                let lv = p[i * d + i];
+                !lv.is_finite() || lv * lv <= 1e-12 * p_diag[i]
+            })
+        {
+            return Ok(FastEval::Fallback);
+        }
         linalg::solve_lower(&p, d, &mut mean);
         linalg::solve_upper_t(&p, d, &mut mean);
-        Ok((mean, p))
+        Ok(FastEval::Ok((mean, p)))
     }
 
     fn sample_conditional(
         &self,
         src: &dyn SlotSource<f64>,
         rng: &mut Substream,
-    ) -> IrResult<Vec<f64>> {
+    ) -> IrResult<FastEval<Vec<f64>>> {
         with_fast_scratch(|scratch| {
             let d = self.dim;
             let dd = d * d;
@@ -5664,13 +5704,15 @@ impl HoistedMultiGroup {
             }
             let mut y = vec![0.0; d];
             self.assemble_f64_into(src, &mut scratch.mg_p[..dd], &mut y)?;
-            fast_cholesky_f64(&mut scratch.mg_p[..dd], d)?;
+            if fast_cholesky_f64(&mut scratch.mg_p[..dd], d).is_err() {
+                return Ok(FastEval::Fallback);
+            }
             linalg::solve_lower(&scratch.mg_p[..dd], d, &mut y);
             for yi in &mut y {
                 *yi += rng.normal_f64();
             }
             linalg::solve_upper_t(&scratch.mg_p[..dd], d, &mut y);
-            Ok(y)
+            Ok(FastEval::Ok(y))
         })
     }
 }
@@ -5796,6 +5838,11 @@ impl<T: Real> QuadSink<T> for ArrowheadQuad<'_, T> {
     #[inline]
     fn add_c(&mut self, x: T) {
         self.c = self.c.clone() + x;
+    }
+
+    #[inline]
+    fn mark_invalid(&mut self) {
+        self.c = T::cst(f64::NEG_INFINITY);
     }
 
     fn add_scalar(&mut self, coefs: &[(usize, T)], r0: &T, alpha: T, beta: &T, gamma: &T) {
@@ -7267,9 +7314,7 @@ impl CompiledFastPath {
                 sp.sample_conditional(src, rng).map(FastEval::Ok)
             }
             CompiledFastPathInner::BlockArrowhead(ba) => ba.sample_conditional(src, rng),
-            CompiledFastPathInner::MultiGroup(mg) => {
-                mg.sample_conditional(src, rng).map(FastEval::Ok)
-            }
+            CompiledFastPathInner::MultiGroup(mg) => mg.sample_conditional(src, rng),
             CompiledFastPathInner::DynamicBlockArrowhead(dba) => dba.sample_conditional(src, rng),
         }
     }
@@ -7886,7 +7931,76 @@ fn qr_scalar_factor<T: Real>(
     }
 
     if m_rows < d {
-        return Ok(None);
+        return Err(IrError::NotPositiveDefinite(
+            "underdetermined Gaussian marginal in QR factorization".into(),
+        ));
+    }
+
+    // Sort rows by descending row max-abs norm (Björck weighted-LS QR row sorting) so stiff
+    // weight ratios (e.g. `sigma = 1e-155` vs unit prior `1.0`) keep the small-weight rows in
+    // the trailing orthogonal complement `rhs[d..]` without 155-digit cancellation.
+    let mut row_order: Vec<(usize, f64)> = (0..m_rows)
+        .map(|i| {
+            let mut rmax = 0.0_f64;
+            for j in 0..d {
+                let av = a[i * d + j].value().abs();
+                if av > rmax {
+                    rmax = av;
+                }
+            }
+            (i, rmax)
+        })
+        .collect();
+    row_order.sort_by(|x, y| y.1.total_cmp(&x.1));
+    if row_order
+        .iter()
+        .enumerate()
+        .any(|(pos, &(orig, _))| pos != orig)
+    {
+        let mut a_sorted = Vec::with_capacity(m_rows * d);
+        let mut rhs_sorted = Vec::with_capacity(m_rows);
+        for &(orig, _) in &row_order {
+            a_sorted.extend_from_slice(&a[orig * d..(orig + 1) * d]);
+            rhs_sorted.push(rhs[orig].clone());
+        }
+        a = a_sorted;
+        rhs = rhs_sorted;
+    }
+
+    // Track original column 2-norms (range-safe scaled by `max_abs`) so rank-deficient columns
+    // whose post-reflection residual is pure roundoff (`~2.22e-16 * col_norm`) fail closed.
+    let mut col_norms = vec![0.0_f64; d];
+    for j in 0..d {
+        let mut max_abs = 0.0_f64;
+        for i in 0..m_rows {
+            let av = a[i * d + j].value().abs();
+            if !av.is_finite() {
+                return Err(IrError::NotPositiveDefinite(
+                    "non-finite entry in Gaussian marginal QR factorization".into(),
+                ));
+            }
+            if av > max_abs {
+                max_abs = av;
+            }
+        }
+        if !(max_abs > 0.0) {
+            return Err(IrError::NotPositiveDefinite(
+                "zero column in Gaussian marginal QR factorization".into(),
+            ));
+        }
+        let inv_max = inv_sigma_fast(max_abs);
+        let mut ssq = 0.0_f64;
+        for i in 0..m_rows {
+            let sc = scale_by_sigma(a[i * d + j].value(), inv_max, max_abs);
+            ssq += sc * sc;
+        }
+        let cn = ssq.sqrt() * max_abs;
+        if !(cn > 0.0 && cn.is_finite()) {
+            return Err(IrError::NotPositiveDefinite(
+                "non-finite column norm in Gaussian marginal QR factorization".into(),
+            ));
+        }
+        col_norms[j] = cn;
     }
 
     let mut v = vec![T::cst(0.0); m_rows];
@@ -7895,42 +8009,59 @@ fn qr_scalar_factor<T: Real>(
         for i in k..m_rows {
             let av = a[i * d + k].value().abs();
             if !av.is_finite() {
-                return Ok(None);
+                return Err(IrError::NotPositiveDefinite(
+                    "non-finite pivot column in Gaussian marginal QR factorization".into(),
+                ));
             }
             if av > max_abs {
                 max_abs = av;
             }
         }
         if !(max_abs > 0.0) {
-            return Ok(None);
+            return Err(IrError::NotPositiveDefinite(
+                "rank-deficient zero pivot in Gaussian marginal QR factorization".into(),
+            ));
         }
         let inv_max = inv_sigma_fast(max_abs);
+        let len = m_rows - k;
         let mut norm_sq = T::cst(0.0);
-        for i in k..m_rows {
+        for i in 0..len {
             let scaled = if inv_max == 0.0 {
-                a[i * d + k].clone() / T::cst(max_abs)
+                a[(k + i) * d + k].clone() / T::cst(max_abs)
             } else {
-                a[i * d + k].scale(inv_max)
+                a[(k + i) * d + k].scale(inv_max)
             };
             norm_sq = norm_sq + scaled.sq();
+            v[i] = scaled;
         }
-        let norm = norm_sq.sqrt().scale(max_abs);
-        let s = if a[k * d + k].value() >= 0.0 {
-            norm
+        let norm_scaled = norm_sq.sqrt();
+        let r_kk_val = norm_scaled.value() * max_abs;
+        if !(r_kk_val > 0.0 && r_kk_val.is_finite()) || r_kk_val <= 1e-12 * col_norms[k] {
+            return Err(IrError::NotPositiveDefinite(
+                "rank-deficient Gaussian marginal in QR factorization".into(),
+            ));
+        }
+        // Unit-norm scaled Householder reflector (`||v||_2 == 1`, `H = I - 2 v v^T`):
+        // every intermediate scalar is O(1) so reflector arithmetic never overflows or underflows
+        // even when columns have scale `1e±155` or `1e±200`.
+        let s_scaled = if v[0].value() >= 0.0 {
+            norm_scaled
         } else {
-            -norm
+            -norm_scaled
         };
-        let len = m_rows - k;
-        v[0] = a[k * d + k].clone() + s.clone();
-        for i in 1..len {
-            v[i] = a[(k + i) * d + k].clone();
+        v[0] = v[0].clone() + s_scaled.clone();
+        let v_norm_sq = (s_scaled.clone() * v[0].clone()).scale(2.0);
+        let vn2 = v_norm_sq.value();
+        if !(vn2 > 0.0 && vn2.is_finite()) {
+            return Err(IrError::NotPositiveDefinite(
+                "degenerate Householder reflector in Gaussian marginal QR factorization".into(),
+            ));
         }
-        let denom = s.clone() * v[0].clone();
-        if !(denom.value() > 0.0 && denom.value().is_finite()) {
-            return Ok(None);
+        let inv_v_norm = v_norm_sq.sqrt().recip();
+        for vi in &mut v[..len] {
+            *vi = vi.clone() * inv_v_norm.clone();
         }
-        let beta = denom.recip();
-        a[k * d + k] = -s;
+        a[k * d + k] = -s_scaled.scale(max_abs);
         for i in (k + 1)..m_rows {
             a[i * d + k] = T::cst(0.0);
         }
@@ -7939,18 +8070,18 @@ fn qr_scalar_factor<T: Real>(
             for i in 0..len {
                 dot = dot + v[i].clone() * a[(k + i) * d + j].clone();
             }
-            let sc = beta.clone() * dot;
+            let two_dot = dot.scale(2.0);
             for i in 0..len {
-                a[(k + i) * d + j] = a[(k + i) * d + j].clone() - sc.clone() * v[i].clone();
+                a[(k + i) * d + j] = a[(k + i) * d + j].clone() - two_dot.clone() * v[i].clone();
             }
         }
         let mut dot_r = T::cst(0.0);
         for i in 0..len {
             dot_r = dot_r + v[i].clone() * rhs[k + i].clone();
         }
-        let sc_r = beta * dot_r;
+        let two_dot_r = dot_r.scale(2.0);
         for i in 0..len {
-            rhs[k + i] = rhs[k + i].clone() - sc_r.clone() * v[i].clone();
+            rhs[k + i] = rhs[k + i].clone() - two_dot_r.clone() * v[i].clone();
         }
     }
 
@@ -7958,21 +8089,40 @@ fn qr_scalar_factor<T: Real>(
     let mut y1 = vec![T::cst(0.0); d];
     for k in 0..d {
         let diag_v = a[k * d + k].value();
-        if !diag_v.is_finite() || diag_v == 0.0 {
-            return Ok(None);
+        if !diag_v.is_finite() || diag_v.abs() <= 1e-12 * col_norms[k] {
+            return Err(IrError::NotPositiveDefinite(
+                "rank-deficient R diagonal in Gaussian marginal QR factorization".into(),
+            ));
         }
         let neg = diag_v < 0.0;
-        y1[k] = if neg { -rhs[k].clone() } else { rhs[k].clone() };
+        let yk = if neg { -rhs[k].clone() } else { rhs[k].clone() };
+        if !yk.value().is_finite() {
+            return Err(IrError::NotPositiveDefinite(
+                "non-finite transformed rhs in Gaussian marginal QR factorization".into(),
+            ));
+        }
+        y1[k] = yk;
         for j in k..d {
-            l[j * d + k] = if neg {
+            let rkj = if neg {
                 -a[k * d + j].clone()
             } else {
                 a[k * d + j].clone()
             };
+            if !rkj.value().is_finite() {
+                return Err(IrError::NotPositiveDefinite(
+                    "non-finite R factor in Gaussian marginal QR factorization".into(),
+                ));
+            }
+            l[j * d + k] = rkj;
         }
     }
     let mut r_perp_sq = T::cst(0.0);
     for r_i in &rhs[d..m_rows] {
+        if !r_i.value().is_finite() {
+            return Err(IrError::NotPositiveDefinite(
+                "non-finite orthogonal residual in Gaussian marginal QR factorization".into(),
+            ));
+        }
         r_perp_sq = r_perp_sq + r_i.sq();
     }
     Ok(Some((l, y1, alpha_sum, r_perp_sq)))
@@ -7986,11 +8136,34 @@ pub fn marginal_log_density_general<T: Real>(
     spec: &GaussianMarginalSpec,
     src: &dyn SlotSource<T>,
 ) -> IrResult<T> {
-    let Quadratic { mut p, b, c } = assemble(spec, src)?;
-    if !c.value().is_finite() {
-        return Ok(c);
+    let Quadratic {
+        mut p,
+        b,
+        c,
+        invalid,
+    } = assemble(spec, src)?;
+    if invalid {
+        return Ok(T::cst(f64::NEG_INFINITY));
     }
     let d = spec.dim;
+    if !c.value().is_finite() {
+        // Normal-equations `c = -0.5 ||rhs||^2` can overflow at extreme valid scales
+        // (e.g. `sigma = 1e-155`) even when the QR residual `r_perp` is O(1) finite.
+        if !T::is_enclosure()
+            && let Some((l, _y1, alpha_sum, r_perp_sq)) = qr_scalar_factor(spec, src)?
+        {
+            let mut log_det = T::cst(0.0);
+            for i in 0..d {
+                log_det = log_det + l[i * d + i].ln().scale(2.0);
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let df = d as f64;
+            return Ok(
+                alpha_sum - r_perp_sq.scale(0.5) + T::cst(df * HALF_LN_2PI) - log_det.scale(0.5)
+            );
+        }
+        return Ok(c);
+    }
     let p_diag: Vec<f64> = (0..d)
         .map(|i| p[i * d + i].value().abs().max(1.0))
         .collect();
@@ -8126,10 +8299,42 @@ impl MarginalAdjoint {
     }
 
     fn new_general(spec: &GaussianMarginalSpec, src: &dyn SlotSource<f64>) -> IrResult<Self> {
-        let Quadratic { mut p, b, c } = assemble(spec, src)?;
+        let Quadratic {
+            mut p,
+            b,
+            c,
+            invalid,
+        } = assemble(spec, src)?;
         let d = spec.dim;
         let csc = vec![Vec::new(); spec.members.len()];
+        if invalid {
+            return Ok(Self {
+                value: f64::NEG_INFINITY,
+                fast_slot_grads: None,
+                w: vec![0.0; d],
+                sigma: vec![0.0; d * d],
+                l_qr: None,
+                csc,
+            });
+        }
         if !c.is_finite() {
+            if let Some((l, y1, alpha_sum, r_perp_sq)) = qr_scalar_factor(spec, src)? {
+                #[allow(clippy::cast_precision_loss)]
+                let value = alpha_sum - 0.5 * r_perp_sq + (d as f64) * HALF_LN_2PI
+                    - 0.5 * linalg::chol_log_det(&l, d);
+                let mut w = y1;
+                linalg::solve_upper_t(&l, d, &mut w);
+                let mut sigma = vec![0.0; d * d];
+                linalg::chol_inverse_sym(&l, d, &mut sigma);
+                return Ok(Self {
+                    value,
+                    fast_slot_grads: None,
+                    w,
+                    sigma,
+                    l_qr: Some(l),
+                    csc,
+                });
+            }
             return Ok(Self {
                 value: c,
                 fast_slot_grads: None,
@@ -8315,6 +8520,27 @@ fn eval_one_member_adj(
                     adj[c1 as usize] += -mult * scale_by_sigma(z_m * w[k1] + sigma_c, inv_s, s);
                 }
                 adj[s_node as usize] += mult * scale_by_sigma(z_m * z_m + csc_std - 1.0, inv_s, s);
+                return Ok(());
+            }
+            if matches!(family, ScalarFamily::StdNormal)
+                && let Some(l) = l_qr
+            {
+                let mut u_w = 0.0;
+                for &(k, c) in &r.terms {
+                    u_w += w[k] * vals[c as usize];
+                }
+                let res_m = r0 + u_w;
+                adj[r.offset as usize] += -mult * res_m;
+                let d = w.len();
+                let mut u = vec![0.0_f64; d];
+                for &(k, c) in &r.terms {
+                    u[k] += vals[c as usize];
+                }
+                linalg::solve_lower(l, d, &mut u);
+                linalg::solve_upper_t(l, d, &mut u);
+                for &(k1, c1) in &r.terms {
+                    adj[c1 as usize] += -mult * (res_m * w[k1] + u[k1]);
+                }
                 return Ok(());
             }
             let mut u = 0.0;
@@ -8778,9 +9004,19 @@ pub fn conditional(
         _ => None,
     });
     if let Some(res) = fast_res {
-        return res;
+        match res? {
+            FastEval::Ok(pair) => return Ok(pair),
+            FastEval::Fallback => {}
+        }
     }
-    let Quadratic { mut p, b, .. } = assemble(spec, src)?;
+    let Quadratic {
+        mut p, b, invalid, ..
+    } = assemble(spec, src)?;
+    if invalid {
+        return Err(IrError::NotPositiveDefinite(
+            "invalid or non-finite scale in Gaussian conditional".into(),
+        ));
+    }
     let d = spec.dim;
     let p_diag: Vec<f64> = (0..d).map(|i| p[i * d + i].abs().max(1.0)).collect();
     let chol_res = linalg::cholesky_f64(&mut p, d);
