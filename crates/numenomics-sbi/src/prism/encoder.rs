@@ -36,6 +36,8 @@ use numenomics_core::special::softplus;
 use numenomics_core::stats;
 use serde::{Deserialize, Serialize};
 
+use std::collections::BTreeMap;
+
 use crate::SbiError;
 use crate::nn::silu;
 
@@ -47,7 +49,9 @@ const SET_RF_DIM: usize = 32;
 pub(crate) const DENSE_COMPRESS_THRESHOLD: usize = 16;
 /// Maximum number of screened discrete pairwise interaction products `z_a * z_b` kept by the
 /// discrete interaction candidate encoder.
-const MAX_DISCRETE_INTERACTION_PAIRS: usize = 8;
+const MAX_DISCRETE_INTERACTION_PAIRS: usize = 24;
+/// Maximum number of sparse active dense coordinates selected by robust marginal SIS (`d_y > 16`).
+const MAX_DENSE_SPARSE_ACTIVE_COLS: usize = 16;
 /// Maximum number of active discrete columns screened exhaustively for pairwise interactions.
 const MAX_DISCRETE_SCREEN_COLS: usize = 128;
 /// Harmonic DFT frequencies extracted per sequence channel.
@@ -66,6 +70,14 @@ pub enum ObservationSchema {
         /// Per-item vector dimension.
         item_dim: usize,
     },
+    /// Two-level hierarchical nested set of `N >= 1` items in `R^{item_dim}` (`item_dim >= 2`),
+    /// where column `0` holds the discrete group identifier `g_i` and columns `1..item_dim` hold
+    /// the within-group observation values `x_{ij}`. Invariant under the wreath product `S_J ≀ S_{N_j}`
+    /// (permutations of items within groups AND arbitrary renaming/reordering of group IDs).
+    NestedSet {
+        /// Per-item vector dimension (`>= 2`: `group_id` + `item_dim - 1` value coordinates).
+        item_dim: usize,
+    },
     /// Variable-length 1D multivariate time series of shape `[T, channels]` (`T >= 1`).
     Sequence1D {
         /// Number of channels per timestep.
@@ -79,15 +91,25 @@ impl ObservationSchema {
     /// # Errors
     /// Returns [`SbiError::InvalidConfig`] if dimension is 0.
     pub fn validate(&self) -> Result<(), SbiError> {
-        let d = match *self {
-            Self::DenseVector { dim } => dim,
-            Self::ExchangeableSet { item_dim } => item_dim,
-            Self::Sequence1D { channels } => channels,
-        };
-        if d == 0 {
-            return Err(SbiError::InvalidConfig {
-                detail: "ObservationSchema dimension must be positive".to_owned(),
-            });
+        match *self {
+            Self::DenseVector { dim: d }
+            | Self::ExchangeableSet { item_dim: d }
+            | Self::Sequence1D { channels: d } => {
+                if d == 0 {
+                    return Err(SbiError::InvalidConfig {
+                        detail: "ObservationSchema dimension must be positive".to_owned(),
+                    });
+                }
+            }
+            Self::NestedSet { item_dim } => {
+                if item_dim < 2 {
+                    return Err(SbiError::InvalidConfig {
+                        detail: format!(
+                            "ObservationSchema::NestedSet requires item_dim >= 2 (group_id + values), got {item_dim}"
+                        ),
+                    });
+                }
+            }
         }
         Ok(())
     }
@@ -97,7 +119,7 @@ impl ObservationSchema {
     pub const fn elem_dim(&self) -> usize {
         match *self {
             Self::DenseVector { dim } => dim,
-            Self::ExchangeableSet { item_dim } => item_dim,
+            Self::ExchangeableSet { item_dim } | Self::NestedSet { item_dim } => item_dim,
             Self::Sequence1D { channels } => channels,
         }
     }
@@ -179,6 +201,11 @@ pub struct PrismEncoder {
     /// Dense primary coordinate indices `0..dim` used to form pairwise cross-products `z_a * z_b`.
     #[serde(default)]
     dense_interaction_cols: Vec<usize>,
+    /// Optional sparse active coordinate subset `S` (`1 <= |S| <= 16`, sorted ascending) selected
+    /// by train-only robust marginal Sure Independence Screening on high-D dense inputs (`d_y > 16`).
+    /// When empty, all `0..dim` coordinates are extracted as before.
+    #[serde(default)]
+    dense_active_cols: Vec<usize>,
     /// Explicit screened dense coordinate pairs `(a, b)` used to form pairwise cross-products
     /// `z_a * z_b` (used by the discrete pairwise-interaction candidate encoder).
     #[serde(default)]
@@ -189,6 +216,10 @@ pub struct PrismEncoder {
     /// Whether v2 exchangeable-set feature layout is active (`false` on deserialized v1 artifacts).
     #[serde(default)]
     set_v2: bool,
+    /// Train-discovered discrete grouping/condition key columns `(col_idx, sorted_levels)`
+    /// (`3 <= K <= 12` distinct values) for `ExchangeableSet` per-level conditional pooling.
+    #[serde(default)]
+    set_discrete_keys: Vec<(usize, Vec<f64>)>,
     /// Whether v2 sequence feature layout is active (`false` on deserialized v1 artifacts).
     #[serde(default)]
     seq_v2: bool,
@@ -769,6 +800,120 @@ fn fit_cv_ridge_filtered(
     }
 }
 
+/// Train-only robust marginal Sure Independence Screening (SIS) for high-D continuous/mixed dense
+/// observations (`d_y > 16`). Scores every coordinate `j` using median/IQR-damped
+/// `[zr_j, signed_log1p(zr_j), ln(1 + zr_j^2)]` against standardized `(u, u^2 - 1)` targets —
+/// immune to infinite-variance heavy-tailed distractors (e.g. Student-t(2)) and free of `p/n`
+/// joint-ridge dilution. Returns a sorted sparse active subset `S` ONLY when
+/// `1 <= |S| <= MAX_DENSE_SPARSE_ACTIVE_COLS` and `2 * |S| <= d_y`; otherwise returns empty so
+/// genuinely dense tasks (e.g. Darcy tomography) remain on the full-dimensional ridge path.
+fn screen_dense_sparse_active_cols(
+    train_y: &[f64],
+    n_train: usize,
+    d_y: usize,
+    stats: &ColumnStats,
+    train_u: &[f64],
+    d_theta: usize,
+) -> Vec<usize> {
+    if n_train < 64 || d_y <= DENSE_COMPRESS_THRESHOLD {
+        return Vec::new();
+    }
+    let inv_n = 1.0 / (n_train as f64);
+    let (raw_targets, t_dim) = build_moment_targets(train_u, n_train, d_theta, false, false);
+    let mut t_cols: Vec<Vec<f64>> = Vec::with_capacity(t_dim);
+    for c in 0..t_dim {
+        let mut mean_c = 0.0;
+        for i in 0..n_train {
+            mean_c += raw_targets[i * t_dim + c];
+        }
+        mean_c *= inv_n;
+        let mut col = vec![0.0; n_train];
+        let mut norm_sq = 0.0;
+        for i in 0..n_train {
+            let v = raw_targets[i * t_dim + c] - mean_c;
+            col[i] = v;
+            norm_sq += v * v;
+        }
+        if norm_sq > 1e-12 {
+            let inv_norm = 1.0 / norm_sq.sqrt();
+            for v in &mut col {
+                *v *= inv_norm;
+            }
+            t_cols.push(col);
+        }
+    }
+    if t_cols.is_empty() {
+        return Vec::new();
+    }
+
+    let n_tests = (3 * d_y * t_cols.len()).max(2) as f64;
+    let f_crit = 2.0 * (n_tests.ln() + 2.5);
+    let df = (n_train.saturating_sub(2)).max(1) as f64;
+    let r2_thresh = (f_crit / (f_crit + df)).max(0.015);
+
+    let mut f0 = vec![0.0; n_train];
+    let mut f1 = vec![0.0; n_train];
+    let mut f2 = vec![0.0; n_train];
+
+    let max_r2_against_targets = |buf: &mut [f64]| -> f64 {
+        let mean = buf.iter().sum::<f64>() * inv_n;
+        let mut norm_sq = 0.0;
+        for v in buf.iter_mut() {
+            *v -= mean;
+            norm_sq += (*v) * (*v);
+        }
+        if norm_sq <= 1e-12 {
+            return 0.0;
+        }
+        let inv_norm = 1.0 / norm_sq.sqrt();
+        for v in buf.iter_mut() {
+            *v *= inv_norm;
+        }
+        let mut best = 0.0_f64;
+        for tc in &t_cols {
+            let mut dot = 0.0;
+            for i in 0..n_train {
+                dot += buf[i] * tc[i];
+            }
+            let r2 = (dot * dot).clamp(0.0, 1.0);
+            if r2 > best {
+                best = r2;
+            }
+        }
+        best
+    };
+
+    let mut scored: Vec<(usize, f64)> = Vec::new();
+    for j in 0..d_y {
+        let med_j = stats.med[j];
+        let sc_j = stats.rob_scale[j];
+        let is_disc = stats.is_discrete[j];
+        for i in 0..n_train {
+            let zr = smooth_tail_damp((train_y[i * d_y + j] - med_j) / sc_j);
+            f0[i] = zr;
+            if !is_disc {
+                f1[i] = signed_log1p(zr);
+                f2[i] = (zr * zr).ln_1p();
+            }
+        }
+        let mut r2 = max_r2_against_targets(&mut f0);
+        if !is_disc {
+            r2 = r2.max(max_r2_against_targets(&mut f1));
+            r2 = r2.max(max_r2_against_targets(&mut f2));
+        }
+        if r2 >= r2_thresh {
+            scored.push((j, r2));
+        }
+    }
+
+    if scored.is_empty() || scored.len() > MAX_DENSE_SPARSE_ACTIVE_COLS || scored.len() * 2 > d_y {
+        return Vec::new();
+    }
+    let mut active: Vec<usize> = scored.into_iter().map(|(j, _)| j).collect();
+    active.sort_unstable();
+    active
+}
+
 /// Screen train-only centered discrete pairwise products `z_a * z_b` directly against
 /// standardized posterior-moment targets of `train_u`, returning up to `max_pairs` non-collinear
 /// pairs `(a, b)` (`a < b`) that clear the multiple-testing threshold.
@@ -991,15 +1136,17 @@ impl PrismEncoder {
 
         let mut enc = Self {
             schema,
-            elem_med: stats.med,
-            elem_scale: stats.rob_scale,
-            elem_mean: stats.mean,
-            elem_std: stats.std,
-            col_is_discrete: stats.is_discrete,
+            elem_med: stats.med.clone(),
+            elem_scale: stats.rob_scale.clone(),
+            elem_mean: stats.mean.clone(),
+            elem_std: stats.std.clone(),
+            col_is_discrete: stats.is_discrete.clone(),
             dense_interaction_cols: Vec::new(),
+            dense_active_cols: Vec::new(),
             dense_explicit_pairs: Vec::new(),
             dense_v2: true,
             set_v2: false,
+            set_discrete_keys: Vec::new(),
             seq_v2: false,
             seq_grid_len: 0,
             direct_linear_prefix: 0,
@@ -1010,12 +1157,65 @@ impl PrismEncoder {
             out_sd: Vec::new(),
         };
 
-        // Determine pairwise interaction columns (strictly on train split):
+        // Determine sparse active subset (robust marginal SIS) & pairwise interaction columns
+        // strictly on train split:
         // - For 2 <= d_y <= 12 with >= 2 continuous columns: include all pairs z_a * z_b.
-        // - For d_y > 12 with >= 2 continuous columns and n_train >= 64: run Stage-1 primary
-        //   CV ridge to identify top-10 informative continuous coordinates and form their pairs.
+        // - For d_y > 16 with >= 2 continuous columns and n_train >= 64: run robust marginal SIS
+        //   first; if a sparse active subset `S` (1 <= |S| <= 16, 2|S| <= d_y) clears the
+        //   multiple-testing threshold, restrict extraction, pairs, and CV ridge strictly to `S`
+        //   (eliminating heavy-tailed Student-t(2) distractors and p/n ridge dilution).
+        // - Otherwise for d_y > 12: run Stage-1 primary CV ridge to pick top-10 continuous coords.
         if n_cont >= 2 && (2..=12).contains(&d_y) {
             enc.dense_interaction_cols = (0..d_y).filter(|&j| !enc.col_is_discrete[j]).collect();
+        } else if n_cont >= 2 && d_y > DENSE_COMPRESS_THRESHOLD && n_train >= 64 {
+            let sparse_active =
+                screen_dense_sparse_active_cols(train_y, n_train, d_y, &stats, train_u, d_theta);
+            if sparse_active.is_empty() {
+                let prim_dim = enc.dense_raw_dim();
+                let mut prim_feats = vec![0.0; n_train * prim_dim];
+                for i in 0..n_train {
+                    enc.extract_dense_raw(
+                        &train_y[i * d_y..(i + 1) * d_y],
+                        &mut prim_feats[i * prim_dim..(i + 1) * prim_dim],
+                    );
+                }
+                let (t1, q1) = build_moment_targets(train_u, n_train, d_theta, false, false);
+                let stage1 = fit_cv_ridge_filtered(
+                    &prim_feats,
+                    n_train,
+                    prim_dim,
+                    &t1,
+                    q1,
+                    d_theta,
+                    0.01,
+                    0.02,
+                );
+                let mut coord_imp = vec![0.0; d_y];
+                let mut nl_off = d_y;
+                for j in 0..d_y {
+                    coord_imp[j] += stage1.importance[j];
+                    if !enc.col_is_discrete[j] {
+                        coord_imp[j] += stage1.importance[nl_off] + stage1.importance[nl_off + 1];
+                        nl_off += 2;
+                    }
+                }
+                let mut cont_cols: Vec<usize> =
+                    (0..d_y).filter(|&j| !enc.col_is_discrete[j]).collect();
+                cont_cols.sort_by(|&a, &b| coord_imp[b].total_cmp(&coord_imp[a]));
+                cont_cols.truncate(10);
+                cont_cols.sort_unstable();
+                enc.dense_interaction_cols = cont_cols;
+            } else {
+                enc.dense_active_cols = sparse_active;
+                let mut cont_active: Vec<usize> = enc
+                    .dense_active_cols
+                    .iter()
+                    .copied()
+                    .filter(|&j| !enc.col_is_discrete[j])
+                    .collect();
+                cont_active.truncate(10);
+                enc.dense_interaction_cols = cont_active;
+            }
         } else if n_cont >= 2 && d_y > 12 && n_train >= 64 {
             let prim_dim = enc.dense_raw_dim();
             let mut prim_feats = vec![0.0; n_train * prim_dim];
@@ -1054,7 +1254,29 @@ impl PrismEncoder {
         }
 
         let mut ridge_r2 = Vec::new();
-        let oof_preds = if d_y > DENSE_COMPRESS_THRESHOLD {
+        let oof_preds = if !enc.dense_active_cols.is_empty() {
+            // Sparse active regime (`1 <= |S| <= 16` out of `d_y > 16`): retain all `|S|` active
+            // coordinates directly plus top nonlinear/interaction features & clean CV ridge.
+            let n_act = enc.dense_active_cols.len();
+            let (targets, t_dim) =
+                build_moment_targets(train_u, n_train, d_theta, d_theta <= 8, false);
+            let fit = fit_cv_ridge_filtered(
+                &raw_feats, n_train, raw_dim, &targets, t_dim, d_theta, 0.008, 0.02,
+            );
+            let mut kept: Vec<usize> = (0..n_act).collect();
+            enc.direct_linear_prefix = n_act;
+            if raw_dim > n_act {
+                let mut extra: Vec<usize> = (n_act..raw_dim).collect();
+                extra.sort_by(|&a, &b| fit.importance[b].total_cmp(&fit.importance[a]));
+                extra.truncate(10);
+                extra.sort_unstable();
+                kept.extend(extra);
+            }
+            enc.ridge = Some(fit.projector);
+            enc.kept_raw_indices = kept;
+            ridge_r2 = fit.kept_col_r2;
+            Some(fit.oof_preds)
+        } else if d_y > DENSE_COMPRESS_THRESHOLD {
             let (targets, t_dim) =
                 build_moment_targets(train_u, n_train, d_theta, d_theta <= 10, all_discrete);
             let fit = fit_cv_ridge_filtered(
@@ -1214,9 +1436,11 @@ impl PrismEncoder {
             elem_std: stats.std,
             col_is_discrete: stats.is_discrete,
             dense_interaction_cols: Vec::new(),
+            dense_active_cols: Vec::new(),
             dense_explicit_pairs: selected_pairs,
             dense_v2: true,
             set_v2: false,
+            set_discrete_keys: Vec::new(),
             seq_v2: false,
             seq_grid_len: 0,
             direct_linear_prefix: 0,
@@ -1306,6 +1530,21 @@ impl PrismEncoder {
         d_theta: usize,
         seed: u64,
     ) -> Result<(Self, Vec<f64>), SbiError> {
+        Self::fit_ragged_with_train_summaries_budget(
+            schema, items_flat, offsets, train_u, d_theta, seed, 20,
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn fit_ragged_with_train_summaries_budget(
+        schema: ObservationSchema,
+        items_flat: &[f64],
+        offsets: &[usize],
+        train_u: &[f64],
+        d_theta: usize,
+        seed: u64,
+        max_extra: usize,
+    ) -> Result<(Self, Vec<f64>), SbiError> {
         schema.validate()?;
         if matches!(schema, ObservationSchema::DenseVector { .. }) {
             return Err(SbiError::InvalidConfig {
@@ -1336,7 +1575,19 @@ impl PrismEncoder {
                 let mut rng = Substream::new(seed, PhaseDomain::Pilot, 0x5052_534D, 1);
                 Some(SetFeatureBank::new(item_dim, SET_RF_DIM, &mut rng))
             }
-            ObservationSchema::Sequence1D { .. } | ObservationSchema::DenseVector { .. } => None,
+            ObservationSchema::NestedSet { .. }
+            | ObservationSchema::Sequence1D { .. }
+            | ObservationSchema::DenseVector { .. } => None,
+        };
+        let set_discrete_keys = match schema {
+            ObservationSchema::ExchangeableSet { item_dim } => discover_set_discrete_keys(
+                &items_flat[..total_items * elem_dim],
+                total_items,
+                item_dim,
+            ),
+            ObservationSchema::NestedSet { .. }
+            | ObservationSchema::Sequence1D { .. }
+            | ObservationSchema::DenseVector { .. } => Vec::new(),
         };
 
         let seq_grid_len = match schema {
@@ -1351,7 +1602,9 @@ impl PrismEncoder {
                 };
                 target.min(max_len).max(2)
             }
-            ObservationSchema::ExchangeableSet { .. } | ObservationSchema::DenseVector { .. } => 0,
+            ObservationSchema::ExchangeableSet { .. }
+            | ObservationSchema::NestedSet { .. }
+            | ObservationSchema::DenseVector { .. } => 0,
         };
 
         let mut enc = Self {
@@ -1362,9 +1615,11 @@ impl PrismEncoder {
             elem_std: stats.std,
             col_is_discrete: stats.is_discrete,
             dense_interaction_cols: Vec::new(),
+            dense_active_cols: Vec::new(),
             dense_explicit_pairs: Vec::new(),
             dense_v2: false,
             set_v2: matches!(schema, ObservationSchema::ExchangeableSet { .. }),
+            set_discrete_keys,
             seq_v2: matches!(schema, ObservationSchema::Sequence1D { .. }),
             seq_grid_len,
             direct_linear_prefix: 0,
@@ -1375,7 +1630,7 @@ impl PrismEncoder {
             out_sd: Vec::new(),
         };
 
-        let (raw_dim, _) = enc.ragged_feature_layout();
+        let (raw_dim, moment_len) = enc.ragged_feature_layout();
         let mut raw_feats = vec![0.0; n_train * raw_dim];
         for i in 0..n_train {
             let start = offsets[i] * elem_dim;
@@ -1397,21 +1652,27 @@ impl PrismEncoder {
                 &raw_feats, n_train, raw_dim, &targets, t_dim, d_theta, 0.008, 0.02,
             );
             // Always reserve pinned structural invariants (e.g. exact set extrema & count features),
-            // then fill the remaining 20-feature budget with top importance-ranked features.
-            let mut order: Vec<usize> = (0..raw_dim)
+            // then fill the extra budget with top importance-ranked features. For `ExchangeableSet`,
+            // restrict direct raw retention strictly to structured moments (`0..moment_len`) so noisy
+            // random-feature bank projections feed CV ridge without crowding out choice-gated quantiles.
+            let candidate_end = match schema {
+                ObservationSchema::ExchangeableSet { .. } if moment_len > 0 => moment_len,
+                _ => raw_dim,
+            };
+            let mut order: Vec<usize> = (0..candidate_end)
                 .filter(|idx| pinned.binary_search(idx).is_err())
                 .collect();
             order.sort_by(|&a, &b| fit.importance[b].total_cmp(&fit.importance[a]));
-            let n_extra = order.len().min(20);
+            let eff_extra = order.len().min(max_extra);
             let mut kept = pinned;
-            kept.extend_from_slice(&order[..n_extra]);
+            kept.extend_from_slice(&order[..eff_extra]);
             kept.sort_unstable();
             enc.ridge = Some(fit.projector);
             enc.kept_raw_indices = kept;
             ridge_r2 = fit.kept_col_r2;
             Some(fit.oof_preds)
         } else {
-            let target_total = pinned.len() + 20;
+            let target_total = pinned.len() + max_extra;
             let mut kept = pinned.clone();
             for idx in 0..raw_dim {
                 if kept.len() >= target_total {
@@ -1508,6 +1769,12 @@ impl PrismEncoder {
         &self.dense_explicit_pairs
     }
 
+    /// Sparse active coordinate subset selected by train-only robust marginal SIS (`d_y > 16`).
+    #[must_use]
+    pub fn dense_active_cols(&self) -> &[usize] {
+        &self.dense_active_cols
+    }
+
     /// Indices of raw features retained directly alongside any CV-ridge projections.
     #[must_use]
     pub fn kept_raw_indices(&self) -> &[usize] {
@@ -1584,9 +1851,18 @@ impl PrismEncoder {
         if !self.dense_v2 {
             return 3 * dim;
         }
-        let n_cont = self.col_is_discrete.iter().filter(|&&d| !d).count();
         let m_int = self.dense_interaction_cols.len();
         let n_pairs = m_int * (m_int.saturating_sub(1)) / 2 + self.dense_explicit_pairs.len();
+        if !self.dense_active_cols.is_empty() {
+            let n_act = self.dense_active_cols.len();
+            let n_cont_act = self
+                .dense_active_cols
+                .iter()
+                .filter(|&&j| !self.col_is_discrete.get(j).copied().unwrap_or(false))
+                .count();
+            return n_act + 2 * n_cont_act + n_pairs;
+        }
+        let n_cont = self.col_is_discrete.iter().filter(|&&d| !d).count();
         dim + 2 * n_cont + n_pairs
     }
 
@@ -1599,6 +1875,57 @@ impl PrismEncoder {
                 out[dim + j] = signed_log1p(z);
                 out[2 * dim + j] = (z * z).ln_1p();
             }
+            return;
+        }
+        if !self.dense_active_cols.is_empty() {
+            let n_act = self.dense_active_cols.len();
+            for (k, &j) in self.dense_active_cols.iter().enumerate() {
+                let mean_j = self
+                    .elem_mean
+                    .get(j)
+                    .copied()
+                    .unwrap_or_else(|| self.elem_med[j]);
+                let std_j = self
+                    .elem_std
+                    .get(j)
+                    .copied()
+                    .unwrap_or_else(|| self.elem_scale[j]);
+                // Fall back to robust median/IQR standardization on heavy-tailed coordinates
+                out[k] = if std_j > 2.5 * self.elem_scale[j] {
+                    smooth_tail_damp((y[j] - self.elem_med[j]) / self.elem_scale[j])
+                } else {
+                    smooth_linear_damp((y[j] - mean_j) / std_j)
+                };
+            }
+            let mut pos = n_act;
+            for &j in &self.dense_active_cols {
+                if !self.col_is_discrete.get(j).copied().unwrap_or(false) {
+                    let zr = smooth_tail_damp((y[j] - self.elem_med[j]) / self.elem_scale[j]);
+                    out[pos] = signed_log1p(zr);
+                    out[pos + 1] = (zr * zr).ln_1p();
+                    pos += 2;
+                }
+            }
+            let m_int = self.dense_interaction_cols.len();
+            for ia in 0..m_int {
+                let ca = self.dense_interaction_cols[ia];
+                let ka = self
+                    .dense_active_cols
+                    .binary_search(&ca)
+                    .expect("dense_interaction_cols must be subset of dense_active_cols");
+                let za = out[ka];
+                for ib in (ia + 1)..m_int {
+                    let cb = self.dense_interaction_cols[ib];
+                    let kb = self
+                        .dense_active_cols
+                        .binary_search(&cb)
+                        .expect("dense_interaction_cols must be subset of dense_active_cols");
+                    let zb = out[kb];
+                    out[pos] = smooth_linear_damp(za * zb);
+                    pos += 1;
+                }
+            }
+            debug_assert_eq!(pos, out.len());
             return;
         }
         for j in 0..dim {
@@ -1660,8 +1987,40 @@ impl PrismEncoder {
                 pinned.push(count_start + 1);
                 pinned
             }
+            ObservationSchema::NestedSet { item_dim } => {
+                let val_dim = item_dim.saturating_sub(1);
+                let mut pinned = Vec::with_capacity(10 + val_dim.min(4) * 11);
+                // Always pin the 10 count & group-imbalance sufficient statistics.
+                pinned.extend(0..10);
+                if val_dim <= 4 {
+                    for c in 0..val_dim {
+                        let base = 10 + c * 30;
+                        for &off in &[0_usize, 1, 3, 4, 6, 7, 9, 11, 12, 13, 14] {
+                            pinned.push(base + off);
+                        }
+                    }
+                }
+                pinned
+            }
             _ => Vec::new(),
         }
+    }
+
+    fn set_discrete_keys_feature_len(&self, item_dim: usize) -> usize {
+        if self.set_discrete_keys.is_empty() || item_dim < 2 {
+            return 0;
+        }
+        let other_dim = item_dim - 1;
+        let pair_dim = if other_dim <= 6 {
+            other_dim * (other_dim - 1) / 2
+        } else {
+            0
+        };
+        let per_level = 1 + 3 * other_dim + pair_dim;
+        self.set_discrete_keys
+            .iter()
+            .map(|(_, levels)| levels.len() * per_level)
+            .sum()
     }
 
     /// Return `(total_raw_dim, exact_moment_prefix_len)` for ragged schemas.
@@ -1692,9 +2051,22 @@ impl PrismEncoder {
                 };
                 // Per gate: frac_pos(1) + pos_stats(6*d) + neg_stats(6*d) + softplus_gated_mean(d) = 1 + 13*d
                 let gated_len = n_gates * (1 + 13 * item_dim);
+                let discrete_len = self.set_discrete_keys_feature_len(item_dim);
                 let rf_len = self.set_rf.as_ref().map_or(0, |rf| 3 * rf.out_dim);
+                // Keep direct raw-feature retention bounded to `global_len + gated_len` while
+                // feeding per-level discrete-key statistics directly into CV ridge projection.
                 let moment_len = global_len + gated_len;
-                (moment_len + rf_len, moment_len)
+                (moment_len + discrete_len + rf_len, moment_len)
+            }
+            ObservationSchema::NestedSet { item_dim } => {
+                let val_dim = item_dim.saturating_sub(1);
+                let cross_len = if (2..=8).contains(&val_dim) {
+                    val_dim * (val_dim - 1)
+                } else {
+                    0
+                };
+                let total = 10 + 30 * val_dim + cross_len;
+                (total, total)
             }
             ObservationSchema::Sequence1D { channels } => {
                 if !self.seq_v2 {
@@ -1728,6 +2100,9 @@ impl PrismEncoder {
                 } else {
                     self.extract_set_raw_v1(items, n_items, item_dim, out);
                 }
+            }
+            ObservationSchema::NestedSet { item_dim } => {
+                self.extract_nested_set_raw(items, n_items, item_dim, out);
             }
             ObservationSchema::Sequence1D { channels } => {
                 if self.seq_v2 {
@@ -1938,7 +2313,518 @@ impl PrismEncoder {
             }
         }
 
+        // Train-discovered discrete-key per-level conditional statistics (`[frac, mean, sd, min, pair_cov]`).
+        // Strictly permutation-invariant over item order with graceful zero-fill on empty/unseen levels.
+        if !self.set_discrete_keys.is_empty() && item_dim >= 2 {
+            let other_dim = item_dim - 1;
+            let pair_dim = if other_dim <= 6 {
+                other_dim * (other_dim - 1) / 2
+            } else {
+                0
+            };
+            let per_level = 1 + 3 * other_dim + pair_dim;
+            let mut other_cols = Vec::with_capacity(other_dim);
+            for (key_col, levels) in &self.set_discrete_keys {
+                let k_n = levels.len();
+                let mut min_gap = f64::INFINITY;
+                for w in levels.windows(2) {
+                    let g = (w[1] - w[0]).abs();
+                    if g > 1e-9 && g < min_gap {
+                        min_gap = g;
+                    }
+                }
+                let tol = if min_gap.is_finite() {
+                    (0.25 * min_gap).max(1e-4)
+                } else {
+                    1e-3
+                };
+
+                other_cols.clear();
+                for c in 0..item_dim {
+                    if c != *key_col {
+                        other_cols.push(c);
+                    }
+                }
+
+                let mut counts = vec![0_usize; k_n];
+                let mut sums = vec![0.0_f64; k_n * other_dim];
+                let mut sum_sqs = vec![0.0_f64; k_n * other_dim];
+                let mut mins = vec![f64::INFINITY; k_n * other_dim];
+                let mut pair_sums = vec![0.0_f64; k_n * pair_dim];
+
+                for i in 0..n_items {
+                    let kv = items[i * item_dim + *key_col];
+                    if !kv.is_finite() {
+                        continue;
+                    }
+                    let mut best_k = usize::MAX;
+                    let mut best_d = tol;
+                    for (k, &lv) in levels.iter().enumerate() {
+                        let d = (kv - lv).abs();
+                        if d <= best_d {
+                            best_d = d;
+                            best_k = k;
+                        }
+                    }
+                    if best_k == usize::MAX {
+                        continue;
+                    }
+                    counts[best_k] += 1;
+                    let zl = &z_lin[i * item_dim..(i + 1) * item_dim];
+                    let off_o = best_k * other_dim;
+                    for (oi, &c) in other_cols.iter().enumerate() {
+                        let v = zl[c];
+                        sums[off_o + oi] += v;
+                        sum_sqs[off_o + oi] += v * v;
+                        if v < mins[off_o + oi] {
+                            mins[off_o + oi] = v;
+                        }
+                    }
+                    if pair_dim > 0 {
+                        let off_p = best_k * pair_dim;
+                        let mut pi = 0;
+                        for a in 0..other_dim {
+                            let va = zl[other_cols[a]];
+                            for b in (a + 1)..other_dim {
+                                pair_sums[off_p + pi] += va * zl[other_cols[b]];
+                                pi += 1;
+                            }
+                        }
+                    }
+                }
+
+                for k in 0..k_n {
+                    let cnt = counts[k];
+                    out[pos] = (cnt as f64) * inv_n;
+                    if cnt == 0 {
+                        for j in 1..per_level {
+                            out[pos + j] = 0.0;
+                        }
+                    } else {
+                        let inv_c = 1.0 / (cnt as f64);
+                        let off_o = k * other_dim;
+                        let mut cur = pos + 1;
+                        for oi in 0..other_dim {
+                            let m = sums[off_o + oi] * inv_c;
+                            let var = (sum_sqs[off_o + oi] * inv_c - m * m).max(0.0);
+                            out[cur] = m;
+                            out[cur + 1] = var.sqrt();
+                            out[cur + 2] = mins[off_o + oi];
+                            cur += 3;
+                        }
+                        if pair_dim > 0 {
+                            let off_p = k * pair_dim;
+                            for pi in 0..pair_dim {
+                                out[cur + pi] = pair_sums[off_p + pi] * inv_c;
+                            }
+                        }
+                    }
+                    pos += per_level;
+                }
+            }
+        }
+
         self.append_set_rf_pool(&z_rob, n_items, item_dim, &mut out[pos..]);
+    }
+
+    /// Two-level hierarchical unbalanced-ANOVA feature extractor for [`ObservationSchema::NestedSet`].
+    ///
+    /// Column `0` of each item is the discrete group identifier `g_i`; columns `1..item_dim` are the
+    /// within-group value coordinates. Strictly invariant (bit-identical via canonical sorted reductions)
+    /// to permuting items within groups AND arbitrarily reordering/renaming group IDs (`S_J ≀ S_{N_j}`).
+    #[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
+    fn extract_nested_set_raw(
+        &self,
+        items: &[f64],
+        n_items: usize,
+        item_dim: usize,
+        out: &mut [f64],
+    ) {
+        struct GroupStats {
+            n_j: usize,
+            mean_zl: Vec<f64>,
+            ss_zl: Vec<f64>,
+            sd_zl: Vec<f64>,
+            min_zl: Vec<f64>,
+            max_zl: Vec<f64>,
+            mean_zr: Vec<f64>,
+            ss_zr: Vec<f64>,
+            within_cross_zl: Vec<f64>,
+        }
+
+        let val_dim = item_dim.saturating_sub(1);
+        let n_f = n_items as f64;
+
+        // Group items by canonical exact IEEE-754 bit pattern of finite group identifier
+        // (normalizing `-0.0` to `+0.0`). Because per-group statistics are sorted canonically
+        // after grouping, distinct finite identifiers never collide under arbitrary bijective
+        // renaming (including large IDs such as `1e12 + 1` vs `1e12 + 2`).
+        let mut group_map: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+        for i in 0..n_items {
+            let g = items[i * item_dim];
+            let key = if g == 0.0 {
+                0.0_f64.to_bits()
+            } else if g.is_finite() {
+                g.to_bits()
+            } else {
+                u64::MAX
+            };
+            group_map.entry(key).or_default().push(i);
+        }
+
+        let j_cnt = group_map.len().max(1);
+        let j_f = j_cnt as f64;
+        let df_within = n_items.saturating_sub(j_cnt);
+        let df_within_f = (df_within.max(1)) as f64;
+
+        // Pre-standardize value columns `1..item_dim` into linear (`zl`) and robust (`zr`).
+        let mut zl_all = vec![0.0; n_items * val_dim];
+        let mut zr_all = vec![0.0; n_items * val_dim];
+        for i in 0..n_items {
+            for c in 0..val_dim {
+                let raw_v = items[i * item_dim + 1 + c];
+                let mean_j = self
+                    .elem_mean
+                    .get(1 + c)
+                    .copied()
+                    .unwrap_or_else(|| self.elem_med[1 + c]);
+                let std_j = self
+                    .elem_std
+                    .get(1 + c)
+                    .copied()
+                    .unwrap_or_else(|| self.elem_scale[1 + c]);
+                zl_all[i * val_dim + c] = smooth_linear_damp((raw_v - mean_j) / std_j);
+                zr_all[i * val_dim + c] =
+                    smooth_tail_damp((raw_v - self.elem_med[1 + c]) / self.elem_scale[1 + c]);
+            }
+        }
+
+        // Per-group canonical summaries (sorted internally per group for exact within-group
+        // permutation invariance, then sorted lexicographically across groups for exact group-order
+        // & group-ID-renaming invariance).
+        let cross_pairs = if (2..=8).contains(&val_dim) {
+            val_dim * (val_dim - 1) / 2
+        } else {
+            0
+        };
+        let mut groups: Vec<GroupStats> = Vec::with_capacity(j_cnt);
+        let mut col_buf: Vec<f64> = Vec::new();
+        let mut col_buf_r: Vec<f64> = Vec::new();
+        for idxs in group_map.values() {
+            let n_j = idxs.len();
+            let nj_f = n_j as f64;
+            let mut mean_zl = vec![0.0; val_dim];
+            let mut ss_zl = vec![0.0; val_dim];
+            let mut sd_zl = vec![0.0; val_dim];
+            let mut min_zl = vec![0.0; val_dim];
+            let mut max_zl = vec![0.0; val_dim];
+            let mut mean_zr = vec![0.0; val_dim];
+            let mut ss_zr = vec![0.0; val_dim];
+
+            for c in 0..val_dim {
+                col_buf.clear();
+                col_buf_r.clear();
+                for &idx in idxs {
+                    col_buf.push(zl_all[idx * val_dim + c]);
+                    col_buf_r.push(zr_all[idx * val_dim + c]);
+                }
+                col_buf.sort_by(f64::total_cmp);
+                col_buf_r.sort_by(f64::total_cmp);
+
+                let m_l = col_buf.iter().sum::<f64>() / nj_f;
+                let ss_l: f64 = col_buf.iter().map(|&v| (v - m_l) * (v - m_l)).sum();
+                mean_zl[c] = m_l;
+                ss_zl[c] = ss_l;
+                sd_zl[c] = if n_j >= 2 {
+                    (ss_l / ((n_j - 1) as f64)).sqrt()
+                } else {
+                    0.0
+                };
+                min_zl[c] = col_buf[0];
+                max_zl[c] = col_buf[n_j - 1];
+
+                let m_r = col_buf_r.iter().sum::<f64>() / nj_f;
+                let ss_r: f64 = col_buf_r.iter().map(|&v| (v - m_r) * (v - m_r)).sum();
+                mean_zr[c] = m_r;
+                ss_zr[c] = ss_r;
+            }
+
+            let mut within_cross_zl = vec![0.0; cross_pairs];
+            if cross_pairs > 0 {
+                let mut pair_vals: Vec<f64> = Vec::with_capacity(n_j);
+                let mut p_idx = 0;
+                for a in 0..val_dim {
+                    for b in (a + 1)..val_dim {
+                        pair_vals.clear();
+                        for &idx in idxs {
+                            pair_vals.push(
+                                (zl_all[idx * val_dim + a] - mean_zl[a])
+                                    * (zl_all[idx * val_dim + b] - mean_zl[b]),
+                            );
+                        }
+                        pair_vals.sort_by(f64::total_cmp);
+                        within_cross_zl[p_idx] = pair_vals.iter().sum();
+                        p_idx += 1;
+                    }
+                }
+            }
+
+            groups.push(GroupStats {
+                n_j,
+                mean_zl,
+                ss_zl,
+                sd_zl,
+                min_zl,
+                max_zl,
+                mean_zr,
+                ss_zr,
+                within_cross_zl,
+            });
+        }
+
+        // Canonical sort across groups so float reduction order is independent of group IDs/order.
+        groups.sort_by(|a, b| {
+            a.n_j.cmp(&b.n_j).then_with(|| {
+                for c in 0..val_dim {
+                    let ord = a.mean_zl[c]
+                        .total_cmp(&b.mean_zl[c])
+                        .then_with(|| a.ss_zl[c].total_cmp(&b.ss_zl[c]))
+                        .then_with(|| a.min_zl[c].total_cmp(&b.min_zl[c]))
+                        .then_with(|| a.max_zl[c].total_cmp(&b.max_zl[c]));
+                    if ord != std::cmp::Ordering::Equal {
+                        return ord;
+                    }
+                }
+                std::cmp::Ordering::Equal
+            })
+        });
+
+        // 1. Count & group-size imbalance features (10 features).
+        let mut sum_inv_nj = 0.0;
+        let mut sum_log_nj = 0.0;
+        let mut min_nj = usize::MAX;
+        let mut n_singletons = 0_usize;
+        for g in &groups {
+            let nj_f = g.n_j as f64;
+            sum_inv_nj += 1.0 / nj_f;
+            sum_log_nj += nj_f.ln();
+            if g.n_j < min_nj {
+                min_nj = g.n_j;
+            }
+            if g.n_j == 1 {
+                n_singletons += 1;
+            }
+        }
+        let mean_inv_nj = sum_inv_nj / j_f;
+        let mean_log_nj = sum_log_nj / j_f;
+        let mut var_log_nj = 0.0;
+        for g in &groups {
+            let d = (g.n_j as f64).ln() - mean_log_nj;
+            var_log_nj += d * d;
+        }
+        let std_log_nj = (var_log_nj / j_f).sqrt();
+
+        let mut pos = 0;
+        out[pos] = j_f.ln();
+        out[pos + 1] = 1.0 / j_f.sqrt();
+        out[pos + 2] = n_f.ln();
+        out[pos + 3] = 1.0 / n_f.sqrt();
+        out[pos + 4] = df_within_f.ln();
+        out[pos + 5] = mean_inv_nj;
+        out[pos + 6] = mean_log_nj;
+        out[pos + 7] = std_log_nj;
+        out[pos + 8] = (min_nj.max(1) as f64).ln();
+        out[pos + 9] = (n_singletons as f64) / j_f;
+        pos += 10;
+
+        // 2. Per-value-column unbalanced-ANOVA & hierarchical distribution summaries (30 features/col).
+        let mut g_means_sorted = Vec::with_capacity(j_cnt);
+        let mut grand_means_unw = vec![0.0; val_dim];
+        for c in 0..val_dim {
+            let mut sum_w = 0.0;
+            let mut sum_unw = 0.0;
+            let mut sum_ss_w = 0.0;
+            let mut sum_rob_unw = 0.0;
+            let mut sum_rob_ss_w = 0.0;
+            let mut sum_min_j = 0.0;
+            let mut sum_max_j = 0.0;
+            let mut n_non_sing = 0_usize;
+            let mut sum_sd_j = 0.0;
+            let mut rob_min = f64::INFINITY;
+            let mut rob_max = f64::NEG_INFINITY;
+
+            g_means_sorted.clear();
+            for g in &groups {
+                let nj_f = g.n_j as f64;
+                let xb = g.mean_zl[c];
+                sum_w += nj_f * xb;
+                sum_unw += xb;
+                sum_ss_w += g.ss_zl[c];
+                sum_rob_unw += g.mean_zr[c];
+                sum_rob_ss_w += g.ss_zr[c];
+                sum_min_j += g.min_zl[c];
+                sum_max_j += g.max_zl[c];
+                if g.n_j >= 2 {
+                    n_non_sing += 1;
+                    sum_sd_j += g.sd_zl[c];
+                }
+                g_means_sorted.push(xb);
+            }
+            for i in 0..n_items {
+                let vr = zr_all[i * val_dim + c];
+                if vr < rob_min {
+                    rob_min = vr;
+                }
+                if vr > rob_max {
+                    rob_max = vr;
+                }
+            }
+
+            let grand_w = sum_w / n_f;
+            let grand_unw = sum_unw / j_f;
+            grand_means_unw[c] = grand_unw;
+            let ms_within = if df_within > 0 {
+                sum_ss_w / df_within_f
+            } else {
+                0.0
+            };
+            let sd_within = ms_within.sqrt();
+            let log_ms_within = (ms_within + 1e-12).ln();
+
+            let (var_between_unw, ms_between_w) = if j_cnt >= 2 {
+                let denom_j = (j_cnt - 1) as f64;
+                let mut ss_b_unw = 0.0;
+                let mut ss_b_w = 0.0;
+                for g in &groups {
+                    let du = g.mean_zl[c] - grand_unw;
+                    ss_b_unw += du * du;
+                    let dw = g.mean_zl[c] - grand_w;
+                    ss_b_w += (g.n_j as f64) * dw * dw;
+                }
+                (ss_b_unw / denom_j, ss_b_w / denom_j)
+            } else {
+                (0.0, 0.0)
+            };
+            let sd_between_unw = var_between_unw.sqrt();
+            let log_var_between_unw = (var_between_unw + 1e-12).ln();
+            let log_ms_between_w = (ms_between_w + 1e-12).ln();
+
+            let noise_floor = ms_within * mean_inv_nj;
+            let tau2_mom = (var_between_unw - noise_floor).max(0.0);
+            let tau_mom = tau2_mom.sqrt();
+            let log_tau2_mom = (tau2_mom + 1e-12).ln();
+            let log_f_ratio = ((var_between_unw + 1e-12) / (noise_floor + 1e-12)).ln();
+            let icc_hat = tau2_mom / (tau2_mom + ms_within + 1e-12);
+
+            g_means_sorted.sort_by(f64::total_cmp);
+            let q10 = stats::quantile_sorted(&g_means_sorted, 0.10);
+            let q25 = stats::quantile_sorted(&g_means_sorted, 0.25);
+            let q50 = stats::quantile_sorted(&g_means_sorted, 0.50);
+            let q75 = stats::quantile_sorted(&g_means_sorted, 0.75);
+            let q90 = stats::quantile_sorted(&g_means_sorted, 0.90);
+
+            let mean_sd_j = if n_non_sing > 0 {
+                sum_sd_j / (n_non_sing as f64)
+            } else {
+                0.0
+            };
+            let std_sd_j = if n_non_sing >= 2 {
+                let mut vsd = 0.0;
+                for g in &groups {
+                    if g.n_j >= 2 {
+                        let d = g.sd_zl[c] - mean_sd_j;
+                        vsd += d * d;
+                    }
+                }
+                (vsd / ((n_non_sing - 1) as f64)).sqrt()
+            } else {
+                0.0
+            };
+            let log_mean_sd_j = (mean_sd_j + 1e-12).ln();
+
+            let rob_grand_unw = sum_rob_unw / j_f;
+            let rob_ms_within = if df_within > 0 {
+                sum_rob_ss_w / df_within_f
+            } else {
+                0.0
+            };
+            let rob_var_between = if j_cnt >= 2 {
+                let mut ss_rb = 0.0;
+                for g in &groups {
+                    let dr = g.mean_zr[c] - rob_grand_unw;
+                    ss_rb += dr * dr;
+                }
+                ss_rb / ((j_cnt - 1) as f64)
+            } else {
+                0.0
+            };
+
+            out[pos] = grand_w;
+            out[pos + 1] = grand_unw;
+            out[pos + 2] = ms_within;
+            out[pos + 3] = sd_within;
+            out[pos + 4] = log_ms_within;
+            out[pos + 5] = var_between_unw;
+            out[pos + 6] = sd_between_unw;
+            out[pos + 7] = log_var_between_unw;
+            out[pos + 8] = ms_between_w;
+            out[pos + 9] = log_ms_between_w;
+            out[pos + 10] = tau2_mom;
+            out[pos + 11] = tau_mom;
+            out[pos + 12] = log_tau2_mom;
+            out[pos + 13] = log_f_ratio;
+            out[pos + 14] = icc_hat;
+            out[pos + 15] = q10;
+            out[pos + 16] = q25;
+            out[pos + 17] = q50;
+            out[pos + 18] = q75;
+            out[pos + 19] = q90;
+            out[pos + 20] = mean_sd_j;
+            out[pos + 21] = std_sd_j;
+            out[pos + 22] = log_mean_sd_j;
+            out[pos + 23] = sum_min_j / j_f;
+            out[pos + 24] = sum_max_j / j_f;
+            out[pos + 25] = rob_grand_unw;
+            out[pos + 26] = (rob_ms_within + 1e-12).ln();
+            out[pos + 27] = (rob_var_between + 1e-12).ln();
+            out[pos + 28] = rob_min;
+            out[pos + 29] = rob_max;
+            pos += 30;
+        }
+
+        // 3. Cross-column within-group and between-group covariances (for multivariate hierarchical sets).
+        if cross_pairs > 0 {
+            for p_idx in 0..cross_pairs {
+                let mut sum_w_cov = 0.0;
+                for g in &groups {
+                    sum_w_cov += g.within_cross_zl[p_idx];
+                }
+                out[pos] = if df_within > 0 {
+                    sum_w_cov / df_within_f
+                } else {
+                    0.0
+                };
+                pos += 1;
+            }
+            let denom_j = (j_cnt.saturating_sub(1).max(1)) as f64;
+            for a in 0..val_dim {
+                for b in (a + 1)..val_dim {
+                    let cov_b = if j_cnt >= 2 {
+                        let mut acc = 0.0;
+                        for g in &groups {
+                            acc += (g.mean_zl[a] - grand_means_unw[a])
+                                * (g.mean_zl[b] - grand_means_unw[b]);
+                        }
+                        acc / denom_j
+                    } else {
+                        0.0
+                    };
+                    out[pos] = cov_b;
+                    pos += 1;
+                }
+            }
+        }
+        debug_assert_eq!(pos, out.len());
     }
 
     #[allow(clippy::too_many_lines)]
@@ -2620,4 +3506,85 @@ pub(crate) fn validate_csr_offsets(
         });
     }
     Ok(())
+}
+
+/// Discover discrete grouping/condition key columns strictly from `Train` items (`2 <= item_dim <= 8`).
+///
+/// A column qualifies when quantization at `1e-4` yields `3 <= K <= 12` distinct sorted values
+/// covering `>= 99%` of finite training rows with max single-level share `<= 95%`. Keeps at most
+/// the top `2` highest-entropy columns so per-level pooling remains compact.
+#[allow(clippy::cast_possible_truncation)]
+fn discover_set_discrete_keys(
+    items_flat: &[f64],
+    total_items: usize,
+    item_dim: usize,
+) -> Vec<(usize, Vec<f64>)> {
+    if !(2..=8).contains(&item_dim) || total_items < 32 {
+        return Vec::new();
+    }
+    let step = (total_items / 65_536).max(1);
+    let mut candidates: Vec<(f64, usize, Vec<f64>)> = Vec::new();
+
+    for col in 0..item_dim {
+        let mut counts: BTreeMap<i64, (usize, f64)> = BTreeMap::new();
+        let mut n_finite = 0_usize;
+        let mut too_many = false;
+        let mut idx = 0;
+        while idx < total_items {
+            let v = items_flat[idx * item_dim + col];
+            if v.is_finite() {
+                n_finite += 1;
+                let q = (v.clamp(-1e12, 1e12) * 1e4).round() as i64;
+                if let Some(entry) = counts.get_mut(&q) {
+                    entry.0 += 1;
+                    entry.1 += v;
+                } else {
+                    if counts.len() >= 16 {
+                        too_many = true;
+                        break;
+                    }
+                    counts.insert(q, (1, v));
+                }
+            }
+            idx += step;
+        }
+        if too_many || n_finite < 32 {
+            continue;
+        }
+        // Keep levels that appear at least twice (or >= 0.5% of sample) and verify >= 99% coverage.
+        let min_cnt = (n_finite / 200).max(2);
+        let mut kept: Vec<(usize, f64)> = counts
+            .values()
+            .filter(|&&(c, _)| c >= min_cnt)
+            .map(|&(c, s)| (c, s / (c as f64)))
+            .collect();
+        if !(3..=12).contains(&kept.len()) {
+            continue;
+        }
+        let covered: usize = kept.iter().map(|&(c, _)| c).sum();
+        if (covered as f64) < 0.99 * (n_finite as f64) {
+            continue;
+        }
+        let max_share = kept.iter().map(|&(c, _)| c).max().unwrap_or(0) as f64 / (covered as f64);
+        if max_share > 0.95 {
+            continue;
+        }
+        let mut entropy = 0.0_f64;
+        for &(c, _) in &kept {
+            let p = (c as f64) / (covered as f64);
+            entropy -= p * p.ln();
+        }
+        kept.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let levels: Vec<f64> = kept.into_iter().map(|(_, v)| v).collect();
+        candidates.push((entropy, col, levels));
+    }
+
+    // Prefer highest-entropy discrete grouping columns (e.g. uniform 8-subject ID, 6-level coherence).
+    candidates.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    candidates.truncate(2);
+    candidates.sort_by_key(|c| c.1);
+    candidates
+        .into_iter()
+        .map(|(_, col, levels)| (col, levels))
+        .collect()
 }

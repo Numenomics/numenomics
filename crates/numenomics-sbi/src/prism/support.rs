@@ -122,22 +122,50 @@ impl ParamSupport {
     #[inline]
     #[must_use]
     pub fn w_to_theta(&self, w: f64) -> (f64, f64) {
+        let (theta, ld, _) = self.w_to_theta_checked(w);
+        (theta, ld)
+    }
+
+    /// Forward unconstrained-to-constrained scalar bijection returning
+    /// `(theta, log |dtheta / dw|, saturated_or_endpoint_rounded)`.
+    ///
+    /// Flags `saturated_or_endpoint_rounded = true` whenever `w` is non-finite, hits/exceeds the
+    /// overflow clamp (`BOUNDED_W_CLAMP` / `HALF_BOUNDED_W_CLAMP`), or IEEE-754 rounding collapses
+    /// `theta` onto a boundary (`lo` / `hi`), matching `SbiDiffRef.checkSbiScoringContract_rejects_saturation`.
+    #[inline]
+    #[must_use]
+    pub fn w_to_theta_checked(&self, w: f64) -> (f64, f64, bool) {
         match *self {
-            Self::Unbounded => (w, 0.0),
+            Self::Unbounded => (w, 0.0, !w.is_finite()),
             Self::Bounded { lo, hi } => {
                 let span = hi - lo;
                 let s = sigmoid(w);
                 let theta = lo + span * s;
                 let log_det = span.ln() - softplus(-w) - softplus(w);
-                (theta, log_det)
+                let sat = !w.is_finite()
+                    || w.abs() >= BOUNDED_W_CLAMP
+                    || !theta.is_finite()
+                    || theta <= lo
+                    || theta >= hi;
+                (theta, log_det, sat)
             }
             Self::LowerBounded { lo } => {
                 let wc = w.clamp(-HALF_BOUNDED_W_CLAMP, HALF_BOUNDED_W_CLAMP);
-                (lo + wc.exp(), wc)
+                let theta = lo + wc.exp();
+                let sat = !w.is_finite()
+                    || w.abs() >= HALF_BOUNDED_W_CLAMP
+                    || !theta.is_finite()
+                    || theta <= lo;
+                (theta, wc, sat)
             }
             Self::UpperBounded { hi } => {
                 let wc = w.clamp(-HALF_BOUNDED_W_CLAMP, HALF_BOUNDED_W_CLAMP);
-                (hi - (-wc).exp(), -wc)
+                let theta = hi - (-wc).exp();
+                let sat = !w.is_finite()
+                    || w.abs() >= HALF_BOUNDED_W_CLAMP
+                    || !theta.is_finite()
+                    || theta >= hi;
+                (theta, -wc, sat)
             }
         }
     }
@@ -150,39 +178,60 @@ impl ParamSupport {
     #[inline]
     #[must_use]
     pub fn theta_to_w(&self, theta: f64) -> (f64, f64) {
+        let (w, ld, _) = self.theta_to_w_checked(theta);
+        (w, ld)
+    }
+
+    /// Inverse constrained-to-unconstrained scalar bijection returning
+    /// `(w, log |dw / dtheta|, saturated_or_endpoint_rounded)`.
+    #[inline]
+    #[must_use]
+    pub fn theta_to_w_checked(&self, theta: f64) -> (f64, f64, bool) {
         match *self {
-            Self::Unbounded => (theta, 0.0),
+            Self::Unbounded => (theta, 0.0, !theta.is_finite()),
             Self::Bounded { lo, hi } => {
                 let span = hi - lo;
                 let d_lo = theta - lo;
                 let d_hi = hi - theta;
-                let w = if d_lo <= 0.0 {
-                    -BOUNDED_W_CLAMP
+                let (w, sat) = if !theta.is_finite() || d_lo <= 0.0 {
+                    (-BOUNDED_W_CLAMP, true)
                 } else if d_hi <= 0.0 {
-                    BOUNDED_W_CLAMP
+                    (BOUNDED_W_CLAMP, true)
                 } else {
-                    (d_lo / d_hi).ln().clamp(-BOUNDED_W_CLAMP, BOUNDED_W_CLAMP)
+                    let raw = (d_lo / d_hi).ln();
+                    let clamped = raw.clamp(-BOUNDED_W_CLAMP, BOUNDED_W_CLAMP);
+                    (clamped, !raw.is_finite() || raw.abs() >= BOUNDED_W_CLAMP)
                 };
                 let log_det_dtheta_dw = span.ln() - softplus(-w) - softplus(w);
-                (w, -log_det_dtheta_dw)
+                (w, -log_det_dtheta_dw, sat)
             }
             Self::LowerBounded { lo } => {
                 let dx = theta - lo;
-                let w = if dx > 0.0 {
-                    dx.ln().clamp(-HALF_BOUNDED_W_CLAMP, HALF_BOUNDED_W_CLAMP)
+                let (w, sat) = if theta.is_finite() && dx > 0.0 {
+                    let raw = dx.ln();
+                    let clamped = raw.clamp(-HALF_BOUNDED_W_CLAMP, HALF_BOUNDED_W_CLAMP);
+                    (
+                        clamped,
+                        !raw.is_finite() || raw.abs() >= HALF_BOUNDED_W_CLAMP,
+                    )
                 } else {
-                    -HALF_BOUNDED_W_CLAMP
+                    (-HALF_BOUNDED_W_CLAMP, true)
                 };
-                (w, -w)
+                (w, -w, sat)
             }
             Self::UpperBounded { hi } => {
                 let dx = hi - theta;
-                let w = if dx > 0.0 {
-                    (-dx.ln()).clamp(-HALF_BOUNDED_W_CLAMP, HALF_BOUNDED_W_CLAMP)
+                let (w, sat) = if theta.is_finite() && dx > 0.0 {
+                    let raw = -dx.ln();
+                    let clamped = raw.clamp(-HALF_BOUNDED_W_CLAMP, HALF_BOUNDED_W_CLAMP);
+                    (
+                        clamped,
+                        !raw.is_finite() || raw.abs() >= HALF_BOUNDED_W_CLAMP,
+                    )
                 } else {
-                    HALF_BOUNDED_W_CLAMP
+                    (HALF_BOUNDED_W_CLAMP, true)
                 };
-                (w, w)
+                (w, w, sat)
             }
         }
     }
@@ -420,6 +469,20 @@ impl SupportTransform {
     /// Returns [`SbiError::DimensionMismatch`] if slice lengths do not match `self.dim()`,
     /// or [`SbiError::NumericalFailure`] if `theta` contains non-finite values.
     pub fn theta_to_u(&self, theta: &[f64], u_out: &mut [f64]) -> Result<f64, SbiError> {
+        self.theta_to_u_checked(theta, u_out).map(|(ld, _)| ld)
+    }
+
+    /// Transform constrained `theta` into whitened unconstrained `u = L_w^{-1} (w - mu_w)`,
+    /// returning `(log |det du/dtheta|, point_saturated_or_endpoint_rounded)`.
+    ///
+    /// # Errors
+    /// Returns [`SbiError::DimensionMismatch`] if slice lengths do not match `self.dim()`,
+    /// or [`SbiError::NumericalFailure`] if `theta` contains non-finite values.
+    pub fn theta_to_u_checked(
+        &self,
+        theta: &[f64],
+        u_out: &mut [f64],
+    ) -> Result<(f64, bool), SbiError> {
         let d = self.dim();
         if theta.len() != d {
             return Err(SbiError::DimensionMismatch {
@@ -434,6 +497,7 @@ impl SupportTransform {
             });
         }
         let mut log_det_dw_dtheta = 0.0;
+        let mut any_sat = false;
         // Forward substitution solving L_w * u = w - mu_w.
         for i in 0..d {
             let x = theta[i];
@@ -442,7 +506,8 @@ impl SupportTransform {
                     detail: format!("non-finite theta[{i}] in theta_to_u"),
                 });
             }
-            let (wi, ld_i) = self.supports[i].theta_to_w(x);
+            let (wi, ld_i, sat_i) = self.supports[i].theta_to_w_checked(x);
+            any_sat |= sat_i;
             log_det_dw_dtheta += ld_i;
             let mut rhs = wi - self.mu_w[i];
             let row_off = i * d;
@@ -451,7 +516,7 @@ impl SupportTransform {
             }
             u_out[i] = rhs / self.chol_l[row_off + i];
         }
-        Ok(log_det_dw_dtheta - self.log_det_l)
+        Ok((log_det_dw_dtheta - self.log_det_l, any_sat))
     }
 
     /// Transform whitened unconstrained `u` into constrained `theta = bij(mu_w + L_w * u)`.
@@ -462,6 +527,20 @@ impl SupportTransform {
     /// Returns [`SbiError::DimensionMismatch`] if slice lengths do not match `self.dim()`,
     /// or [`SbiError::NumericalFailure`] if `u` contains non-finite values.
     pub fn u_to_theta(&self, u: &[f64], theta_out: &mut [f64]) -> Result<f64, SbiError> {
+        self.u_to_theta_checked(u, theta_out).map(|(ld, _)| ld)
+    }
+
+    /// Transform whitened unconstrained `u` into constrained `theta = bij(mu_w + L_w * u)`,
+    /// returning `(log |det dtheta/du|, point_saturated_or_endpoint_rounded)`.
+    ///
+    /// # Errors
+    /// Returns [`SbiError::DimensionMismatch`] if slice lengths do not match `self.dim()`,
+    /// or [`SbiError::NumericalFailure`] if `u` contains non-finite values.
+    pub fn u_to_theta_checked(
+        &self,
+        u: &[f64],
+        theta_out: &mut [f64],
+    ) -> Result<(f64, bool), SbiError> {
         let d = self.dim();
         if u.len() != d {
             return Err(SbiError::DimensionMismatch {
@@ -483,16 +562,18 @@ impl SupportTransform {
             }
         }
         let mut log_det_dtheta_dw = 0.0;
+        let mut any_sat = false;
         for i in 0..d {
             let row_off = i * d;
             let mut wi = self.mu_w[i];
             for j in 0..=i {
                 wi += self.chol_l[row_off + j] * u[j];
             }
-            let (th_i, ld_i) = self.supports[i].w_to_theta(wi);
+            let (th_i, ld_i, sat_i) = self.supports[i].w_to_theta_checked(wi);
+            any_sat |= sat_i;
             theta_out[i] = th_i;
             log_det_dtheta_dw += ld_i;
         }
-        Ok(log_det_dtheta_dw + self.log_det_l)
+        Ok((log_det_dtheta_dw + self.log_det_l, any_sat))
     }
 }
