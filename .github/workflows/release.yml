@@ -1,6 +1,6 @@
 name: Release
 
-# Tagged release pipeline (`v*`) and manual dry-run / TestPyPI / PyPI / crates.io dispatch:
+# Tagged release pipeline (`v*`) and manual dry-run / TestPyPI / PyPI / crates.io / complete-release dispatch:
 #   1. Verifies unified ecosystem version via `scripts/bump_version.py --check`
 #      and verifies `CHANGELOG.md` release notes via `scripts/extract_release_notes.py`
 #   2. Verifies workspace crates.io packaging via `scripts/publish_crates.py --dry-run`
@@ -32,6 +32,12 @@ on:
           - testpypi
           - pypi
           - crates-io
+          - complete-release
+      release_tag:
+        description: "Existing vX.Y.Z tag to check out for complete-release (leave empty for current ref)"
+        type: string
+        default: ""
+        required: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -52,9 +58,39 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       version_tag: ${{ steps.version.outputs.version_tag }}
+      checkout_ref: ${{ steps.validate.outputs.checkout_ref }}
     steps:
+      - name: Validate workflow_dispatch inputs
+        id: validate
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TARGET: ${{ inputs.target }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          checkout_ref=""
+          tag_re='^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$'
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            if [[ "${TARGET}" == "complete-release" ]]; then
+              if [[ -z "${RELEASE_TAG}" ]]; then
+                echo "::error::release_tag is required when target is 'complete-release' (e.g. v0.10.0)." >&2
+                exit 1
+              fi
+              if [[ ! "${RELEASE_TAG}" =~ ${tag_re} ]]; then
+                echo "::error::release_tag must match ${tag_re} (got '${RELEASE_TAG}')." >&2
+                exit 1
+              fi
+              checkout_ref="refs/tags/${RELEASE_TAG}"
+            elif [[ -n "${RELEASE_TAG}" ]]; then
+              echo "::error::release_tag may only be set when target is 'complete-release' (got target='${TARGET}', release_tag='${RELEASE_TAG}')." >&2
+              exit 1
+            fi
+          fi
+          echo "checkout_ref=${checkout_ref}" >> "${GITHUB_OUTPUT}"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ steps.validate.outputs.checkout_ref }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -63,11 +99,18 @@ jobs:
         id: version
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          TARGET: ${{ inputs.target }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          if [[ "${REF_TYPE}" == "tag" ]]; then
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" && "${TARGET}" == "complete-release" ]]; then
+            python3 scripts/bump_version.py --check --expect-tag "${RELEASE_TAG}"
+            version="${RELEASE_TAG#v}"
+            version_tag="${RELEASE_TAG}"
+          elif [[ "${REF_TYPE}" == "tag" ]]; then
             python3 scripts/bump_version.py --check --expect-tag "${REF_NAME}"
             version="${REF_NAME#v}"
             version_tag="${REF_NAME}"
@@ -81,12 +124,14 @@ jobs:
       - name: Verify CHANGELOG.md release notes (fail fast on versioned tags)
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          TARGET: ${{ inputs.target }}
           REF_TYPE: ${{ github.ref_type }}
           VERSION_TAG: ${{ steps.version.outputs.version_tag }}
         run: |
           set -euo pipefail
           python3 -m unittest -v scripts/test_extract_release_notes.py
-          if [[ "${REF_TYPE}" == "tag" ]]; then
+          if [[ "${REF_TYPE}" == "tag" || ( "${EVENT_NAME}" == "workflow_dispatch" && "${TARGET}" == "complete-release" ) ]]; then
             python3 scripts/extract_release_notes.py --tag "${VERSION_TAG}" --check
           fi
       - name: One implementation per maths routine
@@ -96,6 +141,8 @@ jobs:
   crates-dry-run:
     name: Verify crates.io packaging (dry-run)
     needs: [verify]
+    if: >-
+      !(github.event_name == 'workflow_dispatch' && inputs.target == 'complete-release')
     permissions:
       contents: read
     runs-on: ubuntu-24.04
@@ -103,6 +150,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.verify.outputs.checkout_ref }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -137,10 +185,11 @@ jobs:
             lib_name: numenomics_ffi.dll
             exe_ext: ".exe"
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.verify.outputs.checkout_ref }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -210,6 +259,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.verify.outputs.checkout_ref }}
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -290,10 +340,11 @@ jobs:
             manylinux: ""
             args: --profile dist --out ../../artifacts
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.verify.outputs.checkout_ref }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -328,6 +379,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.verify.outputs.checkout_ref }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -369,10 +421,11 @@ jobs:
             rust_target: x86_64-pc-windows-gnu
             build_source: "false"
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.verify.outputs.checkout_ref }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -454,10 +507,11 @@ jobs:
     permissions:
       contents: read
     runs-on: macos-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.verify.outputs.checkout_ref }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -587,7 +641,7 @@ jobs:
     needs: [verify, python, python-sdist, macos-arm64]
     if: >-
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
-      || (github.event_name == 'workflow_dispatch' && inputs.target == 'pypi')
+      || (github.event_name == 'workflow_dispatch' && (inputs.target == 'pypi' || inputs.target == 'complete-release'))
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment:
@@ -640,7 +694,9 @@ jobs:
   publish-github-release:
     name: Publish GitHub Release
     needs: [verify, native, wasm, python, python-sdist, r-package, macos-arm64, publish-pypi]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
+      || (github.event_name == 'workflow_dispatch' && inputs.target == 'complete-release')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -648,6 +704,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.verify.outputs.checkout_ref }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -710,6 +767,7 @@ jobs:
           else
             gh release create "${VERSION_TAG}" release-assets/* \
               --repo "${GITHUB_REPOSITORY}" \
+              --verify-tag \
               --title "Numenomics ${VERSION_TAG}" \
               --notes-file release-notes.md \
               "${prerelease_flag[@]}"
@@ -718,7 +776,9 @@ jobs:
   sync-r-universe:
     name: Sync r-universe branch
     needs: [verify, r-package, macos-arm64]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
+      || (github.event_name == 'workflow_dispatch' && inputs.target == 'complete-release')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -726,6 +786,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.verify.outputs.checkout_ref }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
