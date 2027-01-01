@@ -1083,12 +1083,11 @@ fn mat_mul_seq(
     matmul(dst, accum, lhs, rhs, alpha, Par::Seq);
 }
 
-/// Compute symmetric Gram matrix `A^T A` (`p x p`). Uses `faer` `Par::Seq` lower-triangular
-/// SYRK (`tri_matmul`) for `p >= FAER_MIN_DIM` (half the flops of full GEMM) and contiguous
-/// SIMD column dots for small `p`.
-fn gram_ata_seq(a: MatRef<'_, f64>) -> Mat<f64> {
+/// Compute symmetric Gram matrix `A^T A` (`p x p`) directly into `g` (zero allocation).
+/// Uses `faer` `Par::Seq` lower-triangular SYRK (`tri_matmul`) for `p >= FAER_MIN_DIM`
+/// (half the flops of full GEMM) and contiguous SIMD column dots for small `p`.
+fn gram_ata_into_seq(a: MatRef<'_, f64>, mut g: MatMut<'_, f64>) {
     let p = a.ncols();
-    let mut g = Mat::<f64>::zeros(p, p);
     if p < FAER_MIN_DIM && a.row_stride() == 1 {
         for j in 0..p {
             let cj = a.col(j).try_as_col_major().expect("unit stride").as_slice();
@@ -1099,7 +1098,7 @@ fn gram_ata_seq(a: MatRef<'_, f64>) -> Mat<f64> {
                 g[(j, i)] = v;
             }
         }
-        return g;
+        return;
     }
     tri_matmul::matmul(
         g.as_mut(),
@@ -1117,7 +1116,58 @@ fn gram_ata_seq(a: MatRef<'_, f64>) -> Mat<f64> {
             g[(j, i)] = g[(i, j)];
         }
     }
+}
+
+/// Compute symmetric Gram matrix `A^T A` (`p x p`).
+fn gram_ata_seq(a: MatRef<'_, f64>) -> Mat<f64> {
+    let p = a.ncols();
+    let mut g = Mat::<f64>::zeros(p, p);
+    gram_ata_into_seq(a, g.as_mut());
     g
+}
+
+/// Deterministic parallel symmetric Gram matrix `A^T A` (`p x p`) for large `n >= 256, p >= 48`.
+/// Splits rows into fixed slabs, runs sequential `faer` SYRK on each slab via `par_map`, and
+/// sums slabs in deterministic order `0..chunks`. Never call from inside an existing `par_map`.
+fn gram_ata_par(a: MatRef<'_, f64>) -> Mat<f64> {
+    let (n, p) = (a.nrows(), a.ncols());
+    if n < 256 || p < 48 {
+        return gram_ata_seq(a);
+    }
+    let chunks = 4usize;
+    let partials: Vec<Mat<f64>> = par_map(chunks, |ci| {
+        let r0 = ci * n / chunks;
+        let r1 = (ci + 1) * n / chunks;
+        let sub = a.subrows(r0, r1 - r0);
+        let mut g = Mat::<f64>::zeros(p, p);
+        tri_matmul::matmul(
+            g.as_mut(),
+            BlockStructure::TriangularLower,
+            Accum::Replace,
+            sub.transpose(),
+            BlockStructure::Rectangular,
+            sub,
+            BlockStructure::Rectangular,
+            1.0,
+            Par::Seq,
+        );
+        simd::vzeroupper();
+        g
+    });
+    let mut out = partials[0].clone();
+    for part in &partials[1..] {
+        for j in 0..p {
+            for i in j..p {
+                out[(i, j)] += part[(i, j)];
+            }
+        }
+    }
+    for j in 0..p {
+        for i in (j + 1)..p {
+            out[(j, i)] = out[(i, j)];
+        }
+    }
+    out
 }
 
 /// Solve lower-triangular `L X = B` in place (`Par::Seq` for `p >= FAER_MIN_DIM`, SIMD slice
@@ -1387,13 +1437,15 @@ enum WeightedSides {
 }
 
 /// Lightweight top-pair state evaluated at a candidate `phi` inside [`shared_log_scale`].
-/// Avoids materializing `Q_left`, `Q_right`, or all `q` [`Pair`]s during line-search trials.
+/// Avoids materializing `Q_left`, `Q_right`, or all `q` [`Pair`]s during Gauss-Newton iterations.
 struct TopPairState {
     sides: WeightedSides,
     /// Cross-correlation matrix `C = -Q_left^T Q_right` (`p x q`).
     c_mat: Mat<f64>,
-    /// Eigenvectors of `C^T C` (`q x q`, column-major, matching `linalg::sym_eig`).
-    v_eig: Mat<f64>,
+    /// Gram matrix `G = C^T C` (`q x q`, symmetric PSD with eigenvalues `sigma_k^2 in [0, 1]`).
+    gram_c: Mat<f64>,
+    /// Largest eigenvalue `sigma_1^2` of `C^T C`.
+    top_eig: f64,
     /// Unit vectors `[l, m]` of the top canonical pair (`||l|| = ||m|| = 1`).
     first: [Vec<f64>; 2],
     /// Residual norm `||l + m||_2`.
@@ -1484,6 +1536,15 @@ impl PairsContext {
         phi: &[f64],
         min_cond_ratio: f64,
     ) -> Option<(WeightedSides, Mat<f64>)> {
+        self.factor_sides_and_cross_impl(phi, min_cond_ratio, true)
+    }
+
+    fn factor_sides_and_cross_impl(
+        &self,
+        phi: &[f64],
+        min_cond_ratio: f64,
+        allow_par: bool,
+    ) -> Option<(WeightedSides, Mat<f64>)> {
         let (n, p, q) = (self.n, self.p, self.q);
         let mut e_neg = vec![0.0_f64; n];
         let mut e_pos = vec![0.0_f64; n];
@@ -1500,44 +1561,39 @@ impl PairsContext {
             e_neg[i] = en;
             e_pos[i] = ep;
         }
-        let mut a = Mat::<f64>::zeros(n, p);
-        for j in 0..p {
-            let src = col_slice(self.wx.as_ref(), j);
-            let dst = col_slice_mut(a.as_mut(), j);
-            for i in 0..n {
-                dst[i] = e_neg[i] * src[i];
-            }
-        }
-        let mut b = Mat::<f64>::zeros(n, q);
-        for j in 0..q {
-            let src = col_slice(self.ws.as_ref(), j);
-            let dst = col_slice_mut(b.as_mut(), j);
-            for i in 0..n {
-                dst[i] = e_pos[i] * src[i];
-            }
-        }
-
-        // Fast path: Cholesky-Gram (`A^T A = L_a L_a^T`, `B^T B = L_b L_b^T`) +
-        // `C = L_a^{-1} M L_b^{-T}` without forming `n x p` `Q_left` or `n x q` `Q_right`.
-        let (l_a_opt, l_b_opt) = if p >= FAER_MIN_DIM {
+        // Fast path: scale `(A, B)`, compute Gram matrices `A^T A` / `B^T B`, and Cholesky-factor
+        // both sides in parallel (`par_map(2)` for `allow_par && p >= FAER_MIN_DIM`) without
+        // forming `Q_left` or `Q_right`.
+        let build_side =
+            |mat_src: MatRef<'_, f64>, scale: &[f64]| -> (Mat<f64>, Option<Mat<f64>>) {
+                let ncols = mat_src.ncols();
+                let mut m = Mat::<f64>::zeros(n, ncols);
+                for j in 0..ncols {
+                    let src = col_slice(mat_src, j);
+                    let dst = col_slice_mut(m.as_mut(), j);
+                    for i in 0..n {
+                        dst[i] = scale[i] * src[i];
+                    }
+                }
+                let g = gram_ata_seq(m.as_ref());
+                let l = chol_lower_faer(g.as_ref(), min_cond_ratio);
+                (m, l)
+            };
+        let ((a, l_a_opt), (b, l_b_opt)) = if allow_par && p >= FAER_MIN_DIM {
             let mut res = par_map(2, |side| {
                 if side == 0 {
-                    let g_a = gram_ata_seq(a.as_ref());
-                    chol_lower_faer(g_a.as_ref(), min_cond_ratio)
+                    build_side(self.wx.as_ref(), &e_neg)
                 } else {
-                    let g_b = gram_ata_seq(b.as_ref());
-                    chol_lower_faer(g_b.as_ref(), min_cond_ratio)
+                    build_side(self.ws.as_ref(), &e_pos)
                 }
             });
-            let l_b = res.pop().flatten();
-            let l_a = res.pop().flatten();
-            (l_a, l_b)
+            let right = res.pop().expect("right side");
+            let left = res.pop().expect("left side");
+            (left, right)
         } else {
-            let g_a = gram_ata_seq(a.as_ref());
-            let g_b = gram_ata_seq(b.as_ref());
             (
-                chol_lower_faer(g_a.as_ref(), min_cond_ratio),
-                chol_lower_faer(g_b.as_ref(), min_cond_ratio),
+                build_side(self.wx.as_ref(), &e_neg),
+                build_side(self.ws.as_ref(), &e_pos),
             )
         };
         if let (Some(l_a), Some(l_b)) = (l_a_opt, l_b_opt) {
@@ -1566,13 +1622,35 @@ impl PairsContext {
         Some((WeightedSides::Qr { left, right }, c_mat))
     }
 
+    /// Fast eigenvalues-only top canonical residual norm `||l + m|| = sqrt(2 (1 - sigma_1))`
+    /// for ranking multi-start candidates and screening parallel line-search halvings without
+    /// computing full `q x q` eigenvectors or `R^n` canonical vectors.
+    fn eval_top_residual_only(&self, phi: &[f64]) -> Option<f64> {
+        let q = self.q;
+        let (_sides, c_mat) =
+            self.factor_sides_and_cross_impl(phi, CHOL_GRAM_MIN_COND_RATIO, false)?;
+        let gram_mat = gram_ata_seq(c_mat.as_ref());
+        let mut gram_row = vec![0.0_f64; q * q];
+        for i in 0..q {
+            for j in 0..q {
+                gram_row[i * q + j] = gram_mat[(i, j)];
+            }
+        }
+        let eigs = linalg::sym_eigvals(&gram_row, q);
+        let max_ev = eigs.into_iter().fold(0.0_f64, f64::max);
+        if !max_ev.is_finite() {
+            return None;
+        }
+        let sigma_1 = max_ev.clamp(0.0, 1.0).sqrt();
+        let res = (2.0 * (1.0 - sigma_1)).max(0.0).sqrt();
+        res.is_finite().then_some(res)
+    }
+
     /// Evaluate ONLY the top canonical pair and residual norm at `phi` (for GN line search).
     ///
-    /// When `max_residual` is `Some(cutoff)` and `q >= 32`, first screens via eigenvalues-only
-    /// `linalg::sym_eigvals` (~4–5× faster than computing all `q` eigenvectors): since
-    /// `||l + m|| = sqrt(2 (1 - sigma_1))` where `sigma_1 = sqrt(lambda_max(C^T C))`, any
-    /// line-search trial clearly above `cutoff` returns `None` immediately without full EVD
-    /// or `R^n` back-solves.
+    /// When `max_residual` is `Some(cutoff)` and `q >= 32`, screens via eigenvalues-only
+    /// `linalg::sym_eigvals` (~4–5× faster than computing all `q` eigenvectors) so rejected
+    /// line-search trials exit immediately without full EVD or `R^n` back-solves.
     fn eval_top(&self, phi: &[f64], max_residual: Option<f64>) -> Option<TopPairState> {
         let (n, p, q) = (self.n, self.p, self.q);
         let (sides, c_mat) = self.factor_sides_and_cross(phi, CHOL_GRAM_MIN_COND_RATIO)?;
@@ -1597,28 +1675,19 @@ impl PairsContext {
         let (values, vectors) = linalg::sym_eig(&gram_row, q);
         let mut order: Vec<usize> = (0..q).collect();
         order.sort_by(|&a, &b| values[b].total_cmp(&values[a]));
-
-        let mut v_eig = Mat::<f64>::zeros(q, q);
-        for j in 0..q {
-            for i in 0..q {
-                v_eig[(i, j)] = vectors[i * q + j];
-            }
-        }
-
-        // Find the first valid top canonical pair.
-        let mut top_uv = None;
+        let mut found = None;
         for k in order {
-            let v: Vec<f64> = (0..q).map(|i| vectors[i * q + k]).collect();
-            let mut u = vec![0.0_f64; p];
-            for (j, &vj) in v.iter().enumerate() {
-                simd::axpy(&mut u, vj, col_slice(c_mat.as_ref(), j));
+            let vk: Vec<f64> = (0..q).map(|i| vectors[i * q + k]).collect();
+            let mut uk = vec![0.0_f64; p];
+            for (j, &vj) in vk.iter().enumerate() {
+                simd::axpy(&mut uk, vj, col_slice(c_mat.as_ref(), j));
             }
-            if orthonormalize(&mut u, &[]) {
-                top_uv = Some((u, v));
+            if orthonormalize(&mut uk, &[]) {
+                found = Some((values[k], uk, vk));
                 break;
             }
         }
-        let (u, v) = top_uv?;
+        let (top_eig, u, v) = found?;
 
         // Map top pair `(u, v)` into `R^n`: `l = Q_left u`, `m = Q_right v`.
         let (l_vec, m_vec) = match &sides {
@@ -1662,7 +1731,8 @@ impl PairsContext {
         Some(TopPairState {
             sides,
             c_mat,
-            v_eig,
+            gram_c: gram_mat,
+            top_eig,
             first: [l_vec, m_vec],
             residual_norm,
         })
@@ -1684,81 +1754,6 @@ impl PairsContext {
         let r_hat: Vec<f64> = residual.iter().map(|&v| v / r_norm).collect();
         let change: Vec<f64> = l_vec.iter().zip(m_vec).map(|(a, b)| b - a).collect();
 
-        // Materialize `Q_left` (`n x p`) and `Q_right` (`n x q`) once per accepted GN round.
-        let (q_left_owned, q_right_owned);
-        let (q_left, q_right): (MatRef<'_, f64>, MatRef<'_, f64>) = match &state.sides {
-            WeightedSides::Chol { a, l_a, b, l_b } => {
-                let mut qt_l = a.transpose().to_owned();
-                solve_lower_mat_seq(l_a.as_ref(), qt_l.as_mut());
-                q_left_owned = qt_l.transpose().to_owned();
-                let mut qt_r = b.transpose().to_owned();
-                solve_lower_mat_seq(l_b.as_ref(), qt_r.as_mut());
-                q_right_owned = qt_r.transpose().to_owned();
-                (q_left_owned.as_ref(), q_right_owned.as_ref())
-            }
-            WeightedSides::Qr { left, right } => (left.q.as_ref(), right.q.as_ref()),
-        };
-
-        // Project `Q_right` orthogonal to `Q_left`: `R_perp = Q_right - Q_left (Q_left^T Q_right)
-        // = Q_right + Q_left C` (since `C = -Q_left^T Q_right`).
-        let mut r_perp = q_right.to_owned();
-        mat_mul_seq(
-            r_perp.as_mut(),
-            Accum::Add,
-            q_left,
-            state.c_mat.as_ref(),
-            1.0,
-        );
-        // Rotate by `V_eig`: columns of `R_rot` are orthogonal with norms `sqrt(1 - sigma_k^2)`.
-        let mut r_rot = Mat::<f64>::zeros(n, q);
-        mat_mul_seq(
-            r_rot.as_mut(),
-            Accum::Replace,
-            r_perp.as_ref(),
-            state.v_eig.as_ref(),
-            1.0,
-        );
-
-        let mut kept_cols: Vec<Vec<f64>> = Vec::with_capacity(q);
-        for j in 0..q {
-            let col = col_slice(r_rot.as_ref(), j);
-            let sq = simd::dot(col, col);
-            if sq > 1e-12 && sq.is_finite() {
-                let inv = sq.sqrt().recip();
-                kept_cols.push(col.iter().map(|&v| v * inv).collect());
-            }
-        }
-
-        // Re-orthogonalize kept columns against `Q_left` and orthonormalize among themselves.
-        let q_extra: Option<Mat<f64>> = if kept_cols.is_empty() {
-            None
-        } else {
-            let k_kept = kept_cols.len();
-            let mut r_kept = cols_to_mat(&kept_cols, n);
-            let mut proj = Mat::<f64>::zeros(p, k_kept);
-            mat_mul_seq(
-                proj.as_mut(),
-                Accum::Replace,
-                q_left.transpose(),
-                r_kept.as_ref(),
-                1.0,
-            );
-            mat_mul_seq(r_kept.as_mut(), Accum::Add, q_left, proj.as_ref(), -1.0);
-            if let Some(om) = orthonormal_mat(r_kept.as_ref()) {
-                Some(om.q)
-            } else {
-                // Fallback if a nearly-zero column remained after re-orthogonalization.
-                let mut basis: Vec<Vec<f64>> = Vec::with_capacity(k_kept);
-                for j in 0..k_kept {
-                    let mut col = col_slice(r_kept.as_ref(), j).to_vec();
-                    if orthonormalize(&mut col, &basis) {
-                        basis.push(col);
-                    }
-                }
-                (!basis.is_empty()).then(|| cols_to_mat(&basis, n))
-            }
-        };
-
         // Form `C_mat[:, j] = x_j * change` (`n x q`).
         let mut j_mat = Mat::<f64>::zeros(n, q);
         for j in 0..q {
@@ -1774,34 +1769,277 @@ impl PairsContext {
             .map(|j| simd::dot(&r_hat, col_slice(j_mat.as_ref(), j)))
             .collect();
 
-        // Project `J` orthogonal to `V = span(Q_left, Q_extra)`:
-        // `J -= Q_left (Q_left^T J)` and `J -= Q_extra (Q_extra^T J)`.
-        let mut p_left = Mat::<f64>::zeros(p, q);
-        mat_mul_seq(
-            p_left.as_mut(),
-            Accum::Replace,
-            q_left.transpose(),
-            j_mat.as_ref(),
-            1.0,
-        );
-        mat_mul_seq(j_mat.as_mut(), Accum::Add, q_left, p_left.as_ref(), -1.0);
-        if let Some(ref qe) = q_extra {
-            let ke = qe.ncols();
-            let mut p_extra = Mat::<f64>::zeros(ke, q);
+        // Fast exact Schur-projection path for well-conditioned `WeightedSides::Chol`:
+        // With `Q_left = A L_a^{-T}`, `Q_right = B L_b^{-T}`, `C = -Q_left^T Q_right`,
+        // `P_left = L_a^{-1} (A^T J)`, `P_right = L_b^{-1} (B^T J)`, `T = P_right + C^T P_left`,
+        // and `(I - C^T C) W = T` (solved directly by Cholesky when `1 - sigma_1^2 > 1e-6`,
+        // eliminating full `q x q` eigendecomposition!), the exact orthogonal projection is
+        // `J_2 = J - A (L_a^{-T} (P_left + C W)) - B (L_b^{-T} W)`.
+        let schur_l = if q >= 32
+            && let WeightedSides::Chol { .. } = &state.sides
+            && 1.0 - state.top_eig > 1e-6
+        {
+            let mut m_mat = Mat::<f64>::zeros(q, q);
+            for j in 0..q {
+                for i in 0..q {
+                    m_mat[(i, j)] = if i == j { 1.0 } else { 0.0 } - state.gram_c[(i, j)];
+                }
+            }
+            chol_lower_faer(m_mat.as_ref(), 1e-6)
+        } else {
+            None
+        };
+        let used_chol_schur = if let WeightedSides::Chol { a, l_a, b, l_b } = &state.sides
+            && let Some(l_m) = schur_l
+        {
+            let (p_left, p_right) = if p >= FAER_MIN_DIM {
+                let mut res = par_map(2, |side| {
+                    if side == 0 {
+                        let mut m = Mat::<f64>::zeros(p, q);
+                        mat_mul_seq(
+                            m.as_mut(),
+                            Accum::Replace,
+                            a.as_ref().transpose(),
+                            j_mat.as_ref(),
+                            1.0,
+                        );
+                        solve_lower_mat_seq(l_a.as_ref(), m.as_mut());
+                        m
+                    } else {
+                        let mut m = Mat::<f64>::zeros(q, q);
+                        mat_mul_seq(
+                            m.as_mut(),
+                            Accum::Replace,
+                            b.as_ref().transpose(),
+                            j_mat.as_ref(),
+                            1.0,
+                        );
+                        solve_lower_mat_seq(l_b.as_ref(), m.as_mut());
+                        m
+                    }
+                });
+                let pr = res.pop().expect("p_right");
+                let pl = res.pop().expect("p_left");
+                (pl, pr)
+            } else {
+                let mut pl = Mat::<f64>::zeros(p, q);
+                mat_mul_seq(
+                    pl.as_mut(),
+                    Accum::Replace,
+                    a.as_ref().transpose(),
+                    j_mat.as_ref(),
+                    1.0,
+                );
+                solve_lower_mat_seq(l_a.as_ref(), pl.as_mut());
+                let mut pr = Mat::<f64>::zeros(q, q);
+                mat_mul_seq(
+                    pr.as_mut(),
+                    Accum::Replace,
+                    b.as_ref().transpose(),
+                    j_mat.as_ref(),
+                    1.0,
+                );
+                solve_lower_mat_seq(l_b.as_ref(), pr.as_mut());
+                (pl, pr)
+            };
+
+            let mut x_a = p_left;
+            // `T = P_right + C^T P_left`, then solve `(I - C^T C) W = T` via `L_m L_m^T W = T`.
+            let mut w_mat = p_right;
             mat_mul_seq(
-                p_extra.as_mut(),
+                w_mat.as_mut(),
+                Accum::Add,
+                state.c_mat.as_ref().transpose(),
+                x_a.as_ref(),
+                1.0,
+            );
+            solve_lower_mat_seq(l_m.as_ref(), w_mat.as_mut());
+            solve_upper_mat_seq(l_m.as_ref().transpose(), w_mat.as_mut());
+            // `P_left_tot = P_left + C W`.
+            mat_mul_seq(
+                x_a.as_mut(),
+                Accum::Add,
+                state.c_mat.as_ref(),
+                w_mat.as_ref(),
+                1.0,
+            );
+            solve_upper_mat_seq(l_b.as_ref().transpose(), w_mat.as_mut());
+            let x_b = w_mat;
+            solve_upper_mat_seq(l_a.as_ref().transpose(), x_a.as_mut());
+
+            // Update `J -= A X_a + B X_b` (parallelized across column slabs for `q >= 32`).
+            if q >= 32 {
+                let chunks = 4usize.min(q);
+                let slabs: Vec<Mat<f64>> = par_map(chunks, |ci| {
+                    let c0 = ci * q / chunks;
+                    let c1 = (ci + 1) * q / chunks;
+                    let mut slab = j_mat.subcols(c0, c1 - c0).to_owned();
+                    mat_mul_seq(
+                        slab.as_mut(),
+                        Accum::Add,
+                        a.as_ref(),
+                        x_a.subcols(c0, c1 - c0),
+                        -1.0,
+                    );
+                    mat_mul_seq(
+                        slab.as_mut(),
+                        Accum::Add,
+                        b.as_ref(),
+                        x_b.subcols(c0, c1 - c0),
+                        -1.0,
+                    );
+                    slab
+                });
+                for (ci, slab) in slabs.into_iter().enumerate() {
+                    let c0 = ci * q / chunks;
+                    let c1 = (ci + 1) * q / chunks;
+                    for (local_j, global_j) in (c0..c1).enumerate() {
+                        col_slice_mut(j_mat.as_mut(), global_j)
+                            .copy_from_slice(col_slice(slab.as_ref(), local_j));
+                    }
+                }
+            } else {
+                mat_mul_seq(j_mat.as_mut(), Accum::Add, a.as_ref(), x_a.as_ref(), -1.0);
+                mat_mul_seq(j_mat.as_mut(), Accum::Add, b.as_ref(), x_b.as_ref(), -1.0);
+            }
+            true
+        } else {
+            false
+        };
+
+        if !used_chol_schur {
+            // Fallback for ill-conditioned `I - C^T C` (`1 - sigma_1^2 <= 1e-6`) or QR sides:
+            // compute full `v_eig` of `C^T C` and project explicitly.
+            let mut gram_row = vec![0.0_f64; q * q];
+            for i in 0..q {
+                for j in 0..q {
+                    gram_row[i * q + j] = state.gram_c[(i, j)];
+                }
+            }
+            let (_, vectors) = linalg::sym_eig(&gram_row, q);
+            let mut v_eig = Mat::<f64>::zeros(q, q);
+            for j in 0..q {
+                for i in 0..q {
+                    v_eig[(i, j)] = vectors[i * q + j];
+                }
+            }
+            // Materialize `Q_left` (`n x p`) and `Q_right` (`n x q`) once per accepted GN round.
+            let (q_left_owned, q_right_owned);
+            let (q_left, q_right): (MatRef<'_, f64>, MatRef<'_, f64>) = match &state.sides {
+                WeightedSides::Chol { a, l_a, b, l_b } => {
+                    if p >= FAER_MIN_DIM {
+                        let mut mats = par_map(2, |side| {
+                            if side == 0 {
+                                let mut qt_l = a.transpose().to_owned();
+                                solve_lower_mat_seq(l_a.as_ref(), qt_l.as_mut());
+                                qt_l.transpose().to_owned()
+                            } else {
+                                let mut qt_r = b.transpose().to_owned();
+                                solve_lower_mat_seq(l_b.as_ref(), qt_r.as_mut());
+                                qt_r.transpose().to_owned()
+                            }
+                        });
+                        q_right_owned = mats.pop().expect("q_right");
+                        q_left_owned = mats.pop().expect("q_left");
+                    } else {
+                        let mut qt_l = a.transpose().to_owned();
+                        solve_lower_mat_seq(l_a.as_ref(), qt_l.as_mut());
+                        q_left_owned = qt_l.transpose().to_owned();
+                        let mut qt_r = b.transpose().to_owned();
+                        solve_lower_mat_seq(l_b.as_ref(), qt_r.as_mut());
+                        q_right_owned = qt_r.transpose().to_owned();
+                    }
+                    (q_left_owned.as_ref(), q_right_owned.as_ref())
+                }
+                WeightedSides::Qr { left, right } => (left.q.as_ref(), right.q.as_ref()),
+            };
+
+            // Project `Q_right` orthogonal to `Q_left`: `R_perp = Q_right - Q_left (Q_left^T Q_right)
+            // = Q_right + Q_left C` (since `C = -Q_left^T Q_right`).
+            let mut r_perp = q_right.to_owned();
+            mat_mul_seq(
+                r_perp.as_mut(),
+                Accum::Add,
+                q_left,
+                state.c_mat.as_ref(),
+                1.0,
+            );
+            // Rotate by `V_eig`: columns of `R_rot` satisfy `Q_left^T R_rot = 0` and
+            // `R_rot^T R_rot = V_eig^T (I - C^T C) V_eig = diag(1 - sigma_k^2)`.
+            let mut r_rot = Mat::<f64>::zeros(n, q);
+            mat_mul_seq(
+                r_rot.as_mut(),
                 Accum::Replace,
-                qe.as_ref().transpose(),
+                r_perp.as_ref(),
+                v_eig.as_ref(),
+                1.0,
+            );
+
+            let mut kept_cols: Vec<Vec<f64>> = Vec::with_capacity(q);
+            for j in 0..q {
+                let col = col_slice(r_rot.as_ref(), j);
+                let sq = simd::dot(col, col);
+                if sq > 1e-12 && sq.is_finite() {
+                    let inv = sq.sqrt().recip();
+                    kept_cols.push(col.iter().map(|&v| v * inv).collect());
+                }
+            }
+
+            let q_extra: Option<Mat<f64>> = if kept_cols.is_empty() {
+                None
+            } else {
+                let k_kept = kept_cols.len();
+                let mut r_kept = cols_to_mat(&kept_cols, n);
+                let mut proj = Mat::<f64>::zeros(p, k_kept);
+                mat_mul_seq(
+                    proj.as_mut(),
+                    Accum::Replace,
+                    q_left.transpose(),
+                    r_kept.as_ref(),
+                    1.0,
+                );
+                mat_mul_seq(r_kept.as_mut(), Accum::Add, q_left, proj.as_ref(), -1.0);
+                if let Some(om) = orthonormal_mat(r_kept.as_ref()) {
+                    Some(om.q)
+                } else {
+                    let mut basis: Vec<Vec<f64>> = Vec::with_capacity(k_kept);
+                    for j in 0..k_kept {
+                        let mut col = col_slice(r_kept.as_ref(), j).to_vec();
+                        if orthonormalize(&mut col, &basis) {
+                            basis.push(col);
+                        }
+                    }
+                    (!basis.is_empty()).then(|| cols_to_mat(&basis, n))
+                }
+            };
+
+            let mut p_left = Mat::<f64>::zeros(p, q);
+            mat_mul_seq(
+                p_left.as_mut(),
+                Accum::Replace,
+                q_left.transpose(),
                 j_mat.as_ref(),
                 1.0,
             );
-            mat_mul_seq(
-                j_mat.as_mut(),
-                Accum::Add,
-                qe.as_ref(),
-                p_extra.as_ref(),
-                -1.0,
-            );
+            mat_mul_seq(j_mat.as_mut(), Accum::Add, q_left, p_left.as_ref(), -1.0);
+            if let Some(ref qe) = q_extra {
+                let ke = qe.ncols();
+                let mut p_extra = Mat::<f64>::zeros(ke, q);
+                mat_mul_seq(
+                    p_extra.as_mut(),
+                    Accum::Replace,
+                    qe.as_ref().transpose(),
+                    j_mat.as_ref(),
+                    1.0,
+                );
+                mat_mul_seq(
+                    j_mat.as_mut(),
+                    Accum::Add,
+                    qe.as_ref(),
+                    p_extra.as_ref(),
+                    -1.0,
+                );
+            }
         }
         // Restore the `r_hat` component: `J += r_hat * (r_hat^T C_mat)`.
         for (j, &cj) in r_proj.iter().enumerate() {
@@ -1811,7 +2049,7 @@ impl PairsContext {
         // Solve least squares `min ||J step + residual||_2`: fast Cholesky-Gram when
         // well-conditioned, with automatic Householder QR fallback so ill-conditioned draws
         // (`kappa(J) ~ 1e10`) never square `kappa` into a numerically singular `J^T J`.
-        let gram_mat = gram_ata_seq(j_mat.as_ref());
+        let gram_mat = gram_ata_par(j_mat.as_ref());
         let step = if let Some(l) = chol_lower_faer(gram_mat.as_ref(), CHOL_GRAM_MIN_COND_RATIO) {
             let mut rhs = Mat::<f64>::zeros(q, 1);
             for j in 0..q {
@@ -2067,31 +2305,50 @@ fn shared_log_scale(
         ctx.eval_top(&phi, cutoff)
     };
 
+    let eval_slopes_res = |slopes: &[f64]| -> Option<f64> {
+        let raw_phi = combination(slopes, &draws.x, n);
+        if raw_phi.iter().any(|p| !p.is_finite()) {
+            return None;
+        }
+        let phi: Vec<f64> = raw_phi
+            .into_iter()
+            .map(|p| bounded_with(p, 1.0, SUBSPACE_MAX_LOG_SCALE).0)
+            .collect();
+        ctx.eval_top_residual_only(&phi)
+    };
+
     // Multi-start over the top `min(4, q)` score-dispersion eigenvectors of `plain` to eliminate
     // seed-dependent local-minimum jitter when child eigenvalues are near-degenerate or a
-    // non-child direction has comparable bulk dispersion.
+    // non-child direction has comparable bulk dispersion. Evaluated in parallel with
+    // eigenvalues-only screening so discarded starts skip full EVD and `R^n` projections.
     let n_starts = q.min(4);
-    let mut ranked_starts: Vec<(f64, Vec<f64>, TopPairState)> = Vec::with_capacity(n_starts);
-    for &eig_idx in eig_order.iter().take(n_starts) {
+    let cand_results: Vec<Option<(f64, usize, Vec<f64>)>> = par_map(n_starts, |si| {
         if deadline.is_some_and(|dl| dl.passed()) {
             return None;
         }
+        let eig_idx = eig_order[si];
         let dir: Vec<f64> = (0..q).map(|i| vectors[i * q + eig_idx]).collect();
         let start_y: Vec<f64> = white
             .chunks_exact(q)
             .map(|row| -dot(row, &dir).abs().max(1e-300).ln())
             .collect();
         let (cand_slopes, _) = reg.fit_huber(&start_y);
-        if let Some(st) = eval_slopes(&cand_slopes, None) {
-            ranked_starts.push((st.residual_norm, cand_slopes, st));
-        }
-    }
+        let res = if q >= 32 {
+            eval_slopes_res(&cand_slopes)?
+        } else {
+            eval_slopes(&cand_slopes, None)?.residual_norm
+        };
+        Some((res, si, cand_slopes))
+    });
+    let mut ranked_starts: Vec<(f64, usize, Vec<f64>)> =
+        cand_results.into_iter().flatten().collect();
     if ranked_starts.is_empty() {
         return None;
     }
-    ranked_starts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    ranked_starts.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
     let run_gn = |mut slopes: Vec<f64>, mut state: TopPairState| -> Option<(Vec<f64>, f64)> {
+        const HALVING_BATCH: usize = 6;
         for _ in 0..MAX_ROUNDS {
             if deadline.is_some_and(|dl| dl.passed()) {
                 return None;
@@ -2100,17 +2357,79 @@ fn shared_log_scale(
             if state.residual_norm < f64::EPSILON.sqrt() {
                 break;
             }
-            let Some(mut step) = ctx.step_from_state(&state) else {
+            let Some(step) = ctx.step_from_state(&state) else {
                 break;
             };
             let target = state.residual_norm * (1.0 - TOLERANCE);
-            let better = (0..MAX_HALVINGS).find_map(|_| {
+
+            // Try the full Gauss-Newton step `alpha = 1.0` first (common case when converging).
+            let mut accepted: Option<(Vec<f64>, TopPairState)> = {
                 let next: Vec<f64> = slopes.iter().zip(&step).map(|(a, b)| a + b).collect();
-                step.iter_mut().for_each(|s| *s /= 2.0);
-                let next_state = eval_slopes(&next, Some(target))?;
-                (next_state.residual_norm < target).then_some((next, next_state))
-            });
-            let Some((next_slopes, next_state)) = better else {
+                eval_slopes(&next, Some(target))
+                    .filter(|st| st.residual_norm < target)
+                    .map(|st| (next, st))
+            };
+
+            // If `alpha = 1.0` did not decrease the residual enough, screen remaining halvings
+            // `2^{-k}` (`k = 1..MAX_HALVINGS`) in parallel batches of 6 via eigenvalues-only
+            // `eval_slopes_res`, preserving the exact first-accepting halving semantics.
+            if accepted.is_none() {
+                if q >= FAER_MIN_DIM {
+                    let mut k0 = 1usize;
+                    'halving: while k0 < MAX_HALVINGS {
+                        if deadline.is_some_and(|dl| dl.passed()) {
+                            return None;
+                        }
+                        let batch = (MAX_HALVINGS - k0).min(HALVING_BATCH);
+                        let ests: Vec<Option<f64>> = par_map(batch, |bi| {
+                            let scale = 0.5_f64.powi((k0 + bi) as i32);
+                            let next: Vec<f64> = slopes
+                                .iter()
+                                .zip(&step)
+                                .map(|(a, b)| a + scale * b)
+                                .collect();
+                            eval_slopes_res(&next)
+                        });
+                        for (bi, est_opt) in ests.into_iter().enumerate() {
+                            if let Some(est) = est_opt
+                                && est <= target * (1.0 + 1e-3)
+                            {
+                                let scale = 0.5_f64.powi((k0 + bi) as i32);
+                                let next: Vec<f64> = slopes
+                                    .iter()
+                                    .zip(&step)
+                                    .map(|(a, b)| a + scale * b)
+                                    .collect();
+                                if let Some(st) = eval_slopes(&next, None)
+                                    && st.residual_norm < target
+                                {
+                                    accepted = Some((next, st));
+                                    break 'halving;
+                                }
+                            }
+                        }
+                        k0 += batch;
+                    }
+                } else {
+                    let mut scale = 0.5_f64;
+                    for _ in 1..MAX_HALVINGS {
+                        let next: Vec<f64> = slopes
+                            .iter()
+                            .zip(&step)
+                            .map(|(a, b)| a + scale * b)
+                            .collect();
+                        scale *= 0.5;
+                        if let Some(st) = eval_slopes(&next, Some(target))
+                            && st.residual_norm < target
+                        {
+                            accepted = Some((next, st));
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let Some((next_slopes, next_state)) = accepted else {
                 break;
             };
             slopes = next_slopes;
@@ -2120,11 +2439,13 @@ fn shared_log_scale(
     };
 
     let mut iter = ranked_starts.into_iter();
-    let (_, best_s0, best_st0) = iter.next()?;
+    let (_, _, best_s0) = iter.next()?;
+    let best_st0 = eval_slopes(&best_s0, None)?;
     let (mut best_slopes, mut best_res) = run_gn(best_s0, best_st0)?;
     // If the first GN start did not converge tightly, try the second-best eigenvector start.
     if best_res >= 0.25
-        && let Some((_, s1, st1)) = iter.next()
+        && let Some((_, _, s1)) = iter.next()
+        && let Some(st1) = eval_slopes(&s1, None)
         && let Some((slopes1, res1)) = run_gn(s1, st1)
         && res1 < best_res
     {
@@ -2607,14 +2928,14 @@ fn cauchy_scatter(x: &[f64], d: usize, centered: bool) -> Option<(Vec<f64>, Vec<
     const TOLERANCE: f64 = 1e-3;
     let n = x.len() / d;
     let mut m = vec![0.0_f64; d];
-    let mut cov = vec![0.0_f64; d * d];
+    let mut cov_mat = Mat::<f64>::zeros(d, d);
     for j in 0..d {
         let mut col: Vec<f64> = x[j..].iter().step_by(d).copied().collect();
         if centered {
             m[j] = stats::lower_median(&mut col)?;
         }
         let mut sq: Vec<f64> = col.iter().map(|v| (v - m[j]).powi(2)).collect();
-        cov[j * d + j] = stats::lower_median(&mut sq)?.max(1e-300);
+        cov_mat[(j, j)] = stats::lower_median(&mut sq)?.max(1e-300);
     }
     // Pre-transpose `x` into contiguous column-major layout (`d` columns of length `n`) once
     // before the EM loop so every weighted scatter update reads contiguous SIMD slices.
@@ -2624,31 +2945,90 @@ fn cauchy_scatter(x: &[f64], d: usize, centered: bool) -> Option<(Vec<f64>, Vec<
             x_cols[j * n + i] = row[j];
         }
     }
+    // Pre-build `x^T` (`d x n`) when uncentered so every EM round copies directly.
+    let x_t_uncentered = if centered {
+        None
+    } else {
+        let mut xt = Mat::<f64>::zeros(d, n);
+        for (i, row) in x.chunks_exact(d).enumerate() {
+            col_slice_mut(xt.as_mut(), i).copy_from_slice(row);
+        }
+        Some(xt)
+    };
     let mut w = vec![0.0_f64; n];
+    let mut before = vec![0.0_f64; n];
     let mut diff_t = Mat::<f64>::zeros(d, n);
     let mut l_mat = Mat::<f64>::zeros(d, d);
     let mut xw = Mat::<f64>::zeros(n, d);
     let mut sw_vec = vec![0.0_f64; n];
+    let mut small_cov = if d < FAER_MIN_DIM {
+        vec![0.0_f64; d * d]
+    } else {
+        Vec::new()
+    };
+    let mut chol_mem = if d >= FAER_MIN_DIM {
+        Some(MemBuffer::new(cholesky_in_place_scratch::<f64>(
+            d,
+            Par::Seq,
+            Spec::default(),
+        )))
+    } else {
+        None
+    };
+
     for _ in 0..MAX_ROUNDS {
-        let before = w.clone();
-        numenomics_ir::linalg::cholesky_f64(&mut cov, d).ok()?;
-        for j in 0..d {
-            let l_col = col_slice_mut(l_mat.as_mut(), j);
-            l_col[..j].fill(0.0);
-            for i in j..d {
-                l_col[i] = cov[i * d + j];
+        before.copy_from_slice(&w);
+        if let Some(mem) = chol_mem.as_mut() {
+            for j in 0..d {
+                let dst = col_slice_mut(l_mat.as_mut(), j);
+                dst[..j].fill(0.0);
+                for i in j..d {
+                    let v = cov_mat[(i, j)];
+                    if !v.is_finite() {
+                        return None;
+                    }
+                    dst[i] = v;
+                }
+            }
+            cholesky_in_place(
+                l_mat.as_mut(),
+                LltRegularization::default(),
+                Par::Seq,
+                MemStack::new(mem),
+                Spec::default(),
+            )
+            .ok()?;
+            for i in 0..d {
+                let diag = l_mat[(i, i)];
+                if !diag.is_finite() || diag <= 0.0 {
+                    return None;
+                }
+            }
+        } else {
+            for i in 0..d {
+                for j in 0..=i {
+                    let v = cov_mat[(i, j)];
+                    small_cov[i * d + j] = v;
+                    small_cov[j * d + i] = v;
+                }
+            }
+            numenomics_ir::linalg::cholesky_f64(&mut small_cov, d).ok()?;
+            for j in 0..d {
+                let l_col = col_slice_mut(l_mat.as_mut(), j);
+                l_col[..j].fill(0.0);
+                for i in j..d {
+                    l_col[i] = small_cov[i * d + j];
+                }
             }
         }
-        if centered {
+        if let Some(ref xt) = x_t_uncentered {
+            diff_t.copy_from(xt);
+        } else {
             for (i, row) in x.chunks_exact(d).enumerate() {
                 let col = col_slice_mut(diff_t.as_mut(), i);
                 for j in 0..d {
                     col[j] = row[j] - m[j];
                 }
-            }
-        } else {
-            for (i, row) in x.chunks_exact(d).enumerate() {
-                col_slice_mut(diff_t.as_mut(), i).copy_from_slice(row);
             }
         }
         // Batch-solve `L R = (X - m)^T` via `faer` `Par::Seq` TRSM (or SIMD `solve_lower` for small d).
@@ -2682,14 +3062,7 @@ fn cauchy_scatter(x: &[f64], d: usize, centered: bool) -> Option<(Vec<f64>, Vec<
                 }
             }
         }
-        let cov_mat = gram_ata_seq(xw.as_ref());
-        for i in 0..d {
-            for j in 0..=i {
-                let sym = 0.5 * (cov_mat[(i, j)] + cov_mat[(j, i)]);
-                cov[i * d + j] = sym;
-                cov[j * d + i] = sym;
-            }
-        }
+        gram_ata_into_seq(xw.as_ref(), cov_mat.as_mut());
         if w.iter()
             .zip(&before)
             .all(|(w, b)| (w - b).abs() <= TOLERANCE * w)
@@ -2697,7 +3070,18 @@ fn cauchy_scatter(x: &[f64], d: usize, centered: bool) -> Option<(Vec<f64>, Vec<
             break;
         }
     }
-    cov.iter().all(|v| v.is_finite()).then_some((m, cov))
+    let mut cov = vec![0.0_f64; d * d];
+    for i in 0..d {
+        for j in 0..=i {
+            let sym = cov_mat[(i, j)];
+            if !sym.is_finite() {
+                return None;
+            }
+            cov[i * d + j] = sym;
+            cov[j * d + i] = sym;
+        }
+    }
+    Some((m, cov))
 }
 
 /// `sum_i weight(i) (x_i - m)(x_i - m)'`, via `faer` `Par::Seq` GEMM.

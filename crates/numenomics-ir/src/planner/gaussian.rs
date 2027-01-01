@@ -41,6 +41,7 @@ use crate::graph::{
     OffsetKind, PrecisionKind, SlotSource, TNode, UnOp,
 };
 use crate::linalg;
+use crate::program::{Program, ProgramBuilder, ProgramScratch};
 use crate::scalar::{Dual, Real};
 use crate::wiener::{self, Boundary};
 use numenomics_core::special::HALF_LN_2PI;
@@ -107,15 +108,19 @@ pub(crate) struct Quadratic<T> {
 
 /// `true` if the factor kind can be log-quadratic in some coordinates.
 #[must_use]
-pub(crate) const fn quadratic_capable(kind: &FactorKind) -> bool {
-    matches!(
-        kind,
+pub(crate) fn quadratic_capable(kind: &FactorKind) -> bool {
+    match kind {
         FactorKind::Normal
-            | FactorKind::StdNormal
-            | FactorKind::WienerFirstPassage { .. }
-            | FactorKind::LinearGaussian(_)
-            | FactorKind::MultiNormalPrec(_)
-    )
+        | FactorKind::StdNormal
+        | FactorKind::WienerFirstPassage { .. }
+        | FactorKind::LinearGaussian(_)
+        | FactorKind::MultiNormalPrec(_) => true,
+        FactorKind::AggregatedCell(cell) => matches!(
+            cell.member.kind,
+            FactorKind::Normal | FactorKind::StdNormal | FactorKind::WienerFirstPassage { .. }
+        ),
+        _ => false,
+    }
 }
 
 /// Derive the member form of `node` for the eliminated slots `w_index` (appends nodes to
@@ -124,6 +129,15 @@ pub(crate) fn member_form(
     node: &mut FactorNode,
     w_index: &dyn Fn(usize) -> Option<usize>,
 ) -> Option<MemberForm> {
+    if let FactorKind::AggregatedCell(cell) = &mut node.kind {
+        if !matches!(
+            cell.member.kind,
+            FactorKind::Normal | FactorKind::StdNormal | FactorKind::WienerFirstPassage { .. }
+        ) {
+            return None;
+        }
+        return member_form(&mut cell.member, w_index);
+    }
     let is_w = |s: usize| w_index(s).is_some();
     let args = node.args.clone();
     let free = |node: &FactorNode, i: usize| !node.tape.depends_on(args[i], &is_w);
@@ -272,7 +286,12 @@ pub(crate) fn assemble_into<T: Real, S: QuadSink<T>>(
     active: Option<&dyn Fn(usize) -> bool>,
     q: &mut S,
 ) -> IrResult<()> {
-    for (mi, (m, form)) in spec.members.iter().zip(&spec.forms).enumerate() {
+    for (mi, (m_raw, form)) in spec.members.iter().zip(&spec.forms).enumerate() {
+        #[allow(clippy::cast_precision_loss)]
+        let (m, mult) = match &m_raw.kind {
+            FactorKind::AggregatedCell(cell) => (cell.member.as_ref(), cell.count as f64),
+            _ => (m_raw, 1.0),
+        };
         if let Some(active) = active
             && !reads_any(&m.tape, active)
         {
@@ -286,7 +305,7 @@ pub(crate) fn assemble_into<T: Real, S: QuadSink<T>>(
             MemberForm::Scalar { r, family } => {
                 let r0 = v(r.offset);
                 let coefs: Vec<(usize, T)> = r.terms.iter().map(|&(k, c)| (k, v(c))).collect();
-                let (alpha, beta, gamma) = match family {
+                let (mut alpha, mut beta, mut gamma) = match family {
                     ScalarFamily::Normal => {
                         let sigma = arg(2);
                         (
@@ -301,6 +320,11 @@ pub(crate) fn assemble_into<T: Real, S: QuadSink<T>>(
                         wiener::drift_quadratic(&t, &arg(0), &arg(2), *boundary)?
                     }
                 };
+                if mult.to_bits() != 1.0_f64.to_bits() {
+                    alpha = alpha.scale(mult);
+                    beta = beta.scale(mult);
+                    gamma = gamma.scale(mult);
+                }
                 q.add_scalar(&coefs, &r0, alpha, &beta, &gamma);
             }
             MemberForm::LinearGaussian { cols } => {
@@ -546,16 +570,39 @@ const REST_CANCEL_TOL: f64 = 1e-9;
 
 /// Outcome of a pre-hoisted fast-path evaluation: either an exact result or a request to
 /// fall back to the general path (e.g. due to residual cancellation or intermediate overflow).
-enum FastEval<R> {
+pub(crate) enum FastEval<R> {
     Ok(R),
     Fallback,
 }
 
-/// Scalar expression over kept constrained slots (constant, direct slot, or compiled tape).
+/// Scalar expression over kept constrained slots (direct slot, scaled slot, or compiled tape).
 #[derive(Clone, Debug)]
 enum ScalarExpr {
     Slot(usize),
+    ScaledSlot { slot: usize, scale: f64 },
     Tape { tape: LocalTape, root: u32 },
+}
+
+/// Sink for accumulating constrained-slot gradients (implemented for both sparse [`FastSlotGrads`]
+/// and dense `&mut [f64]` buffers for zero-allocation Stage-0 evaluation).
+trait SlotGradSink {
+    fn add_grad(&mut self, slot: usize, val: f64);
+}
+
+impl SlotGradSink for FastSlotGrads {
+    #[inline]
+    fn add_grad(&mut self, slot: usize, val: f64) {
+        self.add(slot, val);
+    }
+}
+
+impl SlotGradSink for [f64] {
+    #[inline]
+    fn add_grad(&mut self, slot: usize, val: f64) {
+        if val != 0.0 {
+            self[slot] += val;
+        }
+    }
 }
 
 const MAX_FAST_INLINE_GRADS: usize = 8;
@@ -616,9 +663,57 @@ impl FastSlotGrads {
 }
 
 impl ScalarExpr {
+    /// Extract a pure linear scaling `scale * slot[s]` if `node` simplifies directly to one
+    /// (covers `Slot(s)`, `Neg(Slot(s))`, `Const * Slot(s)`, `Slot(s) * Const`, `Slot(s) / Const`,
+    /// and nested negations/scalings without runtime `LocalTape` allocation).
+    fn try_extract_scaled_slot(tape: &LocalTape, node: u32) -> Option<(usize, f64)> {
+        match tape.nodes[node as usize] {
+            TNode::Slot(s) => Some((s, 1.0)),
+            TNode::Un(UnOp::Neg, a) => {
+                let (s, k) = Self::try_extract_scaled_slot(tape, a)?;
+                Some((s, -k))
+            }
+            TNode::Bin(BinOp::Mul, a, b) => {
+                if let TNode::Const(c) = tape.nodes[a as usize]
+                    && c.is_finite()
+                    && let Some((s, k)) = Self::try_extract_scaled_slot(tape, b)
+                {
+                    let prod = c * k;
+                    return prod.is_finite().then_some((s, prod));
+                }
+                if let TNode::Const(c) = tape.nodes[b as usize]
+                    && c.is_finite()
+                    && let Some((s, k)) = Self::try_extract_scaled_slot(tape, a)
+                {
+                    let prod = c * k;
+                    return prod.is_finite().then_some((s, prod));
+                }
+                None
+            }
+            TNode::Bin(BinOp::Div, a, b) => {
+                if let TNode::Const(c) = tape.nodes[b as usize]
+                    && c.is_finite()
+                    && c != 0.0
+                    && let Some((s, k)) = Self::try_extract_scaled_slot(tape, a)
+                {
+                    let q = k / c;
+                    return q.is_finite().then_some((s, q));
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
     fn from_tape_node(tape: &LocalTape, node: u32) -> (String, Self) {
-        if let TNode::Slot(s) = tape.nodes[node as usize] {
-            return (format!("slot:{s}"), Self::Slot(s));
+        if let Some((s, scale)) = Self::try_extract_scaled_slot(tape, node) {
+            if scale.to_bits() == 1.0_f64.to_bits() {
+                return (format!("slot:{s}"), Self::Slot(s));
+            }
+            return (
+                format!("sslot:{s}:{:016x}", scale.to_bits()),
+                Self::ScaledSlot { slot: s, scale },
+            );
         }
         let expr = tape.to_expr(node);
         let key = format!("expr:{expr:?}");
@@ -631,6 +726,7 @@ impl ScalarExpr {
     fn eval<T: Real>(&self, src: &dyn SlotSource<T>) -> IrResult<T> {
         match self {
             Self::Slot(s) => Ok(src.slot(*s)),
+            Self::ScaledSlot { slot, scale } => Ok(src.slot(*slot).scale(*scale)),
             Self::Tape { tape, root } => {
                 let vals = tape.eval(src, None)?;
                 Ok(vals[*root as usize].clone())
@@ -639,18 +735,22 @@ impl ScalarExpr {
     }
 
     #[inline]
-    fn reverse_accum(
+    fn reverse_accum<S: SlotGradSink + ?Sized>(
         &self,
         src: &dyn SlotSource<f64>,
         seed: f64,
-        out: &mut FastSlotGrads,
+        out: &mut S,
     ) -> IrResult<()> {
         if seed == 0.0 {
             return Ok(());
         }
         match self {
             Self::Slot(s) => {
-                out.add(*s, seed);
+                out.add_grad(*s, seed);
+                Ok(())
+            }
+            Self::ScaledSlot { slot, scale } => {
+                out.add_grad(*slot, seed * *scale);
                 Ok(())
             }
             Self::Tape { tape, root } => {
@@ -673,7 +773,7 @@ impl ScalarExpr {
                 tape.reverse_grad(&vals, &mut adj, &mut tmp);
                 for (s, g) in tmp.into_iter().enumerate() {
                     if g != 0.0 {
-                        out.add(s, g);
+                        out.add_grad(s, g);
                     }
                 }
                 Ok(())
@@ -732,15 +832,15 @@ impl GroupPrec {
         }
     }
 
-    /// Propagate `d ln Z / d tau` (plus log-normalizer derivative) into sparse slot gradients.
+    /// Propagate `d ln Z / d tau` (plus log-normalizer derivative) into slot gradients.
     #[inline]
-    fn backprop_tau(
+    fn backprop_tau<S: SlotGradSink + ?Sized>(
         &self,
         src: &dyn SlotSource<f64>,
         raw_val: f64,
         tau: f64,
         d_tau: f64,
-        out: &mut FastSlotGrads,
+        out: &mut S,
     ) -> IrResult<()> {
         match self {
             Self::Const { .. } => Ok(()),
@@ -999,13 +1099,17 @@ impl GramAccum {
     }
 }
 
-/// Intermediate unified constant-design representation extracted once from `GaussianMarginalSpec`.
+/// Intermediate unified constant-design (or per-coordinate parameter-scaled) representation
+/// extracted once from `GaussianMarginalSpec`.
 struct HoistedGroup {
     header: GroupHeader,
     /// Compact symmetric PSD matrix `G_g` (`Diagonal`, `Sparse`, or `Dense`).
     mat: GroupMat,
     /// Linear basis vectors `B_g` of shape `(1 + m) x d` (empty if identically zero).
     lin_basis: Vec<f64>,
+    /// Optional per-coordinate dynamic scaling `s_{g,k}(θ)` (`P_g = τ_g S_g G_g S_g`,
+    /// `b_g = τ_g S_g L_g^T u_g`). Empty for constant-design groups.
+    coord_scales: Vec<(usize, ScalarExpr)>,
 }
 
 impl HoistedGroup {
@@ -1115,6 +1219,56 @@ fn decompose_offset(
     }
 }
 
+/// Extract a scalar coefficient `c_node = const_factor * optional_dynamic_scale(θ)` from a
+/// `keep`-only tape node (e.g. `-floor[n] * sigma_beta` -> `(-floor[n], Some(sigma_beta))`).
+fn extract_scaled_coef(tape: &LocalTape, node: u32) -> Option<(f64, Option<(String, ScalarExpr)>)> {
+    if let Some(c) = eval_const_node(tape, node) {
+        return Some((c, None));
+    }
+    match tape.nodes[node as usize] {
+        TNode::Hole => None,
+        TNode::Un(UnOp::Neg, a) => {
+            let (c, s) = extract_scaled_coef(tape, a)?;
+            Some((-c, s))
+        }
+        TNode::Bin(BinOp::Mul, a, b) => {
+            if let Some(ca) = eval_const_node(tape, a) {
+                if ca == 0.0 {
+                    return Some((0.0, None));
+                }
+                let (cb, s) = extract_scaled_coef(tape, b)?;
+                Some((ca * cb, s))
+            } else if let Some(cb) = eval_const_node(tape, b) {
+                if cb == 0.0 {
+                    return Some((0.0, None));
+                }
+                let (ca, s) = extract_scaled_coef(tape, a)?;
+                Some((ca * cb, s))
+            } else {
+                Some((1.0, Some(ScalarExpr::from_tape_node(tape, node))))
+            }
+        }
+        TNode::Bin(BinOp::Div, a, b) => {
+            if let Some(cb) = eval_const_node(tape, b)
+                && cb != 0.0
+            {
+                let (ca, s) = extract_scaled_coef(tape, a)?;
+                Some((ca / cb, s))
+            } else {
+                Some((1.0, Some(ScalarExpr::from_tape_node(tape, node))))
+            }
+        }
+        _ => Some((1.0, Some(ScalarExpr::from_tape_node(tape, node)))),
+    }
+}
+
+#[derive(Clone)]
+enum CoordScaleKey {
+    Unset,
+    Unit,
+    Scaled(String),
+}
+
 struct GroupBuilder {
     prec: GroupPrec,
     const_alpha: f64,
@@ -1126,6 +1280,9 @@ struct GroupBuilder {
     lin_rows: Vec<Option<Vec<f64>>>,
     /// Per-u-index symmetric residual matrix stored dynamically as `Vec<Vec<f64>>`.
     q_rows: Vec<Vec<f64>>,
+    /// Per-coordinate dynamic scale lock (`Unset`, constant `1.0`, or keyed `ScalarExpr`).
+    coord_scale_keys: Vec<CoordScaleKey>,
+    coord_scales: Vec<Option<ScalarExpr>>,
     dim: usize,
 }
 
@@ -1141,8 +1298,31 @@ impl GroupBuilder {
             gram,
             lin_rows: vec![None],
             q_rows: vec![vec![0.0]],
+            coord_scale_keys: vec![CoordScaleKey::Unset; dim],
+            coord_scales: vec![None; dim],
             dim,
         })
+    }
+
+    fn register_coord_scale(
+        &mut self,
+        k: usize,
+        scale: Option<(String, ScalarExpr)>,
+    ) -> Option<()> {
+        match (&self.coord_scale_keys[k], scale) {
+            (CoordScaleKey::Unset, None) => {
+                self.coord_scale_keys[k] = CoordScaleKey::Unit;
+                Some(())
+            }
+            (CoordScaleKey::Unset, Some((key, expr))) => {
+                self.coord_scale_keys[k] = CoordScaleKey::Scaled(key);
+                self.coord_scales[k] = Some(expr);
+                Some(())
+            }
+            (CoordScaleKey::Unit, None) => Some(()),
+            (CoordScaleKey::Scaled(prev), Some((key, _))) if *prev == key => Some(()),
+            _ => None,
+        }
     }
 
     fn intern_offset(&mut self, key: String, expr: ScalarExpr) -> Option<usize> {
@@ -1267,6 +1447,12 @@ impl GroupBuilder {
                 q_res[i * m + j] = self.q_rows[i][j];
             }
         }
+        let coord_scales: Vec<(usize, ScalarExpr)> = self
+            .coord_scales
+            .into_iter()
+            .enumerate()
+            .filter_map(|(k, opt)| opt.map(|expr| (k, expr)))
+            .collect();
         Some(HoistedGroup {
             header: GroupHeader {
                 prec: self.prec,
@@ -1277,6 +1463,7 @@ impl GroupBuilder {
             },
             mat: self.gram.into_group_mat(d),
             lin_basis,
+            coord_scales,
         })
     }
 }
@@ -1311,15 +1498,23 @@ fn extract_hoisted_form(spec: &GaussianMarginalSpec) -> Option<HoistedForm> {
         }
     };
 
-    for (m, form) in spec.members.iter().zip(&spec.forms) {
+    for (m_raw, form) in spec.members.iter().zip(&spec.forms) {
+        #[allow(clippy::cast_precision_loss)]
+        let (m, mult) = match &m_raw.kind {
+            FactorKind::AggregatedCell(cell) => (cell.member.as_ref(), cell.count as f64),
+            _ => (m_raw, 1.0),
+        };
         match form {
             MemberForm::Scalar { r, family } => {
-                // Check all linear coefficients on W are tape-constant.
+                // Extract `const_factor * optional_coord_scale(θ)` per eliminated coordinate.
                 let mut coefs: Vec<(usize, f64)> = Vec::with_capacity(r.terms.len());
+                let mut coef_scales: Vec<(usize, Option<(String, ScalarExpr)>)> =
+                    Vec::with_capacity(r.terms.len());
                 for &(k, c_node) in &r.terms {
-                    let c_val = eval_const_node(&m.tape, c_node)?;
+                    let (c_val, scale_opt) = extract_scaled_coef(&m.tape, c_node)?;
                     if c_val != 0.0 {
                         coefs.push((k, c_val));
+                        coef_scales.push((k, scale_opt));
                     }
                 }
                 let (gi, weight) = match family {
@@ -1331,8 +1526,8 @@ fn extract_hoisted_form(spec: &GaussianMarginalSpec) -> Option<HoistedForm> {
                             "const:1".to_owned(),
                             GroupPrec::Const { tau: 1.0 },
                         )?;
-                        builders[gi].const_alpha -= HALF_LN_2PI;
-                        (gi, 1.0)
+                        builders[gi].const_alpha -= mult * HALF_LN_2PI;
+                        (gi, mult)
                     }
                     ScalarFamily::Normal => {
                         let s_node = m.args[2];
@@ -1340,7 +1535,7 @@ fn extract_hoisted_form(spec: &GaussianMarginalSpec) -> Option<HoistedForm> {
                             if !(s_val > 0.0) || !s_val.is_finite() {
                                 return None;
                             }
-                            let tau = 1.0 / (s_val * s_val);
+                            let tau = mult / (s_val * s_val);
                             let gi = get_or_insert(
                                 &mut group_map,
                                 &mut builders,
@@ -1348,7 +1543,7 @@ fn extract_hoisted_form(spec: &GaussianMarginalSpec) -> Option<HoistedForm> {
                                 "const:1".to_owned(),
                                 GroupPrec::Const { tau: 1.0 },
                             )?;
-                            builders[gi].const_alpha += -s_val.ln() - HALF_LN_2PI;
+                            builders[gi].const_alpha += mult * (-s_val.ln() - HALF_LN_2PI);
                             (gi, tau)
                         } else {
                             let (s_key, s_expr) = ScalarExpr::from_tape_node(&m.tape, s_node);
@@ -1363,10 +1558,10 @@ fn extract_hoisted_form(spec: &GaussianMarginalSpec) -> Option<HoistedForm> {
                                 },
                             )?;
                             if let GroupPrec::InvSqSigma { rank, .. } = &mut builders[gi].prec {
-                                *rank += 1.0;
+                                *rank += mult;
                             }
-                            builders[gi].const_alpha -= HALF_LN_2PI;
-                            (gi, 1.0)
+                            builders[gi].const_alpha -= mult * HALF_LN_2PI;
+                            (gi, mult)
                         }
                     }
                     ScalarFamily::Wiener { .. } => return None,
@@ -1377,6 +1572,9 @@ fn extract_hoisted_form(spec: &GaussianMarginalSpec) -> Option<HoistedForm> {
                 decompose_offset(&m.tape, r.offset, 1.0, &mut r0_const, &mut r0_map)?;
 
                 let gb = &mut builders[gi];
+                for (k, scale_opt) in coef_scales {
+                    gb.register_coord_scale(k, scale_opt)?;
+                }
                 let mut dyn_terms: Vec<(usize, f64)> = Vec::with_capacity(r0_map.len());
                 for (okey, (oexpr, c)) in r0_map {
                     if c != 0.0 {
@@ -1388,6 +1586,9 @@ fn extract_hoisted_form(spec: &GaussianMarginalSpec) -> Option<HoistedForm> {
                 gb.add_rank1_residual(weight, &r0_terms, &coefs, &mut budget)?;
             }
             MemberForm::LinearGaussian { cols } => {
+                if mult.to_bits() != 1.0_f64.to_bits() {
+                    return None;
+                }
                 let FactorKind::LinearGaussian(lg) = &m.kind else {
                     return None;
                 };
@@ -1686,6 +1887,9 @@ fn extract_hoisted_form(spec: &GaussianMarginalSpec) -> Option<HoistedForm> {
                 }
             }
             MemberForm::Mvn { r } => {
+                if mult.to_bits() != 1.0_f64.to_bits() {
+                    return None;
+                }
                 let FactorKind::MultiNormalPrec(mv) = &m.kind else {
                     return None;
                 };
@@ -3185,6 +3389,9 @@ struct FastScratch {
     mg_b: Vec<f64>,
     mg_li: Vec<f64>,
     mg_diag: Vec<f64>,
+    mg_scales: Vec<f64>,
+    mg_sigma: Vec<f64>,
+    mg_d_s: Vec<f64>,
 }
 
 thread_local! {
@@ -4238,6 +4445,8 @@ struct MultiGroupEntry {
     mat: GroupMat,
     /// `(1 + m_g) x d` row-major linear basis (empty if identically zero).
     lin_basis: Vec<f64>,
+    /// Optional per-coordinate dynamic scaling `s_{g,k}(θ)`.
+    coord_scales: Vec<(usize, ScalarExpr)>,
 }
 
 #[derive(Clone, Debug)]
@@ -4248,6 +4457,11 @@ struct HoistedMultiGroup {
     unique_dense_group: Option<usize>,
     /// True if all non-dense groups are strictly `Diagonal` (so ONLY `diag(P^{-1})` is needed).
     only_diag_others: bool,
+    /// True if any group carries non-trivial per-coordinate dynamic scaling `coord_scales`.
+    any_coord_scales: bool,
+    /// Pre-evaluated exact constant `ln Z` when every group is compile-time constant
+    /// (zero kept dependencies -> zero gradient and O(1) return).
+    const_log_z: Option<f64>,
 }
 
 fn classify_group_mat(gram: &[f64], d: usize) -> GroupMat {
@@ -4284,16 +4498,19 @@ fn build_multigroup(form: HoistedForm) -> Option<HoistedMultiGroup> {
     let mut groups = Vec::with_capacity(form.groups.len());
     let mut dense_indices = Vec::new();
     let mut any_sparse = false;
+    let mut any_coord_scales = false;
     for (gi, g) in form.groups.into_iter().enumerate() {
         match &g.mat {
             GroupMat::Dense(_) => dense_indices.push(gi),
             GroupMat::Sparse { .. } => any_sparse = true,
             GroupMat::Diagonal(_) => {}
         }
+        any_coord_scales |= !g.coord_scales.is_empty();
         groups.push(MultiGroupEntry {
             header: g.header,
             mat: g.mat,
             lin_basis: g.lin_basis,
+            coord_scales: g.coord_scales,
         });
     }
     let unique_dense_group = if dense_indices.len() == 1 {
@@ -4302,12 +4519,26 @@ fn build_multigroup(form: HoistedForm) -> Option<HoistedMultiGroup> {
         None
     };
     let only_diag_others = dense_indices.len() <= 1 && !any_sparse;
-    Some(HoistedMultiGroup {
+    let all_const = groups.iter().all(|g| {
+        matches!(g.header.prec, GroupPrec::Const { .. })
+            && g.header.offsets.is_empty()
+            && g.coord_scales.is_empty()
+    });
+    let mut mg = HoistedMultiGroup {
         dim: d,
         groups,
         unique_dense_group,
         only_diag_others,
-    })
+        any_coord_scales,
+        const_log_z: None,
+    };
+    if all_const
+        && let Ok(FastEval::Ok(v)) = mg.eval_generic::<f64>(&EmptySlotSource)
+        && v.is_finite()
+    {
+        mg.const_log_z = Some(v);
+    }
+    Some(mg)
 }
 
 /// Lower-triangle `f64` Cholesky (`A = L L^T`), delegating directly to [`linalg::cholesky_f64`]
@@ -4391,41 +4622,91 @@ impl HoistedMultiGroup {
         p[..d * d].fill(0.0);
         b[..d].fill(0.0);
         let mut u_buf = [0.0_f64; MAX_GROUP_OFFSETS + 1];
+        let mut s_buf = if self.any_coord_scales {
+            vec![1.0_f64; d]
+        } else {
+            Vec::new()
+        };
         for g in &self.groups {
             let (tau, _, _) = g.header.prec.eval_f64(src)?;
             let nu = g.header.eval_u_f64_buf(src, &mut u_buf)?;
-            match &g.mat {
-                GroupMat::Diagonal(diag) => {
-                    for &(i, v) in diag {
-                        p[i * d + i] += tau * v;
+            if g.coord_scales.is_empty() {
+                match &g.mat {
+                    GroupMat::Diagonal(diag) => {
+                        for &(i, v) in diag {
+                            p[i * d + i] += tau * v;
+                        }
                     }
-                }
-                GroupMat::Sparse { diag, lower } => {
-                    for &(i, v) in diag {
-                        p[i * d + i] += tau * v;
+                    GroupMat::Sparse { diag, lower } => {
+                        for &(i, v) in diag {
+                            p[i * d + i] += tau * v;
+                        }
+                        for &(i, j, v) in lower {
+                            p[i * d + j] += tau * v;
+                        }
                     }
-                    for &(i, j, v) in lower {
-                        p[i * d + j] += tau * v;
-                    }
-                }
-                GroupMat::Dense(gram) => {
-                    for i in 0..d {
-                        let row_off = i * d;
-                        for j in 0..=i {
-                            p[row_off + j] += tau * gram[row_off + j];
+                    GroupMat::Dense(gram) => {
+                        for i in 0..d {
+                            let row_off = i * d;
+                            for j in 0..=i {
+                                p[row_off + j] += tau * gram[row_off + j];
+                            }
                         }
                     }
                 }
-            }
-            if !g.lin_basis.is_empty() {
-                for t in 0..nu {
-                    let ct = tau * u_buf[t];
-                    if ct == 0.0 {
-                        continue;
+                if !g.lin_basis.is_empty() {
+                    for t in 0..nu {
+                        let ct = tau * u_buf[t];
+                        if ct == 0.0 {
+                            continue;
+                        }
+                        let row = &g.lin_basis[t * d..(t + 1) * d];
+                        for k in 0..d {
+                            b[k] += ct * row[k];
+                        }
                     }
-                    let row = &g.lin_basis[t * d..(t + 1) * d];
-                    for k in 0..d {
-                        b[k] += ct * row[k];
+                }
+            } else {
+                s_buf.fill(1.0);
+                for (k, expr) in &g.coord_scales {
+                    s_buf[*k] = expr.eval::<f64>(src)?;
+                }
+                match &g.mat {
+                    GroupMat::Diagonal(diag) => {
+                        for &(i, v) in diag {
+                            let si = s_buf[i];
+                            p[i * d + i] += tau * si * si * v;
+                        }
+                    }
+                    GroupMat::Sparse { diag, lower } => {
+                        for &(i, v) in diag {
+                            let si = s_buf[i];
+                            p[i * d + i] += tau * si * si * v;
+                        }
+                        for &(i, j, v) in lower {
+                            p[i * d + j] += tau * s_buf[i] * s_buf[j] * v;
+                        }
+                    }
+                    GroupMat::Dense(gram) => {
+                        for i in 0..d {
+                            let row_off = i * d;
+                            let tsi = tau * s_buf[i];
+                            for j in 0..=i {
+                                p[row_off + j] += tsi * s_buf[j] * gram[row_off + j];
+                            }
+                        }
+                    }
+                }
+                if !g.lin_basis.is_empty() {
+                    for t in 0..nu {
+                        let ct = tau * u_buf[t];
+                        if ct == 0.0 {
+                            continue;
+                        }
+                        let row = &g.lin_basis[t * d..(t + 1) * d];
+                        for k in 0..d {
+                            b[k] += ct * s_buf[k] * row[k];
+                        }
                     }
                 }
             }
@@ -4434,6 +4715,9 @@ impl HoistedMultiGroup {
     }
 
     fn eval_generic<T: Real>(&self, src: &dyn SlotSource<T>) -> IrResult<FastEval<T>> {
+        if let Some(v) = self.const_log_z {
+            return Ok(FastEval::Ok(T::cst(v)));
+        }
         let d = self.dim;
         let mut p = vec![T::cst(0.0); d * d];
         let mut b = vec![T::cst(0.0); d];
@@ -4446,44 +4730,95 @@ impl HoistedMultiGroup {
                 return Ok(FastEval::Fallback);
             };
             c = c + ln_norm + T::cst(g.header.const_alpha) - (tau.clone() * rest).scale(0.5);
-            match &g.mat {
-                GroupMat::Diagonal(diag) => {
-                    for &(i, v) in diag {
-                        p[i * d + i] = p[i * d + i].clone() + tau.scale(v);
+            if g.coord_scales.is_empty() {
+                match &g.mat {
+                    GroupMat::Diagonal(diag) => {
+                        for &(i, v) in diag {
+                            p[i * d + i] = p[i * d + i].clone() + tau.scale(v);
+                        }
                     }
-                }
-                GroupMat::Sparse { diag, lower } => {
-                    for &(i, v) in diag {
-                        p[i * d + i] = p[i * d + i].clone() + tau.scale(v);
+                    GroupMat::Sparse { diag, lower } => {
+                        for &(i, v) in diag {
+                            p[i * d + i] = p[i * d + i].clone() + tau.scale(v);
+                        }
+                        for &(i, j, v) in lower {
+                            let tv = tau.scale(v);
+                            p[i * d + j] = p[i * d + j].clone() + tv.clone();
+                            p[j * d + i] = p[j * d + i].clone() + tv;
+                        }
                     }
-                    for &(i, j, v) in lower {
-                        let tv = tau.scale(v);
-                        p[i * d + j] = p[i * d + j].clone() + tv.clone();
-                        p[j * d + i] = p[j * d + i].clone() + tv;
-                    }
-                }
-                GroupMat::Dense(gram) => {
-                    for i in 0..d {
-                        for j in 0..=i {
-                            let v = gram[i * d + j];
-                            if v != 0.0 {
-                                let tv = tau.scale(v);
-                                p[i * d + j] = p[i * d + j].clone() + tv.clone();
-                                if i != j {
-                                    p[j * d + i] = p[j * d + i].clone() + tv;
+                    GroupMat::Dense(gram) => {
+                        for i in 0..d {
+                            for j in 0..=i {
+                                let v = gram[i * d + j];
+                                if v != 0.0 {
+                                    let tv = tau.scale(v);
+                                    p[i * d + j] = p[i * d + j].clone() + tv.clone();
+                                    if i != j {
+                                        p[j * d + i] = p[j * d + i].clone() + tv;
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
-            if !g.lin_basis.is_empty() {
-                for (t, ut) in u.iter().enumerate() {
-                    let ct = tau.clone() * ut.clone();
-                    let row = &g.lin_basis[t * d..(t + 1) * d];
-                    for k in 0..d {
-                        if row[k] != 0.0 {
-                            b[k] = b[k].clone() + ct.scale(row[k]);
+                if !g.lin_basis.is_empty() {
+                    for (t, ut) in u.iter().enumerate() {
+                        let ct = tau.clone() * ut.clone();
+                        let row = &g.lin_basis[t * d..(t + 1) * d];
+                        for k in 0..d {
+                            if row[k] != 0.0 {
+                                b[k] = b[k].clone() + ct.scale(row[k]);
+                            }
+                        }
+                    }
+                }
+            } else {
+                let mut s = vec![T::cst(1.0); d];
+                for (k, expr) in &g.coord_scales {
+                    s[*k] = expr.eval(src)?;
+                }
+                match &g.mat {
+                    GroupMat::Diagonal(diag) => {
+                        for &(i, v) in diag {
+                            let tv = (tau.clone() * s[i].sq()).scale(v);
+                            p[i * d + i] = p[i * d + i].clone() + tv;
+                        }
+                    }
+                    GroupMat::Sparse { diag, lower } => {
+                        for &(i, v) in diag {
+                            let tv = (tau.clone() * s[i].sq()).scale(v);
+                            p[i * d + i] = p[i * d + i].clone() + tv;
+                        }
+                        for &(i, j, v) in lower {
+                            let tv = (tau.clone() * s[i].clone() * s[j].clone()).scale(v);
+                            p[i * d + j] = p[i * d + j].clone() + tv.clone();
+                            p[j * d + i] = p[j * d + i].clone() + tv;
+                        }
+                    }
+                    GroupMat::Dense(gram) => {
+                        for i in 0..d {
+                            for j in 0..=i {
+                                let v = gram[i * d + j];
+                                if v != 0.0 {
+                                    let tv = (tau.clone() * s[i].clone() * s[j].clone()).scale(v);
+                                    p[i * d + j] = p[i * d + j].clone() + tv.clone();
+                                    if i != j {
+                                        p[j * d + i] = p[j * d + i].clone() + tv;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !g.lin_basis.is_empty() {
+                    for (t, ut) in u.iter().enumerate() {
+                        let ct = tau.clone() * ut.clone();
+                        let row = &g.lin_basis[t * d..(t + 1) * d];
+                        for k in 0..d {
+                            if row[k] != 0.0 {
+                                b[k] = b[k].clone() + (ct.clone() * s[k].clone()).scale(row[k]);
+                            }
                         }
                     }
                 }
@@ -4499,18 +4834,274 @@ impl HoistedMultiGroup {
 
     #[allow(clippy::too_many_lines)]
     fn eval_val_grad(&self, src: &dyn SlotSource<f64>) -> IrResult<FastEval<(f64, FastSlotGrads)>> {
-        FAST_SCRATCH.with(|cell| {
-            let mut scratch = cell.borrow_mut();
-            self.eval_val_grad_with_scratch(src, &mut scratch)
-        })
+        let mut grads = FastSlotGrads::new();
+        match self.eval_val_grad_into(src, &mut grads)? {
+            FastEval::Ok(v) => Ok(FastEval::Ok((v, grads))),
+            FastEval::Fallback => Ok(FastEval::Fallback),
+        }
     }
 
     #[allow(clippy::too_many_lines)]
-    fn eval_val_grad_with_scratch(
+    fn eval_val_grad_into<S: SlotGradSink + ?Sized>(
+        &self,
+        src: &dyn SlotSource<f64>,
+        grads: &mut S,
+    ) -> IrResult<FastEval<f64>> {
+        if let Some(v) = self.const_log_z {
+            return Ok(FastEval::Ok(v));
+        }
+        if self.dim <= 2 && self.groups.len() <= 4 && self.any_coord_scales {
+            return self.eval_val_grad_small_d2(src, grads);
+        }
+        FAST_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            self.eval_val_grad_with_scratch(src, &mut scratch, grads)
+        })
+    }
+
+    /// Zero-TLS, zero-allocation stack fast path for `d <= 2, k_groups <= 4` with per-coord
+    /// parameter scales (e.g., 1D/2D non-centered hierarchical plate blocks like `radon_vis_nc`).
+    #[allow(clippy::too_many_lines)]
+    fn eval_val_grad_small_d2<S: SlotGradSink + ?Sized>(
+        &self,
+        src: &dyn SlotSource<f64>,
+        grads: &mut S,
+    ) -> IrResult<FastEval<f64>> {
+        let d = self.dim;
+        let k_groups = self.groups.len();
+        let mut p = [0.0_f64; 4];
+        let mut b = [0.0_f64; 2];
+        let mut c = 0.0_f64;
+        let mut taus = [0.0_f64; 4];
+        let mut raws = [0.0_f64; 4];
+        let mut d_tau = [0.0_f64; 4];
+        let mut us = [([0.0_f64; MAX_GROUP_OFFSETS + 1], 0usize); 4];
+        let mut d_u = [[0.0_f64; MAX_GROUP_OFFSETS + 1]; 4];
+        let mut scales = [[1.0_f64; 2]; 4];
+
+        for (gi, g) in self.groups.iter().enumerate() {
+            let (tau, ln_norm, raw) = g.header.prec.eval_f64(src)?;
+            let mut u_buf = [0.0_f64; MAX_GROUP_OFFSETS + 1];
+            let nu = g.header.eval_u_f64_buf(src, &mut u_buf)?;
+            let mut qu = [0.0_f64; MAX_GROUP_OFFSETS + 1];
+            let Some(rest) = g
+                .header
+                .eval_rest_and_qu_checked_f64_buf(tau, &u_buf[..nu], &mut qu)
+            else {
+                return Ok(FastEval::Fallback);
+            };
+            c = c + ln_norm + g.header.const_alpha - (tau * rest) * 0.5;
+            d_tau[gi] -= 0.5 * rest;
+            for t in 1..nu {
+                d_u[gi][t] -= tau * qu[t];
+            }
+            if !g.coord_scales.is_empty() {
+                for (k, expr) in &g.coord_scales {
+                    scales[gi][*k] = expr.eval::<f64>(src)?;
+                }
+            }
+            let s = &scales[gi];
+            match &g.mat {
+                GroupMat::Diagonal(diag) => {
+                    for &(i, v) in diag {
+                        p[i * d + i] += tau * s[i] * s[i] * v;
+                    }
+                }
+                GroupMat::Sparse { diag, lower } => {
+                    for &(i, v) in diag {
+                        p[i * d + i] += tau * s[i] * s[i] * v;
+                    }
+                    for &(i, j, v) in lower {
+                        p[i * d + j] += tau * s[i] * s[j] * v;
+                    }
+                }
+                GroupMat::Dense(gram) => {
+                    for i in 0..d {
+                        let row_off = i * d;
+                        let tsi = tau * s[i];
+                        for j in 0..=i {
+                            p[row_off + j] += tsi * s[j] * gram[row_off + j];
+                        }
+                    }
+                }
+            }
+            if !g.lin_basis.is_empty() {
+                for t in 0..nu {
+                    let ct = tau * u_buf[t];
+                    if ct == 0.0 {
+                        continue;
+                    }
+                    let row = &g.lin_basis[t * d..(t + 1) * d];
+                    for k in 0..d {
+                        b[k] += ct * s[k] * row[k];
+                    }
+                }
+            }
+            taus[gi] = tau;
+            raws[gi] = raw;
+            us[gi] = (u_buf, nu);
+        }
+
+        if !c.is_finite() {
+            return Ok(FastEval::Ok(c));
+        }
+
+        let (mu, sigma, value) = if d == 1 {
+            let p00 = p[0];
+            if !(p00 > 0.0 && p00.is_finite()) {
+                return Err(IrError::NotPositiveDefinite(
+                    "non-positive 1x1 precision in hoisted multi-group".into(),
+                ));
+            }
+            let l00 = p00.sqrt();
+            let y0 = b[0] / l00;
+            let mu0 = y0 / l00;
+            let inv_l00 = 1.0 / l00;
+            let val = c + 0.5 * (y0 * y0) + HALF_LN_2PI - l00.ln();
+            ([mu0, 0.0], [inv_l00 * inv_l00, 0.0, 0.0, 0.0], val)
+        } else {
+            let p00 = p[0];
+            let p10 = p[2];
+            let p11 = p[3];
+            if !(p00 > 0.0 && p00.is_finite()) {
+                return Err(IrError::NotPositiveDefinite(
+                    "non-positive 2x2 precision in hoisted multi-group".into(),
+                ));
+            }
+            let l00 = p00.sqrt();
+            let l10 = p10 / l00;
+            let d11 = p11 - l10 * l10;
+            if !(d11 > 0.0 && d11.is_finite()) {
+                return Err(IrError::NotPositiveDefinite(
+                    "non-positive 2x2 precision in hoisted multi-group".into(),
+                ));
+            }
+            let l11 = d11.sqrt();
+            let y0 = b[0] / l00;
+            let y1 = (b[1] - l10 * y0) / l11;
+            let quad = y0 * y0 + y1 * y1;
+            let val = c + 0.5 * quad + 2.0 * HALF_LN_2PI - (l00.ln() + l11.ln());
+            let mu1 = y1 / l11;
+            let mu0 = (y0 - l10 * mu1) / l00;
+            let inv_l00 = 1.0 / l00;
+            let inv_l11 = 1.0 / l11;
+            let inv_l10 = -l10 * inv_l00 * inv_l11;
+            let s00 = inv_l00 * inv_l00 + inv_l10 * inv_l10;
+            let s10 = inv_l10 * inv_l11;
+            let s11 = inv_l11 * inv_l11;
+            ([mu0, mu1], [s00, s10, s10, s11], val)
+        };
+
+        for (gi, g) in self.groups.iter().enumerate() {
+            let has_scales = !g.coord_scales.is_empty();
+            let s = &scales[gi];
+            let tau_g = taus[gi];
+            let mut m_g_sum = 0.0;
+            let mut d_s = [0.0_f64; 2];
+            match &g.mat {
+                GroupMat::Diagonal(diag) => {
+                    for &(i, v) in diag {
+                        let si = s[i];
+                        let mii = mu[i] * mu[i] + sigma[i * d + i];
+                        m_g_sum += mii * si * si * v;
+                        if has_scales {
+                            d_s[i] -= tau_g * mii * v * si;
+                        }
+                    }
+                }
+                GroupMat::Sparse { diag, lower } => {
+                    for &(i, v) in diag {
+                        let si = s[i];
+                        let mii = mu[i] * mu[i] + sigma[i * d + i];
+                        m_g_sum += mii * si * si * v;
+                        if has_scales {
+                            d_s[i] -= tau_g * mii * v * si;
+                        }
+                    }
+                    for &(i, j, v) in lower {
+                        let si = s[i];
+                        let sj = s[j];
+                        let mij = mu[i] * mu[j] + sigma[i * d + j];
+                        m_g_sum += 2.0 * mij * si * sj * v;
+                        if has_scales {
+                            d_s[i] -= tau_g * mij * v * sj;
+                            d_s[j] -= tau_g * mij * v * si;
+                        }
+                    }
+                }
+                GroupMat::Dense(gram) => {
+                    for i in 0..d {
+                        let si = s[i];
+                        let row = &gram[i * d..(i + 1) * d];
+                        let v_ii = row[i];
+                        if v_ii != 0.0 {
+                            let mii = mu[i] * mu[i] + sigma[i * d + i];
+                            m_g_sum += mii * si * si * v_ii;
+                            if has_scales {
+                                d_s[i] -= tau_g * mii * v_ii * si;
+                            }
+                        }
+                        for j in 0..i {
+                            let v_ij = row[j];
+                            if v_ij != 0.0 {
+                                let sj = s[j];
+                                let mij = mu[i] * mu[j] + sigma[i * d + j];
+                                m_g_sum += 2.0 * mij * si * sj * v_ij;
+                                if has_scales {
+                                    d_s[i] -= tau_g * mij * v_ij * sj;
+                                    d_s[j] -= tau_g * mij * v_ij * si;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            d_tau[gi] -= 0.5 * m_g_sum;
+            if !g.lin_basis.is_empty() {
+                let (ug, nu) = &us[gi];
+                for t in 0..*nu {
+                    let row = &g.lin_basis[t * d..(t + 1) * d];
+                    let mut bm = 0.0;
+                    for k in 0..d {
+                        let rk = row[k];
+                        if rk != 0.0 {
+                            bm += rk * s[k] * mu[k];
+                            if has_scales {
+                                d_s[k] += tau_g * ug[t] * rk * mu[k];
+                            }
+                        }
+                    }
+                    d_tau[gi] += ug[t] * bm;
+                    if t >= 1 {
+                        d_u[gi][t] += tau_g * bm;
+                    }
+                }
+            }
+            if has_scales {
+                for (k, expr) in &g.coord_scales {
+                    expr.reverse_accum(src, d_s[*k], grads)?;
+                }
+            }
+        }
+        for gi in 0..k_groups {
+            let g = &self.groups[gi];
+            g.header
+                .prec
+                .backprop_tau(src, raws[gi], taus[gi], d_tau[gi], grads)?;
+            for (idx, expr) in g.header.offsets.iter().enumerate() {
+                expr.reverse_accum(src, d_u[gi][1 + idx], grads)?;
+            }
+        }
+        Ok(FastEval::Ok(value))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn eval_val_grad_with_scratch<S: SlotGradSink + ?Sized>(
         &self,
         src: &dyn SlotSource<f64>,
         scratch: &mut FastScratch,
-    ) -> IrResult<FastEval<(f64, FastSlotGrads)>> {
+        grads: &mut S,
+    ) -> IrResult<FastEval<f64>> {
         let d = self.dim;
         let dd = d * d;
         let k_groups = self.groups.len();
@@ -4534,6 +5125,12 @@ impl HoistedMultiGroup {
         scratch.d_u.clear();
         scratch.traces.clear();
         scratch.traces.resize(k_groups, 0.0);
+        if self.any_coord_scales {
+            let need = k_groups * d;
+            if scratch.mg_scales.len() < need {
+                scratch.mg_scales.resize(need, 1.0);
+            }
+        }
 
         for (gi, g) in self.groups.iter().enumerate() {
             let (tau, ln_norm, raw) = g.header.prec.eval_f64(src)?;
@@ -4552,38 +5149,82 @@ impl HoistedMultiGroup {
             for t in 1..nu {
                 du[t] -= tau * qu[t];
             }
-            match &g.mat {
-                GroupMat::Diagonal(diag) => {
-                    for &(i, v) in diag {
-                        p[i * d + i] += tau * v;
+            if g.coord_scales.is_empty() {
+                match &g.mat {
+                    GroupMat::Diagonal(diag) => {
+                        for &(i, v) in diag {
+                            p[i * d + i] += tau * v;
+                        }
                     }
-                }
-                GroupMat::Sparse { diag, lower } => {
-                    for &(i, v) in diag {
-                        p[i * d + i] += tau * v;
+                    GroupMat::Sparse { diag, lower } => {
+                        for &(i, v) in diag {
+                            p[i * d + i] += tau * v;
+                        }
+                        for &(i, j, v) in lower {
+                            p[i * d + j] += tau * v;
+                        }
                     }
-                    for &(i, j, v) in lower {
-                        p[i * d + j] += tau * v;
-                    }
-                }
-                GroupMat::Dense(gram) => {
-                    for i in 0..d {
-                        let row_off = i * d;
-                        for j in 0..=i {
-                            p[row_off + j] += tau * gram[row_off + j];
+                    GroupMat::Dense(gram) => {
+                        for i in 0..d {
+                            let row_off = i * d;
+                            for j in 0..=i {
+                                p[row_off + j] += tau * gram[row_off + j];
+                            }
                         }
                     }
                 }
-            }
-            if !g.lin_basis.is_empty() {
-                for t in 0..nu {
-                    let ct = tau * u_buf[t];
-                    if ct == 0.0 {
-                        continue;
+                if !g.lin_basis.is_empty() {
+                    for t in 0..nu {
+                        let ct = tau * u_buf[t];
+                        if ct == 0.0 {
+                            continue;
+                        }
+                        let row = &g.lin_basis[t * d..(t + 1) * d];
+                        for k in 0..d {
+                            b[k] += ct * row[k];
+                        }
                     }
-                    let row = &g.lin_basis[t * d..(t + 1) * d];
-                    for k in 0..d {
-                        b[k] += ct * row[k];
+                }
+            } else {
+                let s = &mut scratch.mg_scales[gi * d..(gi + 1) * d];
+                s.fill(1.0);
+                for (k, expr) in &g.coord_scales {
+                    s[*k] = expr.eval::<f64>(src)?;
+                }
+                match &g.mat {
+                    GroupMat::Diagonal(diag) => {
+                        for &(i, v) in diag {
+                            p[i * d + i] += tau * s[i] * s[i] * v;
+                        }
+                    }
+                    GroupMat::Sparse { diag, lower } => {
+                        for &(i, v) in diag {
+                            p[i * d + i] += tau * s[i] * s[i] * v;
+                        }
+                        for &(i, j, v) in lower {
+                            p[i * d + j] += tau * s[i] * s[j] * v;
+                        }
+                    }
+                    GroupMat::Dense(gram) => {
+                        for i in 0..d {
+                            let row_off = i * d;
+                            let tsi = tau * s[i];
+                            for j in 0..=i {
+                                p[row_off + j] += tsi * s[j] * gram[row_off + j];
+                            }
+                        }
+                    }
+                }
+                if !g.lin_basis.is_empty() {
+                    for t in 0..nu {
+                        let ct = tau * u_buf[t];
+                        if ct == 0.0 {
+                            continue;
+                        }
+                        let row = &g.lin_basis[t * d..(t + 1) * d];
+                        for k in 0..d {
+                            b[k] += ct * s[k] * row[k];
+                        }
                     }
                 }
             }
@@ -4594,7 +5235,190 @@ impl HoistedMultiGroup {
         }
 
         if !c.is_finite() {
-            return Ok(FastEval::Ok((c, FastSlotGrads::new())));
+            return Ok(FastEval::Ok(c));
+        }
+
+        let taus = &scratch.taus;
+        let us = &scratch.us;
+        let d_tau = &mut scratch.d_tau;
+        let d_u = &mut scratch.d_u;
+        let traces = &mut scratch.traces;
+
+        if self.any_coord_scales {
+            if scratch.mg_sigma.len() < dd {
+                scratch.mg_sigma.resize(dd, 0.0);
+            }
+            if scratch.mg_d_s.len() < d {
+                scratch.mg_d_s.resize(d, 0.0);
+            }
+            let sigma = &mut scratch.mg_sigma[..dd];
+            let value = if d == 1 {
+                let p00 = p[0];
+                if !(p00 > 0.0 && p00.is_finite()) {
+                    return Err(IrError::NotPositiveDefinite(
+                        "non-positive 1x1 precision in hoisted multi-group".into(),
+                    ));
+                }
+                let l00 = p00.sqrt();
+                let y0 = b[0] / l00;
+                b[0] = y0 / l00;
+                let inv_l00 = 1.0 / l00;
+                sigma[0] = inv_l00 * inv_l00;
+                c + 0.5 * (y0 * y0) + HALF_LN_2PI - l00.ln()
+            } else if d == 2 {
+                let p00 = p[0];
+                let p10 = p[2];
+                let p11 = p[3];
+                if !(p00 > 0.0 && p00.is_finite()) {
+                    return Err(IrError::NotPositiveDefinite(
+                        "non-positive 2x2 precision in hoisted multi-group".into(),
+                    ));
+                }
+                let l00 = p00.sqrt();
+                let l10 = p10 / l00;
+                let d11 = p11 - l10 * l10;
+                if !(d11 > 0.0 && d11.is_finite()) {
+                    return Err(IrError::NotPositiveDefinite(
+                        "non-positive 2x2 precision in hoisted multi-group".into(),
+                    ));
+                }
+                let l11 = d11.sqrt();
+                let y0 = b[0] / l00;
+                let y1 = (b[1] - l10 * y0) / l11;
+                let mu1 = y1 / l11;
+                let mu0 = (y0 - l10 * mu1) / l00;
+                b[0] = mu0;
+                b[1] = mu1;
+                let inv_l00 = 1.0 / l00;
+                let inv_l11 = 1.0 / l11;
+                let inv_l10 = -l10 * inv_l00 * inv_l11;
+                let s00 = inv_l00 * inv_l00 + inv_l10 * inv_l10;
+                let s10 = inv_l10 * inv_l11;
+                let s11 = inv_l11 * inv_l11;
+                sigma[0] = s00;
+                sigma[1] = s10;
+                sigma[2] = s10;
+                sigma[3] = s11;
+                let quad = y0 * y0 + y1 * y1;
+                c + 0.5 * quad + 2.0 * HALF_LN_2PI - (l00.ln() + l11.ln())
+            } else {
+                fast_cholesky_f64(p, d)?;
+                linalg::solve_lower(p, d, b);
+                let v = log_z_from_factor(c, b, p, d);
+                linalg::solve_upper_t(p, d, b);
+                linalg::chol_inverse_sym(p, d, sigma);
+                v
+            };
+            let mu = &*b;
+            let scales_flat = &scratch.mg_scales;
+            let d_s = &mut scratch.mg_d_s[..d];
+            for (gi, g) in self.groups.iter().enumerate() {
+                let has_scales = !g.coord_scales.is_empty();
+                let s_slice = if has_scales {
+                    &scales_flat[gi * d..(gi + 1) * d]
+                } else {
+                    &[]
+                };
+                let tau_g = taus[gi];
+                let s_at = |idx: usize| if has_scales { s_slice[idx] } else { 1.0 };
+                let mut m_g_sum = 0.0;
+                if has_scales {
+                    d_s.fill(0.0);
+                }
+                match &g.mat {
+                    GroupMat::Diagonal(diag) => {
+                        for &(i, v) in diag {
+                            let si = s_at(i);
+                            let mii = mu[i] * mu[i] + sigma[i * d + i];
+                            m_g_sum += mii * si * si * v;
+                            if has_scales {
+                                d_s[i] -= tau_g * mii * v * si;
+                            }
+                        }
+                    }
+                    GroupMat::Sparse { diag, lower } => {
+                        for &(i, v) in diag {
+                            let si = s_at(i);
+                            let mii = mu[i] * mu[i] + sigma[i * d + i];
+                            m_g_sum += mii * si * si * v;
+                            if has_scales {
+                                d_s[i] -= tau_g * mii * v * si;
+                            }
+                        }
+                        for &(i, j, v) in lower {
+                            let si = s_at(i);
+                            let sj = s_at(j);
+                            let mij = mu[i] * mu[j] + sigma[i * d + j];
+                            m_g_sum += 2.0 * mij * si * sj * v;
+                            if has_scales {
+                                d_s[i] -= tau_g * mij * v * sj;
+                                d_s[j] -= tau_g * mij * v * si;
+                            }
+                        }
+                    }
+                    GroupMat::Dense(gram) => {
+                        for i in 0..d {
+                            let si = s_at(i);
+                            let row = &gram[i * d..(i + 1) * d];
+                            let v_ii = row[i];
+                            if v_ii != 0.0 {
+                                let mii = mu[i] * mu[i] + sigma[i * d + i];
+                                m_g_sum += mii * si * si * v_ii;
+                                if has_scales {
+                                    d_s[i] -= tau_g * mii * v_ii * si;
+                                }
+                            }
+                            for j in 0..i {
+                                let v_ij = row[j];
+                                if v_ij != 0.0 {
+                                    let sj = s_at(j);
+                                    let mij = mu[i] * mu[j] + sigma[i * d + j];
+                                    m_g_sum += 2.0 * mij * si * sj * v_ij;
+                                    if has_scales {
+                                        d_s[i] -= tau_g * mij * v_ij * sj;
+                                        d_s[j] -= tau_g * mij * v_ij * si;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                d_tau[gi] -= 0.5 * m_g_sum;
+                if !g.lin_basis.is_empty() {
+                    let (ug, nu) = &us[gi];
+                    for t in 0..*nu {
+                        let row = &g.lin_basis[t * d..(t + 1) * d];
+                        let mut bm = 0.0;
+                        for k in 0..d {
+                            let rk = row[k];
+                            if rk != 0.0 {
+                                bm += rk * s_at(k) * mu[k];
+                                if has_scales {
+                                    d_s[k] += tau_g * ug[t] * rk * mu[k];
+                                }
+                            }
+                        }
+                        d_tau[gi] += ug[t] * bm;
+                        if t >= 1 {
+                            d_u[gi][t] += tau_g * bm;
+                        }
+                    }
+                }
+                if has_scales {
+                    for (k, expr) in &g.coord_scales {
+                        expr.reverse_accum(src, d_s[*k], grads)?;
+                    }
+                }
+            }
+            for (gi, g) in self.groups.iter().enumerate() {
+                g.header
+                    .prec
+                    .backprop_tau(src, scratch.raws[gi], taus[gi], d_tau[gi], grads)?;
+                for (idx, expr) in g.header.offsets.iter().enumerate() {
+                    expr.reverse_accum(src, d_u[gi][1 + idx], grads)?;
+                }
+            }
+            return Ok(FastEval::Ok(value));
         }
 
         fast_cholesky_f64(p, d)?;
@@ -4603,11 +5427,6 @@ impl HoistedMultiGroup {
         linalg::solve_upper_t(p, d, b);
         let mu = &*b;
 
-        let taus = &scratch.taus;
-        let us = &scratch.us;
-        let d_tau = &mut scratch.d_tau;
-        let d_u = &mut scratch.d_u;
-        let traces = &mut scratch.traces;
         if k_groups == 1 && taus[0] != 0.0 {
             #[allow(clippy::cast_precision_loss)]
             {
@@ -4647,8 +5466,11 @@ impl HoistedMultiGroup {
             if let Some(gd) = self.unique_dense_group {
                 let tau_d = taus[gd];
                 if tau_d == 0.0 {
-                    let mut sigma = vec![0.0; dd];
-                    linalg::chol_inverse_sym(p, d, &mut sigma);
+                    if scratch.mg_sigma.len() < dd {
+                        scratch.mg_sigma.resize(dd, 0.0);
+                    }
+                    let sigma = &mut scratch.mg_sigma[..dd];
+                    linalg::chol_inverse_sym(p, d, sigma);
                     if let GroupMat::Dense(gram) = &self.groups[gd].mat {
                         let mut tr = 0.0;
                         for i in 0..d {
@@ -4667,8 +5489,11 @@ impl HoistedMultiGroup {
                 }
             }
         } else {
-            let mut sigma = vec![0.0; dd];
-            linalg::chol_inverse_sym(p, d, &mut sigma);
+            if scratch.mg_sigma.len() < dd {
+                scratch.mg_sigma.resize(dd, 0.0);
+            }
+            let sigma = &mut scratch.mg_sigma[..dd];
+            linalg::chol_inverse_sym(p, d, sigma);
             for (gi, g) in self.groups.iter().enumerate() {
                 traces[gi] = match &g.mat {
                     GroupMat::Diagonal(diag) => {
@@ -4739,16 +5564,15 @@ impl HoistedMultiGroup {
             }
         }
 
-        let mut grads = FastSlotGrads::new();
         for (gi, g) in self.groups.iter().enumerate() {
             g.header
                 .prec
-                .backprop_tau(src, scratch.raws[gi], taus[gi], d_tau[gi], &mut grads)?;
+                .backprop_tau(src, scratch.raws[gi], taus[gi], d_tau[gi], grads)?;
             for (idx, expr) in g.header.offsets.iter().enumerate() {
-                expr.reverse_accum(src, d_u[gi][1 + idx], &mut grads)?;
+                expr.reverse_accum(src, d_u[gi][1 + idx], grads)?;
             }
         }
-        Ok(FastEval::Ok((value, grads)))
+        Ok(FastEval::Ok(value))
     }
 
     fn conditional(&self, src: &dyn SlotSource<f64>) -> IrResult<(Vec<f64>, Vec<f64>)> {
@@ -4788,6 +5612,1773 @@ impl HoistedMultiGroup {
 }
 
 // ---------------------------------------------------------------------------------------
+// Fast Path D: Dynamic Block-Arrowhead Schur (general dynamically-parameterized blocks)
+// ---------------------------------------------------------------------------------------
+
+/// Empty slot source used when evaluating slot-free compile-time constant member tapes.
+struct EmptySlotSource;
+
+impl SlotSource<f64> for EmptySlotSource {
+    #[inline]
+    fn slot(&self, _s: usize) -> f64 {
+        0.0
+    }
+    #[inline]
+    fn disc(&self, _s: usize) -> i64 {
+        0
+    }
+}
+
+/// Location of an eliminated coordinate inside [`DynamicBlockArrowhead`].
+#[derive(Clone, Copy, Debug)]
+enum ArrowCoordLoc {
+    Leaf { block: usize, local: usize },
+    Hub { local: usize },
+}
+
+/// Compact arrowhead quadratic accumulator implementing [`QuadSink<T>`]: stores only the
+/// `J` leaf blocks `D_j` (`b_j x b_j`), leaf-hub cross blocks `C_j` (`b_j x H`), hub block
+/// `P_H` (`H x H`), and linear vectors `(b_leaf, b_hub)`, never allocating a dense `d x d` matrix.
+struct ArrowheadQuad<'a, T> {
+    h_dim: usize,
+    coord_loc: &'a [ArrowCoordLoc],
+    leaf_dims: &'a [usize],
+    leaf_d_off: &'a [usize],
+    leaf_c_off: &'a [usize],
+    leaf_b_off: &'a [usize],
+    d_mats: Vec<T>,
+    c_mats: Vec<T>,
+    b_leaves: Vec<T>,
+    p_hub: Vec<T>,
+    b_hub: Vec<T>,
+    c: T,
+}
+
+impl<'a, T: Real> ArrowheadQuad<'a, T> {
+    fn new(dba: &'a DynamicBlockArrowhead) -> Self {
+        Self {
+            h_dim: dba.h_dim,
+            coord_loc: &dba.coord_loc,
+            leaf_dims: &dba.leaf_dims,
+            leaf_d_off: &dba.leaf_d_off,
+            leaf_c_off: &dba.leaf_c_off,
+            leaf_b_off: &dba.leaf_b_off,
+            d_mats: vec![T::cst(0.0); dba.total_d_len],
+            c_mats: vec![T::cst(0.0); dba.total_c_len],
+            b_leaves: vec![T::cst(0.0); dba.total_b_len],
+            p_hub: vec![T::cst(0.0); dba.h_dim * dba.h_dim],
+            b_hub: vec![T::cst(0.0); dba.h_dim],
+            c: T::cst(0.0),
+        }
+    }
+}
+
+impl<T: Real> QuadSink<T> for ArrowheadQuad<'_, T> {
+    #[inline]
+    fn add_p(&mut self, k: usize, l: usize, x: T) {
+        match (self.coord_loc[k], self.coord_loc[l]) {
+            (
+                ArrowCoordLoc::Leaf {
+                    block: b1,
+                    local: r1,
+                },
+                ArrowCoordLoc::Leaf {
+                    block: b2,
+                    local: r2,
+                },
+            ) => {
+                debug_assert_eq!(b1, b2);
+                let bd = self.leaf_dims[b1];
+                let idx = self.leaf_d_off[b1] + r1 * bd + r2;
+                self.d_mats[idx] = self.d_mats[idx].clone() + x;
+            }
+            (
+                ArrowCoordLoc::Leaf {
+                    block: b1,
+                    local: r,
+                },
+                ArrowCoordLoc::Hub { local: h },
+            )
+            | (
+                ArrowCoordLoc::Hub { local: h },
+                ArrowCoordLoc::Leaf {
+                    block: b1,
+                    local: r,
+                },
+            ) => {
+                let idx = self.leaf_c_off[b1] + r * self.h_dim + h;
+                self.c_mats[idx] = self.c_mats[idx].clone() + x.scale(0.5);
+            }
+            (ArrowCoordLoc::Hub { local: h1 }, ArrowCoordLoc::Hub { local: h2 }) => {
+                let idx = h1 * self.h_dim + h2;
+                self.p_hub[idx] = self.p_hub[idx].clone() + x;
+            }
+        }
+    }
+
+    #[inline]
+    fn add_b(&mut self, k: usize, x: T) {
+        match self.coord_loc[k] {
+            ArrowCoordLoc::Leaf { block, local } => {
+                let idx = self.leaf_b_off[block] + local;
+                self.b_leaves[idx] = self.b_leaves[idx].clone() + x;
+            }
+            ArrowCoordLoc::Hub { local } => {
+                self.b_hub[local] = self.b_hub[local].clone() + x;
+            }
+        }
+    }
+
+    #[inline]
+    fn add_c(&mut self, x: T) {
+        self.c = self.c.clone() + x;
+    }
+
+    fn add_scalar(&mut self, coefs: &[(usize, T)], r0: &T, alpha: T, beta: &T, gamma: &T) {
+        let b_mult = beta.clone() - gamma.clone() * r0.clone();
+        for (k, ck) in coefs {
+            let gk = gamma.clone() * ck.clone();
+            for (l, cl) in coefs {
+                self.add_p(*k, *l, gk.clone() * cl.clone());
+            }
+            self.add_b(*k, b_mult.clone() * ck.clone());
+        }
+        self.c = self.c.clone() + alpha + beta.clone() * r0.clone()
+            - (gamma.clone() * r0.sq()).scale(0.5);
+    }
+}
+
+/// Compact compiled metadata for one dynamic `Normal`/`StdNormal` member of
+/// [`DynamicBlockArrowhead`], with affine terms pre-partitioned into `(leaf, hub)` spans so the
+/// forward and reverse assembly loops are completely branchless over term kinds.
+#[derive(Clone, Copy, Debug)]
+struct CompiledArrowMember {
+    /// Value index in [`DynamicBlockArrowhead::program`] for residual offset `r0`.
+    r0_val: u32,
+    /// Index into [`DynamicBlockArrowhead::unique_sigma_vals`], or `u32::MAX` for `StdNormal`.
+    sigma_idx: u32,
+    /// Aggregated cell multiplicity (`1.0` for plain factors).
+    mult: f64,
+    /// Leaf block index touched by this member, or `u32::MAX` if hub-only.
+    leaf_block: u32,
+    /// Start index in [`DynamicBlockArrowhead::leaf_term_coords`] / `locals` / `vals`.
+    leaf_start: u32,
+    /// Number of leaf affine terms (`0..=MAX_ARROWHEAD_BLOCK`).
+    leaf_len: u16,
+    /// Start index in [`DynamicBlockArrowhead::hub_term_coords`] / `locals` / `vals`.
+    hub_start: u32,
+    /// Number of hub affine terms (`0..=MAX_ARROWHEAD_HUB`).
+    hub_len: u16,
+}
+
+/// Thread-local reusable buffers for [`DynamicBlockArrowhead`] `f64` primal + adjoint evaluation.
+#[derive(Default)]
+struct DynamicArrowScratch {
+    prog_scratch: ProgramScratch,
+    sig_alpha: Vec<f64>,
+    sig_gamma: Vec<f64>,
+    sig_inv_s: Vec<f64>,
+    sig_d_alpha: Vec<f64>,
+    sig_d_gamma: Vec<f64>,
+    d_mats: Vec<f64>,
+    c_mats: Vec<f64>,
+    y_mats: Vec<f64>,
+    k_mats: Vec<f64>,
+    b_leaves: Vec<f64>,
+    u_leaves: Vec<f64>,
+    p_hub: Vec<f64>,
+    s_hub: Vec<f64>,
+    b_hub: Vec<f64>,
+    sigma_hub: Vec<f64>,
+    sigma_jh: Vec<f64>,
+    sigma_jj: Vec<f64>,
+    w_hub: Vec<f64>,
+    w_full: Vec<f64>,
+}
+
+const DYN_ARROW_SCRATCH_CAP: usize = 8;
+
+thread_local! {
+    static DYN_ARROW_SCRATCH: RefCell<Vec<(u64, DynamicArrowScratch)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn with_dyn_arrow_scratch<R>(prog_id: u64, f: impl FnOnce(&mut DynamicArrowScratch) -> R) -> R {
+    DYN_ARROW_SCRATCH.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(pos) = cache.iter().position(|(id, _)| *id == prog_id) {
+            return f(&mut cache[pos].1);
+        }
+        if cache.len() >= DYN_ARROW_SCRATCH_CAP {
+            cache.remove(0);
+        }
+        cache.push((prog_id, DynamicArrowScratch::default()));
+        let last = cache.len() - 1;
+        f(&mut cache[last].1)
+    })
+}
+
+/// General dynamic block-arrowhead fast path (`J >= 1` disjoint leaf blocks of size `b_j <= 8`
+/// plus `H <= 16` hubs, with `H == 0` for small `d <= 8` blocks).
+///
+/// Compiles all dynamic member tapes once into a single shared hash-consed SIMD [`Program`] with
+/// deduplicated scale evaluations, pre-hoists all constant members (such as `StdNormal` priors)
+/// into constant arrowhead buffers, and pre-partitions dynamic member terms into `(leaf, hub)`
+/// spans for branchless `O(N_members + J (b^3 + b^2 H + b H^2) + H^3)` evaluation.
+#[derive(Clone, Debug)]
+struct DynamicBlockArrowhead {
+    spec: GaussianMarginalSpec,
+    dim: usize,
+    h_dim: usize,
+    hub_coords: Vec<usize>,
+    leaf_blocks: Vec<Vec<usize>>,
+    leaf_dims: Vec<usize>,
+    leaf_d_off: Vec<usize>,
+    leaf_c_off: Vec<usize>,
+    leaf_b_off: Vec<usize>,
+    total_d_len: usize,
+    total_c_len: usize,
+    total_b_len: usize,
+    coord_loc: Vec<ArrowCoordLoc>,
+    used_slots: Vec<usize>,
+    program: Program,
+    unique_sigma_vals: Vec<u32>,
+    compiled_members: Vec<CompiledArrowMember>,
+    leaf_term_coords: Vec<u32>,
+    leaf_term_locals: Vec<u16>,
+    leaf_term_vals: Vec<u32>,
+    hub_term_coords: Vec<u32>,
+    hub_term_locals: Vec<u16>,
+    hub_term_vals: Vec<u32>,
+    /// Pre-hoisted constant member contributions (all `r0`, `sigma`, and `ck` compile-time const).
+    const_d_mats: Vec<f64>,
+    const_c_mats: Vec<f64>,
+    const_b_leaves: Vec<f64>,
+    const_p_hub: Vec<f64>,
+    const_b_hub: Vec<f64>,
+    const_c_scalar: f64,
+}
+
+const MAX_DYN_ARROW_DIM: usize = 2048;
+const MAX_DYN_ARROW_MEMBERS: usize = 4096;
+
+#[allow(clippy::too_many_lines)]
+fn try_build_dynamic_block_arrowhead(spec: &GaussianMarginalSpec) -> Option<DynamicBlockArrowhead> {
+    let d = spec.dim;
+    if d == 0
+        || d > MAX_DYN_ARROW_DIM
+        || spec.members.is_empty()
+        || spec.members.len() != spec.forms.len()
+        || spec.members.len() > MAX_DYN_ARROW_MEMBERS
+    {
+        return None;
+    }
+
+    // Collect eliminated coordinates touched by each member to build static sparsity graph.
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); d];
+    let mut member_coords: Vec<Vec<usize>> = Vec::with_capacity(spec.members.len());
+    let mut used_slots: Vec<usize> = Vec::new();
+    for (m_raw, form) in spec.members.iter().zip(&spec.forms) {
+        let m = match &m_raw.kind {
+            FactorKind::AggregatedCell(cell) => cell.member.as_ref(),
+            _ => m_raw,
+        };
+        for node in &m.tape.nodes {
+            if let TNode::Slot(s) = *node {
+                used_slots.push(s);
+            }
+        }
+        let mut coords: Vec<usize> = Vec::new();
+        match form {
+            MemberForm::Scalar {
+                r,
+                family: ScalarFamily::Normal | ScalarFamily::StdNormal,
+            } => {
+                for &(k, _) in &r.terms {
+                    coords.push(k);
+                }
+            }
+            // Keep dense LinearGaussian / Mvn / Wiener blocks on their dedicated paths.
+            _ => return None,
+        }
+        coords.sort_unstable();
+        coords.dedup();
+        for &u in &coords {
+            if u >= d {
+                return None;
+            }
+            for &v in &coords {
+                if u != v {
+                    adj[u].push(v);
+                }
+            }
+        }
+        member_coords.push(coords);
+    }
+    for nbrs in &mut adj {
+        nbrs.sort_unstable();
+        nbrs.dedup();
+    }
+    used_slots.sort_unstable();
+    used_slots.dedup();
+    let mut slot_to_local: HashMap<usize, usize> = HashMap::with_capacity(used_slots.len());
+    for (li, &s) in used_slots.iter().enumerate() {
+        slot_to_local.insert(s, li);
+    }
+
+    let (hub_coords, leaf_blocks) = if d <= MAX_ARROWHEAD_BLOCK {
+        (Vec::new(), vec![(0..d).collect::<Vec<usize>>()])
+    } else {
+        let mut is_hub = vec![false; d];
+        let mut hubs = Vec::new();
+        for i in 0..d {
+            if adj[i].len() > MAX_ARROWHEAD_BLOCK {
+                is_hub[i] = true;
+                hubs.push(i);
+            }
+        }
+        if hubs.len() > MAX_ARROWHEAD_HUB {
+            return None;
+        }
+        loop {
+            let comps = find_components_excluding(&adj, &is_hub);
+            let Some(big) = comps.iter().find(|c| c.len() > MAX_ARROWHEAD_BLOCK) else {
+                break;
+            };
+            if hubs.len() >= MAX_ARROWHEAD_HUB {
+                return None;
+            }
+            let mut best_v = None;
+            let mut best_deg = 2usize;
+            for &u in big {
+                let deg = adj[u].iter().filter(|&&v| !is_hub[v]).count();
+                if deg > best_deg {
+                    best_deg = deg;
+                    best_v = Some(u);
+                }
+            }
+            let v = best_v?;
+            is_hub[v] = true;
+            hubs.push(v);
+        }
+        hubs.sort_unstable();
+        if !hubs.is_empty() && hubs.len() * 3 > d {
+            return None;
+        }
+        let comps = find_components_excluding(&adj, &is_hub);
+        if comps.len() < 2 || comps.iter().any(|c| c.len() > MAX_ARROWHEAD_BLOCK) {
+            return None;
+        }
+        (hubs, comps)
+    };
+
+    let h_dim = hub_coords.len();
+    let mut coord_loc = vec![ArrowCoordLoc::Hub { local: 0 }; d];
+    for (hi, &hc) in hub_coords.iter().enumerate() {
+        coord_loc[hc] = ArrowCoordLoc::Hub { local: hi };
+    }
+    let mut leaf_dims = Vec::with_capacity(leaf_blocks.len());
+    let mut leaf_d_off = Vec::with_capacity(leaf_blocks.len());
+    let mut leaf_c_off = Vec::with_capacity(leaf_blocks.len());
+    let mut leaf_b_off = Vec::with_capacity(leaf_blocks.len());
+    let mut total_d_len = 0usize;
+    let mut total_c_len = 0usize;
+    let mut total_b_len = 0usize;
+    for (bi, blk) in leaf_blocks.iter().enumerate() {
+        let bd = blk.len();
+        leaf_dims.push(bd);
+        leaf_d_off.push(total_d_len);
+        leaf_c_off.push(total_c_len);
+        leaf_b_off.push(total_b_len);
+        total_d_len = total_d_len.checked_add(bd * bd)?;
+        total_c_len = total_c_len.checked_add(bd * h_dim)?;
+        total_b_len = total_b_len.checked_add(bd)?;
+        for (li, &c) in blk.iter().enumerate() {
+            coord_loc[c] = ArrowCoordLoc::Leaf {
+                block: bi,
+                local: li,
+            };
+        }
+    }
+
+    // Defensive invariant check: no member factor may connect two distinct leaf blocks.
+    for coords in &member_coords {
+        let mut seen_block: Option<usize> = None;
+        for &c in coords {
+            if let ArrowCoordLoc::Leaf { block, .. } = coord_loc[c] {
+                if let Some(prev) = seen_block
+                    && prev != block
+                {
+                    return None;
+                }
+                seen_block = Some(block);
+            }
+        }
+    }
+
+    // Pre-hoist compile-time constant members and compile all dynamic member tapes into a single
+    // shared hash-consed SIMD Program with terms partitioned into (leaf, hub) spans.
+    let mut pb = ProgramBuilder::new(used_slots.len(), Vec::new());
+    let mut roots: Vec<u32> = Vec::new();
+    let mut unique_sigma_nodes: Vec<u32> = Vec::new();
+    let mut sigma_node_to_idx: HashMap<u32, u32> = HashMap::new();
+    let mut raw_members: Vec<(u32, u32, f64, u32, u32, u16, u32, u16)> =
+        Vec::with_capacity(spec.members.len());
+    let mut leaf_term_coords: Vec<u32> = Vec::new();
+    let mut leaf_term_locals: Vec<u16> = Vec::new();
+    let mut leaf_term_nodes: Vec<u32> = Vec::new();
+    let mut hub_term_coords: Vec<u32> = Vec::new();
+    let mut hub_term_locals: Vec<u16> = Vec::new();
+    let mut hub_term_nodes: Vec<u32> = Vec::new();
+
+    let mut const_d_mats = vec![0.0_f64; total_d_len];
+    let mut const_c_mats = vec![0.0_f64; total_c_len];
+    let mut const_b_leaves = vec![0.0_f64; total_b_len];
+    let mut const_p_hub = vec![0.0_f64; h_dim * h_dim];
+    let mut const_b_hub = vec![0.0_f64; h_dim];
+    let mut const_c_scalar = 0.0_f64;
+
+    for (m_raw, form) in spec.members.iter().zip(&spec.forms) {
+        #[allow(clippy::cast_precision_loss)]
+        let (m, mult) = match &m_raw.kind {
+            FactorKind::AggregatedCell(cell) => (cell.member.as_ref(), cell.count as f64),
+            _ => (m_raw, 1.0),
+        };
+        let MemberForm::Scalar { r, family } = form else {
+            return None;
+        };
+
+        // Pre-hoist constant-only members (e.g. `StdNormal` or constant-hyperparam `Normal` priors)
+        // directly into the constant arrowhead buffers (zero runtime work!).
+        if !m.tape.nodes.iter().any(|n| matches!(n, TNode::Slot(_))) {
+            let empty_src = EmptySlotSource;
+            if let Ok(cvals) = m.tape.eval(&empty_src, None) {
+                let r0 = cvals[r.offset as usize];
+                let prec_ok = match family {
+                    ScalarFamily::Normal => {
+                        let s = cvals[*m.args.get(2)? as usize];
+                        if s > 0.0 && s.is_finite() {
+                            let inv_s = 1.0 / s;
+                            Some((-s.ln() - HALF_LN_2PI, inv_s * inv_s))
+                        } else {
+                            None
+                        }
+                    }
+                    ScalarFamily::StdNormal => Some((-HALF_LN_2PI, 1.0)),
+                    ScalarFamily::Wiener { .. } => return None,
+                };
+                if let Some((alpha_u, gamma_u)) = prec_ok {
+                    let alpha = alpha_u * mult;
+                    let gamma = gamma_u * mult;
+                    if alpha.is_finite() && gamma.is_finite() && r0.is_finite() {
+                        let b_mult = -gamma * r0;
+                        const_c_scalar += alpha - 0.5 * gamma * r0 * r0;
+                        for &(k, ck_node) in &r.terms {
+                            let ck = cvals[ck_node as usize];
+                            let gk = gamma * ck;
+                            match coord_loc[k] {
+                                ArrowCoordLoc::Leaf {
+                                    block: b1,
+                                    local: r1,
+                                } => {
+                                    const_b_leaves[leaf_b_off[b1] + r1] += b_mult * ck;
+                                    let bd = leaf_dims[b1];
+                                    let d_base = leaf_d_off[b1] + r1 * bd;
+                                    let c_base = leaf_c_off[b1] + r1 * h_dim;
+                                    for &(l, cl_node) in &r.terms {
+                                        let cl = cvals[cl_node as usize];
+                                        match coord_loc[l] {
+                                            ArrowCoordLoc::Leaf { local: r2, .. } => {
+                                                const_d_mats[d_base + r2] += gk * cl;
+                                            }
+                                            ArrowCoordLoc::Hub { local: h2 } => {
+                                                const_c_mats[c_base + h2] += gk * cl;
+                                            }
+                                        }
+                                    }
+                                }
+                                ArrowCoordLoc::Hub { local: h1 } => {
+                                    const_b_hub[h1] += b_mult * ck;
+                                    let p_base = h1 * h_dim;
+                                    for &(l, cl_node) in &r.terms {
+                                        if let ArrowCoordLoc::Hub { local: h2 } = coord_loc[l] {
+                                            const_p_hub[p_base + h2] +=
+                                                gk * cvals[cl_node as usize];
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let map = pb
+            .import_with(&m.tape, |b, s| {
+                slot_to_local
+                    .get(&s)
+                    .map(|&li| b.slot(li))
+                    .ok_or_else(|| "missing slot in dynamic block arrowhead".to_owned())
+            })
+            .ok()?;
+        let r0_node = *map.get(r.offset as usize)?;
+        roots.push(r0_node);
+        let sigma_idx = match family {
+            ScalarFamily::Normal => {
+                let s_node = *map.get(*m.args.get(2)? as usize)?;
+                if let Some(&idx) = sigma_node_to_idx.get(&s_node) {
+                    idx
+                } else {
+                    let idx = u32::try_from(unique_sigma_nodes.len()).ok()?;
+                    unique_sigma_nodes.push(s_node);
+                    sigma_node_to_idx.insert(s_node, idx);
+                    roots.push(s_node);
+                    idx
+                }
+            }
+            ScalarFamily::StdNormal => u32::MAX,
+            ScalarFamily::Wiener { .. } => return None,
+        };
+        let leaf_start = u32::try_from(leaf_term_coords.len()).ok()?;
+        let hub_start = u32::try_from(hub_term_coords.len()).ok()?;
+        let mut leaf_block = u32::MAX;
+        for &(k, ck_node) in &r.terms {
+            let ck = *map.get(ck_node as usize)?;
+            roots.push(ck);
+            match coord_loc[k] {
+                ArrowCoordLoc::Leaf { block, local } => {
+                    let blk_u32 = u32::try_from(block).ok()?;
+                    if leaf_block != u32::MAX && leaf_block != blk_u32 {
+                        return None;
+                    }
+                    leaf_block = blk_u32;
+                    leaf_term_coords.push(u32::try_from(k).ok()?);
+                    leaf_term_locals.push(u16::try_from(local).ok()?);
+                    leaf_term_nodes.push(ck);
+                }
+                ArrowCoordLoc::Hub { local } => {
+                    hub_term_coords.push(u32::try_from(k).ok()?);
+                    hub_term_locals.push(u16::try_from(local).ok()?);
+                    hub_term_nodes.push(ck);
+                }
+            }
+        }
+        let leaf_len = u16::try_from(leaf_term_coords.len() - leaf_start as usize).ok()?;
+        let hub_len = u16::try_from(hub_term_coords.len() - hub_start as usize).ok()?;
+        raw_members.push((
+            r0_node, sigma_idx, mult, leaf_block, leaf_start, leaf_len, hub_start, hub_len,
+        ));
+    }
+
+    let (program, val_pos) = pb.finish(&roots);
+    let resolve_val = |node: u32| -> Option<u32> {
+        let pos = *val_pos.get(node as usize)?;
+        (pos != u32::MAX).then_some(pos)
+    };
+    let mut unique_sigma_vals = Vec::with_capacity(unique_sigma_nodes.len());
+    for &sn in &unique_sigma_nodes {
+        unique_sigma_vals.push(resolve_val(sn)?);
+    }
+    let mut leaf_term_vals = Vec::with_capacity(leaf_term_nodes.len());
+    for &tn in &leaf_term_nodes {
+        leaf_term_vals.push(resolve_val(tn)?);
+    }
+    let mut hub_term_vals = Vec::with_capacity(hub_term_nodes.len());
+    for &tn in &hub_term_nodes {
+        hub_term_vals.push(resolve_val(tn)?);
+    }
+    let mut compiled_members = Vec::with_capacity(raw_members.len());
+    for (r0_node, sigma_idx, mult, leaf_block, leaf_start, leaf_len, hub_start, hub_len) in
+        raw_members
+    {
+        compiled_members.push(CompiledArrowMember {
+            r0_val: resolve_val(r0_node)?,
+            sigma_idx,
+            mult,
+            leaf_block,
+            leaf_start,
+            leaf_len,
+            hub_start,
+            hub_len,
+        });
+    }
+
+    Some(DynamicBlockArrowhead {
+        spec: spec.clone(),
+        dim: d,
+        h_dim,
+        hub_coords,
+        leaf_blocks,
+        leaf_dims,
+        leaf_d_off,
+        leaf_c_off,
+        leaf_b_off,
+        total_d_len,
+        total_c_len,
+        total_b_len,
+        coord_loc,
+        used_slots,
+        program,
+        unique_sigma_vals,
+        compiled_members,
+        leaf_term_coords,
+        leaf_term_locals,
+        leaf_term_vals,
+        hub_term_coords,
+        hub_term_locals,
+        hub_term_vals,
+        const_d_mats,
+        const_c_mats,
+        const_b_leaves,
+        const_p_hub,
+        const_b_hub,
+        const_c_scalar,
+    })
+}
+
+impl DynamicBlockArrowhead {
+    fn eval_generic<T: Real>(&self, src: &dyn SlotSource<T>) -> IrResult<FastEval<T>> {
+        let mut aq = ArrowheadQuad::<T>::new(self);
+        assemble_into(&self.spec, src, None, &mut aq)?;
+        if !aq.c.value().is_finite() {
+            return Ok(FastEval::Ok(aq.c));
+        }
+
+        let h = self.h_dim;
+        let mut s_hub = aq.p_hub.clone();
+        let p_hub_diag_max: Vec<f64> = (0..h)
+            .map(|i| aq.p_hub[i * h + i].value().abs().max(1.0))
+            .collect();
+        let mut b_hub = aq.b_hub;
+        let mut log_det = T::cst(0.0);
+        let mut quad = T::cst(0.0);
+
+        for bi in 0..self.leaf_blocks.len() {
+            let bd = self.leaf_dims[bi];
+            let d_off = self.leaf_d_off[bi];
+            let b_off = self.leaf_b_off[bi];
+            let l_slice = &mut aq.d_mats[d_off..d_off + bd * bd];
+            let u_slice = &mut aq.b_leaves[b_off..b_off + bd];
+            if bd == 1 {
+                let d00 = l_slice[0].clone();
+                if !(d00.value() > 0.0 && d00.value().is_finite()) {
+                    return Err(IrError::NotPositiveDefinite(
+                        "non-positive leaf precision in dynamic block arrowhead".into(),
+                    ));
+                }
+                let l00 = d00.sqrt();
+                log_det = log_det + l00.ln().scale(2.0);
+                let u0 = u_slice[0].clone() / l00.clone();
+                quad = quad + u0.sq();
+                if h > 0 {
+                    let c_off = self.leaf_c_off[bi];
+                    let c_slice = &aq.c_mats[c_off..c_off + h];
+                    let mut y = Vec::with_capacity(h);
+                    for col in 0..h {
+                        let yk = c_slice[col].clone() / l00.clone();
+                        b_hub[col] = b_hub[col].clone() - yk.clone() * u0.clone();
+                        y.push(yk);
+                    }
+                    for r in 0..h {
+                        for c_idx in 0..=r {
+                            let prod = y[r].clone() * y[c_idx].clone();
+                            s_hub[r * h + c_idx] = s_hub[r * h + c_idx].clone() - prod.clone();
+                            if r != c_idx {
+                                s_hub[c_idx * h + r] = s_hub[c_idx * h + r].clone() - prod;
+                            }
+                        }
+                    }
+                }
+            } else {
+                T::cholesky(l_slice, bd)?;
+                for r in 0..bd {
+                    log_det = log_det + l_slice[r * bd + r].ln().scale(2.0);
+                }
+                linalg::solve_lower(l_slice, bd, u_slice);
+                for u_i in u_slice.iter() {
+                    quad = quad + u_i.sq();
+                }
+                if h > 0 {
+                    let c_off = self.leaf_c_off[bi];
+                    let c_slice = &aq.c_mats[c_off..c_off + bd * h];
+                    let mut y_cols = vec![T::cst(0.0); bd * h];
+                    let mut col_buf = vec![T::cst(0.0); bd];
+                    for col in 0..h {
+                        for r in 0..bd {
+                            col_buf[r] = c_slice[r * h + col].clone();
+                        }
+                        linalg::solve_lower(l_slice, bd, &mut col_buf);
+                        let mut dot_u = T::cst(0.0);
+                        for r in 0..bd {
+                            dot_u = dot_u + col_buf[r].clone() * u_slice[r].clone();
+                            y_cols[col * bd + r] = col_buf[r].clone();
+                        }
+                        b_hub[col] = b_hub[col].clone() - dot_u;
+                    }
+                    for r in 0..h {
+                        for c_idx in 0..=r {
+                            let mut s = T::cst(0.0);
+                            for k in 0..bd {
+                                s = s + y_cols[r * bd + k].clone() * y_cols[c_idx * bd + k].clone();
+                            }
+                            s_hub[r * h + c_idx] = s_hub[r * h + c_idx].clone() - s.clone();
+                            if r != c_idx {
+                                s_hub[c_idx * h + r] = s_hub[c_idx * h + r].clone() - s;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if h > 0 {
+            // #391 Schur SPD cancellation guard: fall back cleanly to dense Cholesky if subtraction
+            // cancels > 12 digits on any hub diagonal.
+            for i in 0..h {
+                let dv = s_hub[i * h + i].value();
+                if !dv.is_finite() || dv <= 1e-12 * p_hub_diag_max[i] {
+                    return Ok(FastEval::Fallback);
+                }
+            }
+            T::cholesky(&mut s_hub, h)?;
+            for i in 0..h {
+                log_det = log_det + s_hub[i * h + i].ln().scale(2.0);
+            }
+            linalg::solve_lower(&s_hub, h, &mut b_hub);
+            for u_i in &b_hub {
+                quad = quad + u_i.sq();
+            }
+        }
+
+        #[allow(clippy::cast_precision_loss)]
+        let log_z =
+            aq.c + quad.scale(0.5) + T::cst((self.dim as f64) * HALF_LN_2PI) - log_det.scale(0.5);
+        Ok(FastEval::Ok(log_z))
+    }
+
+    /// Value-only `f64` evaluation using the exact same compiled `Program`, pre-hoisted constant
+    /// buffers, and branchless arrowhead Schur algebra as [`Self::eval_val_grad_with_scratch`]
+    /// so `eval_log_density` and `eval_log_density_grad` are bit-for-bit identical.
+    #[allow(clippy::too_many_lines)]
+    fn eval_val_f64(&self, src: &dyn SlotSource<f64>) -> IrResult<FastEval<f64>> {
+        with_dyn_arrow_scratch(self.program.id(), |sc| {
+            let d = self.dim;
+            let h = self.h_dim;
+
+            self.program
+                .forward_mode::<false>(&mut sc.prog_scratch, |slots| {
+                    for (dst, &gs) in slots.iter_mut().zip(&self.used_slots) {
+                        *dst = src.slot(gs);
+                    }
+                });
+            let vals = &sc.prog_scratch.vals;
+
+            let n_sig = self.unique_sigma_vals.len();
+            sc.sig_alpha.resize(n_sig, 0.0);
+            sc.sig_gamma.resize(n_sig, 0.0);
+            for (si, &s_val) in self.unique_sigma_vals.iter().enumerate() {
+                let s = vals[s_val as usize];
+                if !(s > 0.0 && s.is_finite()) {
+                    return Ok(FastEval::Ok(f64::NEG_INFINITY));
+                }
+                let inv_s = 1.0 / s;
+                let gamma = inv_s * inv_s;
+                if !gamma.is_finite() {
+                    return Ok(FastEval::Ok(f64::NEG_INFINITY));
+                }
+                sc.sig_gamma[si] = gamma;
+                sc.sig_alpha[si] = -s.ln() - HALF_LN_2PI;
+            }
+
+            sc.d_mats.resize(self.total_d_len, 0.0);
+            sc.d_mats[..self.total_d_len].copy_from_slice(&self.const_d_mats);
+            sc.c_mats.resize(self.total_c_len, 0.0);
+            sc.c_mats[..self.total_c_len].copy_from_slice(&self.const_c_mats);
+            sc.b_leaves.resize(self.total_b_len, 0.0);
+            sc.b_leaves[..self.total_b_len].copy_from_slice(&self.const_b_leaves);
+            sc.p_hub.resize(h * h, 0.0);
+            sc.p_hub[..h * h].copy_from_slice(&self.const_p_hub);
+            sc.b_hub.resize(h, 0.0);
+            sc.b_hub[..h].copy_from_slice(&self.const_b_hub);
+
+            let mut c_scalar = self.const_c_scalar;
+
+            for m in &self.compiled_members {
+                let r0 = vals[m.r0_val as usize];
+                let (alpha, gamma) = if m.sigma_idx == u32::MAX {
+                    (-HALF_LN_2PI * m.mult, m.mult)
+                } else {
+                    let si = m.sigma_idx as usize;
+                    (sc.sig_alpha[si] * m.mult, sc.sig_gamma[si] * m.mult)
+                };
+                let b_mult = -gamma * r0;
+                c_scalar += alpha - 0.5 * gamma * r0 * r0;
+
+                let hl0 = m.hub_start as usize;
+                let n_hub = m.hub_len as usize;
+                let h_locs = &self.hub_term_locals[hl0..hl0 + n_hub];
+                let h_vals = &self.hub_term_vals[hl0..hl0 + n_hub];
+                for a in 0..n_hub {
+                    let h1 = h_locs[a] as usize;
+                    let c1 = vals[h_vals[a] as usize];
+                    let g1 = gamma * c1;
+                    sc.b_hub[h1] += b_mult * c1;
+                    let p_row = h1 * h;
+                    sc.p_hub[p_row + h1] += g1 * c1;
+                    for b in (a + 1)..n_hub {
+                        let h2 = h_locs[b] as usize;
+                        let prod = g1 * vals[h_vals[b] as usize];
+                        sc.p_hub[p_row + h2] += prod;
+                        sc.p_hub[h2 * h + h1] += prod;
+                    }
+                }
+
+                let ll0 = m.leaf_start as usize;
+                let n_leaf = m.leaf_len as usize;
+                if n_leaf == 1 {
+                    let bi = m.leaf_block as usize;
+                    let r1 = self.leaf_term_locals[ll0] as usize;
+                    let cl = vals[self.leaf_term_vals[ll0] as usize];
+                    let gl = gamma * cl;
+                    let bd = self.leaf_dims[bi];
+                    sc.b_leaves[self.leaf_b_off[bi] + r1] += b_mult * cl;
+                    sc.d_mats[self.leaf_d_off[bi] + r1 * bd + r1] += gl * cl;
+                    if n_hub > 0 {
+                        let c_base = self.leaf_c_off[bi] + r1 * h;
+                        for a in 0..n_hub {
+                            sc.c_mats[c_base + h_locs[a] as usize] += gl * vals[h_vals[a] as usize];
+                        }
+                    }
+                } else if n_leaf > 1 {
+                    let bi = m.leaf_block as usize;
+                    let bd = self.leaf_dims[bi];
+                    let d_off = self.leaf_d_off[bi];
+                    let c_off = self.leaf_c_off[bi];
+                    let b_off = self.leaf_b_off[bi];
+                    let l_locs = &self.leaf_term_locals[ll0..ll0 + n_leaf];
+                    let l_vals = &self.leaf_term_vals[ll0..ll0 + n_leaf];
+                    for a in 0..n_leaf {
+                        let r1 = l_locs[a] as usize;
+                        let c1 = vals[l_vals[a] as usize];
+                        let g1 = gamma * c1;
+                        sc.b_leaves[b_off + r1] += b_mult * c1;
+                        let d_row = d_off + r1 * bd;
+                        sc.d_mats[d_row + r1] += g1 * c1;
+                        for b in (a + 1)..n_leaf {
+                            let r2 = l_locs[b] as usize;
+                            let prod = g1 * vals[l_vals[b] as usize];
+                            sc.d_mats[d_row + r2] += prod;
+                            sc.d_mats[d_off + r2 * bd + r1] += prod;
+                        }
+                        if n_hub > 0 {
+                            let c_row = c_off + r1 * h;
+                            for b in 0..n_hub {
+                                sc.c_mats[c_row + h_locs[b] as usize] +=
+                                    g1 * vals[h_vals[b] as usize];
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !c_scalar.is_finite() {
+                return Ok(FastEval::Ok(c_scalar));
+            }
+
+            sc.y_mats.resize(self.total_c_len, 0.0);
+            sc.u_leaves.resize(self.total_b_len, 0.0);
+            sc.u_leaves[..self.total_b_len].copy_from_slice(&sc.b_leaves[..self.total_b_len]);
+            sc.s_hub.resize(h * h, 0.0);
+            sc.s_hub[..h * h].copy_from_slice(&sc.p_hub[..h * h]);
+            let mut p_hub_diag_max = [1.0_f64; MAX_ARROWHEAD_HUB];
+            for i in 0..h {
+                p_hub_diag_max[i] = sc.p_hub[i * h + i].abs().max(1.0);
+            }
+
+            let mut log_det = 0.0_f64;
+            let mut quad = 0.0_f64;
+            let mut col_buf = [0.0_f64; MAX_ARROWHEAD_BLOCK];
+
+            for bi in 0..self.leaf_blocks.len() {
+                let bd = self.leaf_dims[bi];
+                let d_off = self.leaf_d_off[bi];
+                let b_off = self.leaf_b_off[bi];
+                let l_slice = &mut sc.d_mats[d_off..d_off + bd * bd];
+                let u_slice = &mut sc.u_leaves[b_off..b_off + bd];
+                if bd == 1 {
+                    let d00 = l_slice[0];
+                    if !(d00 > 0.0 && d00.is_finite()) {
+                        return Err(IrError::NotPositiveDefinite(
+                            "non-positive leaf precision in dynamic block arrowhead".into(),
+                        ));
+                    }
+                    let l00 = d00.sqrt();
+                    l_slice[0] = l00;
+                    let inv_l00 = 1.0 / l00;
+                    log_det += 2.0 * l00.ln();
+                    let u0 = u_slice[0] * inv_l00;
+                    u_slice[0] = u0;
+                    quad += u0 * u0;
+                    if h > 0 {
+                        let c_off = self.leaf_c_off[bi];
+                        let c_slice = &sc.c_mats[c_off..c_off + h];
+                        let y_slice = &mut sc.y_mats[c_off..c_off + h];
+                        for col in 0..h {
+                            let yk = c_slice[col] * inv_l00;
+                            y_slice[col] = yk;
+                            sc.b_hub[col] -= yk * u0;
+                        }
+                        for r in 0..h {
+                            let yr = y_slice[r];
+                            let row_off = r * h;
+                            for col in 0..=r {
+                                sc.s_hub[row_off + col] -= yr * y_slice[col];
+                            }
+                        }
+                    }
+                } else {
+                    linalg::cholesky_f64(l_slice, bd)?;
+                    for r in 0..bd {
+                        log_det += 2.0 * l_slice[r * bd + r].ln();
+                    }
+                    linalg::solve_lower(l_slice, bd, u_slice);
+                    for &u_i in u_slice.iter() {
+                        quad += u_i * u_i;
+                    }
+                    if h > 0 {
+                        let c_off = self.leaf_c_off[bi];
+                        let c_slice = &sc.c_mats[c_off..c_off + bd * h];
+                        let y_slice = &mut sc.y_mats[c_off..c_off + bd * h];
+                        for col in 0..h {
+                            for r in 0..bd {
+                                col_buf[r] = c_slice[r * h + col];
+                            }
+                            linalg::solve_lower(l_slice, bd, &mut col_buf[..bd]);
+                            let mut dot_u = 0.0;
+                            for r in 0..bd {
+                                let v = col_buf[r];
+                                y_slice[r * h + col] = v;
+                                dot_u += v * u_slice[r];
+                            }
+                            sc.b_hub[col] -= dot_u;
+                        }
+                        for r in 0..h {
+                            let row_off = r * h;
+                            for col in 0..=r {
+                                let mut s = 0.0;
+                                for k in 0..bd {
+                                    s += y_slice[k * h + r] * y_slice[k * h + col];
+                                }
+                                sc.s_hub[row_off + col] -= s;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if h > 0 {
+                for r in 0..h {
+                    for col in (r + 1)..h {
+                        sc.s_hub[r * h + col] = sc.s_hub[col * h + r];
+                    }
+                    let dv = sc.s_hub[r * h + r];
+                    if !dv.is_finite() || dv <= 1e-12 * p_hub_diag_max[r] {
+                        return Ok(FastEval::Fallback);
+                    }
+                }
+                linalg::cholesky_f64(&mut sc.s_hub[..h * h], h)?;
+                for i in 0..h {
+                    log_det += 2.0 * sc.s_hub[i * h + i].ln();
+                }
+                linalg::solve_lower(&sc.s_hub[..h * h], h, &mut sc.b_hub[..h]);
+                for &u_i in &sc.b_hub[..h] {
+                    quad += u_i * u_i;
+                }
+            }
+
+            #[allow(clippy::cast_precision_loss)]
+            let value = c_scalar + 0.5 * quad + (d as f64) * HALF_LN_2PI - 0.5 * log_det;
+            Ok(FastEval::Ok(value))
+        })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn eval_val_grad(&self, src: &dyn SlotSource<f64>) -> IrResult<FastEval<(f64, FastSlotGrads)>> {
+        let mut grads = FastSlotGrads::new();
+        match self.eval_val_grad_into(src, &mut grads)? {
+            FastEval::Ok(v) => Ok(FastEval::Ok((v, grads))),
+            FastEval::Fallback => Ok(FastEval::Fallback),
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn eval_val_grad_into<S: SlotGradSink + ?Sized>(
+        &self,
+        src: &dyn SlotSource<f64>,
+        grads: &mut S,
+    ) -> IrResult<FastEval<f64>> {
+        with_dyn_arrow_scratch(self.program.id(), |sc| {
+            self.eval_val_grad_with_scratch(src, sc, grads)
+        })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn eval_val_grad_with_scratch<S: SlotGradSink + ?Sized>(
+        &self,
+        src: &dyn SlotSource<f64>,
+        sc: &mut DynamicArrowScratch,
+        grads: &mut S,
+    ) -> IrResult<FastEval<f64>> {
+        let d = self.dim;
+        let h = self.h_dim;
+
+        // Single SIMD-batched forward pass over all deduplicated member expressions.
+        self.program
+            .forward_mode::<true>(&mut sc.prog_scratch, |slots| {
+                for (dst, &gs) in slots.iter_mut().zip(&self.used_slots) {
+                    *dst = src.slot(gs);
+                }
+            });
+        let vals = &sc.prog_scratch.vals;
+
+        // Evaluate deduplicated Normal scale parameters once per unique sigma expression.
+        let n_sig = self.unique_sigma_vals.len();
+        sc.sig_alpha.resize(n_sig, 0.0);
+        sc.sig_gamma.resize(n_sig, 0.0);
+        sc.sig_inv_s.resize(n_sig, 0.0);
+        for (si, &s_val) in self.unique_sigma_vals.iter().enumerate() {
+            let s = vals[s_val as usize];
+            if !(s > 0.0 && s.is_finite()) {
+                return Ok(FastEval::Ok(f64::NEG_INFINITY));
+            }
+            let inv_s = 1.0 / s;
+            let gamma = inv_s * inv_s;
+            if !gamma.is_finite() {
+                return Ok(FastEval::Ok(f64::NEG_INFINITY));
+            }
+            sc.sig_inv_s[si] = inv_s;
+            sc.sig_gamma[si] = gamma;
+            sc.sig_alpha[si] = -s.ln() - HALF_LN_2PI;
+        }
+
+        sc.d_mats.resize(self.total_d_len, 0.0);
+        sc.d_mats[..self.total_d_len].copy_from_slice(&self.const_d_mats);
+        sc.c_mats.resize(self.total_c_len, 0.0);
+        sc.c_mats[..self.total_c_len].copy_from_slice(&self.const_c_mats);
+        sc.b_leaves.resize(self.total_b_len, 0.0);
+        sc.b_leaves[..self.total_b_len].copy_from_slice(&self.const_b_leaves);
+        sc.p_hub.resize(h * h, 0.0);
+        sc.p_hub[..h * h].copy_from_slice(&self.const_p_hub);
+        sc.b_hub.resize(h, 0.0);
+        sc.b_hub[..h].copy_from_slice(&self.const_b_hub);
+
+        let mut c_scalar = self.const_c_scalar;
+
+        // Branchless assembly of compact arrowhead quadratic form from precomputed Program values.
+        for m in &self.compiled_members {
+            let r0 = vals[m.r0_val as usize];
+            let (alpha, gamma) = if m.sigma_idx == u32::MAX {
+                (-HALF_LN_2PI * m.mult, m.mult)
+            } else {
+                let si = m.sigma_idx as usize;
+                (sc.sig_alpha[si] * m.mult, sc.sig_gamma[si] * m.mult)
+            };
+            let b_mult = -gamma * r0;
+            c_scalar += alpha - 0.5 * gamma * r0 * r0;
+
+            let hl0 = m.hub_start as usize;
+            let hl1 = hl0 + m.hub_len as usize;
+            let h_locs = &self.hub_term_locals[hl0..hl1];
+            let h_vals = &self.hub_term_vals[hl0..hl1];
+            let n_hub = h_locs.len();
+
+            // Hub-hub precision & linear terms (symmetric lower/upper accumulated in full).
+            for a in 0..n_hub {
+                let h1 = h_locs[a] as usize;
+                let c1 = vals[h_vals[a] as usize];
+                let g1 = gamma * c1;
+                sc.b_hub[h1] += b_mult * c1;
+                let p_row = h1 * h;
+                sc.p_hub[p_row + h1] += g1 * c1;
+                for b in (a + 1)..n_hub {
+                    let h2 = h_locs[b] as usize;
+                    let prod = g1 * vals[h_vals[b] as usize];
+                    sc.p_hub[p_row + h2] += prod;
+                    sc.p_hub[h2 * h + h1] += prod;
+                }
+            }
+
+            let ll0 = m.leaf_start as usize;
+            let n_leaf = m.leaf_len as usize;
+            if n_leaf == 1 {
+                let bi = m.leaf_block as usize;
+                let r1 = self.leaf_term_locals[ll0] as usize;
+                let cl = vals[self.leaf_term_vals[ll0] as usize];
+                let gl = gamma * cl;
+                let bd = self.leaf_dims[bi];
+                sc.b_leaves[self.leaf_b_off[bi] + r1] += b_mult * cl;
+                sc.d_mats[self.leaf_d_off[bi] + r1 * bd + r1] += gl * cl;
+                if n_hub > 0 {
+                    let c_base = self.leaf_c_off[bi] + r1 * h;
+                    for a in 0..n_hub {
+                        sc.c_mats[c_base + h_locs[a] as usize] += gl * vals[h_vals[a] as usize];
+                    }
+                }
+            } else if n_leaf > 1 {
+                let bi = m.leaf_block as usize;
+                let bd = self.leaf_dims[bi];
+                let d_off = self.leaf_d_off[bi];
+                let c_off = self.leaf_c_off[bi];
+                let b_off = self.leaf_b_off[bi];
+                let l_locs = &self.leaf_term_locals[ll0..ll0 + n_leaf];
+                let l_vals = &self.leaf_term_vals[ll0..ll0 + n_leaf];
+                for a in 0..n_leaf {
+                    let r1 = l_locs[a] as usize;
+                    let c1 = vals[l_vals[a] as usize];
+                    let g1 = gamma * c1;
+                    sc.b_leaves[b_off + r1] += b_mult * c1;
+                    let d_row = d_off + r1 * bd;
+                    sc.d_mats[d_row + r1] += g1 * c1;
+                    for b in (a + 1)..n_leaf {
+                        let r2 = l_locs[b] as usize;
+                        let prod = g1 * vals[l_vals[b] as usize];
+                        sc.d_mats[d_row + r2] += prod;
+                        sc.d_mats[d_off + r2 * bd + r1] += prod;
+                    }
+                    if n_hub > 0 {
+                        let c_row = c_off + r1 * h;
+                        for b in 0..n_hub {
+                            sc.c_mats[c_row + h_locs[b] as usize] += g1 * vals[h_vals[b] as usize];
+                        }
+                    }
+                }
+            }
+        }
+
+        if !c_scalar.is_finite() {
+            return Ok(FastEval::Ok(c_scalar));
+        }
+
+        // Factor leaf blocks D_j = L_j L_j^T and accumulate Schur complement into S_hub.
+        sc.y_mats.resize(self.total_c_len, 0.0);
+        sc.u_leaves.resize(self.total_b_len, 0.0);
+        sc.u_leaves[..self.total_b_len].copy_from_slice(&sc.b_leaves[..self.total_b_len]);
+        sc.s_hub.resize(h * h, 0.0);
+        sc.s_hub[..h * h].copy_from_slice(&sc.p_hub[..h * h]);
+        let mut p_hub_diag_max = [1.0_f64; MAX_ARROWHEAD_HUB];
+        for i in 0..h {
+            p_hub_diag_max[i] = sc.p_hub[i * h + i].abs().max(1.0);
+        }
+
+        let mut log_det = 0.0_f64;
+        let mut quad = 0.0_f64;
+        let mut col_buf = [0.0_f64; MAX_ARROWHEAD_BLOCK];
+
+        for bi in 0..self.leaf_blocks.len() {
+            let bd = self.leaf_dims[bi];
+            let d_off = self.leaf_d_off[bi];
+            let b_off = self.leaf_b_off[bi];
+            let l_slice = &mut sc.d_mats[d_off..d_off + bd * bd];
+            let u_slice = &mut sc.u_leaves[b_off..b_off + bd];
+            if bd == 1 {
+                let d00 = l_slice[0];
+                if !(d00 > 0.0 && d00.is_finite()) {
+                    return Err(IrError::NotPositiveDefinite(
+                        "non-positive leaf precision in dynamic block arrowhead".into(),
+                    ));
+                }
+                let l00 = d00.sqrt();
+                l_slice[0] = l00;
+                let inv_l00 = 1.0 / l00;
+                log_det += 2.0 * l00.ln();
+                let u0 = u_slice[0] * inv_l00;
+                u_slice[0] = u0;
+                quad += u0 * u0;
+                if h > 0 {
+                    let c_off = self.leaf_c_off[bi];
+                    let c_slice = &sc.c_mats[c_off..c_off + h];
+                    let y_slice = &mut sc.y_mats[c_off..c_off + h];
+                    for col in 0..h {
+                        let yk = c_slice[col] * inv_l00;
+                        y_slice[col] = yk;
+                        sc.b_hub[col] -= yk * u0;
+                    }
+                    for r in 0..h {
+                        let yr = y_slice[r];
+                        let row_off = r * h;
+                        for col in 0..=r {
+                            sc.s_hub[row_off + col] -= yr * y_slice[col];
+                        }
+                    }
+                }
+            } else {
+                linalg::cholesky_f64(l_slice, bd)?;
+                for r in 0..bd {
+                    log_det += 2.0 * l_slice[r * bd + r].ln();
+                }
+                linalg::solve_lower(l_slice, bd, u_slice);
+                for &u_i in u_slice.iter() {
+                    quad += u_i * u_i;
+                }
+                if h > 0 {
+                    let c_off = self.leaf_c_off[bi];
+                    let c_slice = &sc.c_mats[c_off..c_off + bd * h];
+                    let y_slice = &mut sc.y_mats[c_off..c_off + bd * h];
+                    for col in 0..h {
+                        for r in 0..bd {
+                            col_buf[r] = c_slice[r * h + col];
+                        }
+                        linalg::solve_lower(l_slice, bd, &mut col_buf[..bd]);
+                        let mut dot_u = 0.0;
+                        for r in 0..bd {
+                            let v = col_buf[r];
+                            y_slice[r * h + col] = v;
+                            dot_u += v * u_slice[r];
+                        }
+                        sc.b_hub[col] -= dot_u;
+                    }
+                    for r in 0..h {
+                        let row_off = r * h;
+                        for col in 0..=r {
+                            let mut s = 0.0;
+                            for k in 0..bd {
+                                s += y_slice[k * h + r] * y_slice[k * h + col];
+                            }
+                            sc.s_hub[row_off + col] -= s;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Factor hub Schur complement `S_hub = L_H L_H^T` with #391 cancellation guard.
+        sc.w_hub.resize(h, 0.0);
+        sc.sigma_hub.resize(h * h, 0.0);
+        if h > 0 {
+            for r in 0..h {
+                for col in (r + 1)..h {
+                    sc.s_hub[r * h + col] = sc.s_hub[col * h + r];
+                }
+                let dv = sc.s_hub[r * h + r];
+                if !dv.is_finite() || dv <= 1e-12 * p_hub_diag_max[r] {
+                    return Ok(FastEval::Fallback);
+                }
+            }
+            linalg::cholesky_f64(&mut sc.s_hub[..h * h], h)?;
+            for i in 0..h {
+                log_det += 2.0 * sc.s_hub[i * h + i].ln();
+            }
+            linalg::solve_lower(&sc.s_hub[..h * h], h, &mut sc.b_hub[..h]);
+            for &u_i in &sc.b_hub[..h] {
+                quad += u_i * u_i;
+            }
+            sc.w_hub[..h].copy_from_slice(&sc.b_hub[..h]);
+            linalg::solve_upper_t(&sc.s_hub[..h * h], h, &mut sc.w_hub[..h]);
+            linalg::chol_inverse_sym(&sc.s_hub[..h * h], h, &mut sc.sigma_hub[..h * h]);
+        }
+
+        #[allow(clippy::cast_precision_loss)]
+        let value = c_scalar + 0.5 * quad + (d as f64) * HALF_LN_2PI - 0.5 * log_det;
+
+        // Compute exact conditional mean `w` and Takahashi/Schur selected inverse blocks
+        // `(P^{-1})_{HH} = sigma_hub`, `(P^{-1})_{jH} = sigma_jh`, `(P^{-1})_{jj} = sigma_jj`.
+        sc.w_full.resize(d, 0.0);
+        for (hi, &hc) in self.hub_coords.iter().enumerate() {
+            sc.w_full[hc] = sc.w_hub[hi];
+        }
+        sc.k_mats.resize(self.total_c_len, 0.0);
+        sc.sigma_jh.resize(self.total_c_len, 0.0);
+        sc.sigma_jj.resize(self.total_d_len, 0.0);
+        let mut d_inv_buf = [0.0_f64; MAX_ARROWHEAD_BLOCK * MAX_ARROWHEAD_BLOCK];
+
+        for bi in 0..self.leaf_blocks.len() {
+            let bd = self.leaf_dims[bi];
+            let d_off = self.leaf_d_off[bi];
+            let b_off = self.leaf_b_off[bi];
+            let l_slice = &sc.d_mats[d_off..d_off + bd * bd];
+            let u_slice = &sc.u_leaves[b_off..b_off + bd];
+            let sjj_slice = &mut sc.sigma_jj[d_off..d_off + bd * bd];
+            if bd == 1 {
+                let l00 = l_slice[0];
+                let inv_l00 = 1.0 / l00;
+                let inv_d00 = inv_l00 * inv_l00;
+                let mut rhs = u_slice[0];
+                let mut extra_var = 0.0;
+                if h > 0 {
+                    let c_off = self.leaf_c_off[bi];
+                    let y_slice = &sc.y_mats[c_off..c_off + h];
+                    let k_slice = &mut sc.k_mats[c_off..c_off + h];
+                    let sjh_slice = &mut sc.sigma_jh[c_off..c_off + h];
+                    for col in 0..h {
+                        rhs -= y_slice[col] * sc.w_hub[col];
+                        k_slice[col] = y_slice[col] * inv_l00;
+                    }
+                    for col in 0..h {
+                        let sh_col = &sc.sigma_hub[col * h..(col + 1) * h];
+                        let mut acc = 0.0;
+                        for r in 0..h {
+                            acc += k_slice[r] * sh_col[r];
+                        }
+                        sjh_slice[col] = -acc;
+                        extra_var += acc * k_slice[col];
+                    }
+                }
+                sc.w_full[self.leaf_blocks[bi][0]] = rhs * inv_l00;
+                sjj_slice[0] = inv_d00 + extra_var;
+            } else {
+                let mut wj = [0.0_f64; MAX_ARROWHEAD_BLOCK];
+                wj[..bd].copy_from_slice(u_slice);
+                linalg::chol_inverse_sym(l_slice, bd, &mut d_inv_buf[..bd * bd]);
+                sjj_slice.copy_from_slice(&d_inv_buf[..bd * bd]);
+                if h > 0 {
+                    let c_off = self.leaf_c_off[bi];
+                    let y_slice = &sc.y_mats[c_off..c_off + bd * h];
+                    let k_slice = &mut sc.k_mats[c_off..c_off + bd * h];
+                    let sjh_slice = &mut sc.sigma_jh[c_off..c_off + bd * h];
+                    for r in 0..bd {
+                        let mut yw = 0.0;
+                        for col in 0..h {
+                            yw += y_slice[r * h + col] * sc.w_hub[col];
+                        }
+                        wj[r] -= yw;
+                    }
+                    for col in 0..h {
+                        for r in 0..bd {
+                            col_buf[r] = y_slice[r * h + col];
+                        }
+                        linalg::solve_upper_t(l_slice, bd, &mut col_buf[..bd]);
+                        for r in 0..bd {
+                            k_slice[r * h + col] = col_buf[r];
+                        }
+                    }
+                    for r in 0..bd {
+                        for col in 0..h {
+                            let sh_col = &sc.sigma_hub[col * h..(col + 1) * h];
+                            let mut acc = 0.0;
+                            for p in 0..h {
+                                acc += k_slice[r * h + p] * sh_col[p];
+                            }
+                            sjh_slice[r * h + col] = -acc;
+                        }
+                    }
+                    for r1 in 0..bd {
+                        for r2 in 0..=r1 {
+                            let mut acc = 0.0;
+                            for col in 0..h {
+                                acc -= sjh_slice[r1 * h + col] * k_slice[r2 * h + col];
+                            }
+                            sjj_slice[r1 * bd + r2] += acc;
+                            if r1 != r2 {
+                                sjj_slice[r2 * bd + r1] += acc;
+                            }
+                        }
+                    }
+                }
+                linalg::solve_upper_t(l_slice, bd, &mut wj[..bd]);
+                for (li, &c) in self.leaf_blocks[bi].iter().enumerate() {
+                    sc.w_full[c] = wj[li];
+                }
+            }
+        }
+
+        // Seed Fisher-identity adjoints directly into the shared Program's adjoint buffer, then
+        // run ONE SIMD-batched reverse pass back to `used_slots`.
+        self.program.clear_adjoints(&mut sc.prog_scratch);
+        sc.sig_d_alpha.resize(n_sig, 0.0);
+        sc.sig_d_alpha[..n_sig].fill(0.0);
+        sc.sig_d_gamma.resize(n_sig, 0.0);
+        sc.sig_d_gamma[..n_sig].fill(0.0);
+
+        let vals = &sc.prog_scratch.vals;
+        let adj = &mut sc.prog_scratch.adj;
+        let w_full = &sc.w_full[..d];
+        let sigma_hub = &sc.sigma_hub[..h * h];
+        let sigma_jh = &sc.sigma_jh[..self.total_c_len];
+        let sigma_jj = &sc.sigma_jj[..self.total_d_len];
+        let leaf_dims = &self.leaf_dims;
+        let leaf_d_off = &self.leaf_d_off;
+        let leaf_c_off = &self.leaf_c_off;
+
+        for m in &self.compiled_members {
+            let r0 = vals[m.r0_val as usize];
+            let gamma_eff = if m.sigma_idx == u32::MAX {
+                m.mult
+            } else {
+                sc.sig_gamma[m.sigma_idx as usize] * m.mult
+            };
+            let ll0 = m.leaf_start as usize;
+            let n_leaf = m.leaf_len as usize;
+            let hl0 = m.hub_start as usize;
+            let n_hub = m.hub_len as usize;
+            let h_coords = &self.hub_term_coords[hl0..hl0 + n_hub];
+            let h_locs = &self.hub_term_locals[hl0..hl0 + n_hub];
+            let h_vals = &self.hub_term_vals[hl0..hl0 + n_hub];
+
+            let mut r_mu = r0;
+            for a in 0..n_hub {
+                r_mu += vals[h_vals[a] as usize] * w_full[h_coords[a] as usize];
+            }
+
+            let mut quad_var = 0.0_f64;
+            if n_leaf == 1 {
+                let bi = m.leaf_block as usize;
+                let r1 = self.leaf_term_locals[ll0] as usize;
+                let c_leaf = vals[self.leaf_term_vals[ll0] as usize];
+                let w_leaf = w_full[self.leaf_term_coords[ll0] as usize];
+                r_mu += c_leaf * w_leaf;
+                let jj_val = sigma_jj[leaf_d_off[bi] + r1 * leaf_dims[bi] + r1];
+                let jh_row = leaf_c_off[bi] + r1 * h;
+                let mut sc_leaf = jj_val * c_leaf;
+                for a in 0..n_hub {
+                    let h1 = h_locs[a] as usize;
+                    let ch = vals[h_vals[a] as usize];
+                    let sjh_v = sigma_jh[jh_row + h1];
+                    sc_leaf += sjh_v * ch;
+                    let mut sc_h = sjh_v * c_leaf;
+                    let hh_row = h1 * h;
+                    for b in 0..n_hub {
+                        sc_h += sigma_hub[hh_row + h_locs[b] as usize] * vals[h_vals[b] as usize];
+                    }
+                    quad_var += ch * sc_h;
+                    adj[h_vals[a] as usize] -=
+                        gamma_eff * (r_mu * w_full[h_coords[a] as usize] + sc_h);
+                }
+                quad_var += c_leaf * sc_leaf;
+                adj[self.leaf_term_vals[ll0] as usize] -= gamma_eff * (r_mu * w_leaf + sc_leaf);
+            } else if n_leaf == 0 {
+                for a in 0..n_hub {
+                    let h1 = h_locs[a] as usize;
+                    let ch = vals[h_vals[a] as usize];
+                    let hh_row = h1 * h;
+                    let mut sc_h = 0.0_f64;
+                    for b in 0..n_hub {
+                        sc_h += sigma_hub[hh_row + h_locs[b] as usize] * vals[h_vals[b] as usize];
+                    }
+                    quad_var += ch * sc_h;
+                    adj[h_vals[a] as usize] -=
+                        gamma_eff * (r_mu * w_full[h_coords[a] as usize] + sc_h);
+                }
+            } else {
+                let bi = m.leaf_block as usize;
+                let bd = leaf_dims[bi];
+                let d_off = leaf_d_off[bi];
+                let c_off = leaf_c_off[bi];
+                let l_coords = &self.leaf_term_coords[ll0..ll0 + n_leaf];
+                let l_locs = &self.leaf_term_locals[ll0..ll0 + n_leaf];
+                let l_vals = &self.leaf_term_vals[ll0..ll0 + n_leaf];
+                for a in 0..n_leaf {
+                    r_mu += vals[l_vals[a] as usize] * w_full[l_coords[a] as usize];
+                }
+                for a in 0..n_leaf {
+                    let r1 = l_locs[a] as usize;
+                    let c1 = vals[l_vals[a] as usize];
+                    let jj_row = d_off + r1 * bd;
+                    let jh_row = c_off + r1 * h;
+                    let mut sc_l = 0.0_f64;
+                    for b in 0..n_leaf {
+                        sc_l += sigma_jj[jj_row + l_locs[b] as usize] * vals[l_vals[b] as usize];
+                    }
+                    for b in 0..n_hub {
+                        sc_l += sigma_jh[jh_row + h_locs[b] as usize] * vals[h_vals[b] as usize];
+                    }
+                    quad_var += c1 * sc_l;
+                    adj[l_vals[a] as usize] -=
+                        gamma_eff * (r_mu * w_full[l_coords[a] as usize] + sc_l);
+                }
+                for a in 0..n_hub {
+                    let h1 = h_locs[a] as usize;
+                    let ch = vals[h_vals[a] as usize];
+                    let hh_row = h1 * h;
+                    let mut sc_h = 0.0_f64;
+                    for b in 0..n_leaf {
+                        let r2 = l_locs[b] as usize;
+                        sc_h += sigma_jh[c_off + r2 * h + h1] * vals[l_vals[b] as usize];
+                    }
+                    for b in 0..n_hub {
+                        sc_h += sigma_hub[hh_row + h_locs[b] as usize] * vals[h_vals[b] as usize];
+                    }
+                    quad_var += ch * sc_h;
+                    adj[h_vals[a] as usize] -=
+                        gamma_eff * (r_mu * w_full[h_coords[a] as usize] + sc_h);
+                }
+            }
+            adj[m.r0_val as usize] -= gamma_eff * r_mu;
+            if m.sigma_idx != u32::MAX {
+                let si = m.sigma_idx as usize;
+                sc.sig_d_alpha[si] += m.mult;
+                sc.sig_d_gamma[si] -= 0.5 * m.mult * (r_mu * r_mu + quad_var);
+            }
+        }
+
+        for (si, &s_val) in self.unique_sigma_vals.iter().enumerate() {
+            let d_s = -(sc.sig_d_alpha[si] + 2.0 * sc.sig_gamma[si] * sc.sig_d_gamma[si])
+                * sc.sig_inv_s[si];
+            adj[s_val as usize] += d_s;
+        }
+
+        self.program.reverse(&mut sc.prog_scratch);
+        let slot_adjs = &sc.prog_scratch.adj[..self.used_slots.len()];
+        for (&gs, &g) in self.used_slots.iter().zip(slot_adjs) {
+            grads.add_grad(gs, g);
+        }
+        Ok(FastEval::Ok(value))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn sample_conditional(
+        &self,
+        src: &dyn SlotSource<f64>,
+        rng: &mut Substream,
+    ) -> IrResult<Vec<f64>> {
+        with_dyn_arrow_scratch(self.program.id(), |sc| {
+            self.sample_conditional_with_scratch(src, rng, sc)
+        })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn sample_conditional_with_scratch(
+        &self,
+        src: &dyn SlotSource<f64>,
+        rng: &mut Substream,
+        sc: &mut DynamicArrowScratch,
+    ) -> IrResult<Vec<f64>> {
+        let d = self.dim;
+        let h = self.h_dim;
+
+        self.program
+            .forward_mode::<false>(&mut sc.prog_scratch, |slots| {
+                for (dst, &gs) in slots.iter_mut().zip(&self.used_slots) {
+                    *dst = src.slot(gs);
+                }
+            });
+        let vals = &sc.prog_scratch.vals;
+        let n_sig = self.unique_sigma_vals.len();
+        sc.sig_gamma.resize(n_sig, 0.0);
+        for (si, &s_val) in self.unique_sigma_vals.iter().enumerate() {
+            let s = vals[s_val as usize];
+            if !(s > 0.0 && s.is_finite()) {
+                return Err(IrError::NotPositiveDefinite(
+                    "non-positive scale in dynamic block arrowhead conditional sample".into(),
+                ));
+            }
+            sc.sig_gamma[si] = 1.0 / (s * s);
+        }
+
+        sc.d_mats.resize(self.total_d_len, 0.0);
+        sc.d_mats[..self.total_d_len].copy_from_slice(&self.const_d_mats);
+        sc.c_mats.resize(self.total_c_len, 0.0);
+        sc.c_mats[..self.total_c_len].copy_from_slice(&self.const_c_mats);
+        sc.u_leaves.resize(self.total_b_len, 0.0);
+        sc.u_leaves[..self.total_b_len].copy_from_slice(&self.const_b_leaves);
+        sc.s_hub.resize(h * h, 0.0);
+        sc.s_hub[..h * h].copy_from_slice(&self.const_p_hub);
+        sc.b_hub.resize(h, 0.0);
+        sc.b_hub[..h].copy_from_slice(&self.const_b_hub);
+
+        for m in &self.compiled_members {
+            let r0 = vals[m.r0_val as usize];
+            let gamma = if m.sigma_idx == u32::MAX {
+                m.mult
+            } else {
+                sc.sig_gamma[m.sigma_idx as usize] * m.mult
+            };
+            let b_mult = -gamma * r0;
+            let hl0 = m.hub_start as usize;
+            let n_hub = m.hub_len as usize;
+            let h_locs = &self.hub_term_locals[hl0..hl0 + n_hub];
+            let h_vals = &self.hub_term_vals[hl0..hl0 + n_hub];
+            for a in 0..n_hub {
+                let h1 = h_locs[a] as usize;
+                let c1 = vals[h_vals[a] as usize];
+                let g1 = gamma * c1;
+                sc.b_hub[h1] += b_mult * c1;
+                let p_row = h1 * h;
+                sc.s_hub[p_row + h1] += g1 * c1;
+                for b in (a + 1)..n_hub {
+                    let h2 = h_locs[b] as usize;
+                    let prod = g1 * vals[h_vals[b] as usize];
+                    sc.s_hub[p_row + h2] += prod;
+                    sc.s_hub[h2 * h + h1] += prod;
+                }
+            }
+            let ll0 = m.leaf_start as usize;
+            let n_leaf = m.leaf_len as usize;
+            if n_leaf == 1 {
+                let bi = m.leaf_block as usize;
+                let r1 = self.leaf_term_locals[ll0] as usize;
+                let cl = vals[self.leaf_term_vals[ll0] as usize];
+                let gl = gamma * cl;
+                let bd = self.leaf_dims[bi];
+                sc.u_leaves[self.leaf_b_off[bi] + r1] += b_mult * cl;
+                sc.d_mats[self.leaf_d_off[bi] + r1 * bd + r1] += gl * cl;
+                if n_hub > 0 {
+                    let c_base = self.leaf_c_off[bi] + r1 * h;
+                    for a in 0..n_hub {
+                        sc.c_mats[c_base + h_locs[a] as usize] += gl * vals[h_vals[a] as usize];
+                    }
+                }
+            } else if n_leaf > 1 {
+                let bi = m.leaf_block as usize;
+                let bd = self.leaf_dims[bi];
+                let d_off = self.leaf_d_off[bi];
+                let c_off = self.leaf_c_off[bi];
+                let b_off = self.leaf_b_off[bi];
+                let l_locs = &self.leaf_term_locals[ll0..ll0 + n_leaf];
+                let l_vals = &self.leaf_term_vals[ll0..ll0 + n_leaf];
+                for a in 0..n_leaf {
+                    let r1 = l_locs[a] as usize;
+                    let c1 = vals[l_vals[a] as usize];
+                    let g1 = gamma * c1;
+                    sc.u_leaves[b_off + r1] += b_mult * c1;
+                    let d_row = d_off + r1 * bd;
+                    sc.d_mats[d_row + r1] += g1 * c1;
+                    for b in (a + 1)..n_leaf {
+                        let r2 = l_locs[b] as usize;
+                        let prod = g1 * vals[l_vals[b] as usize];
+                        sc.d_mats[d_row + r2] += prod;
+                        sc.d_mats[d_off + r2 * bd + r1] += prod;
+                    }
+                    if n_hub > 0 {
+                        let c_row = c_off + r1 * h;
+                        for b in 0..n_hub {
+                            sc.c_mats[c_row + h_locs[b] as usize] += g1 * vals[h_vals[b] as usize];
+                        }
+                    }
+                }
+            }
+        }
+
+        sc.y_mats.resize(self.total_c_len, 0.0);
+        let mut col_buf = [0.0_f64; MAX_ARROWHEAD_BLOCK];
+
+        for bi in 0..self.leaf_blocks.len() {
+            let bd = self.leaf_dims[bi];
+            let d_off = self.leaf_d_off[bi];
+            let b_off = self.leaf_b_off[bi];
+            let l_slice = &mut sc.d_mats[d_off..d_off + bd * bd];
+            let u_slice = &mut sc.u_leaves[b_off..b_off + bd];
+            if bd == 1 {
+                let d00 = l_slice[0];
+                if !(d00 > 0.0 && d00.is_finite()) {
+                    return Err(IrError::NotPositiveDefinite(
+                        "non-positive leaf precision in dynamic block arrowhead".into(),
+                    ));
+                }
+                let l00 = d00.sqrt();
+                l_slice[0] = l00;
+                let inv_l00 = 1.0 / l00;
+                u_slice[0] *= inv_l00;
+                let u0 = u_slice[0];
+                if h > 0 {
+                    let c_off = self.leaf_c_off[bi];
+                    let c_slice = &sc.c_mats[c_off..c_off + h];
+                    let y_slice = &mut sc.y_mats[c_off..c_off + h];
+                    for col in 0..h {
+                        let yk = c_slice[col] * inv_l00;
+                        y_slice[col] = yk;
+                        sc.b_hub[col] -= yk * u0;
+                    }
+                    for r in 0..h {
+                        for col in 0..=r {
+                            sc.s_hub[r * h + col] -= y_slice[r] * y_slice[col];
+                        }
+                    }
+                }
+            } else {
+                linalg::cholesky_f64(l_slice, bd)?;
+                linalg::solve_lower(l_slice, bd, u_slice);
+                if h > 0 {
+                    let c_off = self.leaf_c_off[bi];
+                    let c_slice = &sc.c_mats[c_off..c_off + bd * h];
+                    let y_slice = &mut sc.y_mats[c_off..c_off + bd * h];
+                    for col in 0..h {
+                        for r in 0..bd {
+                            col_buf[r] = c_slice[r * h + col];
+                        }
+                        linalg::solve_lower(l_slice, bd, &mut col_buf[..bd]);
+                        let mut dot_u = 0.0;
+                        for r in 0..bd {
+                            let v = col_buf[r];
+                            y_slice[r * h + col] = v;
+                            dot_u += v * u_slice[r];
+                        }
+                        sc.b_hub[col] -= dot_u;
+                    }
+                    for r in 0..h {
+                        for col in 0..=r {
+                            let mut s = 0.0;
+                            for k in 0..bd {
+                                s += y_slice[k * h + r] * y_slice[k * h + col];
+                            }
+                            sc.s_hub[r * h + col] -= s;
+                        }
+                    }
+                }
+            }
+        }
+
+        sc.w_hub.resize(h, 0.0);
+        if h > 0 {
+            for r in 0..h {
+                for col in (r + 1)..h {
+                    sc.s_hub[r * h + col] = sc.s_hub[col * h + r];
+                }
+            }
+            linalg::cholesky_f64(&mut sc.s_hub[..h * h], h)?;
+            linalg::solve_lower(&sc.s_hub[..h * h], h, &mut sc.b_hub[..h]);
+            for i in 0..h {
+                sc.w_hub[i] = sc.b_hub[i] + rng.normal_f64();
+            }
+            linalg::solve_upper_t(&sc.s_hub[..h * h], h, &mut sc.w_hub[..h]);
+        }
+
+        let mut out = vec![0.0_f64; d];
+        for (hi, &hc) in self.hub_coords.iter().enumerate() {
+            out[hc] = sc.w_hub[hi];
+        }
+        for bi in 0..self.leaf_blocks.len() {
+            let bd = self.leaf_dims[bi];
+            let d_off = self.leaf_d_off[bi];
+            let b_off = self.leaf_b_off[bi];
+            let l_slice = &sc.d_mats[d_off..d_off + bd * bd];
+            let u_slice = &sc.u_leaves[b_off..b_off + bd];
+            if bd == 1 {
+                let mut rhs = u_slice[0] + rng.normal_f64();
+                if h > 0 {
+                    let c_off = self.leaf_c_off[bi];
+                    let y_slice = &sc.y_mats[c_off..c_off + h];
+                    for col in 0..h {
+                        rhs -= y_slice[col] * sc.w_hub[col];
+                    }
+                }
+                out[self.leaf_blocks[bi][0]] = rhs / l_slice[0];
+            } else {
+                let mut rhs = [0.0_f64; MAX_ARROWHEAD_BLOCK];
+                for r in 0..bd {
+                    let mut v = u_slice[r] + rng.normal_f64();
+                    if h > 0 {
+                        let c_off = self.leaf_c_off[bi];
+                        let y_slice = &sc.y_mats[c_off..c_off + bd * h];
+                        for col in 0..h {
+                            v -= y_slice[r * h + col] * sc.w_hub[col];
+                        }
+                    }
+                    rhs[r] = v;
+                }
+                linalg::solve_upper_t(l_slice, bd, &mut rhs[..bd]);
+                for (li, &c) in self.leaf_blocks[bi].iter().enumerate() {
+                    out[c] = rhs[li];
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+// ---------------------------------------------------------------------------------------
 // Unified compiled fast-path dispatch + lock-free thread-local + shared cache
 // ---------------------------------------------------------------------------------------
 
@@ -4796,6 +7387,7 @@ enum CompiledFastPathInner {
     SpectralTwoGroup(Box<SpectralTwoGroup>),
     BlockArrowhead(BlockArrowhead),
     MultiGroup(HoistedMultiGroup),
+    DynamicBlockArrowhead(Box<DynamicBlockArrowhead>),
 }
 
 #[derive(Clone, Debug)]
@@ -4807,25 +7399,36 @@ impl CompiledFastPath {
             CompiledFastPathInner::SpectralTwoGroup(_) => "spectral_2group",
             CompiledFastPathInner::BlockArrowhead(_) => "block_arrowhead",
             CompiledFastPathInner::MultiGroup(_) => "multigroup_hoisted",
+            CompiledFastPathInner::DynamicBlockArrowhead(_) => "dynamic_block_arrowhead",
         }
     }
 
     pub(crate) fn compile(spec: &GaussianMarginalSpec) -> Option<Self> {
-        let form = extract_hoisted_form(spec)?;
-        // Priority:
-        // 1. Spectral 2-Group when K == 2 (and d <= 256).
-        // 2. Block-Arrowhead Schur when leaf blocks b_j <= 8 and hub H <= 16.
-        // 3. Pre-Hoisted Multi-Group with diagonal-inverse trace identity.
-        if form.groups.len() == 2
-            && form.dim <= 256
-            && let Some(sp) = try_build_spectral(&form)
-        {
-            return Some(Self(CompiledFastPathInner::SpectralTwoGroup(Box::new(sp))));
+        if let Some(form) = extract_hoisted_form(spec) {
+            let any_coord_scales = form.groups.iter().any(|g| !g.coord_scales.is_empty());
+            // Priority:
+            // 1. Spectral 2-Group when K == 2 (and d <= 256, constant design).
+            // 2. Block-Arrowhead Schur when leaf blocks b_j <= 8 and hub H <= 16 (constant design).
+            // 3. Pre-Hoisted Multi-Group (constant design or per-coord parameter-scaled).
+            if !any_coord_scales {
+                if form.groups.len() == 2
+                    && form.dim <= 256
+                    && let Some(sp) = try_build_spectral(&form)
+                {
+                    return Some(Self(CompiledFastPathInner::SpectralTwoGroup(Box::new(sp))));
+                }
+                if let Some(ba) = try_build_block_arrowhead(&form) {
+                    return Some(Self(CompiledFastPathInner::BlockArrowhead(ba)));
+                }
+            }
+            if let Some(mg) = build_multigroup(form) {
+                return Some(Self(CompiledFastPathInner::MultiGroup(mg)));
+            }
         }
-        if let Some(ba) = try_build_block_arrowhead(&form) {
-            return Some(Self(CompiledFastPathInner::BlockArrowhead(ba)));
-        }
-        build_multigroup(form).map(|mg| Self(CompiledFastPathInner::MultiGroup(mg)))
+        // 4. Dynamic Block-Arrowhead Schur (general dynamically-parameterized blocks with
+        //    leaf blocks b_j <= 8 and hubs H <= 16, including small blocks d <= 8 with H == 0).
+        try_build_dynamic_block_arrowhead(spec)
+            .map(|dba| Self(CompiledFastPathInner::DynamicBlockArrowhead(Box::new(dba))))
     }
 
     fn eval_generic<T: Real>(&self, src: &dyn SlotSource<T>) -> IrResult<FastEval<T>> {
@@ -4833,6 +7436,7 @@ impl CompiledFastPath {
             CompiledFastPathInner::SpectralTwoGroup(sp) => sp.eval_generic(src),
             CompiledFastPathInner::BlockArrowhead(ba) => ba.eval_generic(src),
             CompiledFastPathInner::MultiGroup(mg) => mg.eval_generic(src),
+            CompiledFastPathInner::DynamicBlockArrowhead(dba) => dba.eval_generic(src),
         }
     }
 
@@ -4841,6 +7445,45 @@ impl CompiledFastPath {
             CompiledFastPathInner::SpectralTwoGroup(sp) => sp.eval_val_grad(src),
             CompiledFastPathInner::BlockArrowhead(ba) => ba.eval_val_grad(src),
             CompiledFastPathInner::MultiGroup(mg) => mg.eval_val_grad(src),
+            CompiledFastPathInner::DynamicBlockArrowhead(dba) => dba.eval_val_grad(src),
+        }
+    }
+
+    /// Evaluate marginal log-density and accumulate constrained-slot gradients directly into
+    /// `slot_grad` without intermediate [`FastSlotGrads`] allocation.
+    pub(crate) fn eval_val_grad_into(
+        &self,
+        src: &dyn SlotSource<f64>,
+        slot_grad: &mut [f64],
+    ) -> IrResult<FastEval<f64>> {
+        match &self.0 {
+            CompiledFastPathInner::SpectralTwoGroup(sp) => match sp.eval_val_grad(src)? {
+                FastEval::Ok((v, grads)) => {
+                    grads.scatter_into(slot_grad);
+                    Ok(FastEval::Ok(v))
+                }
+                FastEval::Fallback => Ok(FastEval::Fallback),
+            },
+            CompiledFastPathInner::BlockArrowhead(ba) => match ba.eval_val_grad(src)? {
+                FastEval::Ok((v, grads)) => {
+                    grads.scatter_into(slot_grad);
+                    Ok(FastEval::Ok(v))
+                }
+                FastEval::Fallback => Ok(FastEval::Fallback),
+            },
+            CompiledFastPathInner::MultiGroup(mg) => mg.eval_val_grad_into(src, slot_grad),
+            CompiledFastPathInner::DynamicBlockArrowhead(dba) => {
+                dba.eval_val_grad_into(src, slot_grad)
+            }
+        }
+    }
+
+    /// Evaluate marginal log-density in `f64` via the compiled fast path (bit-identical to
+    /// [`Self::eval_val_grad_into`]).
+    pub(crate) fn eval_val_f64(&self, src: &dyn SlotSource<f64>) -> IrResult<FastEval<f64>> {
+        match &self.0 {
+            CompiledFastPathInner::DynamicBlockArrowhead(dba) => dba.eval_val_f64(src),
+            _ => self.eval_generic(src),
         }
     }
 
@@ -4853,6 +7496,7 @@ impl CompiledFastPath {
             CompiledFastPathInner::SpectralTwoGroup(sp) => sp.sample_conditional(src, rng),
             CompiledFastPathInner::BlockArrowhead(ba) => ba.sample_conditional(src, rng),
             CompiledFastPathInner::MultiGroup(mg) => mg.sample_conditional(src, rng),
+            CompiledFastPathInner::DynamicBlockArrowhead(dba) => dba.sample_conditional(src, rng),
         }
     }
 }
@@ -5008,6 +7652,19 @@ fn factor_kind_bits_eq(a: &FactorKind, b: &FactorKind) -> bool {
                     _ => false,
                 }
         }
+        (FactorKind::AggregatedCell(a1), FactorKind::AggregatedCell(a2)) => {
+            a1.count == a2.count
+                && a1.member.args == a2.member.args
+                && a1.member.tape.nodes.len() == a2.member.tape.nodes.len()
+                && a1
+                    .member
+                    .tape
+                    .nodes
+                    .iter()
+                    .zip(&a2.member.tape.nodes)
+                    .all(|(x, y)| tnode_bits_eq(x, y))
+                && factor_kind_bits_eq(&a1.member.kind, &a2.member.kind)
+        }
         // Conservative miss for any unexpected member factor kind.
         _ => false,
     }
@@ -5150,6 +7807,11 @@ fn hash_member_full(m: &FactorNode, form: &MemberForm, h1: &mut u64, h2: &mut u6
                 }
             }
         }
+        FactorKind::AggregatedCell(cell) => {
+            mix64(h1, 0xA006);
+            mix64_alt(h2, cell.count);
+            hash_member_full(&cell.member, form, h1, h2);
+        }
         _ => mix64(h1, 0xAFFF),
     }
     match form {
@@ -5289,6 +7951,22 @@ fn with_fast_path<R>(
 #[must_use]
 pub fn fast_path_kind(spec: &GaussianMarginalSpec) -> Option<&'static str> {
     with_fast_path(spec, |fp| fp.map(CompiledFastPath::kind_name))
+}
+
+/// Exact `f64` marginal log-density of the eliminated block using a pre-resolved immutable fast
+/// path (bit-identical to [`MarginalAdjoint::new_with_fast_path`]).
+pub(crate) fn marginal_log_density_f64_with_fast_path(
+    spec: &GaussianMarginalSpec,
+    fp: Option<&CompiledFastPath>,
+    src: &dyn SlotSource<f64>,
+) -> IrResult<f64> {
+    if let Some(fp) = fp {
+        match fp.eval_val_f64(src)? {
+            FastEval::Ok(val) => return Ok(val),
+            FastEval::Fallback => {}
+        }
+    }
+    marginal_log_density_general(spec, src)
 }
 
 /// Exact marginal log-density of the eliminated block using a pre-resolved immutable fast path
@@ -5531,391 +8209,386 @@ impl MarginalAdjoint {
             return Ok(true);
         }
         let d = spec.dim;
-        for (m, form) in spec.members.iter().zip(&spec.forms) {
+        let sigma_get = |k1: usize, k2: usize| self.sigma[k1 * d + k2];
+        for (m_raw, form) in spec.members.iter().zip(&spec.forms) {
+            #[allow(clippy::cast_precision_loss)]
+            let (m, mult) = match &m_raw.kind {
+                FactorKind::AggregatedCell(cell) => (cell.member.as_ref(), cell.count as f64),
+                _ => (m_raw, 1.0),
+            };
             let vals = m.tape.eval(src, None)?;
             let mut adj = vec![0.0_f64; m.tape.len()];
-            match form {
-                MemberForm::Scalar { r, family } => {
-                    let r0 = vals[r.offset as usize];
-                    let mut u = 0.0;
-                    for &(k, c) in &r.terms {
-                        u += self.w[k] * vals[c as usize];
-                    }
-                    let mut csc = 0.0;
-                    for &(k1, c1) in &r.terms {
-                        let v1 = vals[c1 as usize];
-                        let row = &self.sigma[k1 * d..(k1 + 1) * d];
-                        let mut s = 0.0;
-                        for &(k2, c2) in &r.terms {
-                            s += row[k2] * vals[c2 as usize];
-                        }
-                        csc += v1 * s;
-                    }
-                    let (beta, gamma, normal_scale): (f64, f64, Option<(u32, f64)>) = match family {
-                        ScalarFamily::Normal => {
-                            let s_node = m.args[2];
-                            let s = vals[s_node as usize];
-                            (0.0, 1.0 / (s * s), Some((s_node, s)))
-                        }
-                        ScalarFamily::StdNormal => (0.0, 1.0, None),
-                        ScalarFamily::Wiener { rt, boundary } => {
-                            let n0 = m.args[0];
-                            let n1 = m.args[1];
-                            let n2 = m.args[2];
-                            let x0 = vals[n0 as usize];
-                            let t0 = *rt - vals[n1 as usize];
-                            let v0 = vals[n2 as usize];
-                            let (_a, b, g) = wiener::drift_quadratic(&t0, &x0, &v0, *boundary)?;
-                            let res_m = r0 + u;
-                            let d_g = -0.5 * (res_m * res_m + csc);
-                            for (idx, node) in [n0, n1, n2].into_iter().enumerate() {
-                                let dx = Dual::seed(x0, if idx == 0 { 1.0 } else { 0.0 });
-                                let dt = Dual::seed(t0, if idx == 1 { -1.0 } else { 0.0 });
-                                let dv = Dual::seed(v0, if idx == 2 { 1.0 } else { 0.0 });
-                                let (da, db, dg) =
-                                    wiener::drift_quadratic(&dt, &dx, &dv, *boundary)?;
-                                adj[node as usize] += da.d + db.d * res_m + dg.d * d_g;
-                            }
-                            (b, g, None)
-                        }
-                    };
-                    let res_m = r0 + u;
-                    adj[r.offset as usize] += beta - gamma * res_m;
-                    for &(k1, c1) in &r.terms {
-                        let row = &self.sigma[k1 * d..(k1 + 1) * d];
-                        let mut sigma_c = 0.0;
-                        for &(k2, c2) in &r.terms {
-                            sigma_c += row[k2] * vals[c2 as usize];
-                        }
-                        adj[c1 as usize] +=
-                            self.w[k1] * (beta - gamma * r0) - gamma * (u * self.w[k1] + sigma_c);
-                    }
-                    if let Some((s_node, s)) = normal_scale {
-                        adj[s_node as usize] += (gamma * (res_m * res_m + csc) - 1.0) / s;
-                    }
-                }
-                MemberForm::LinearGaussian { cols } => {
-                    let FactorKind::LinearGaussian(lg) = &m.kind else {
-                        return Err(IrError::InvalidGraph("member form/kind mismatch".into()));
-                    };
-                    let off_count = match lg.offset {
-                        OffsetKind::None => 0,
-                        OffsetKind::Scalar => 1,
-                        OffsetKind::PerRow => lg.n,
-                    };
-                    let noise0 = lg.p + off_count;
-                    // Precompute indices of eliminated and kept columns.
-                    let elim_cols: Vec<(usize, usize)> = cols
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(j, c)| c.map(|k| (j, k)))
-                        .collect();
-                    let kept_cols: Vec<usize> = cols
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(j, c)| c.is_none().then_some(j))
-                        .collect();
-
-                    // Exact O(p^2) reverse-mode adjoint for hoisted LinearGaussian (with
-                    // cancellation guard so catastrophic residual cancellation falls back to
-                    // the exact row loop).
-                    let use_hoisted = if let (Some(h), true, NoiseKind::SharedSigma) =
-                        (&lg.hoisted, lg.hoistable(), lg.noise)
-                    {
-                        let p = lg.p;
-                        #[allow(clippy::cast_precision_loss)]
-                        let nf = lg.n as f64;
-                        let s_node = m.args[noise0];
-                        let sigma = vals[s_node as usize];
-                        let tau = 1.0 / (sigma * sigma);
-                        let o = matches!(lg.offset, OffsetKind::Scalar)
-                            .then(|| vals[m.args[p] as usize]);
-                        // Joint coefficient vector `z`: eliminated entries use `w[k]`, kept use `arg[j]`.
-                        let z: Vec<f64> = cols
-                            .iter()
-                            .enumerate()
-                            .map(|(j, c)| match *c {
-                                Some(k) => self.w[k],
-                                None => vals[m.args[j] as usize],
-                            })
-                            .collect();
-                        // Single `O(p^2)` Gram matvec `gz = G z`.
-                        let mut gz = vec![0.0; p];
-                        for j in 0..p {
-                            let grow = &h.gram[j * p..(j + 1) * p];
-                            let mut acc = 0.0;
-                            for (&gjl, &zl) in grow.iter().zip(&z) {
-                                acc += gjl * zl;
-                            }
-                            gz[j] = acc;
-                        }
-                        let mut quad_mean =
-                            h.yty + o.map_or(0.0, |ov| -2.0 * ov * h.sum_y + nf * ov * ov);
-                        let mut abs_quad_mean = h.yty.abs()
-                            + o.map_or(0.0, |ov| 2.0 * ov.abs() * h.sum_y.abs() + nf * ov * ov);
-                        for j in 0..p {
-                            let gj = h.aty[j] - o.map_or(0.0, |ov| ov * h.at1[j]);
-                            quad_mean += z[j] * (gz[j] - 2.0 * gj);
-                            let abs_gj =
-                                h.aty[j].abs() + o.map_or(0.0, |ov| ov.abs() * h.at1[j].abs());
-                            abs_quad_mean += z[j].abs() * (gz[j].abs() + 2.0 * abs_gj);
-                        }
-                        let cancelled = !quad_mean.is_finite()
-                            || quad_mean < 0.0
-                            || tau * f64::EPSILON * abs_quad_mean
-                                > REST_CANCEL_TOL * (1.0 + (tau * quad_mean).abs());
-                        if cancelled {
-                            false
-                        } else {
-                            // Kept coordinate adjoints: `d E / d x_j = tau * (g_j - (G z)_j)`.
-                            for &j in &kept_cols {
-                                let gj = h.aty[j] - o.map_or(0.0, |ov| ov * h.at1[j]);
-                                adj[m.args[j] as usize] += tau * (gj - gz[j]);
-                            }
-                            // Scalar offset adjoint: `d E / d o = tau * (sum_y - n * o - (A^T 1)^T z)`.
-                            if let Some(ov) = o {
-                                let at1_dot_z: f64 =
-                                    h.at1.iter().zip(&z).map(|(&a, &zv)| a * zv).sum();
-                                adj[m.args[p] as usize] += tau * (h.sum_y - nf * ov - at1_dot_z);
-                            }
-                            // Noise scale adjoint: `d E / d sigma = (tau * (Q(z, o) + tr(G_EE Sigma)) - n) / sigma`.
-                            if !m.tape.is_const(s_node) {
-                                let mut tr_term = 0.0;
-                                for &(j1, k1) in &elim_cols {
-                                    let grow = &h.gram[j1 * p..(j1 + 1) * p];
-                                    let srow = &self.sigma[k1 * d..(k1 + 1) * d];
-                                    let mut acc = 0.0;
-                                    for &(j2, k2) in &elim_cols {
-                                        acc += grow[j2] * srow[k2];
-                                    }
-                                    tr_term += acc;
-                                }
-                                adj[s_node as usize] += (tau * (quad_mean + tr_term) - nf) / sigma;
-                            }
-                            true
-                        }
-                    } else {
-                        false
-                    };
-                    if !use_hoisted {
-                        for r in 0..lg.n {
-                            let row = &lg.design[r * lg.p..(r + 1) * lg.p];
-                            let mut r0 = lg.y[r];
-                            match lg.offset {
-                                OffsetKind::None => {}
-                                OffsetKind::Scalar => r0 -= vals[m.args[lg.p] as usize],
-                                OffsetKind::PerRow => r0 -= vals[m.args[lg.p + r] as usize],
-                            }
-                            for &j in &kept_cols {
-                                let aij = row[j];
-                                if aij != 0.0 {
-                                    r0 -= aij * vals[m.args[j] as usize];
-                                }
-                            }
-                            let mut u = 0.0;
-                            let mut csc = 0.0;
-                            for &(j1, k1) in &elim_cols {
-                                let a1 = row[j1];
-                                if a1 == 0.0 {
-                                    continue;
-                                }
-                                u -= a1 * self.w[k1];
-                                let srow = &self.sigma[k1 * d..(k1 + 1) * d];
-                                let mut sc = 0.0;
-                                for &(j2, k2) in &elim_cols {
-                                    sc += srow[k2] * row[j2];
-                                }
-                                csc += a1 * sc;
-                            }
-                            let res_m = r0 + u;
-                            let quad_term = res_m * res_m + csc;
-                            let gamma = match lg.noise {
-                                NoiseKind::SharedSigma => {
-                                    let s_node = m.args[noise0];
-                                    let s = vals[s_node as usize];
-                                    let g = 1.0 / (s * s);
-                                    adj[s_node as usize] += (g * quad_term - 1.0) / s;
-                                    g
-                                }
-                                NoiseKind::PerRowLogVariance => {
-                                    let lv_node = m.args[noise0 + r];
-                                    let g = (-vals[lv_node as usize]).exp();
-                                    adj[lv_node as usize] += -0.5 + 0.5 * g * quad_term;
-                                    g
-                                }
-                            };
-                            let d_off = gamma * res_m;
-                            match lg.offset {
-                                OffsetKind::None => {}
-                                OffsetKind::Scalar => adj[m.args[lg.p] as usize] += d_off,
-                                OffsetKind::PerRow => adj[m.args[lg.p + r] as usize] += d_off,
-                            }
-                            for &j in &kept_cols {
-                                let aij = row[j];
-                                if aij != 0.0 {
-                                    adj[m.args[j] as usize] += d_off * aij;
-                                }
-                            }
-                        }
-                    }
-                }
-                MemberForm::Mvn { r } => {
-                    let FactorKind::MultiNormalPrec(mv) = &m.kind else {
-                        return Err(IrError::InvalidGraph("member form/kind mismatch".into()));
-                    };
-                    let dm = mv.d;
-                    match &mv.prec {
-                        PrecisionKind::Diagonal => {
-                            for i in 0..dm {
-                                let qi_node = m.args[2 * dm + i];
-                                let qi = vals[qi_node as usize];
-                                let ri = &r[i];
-                                let r0 = vals[ri.offset as usize];
-                                let mut u = 0.0;
-                                for &(k, c) in &ri.terms {
-                                    u += self.w[k] * vals[c as usize];
-                                }
-                                let mut csc = 0.0;
-                                for &(k1, c1) in &ri.terms {
-                                    let v1 = vals[c1 as usize];
-                                    let srow = &self.sigma[k1 * d..(k1 + 1) * d];
-                                    let mut s = 0.0;
-                                    for &(k2, c2) in &ri.terms {
-                                        s += srow[k2] * vals[c2 as usize];
-                                    }
-                                    csc += v1 * s;
-                                }
-                                let res_m = r0 + u;
-                                adj[qi_node as usize] += 0.5 * (1.0 / qi - (res_m * res_m + csc));
-                                adj[ri.offset as usize] += -qi * res_m;
-                                for &(k1, c1) in &ri.terms {
-                                    let srow = &self.sigma[k1 * d..(k1 + 1) * d];
-                                    let mut sigma_c = 0.0;
-                                    for &(k2, c2) in &ri.terms {
-                                        sigma_c += srow[k2] * vals[c2 as usize];
-                                    }
-                                    adj[c1 as usize] += -qi * (res_m * self.w[k1] + sigma_c);
-                                }
-                            }
-                        }
-                        PrecisionKind::DenseScaled { q0, .. }
-                        | PrecisionKind::SemiDefiniteScaled { q0, .. } => {
-                            #[allow(clippy::cast_precision_loss)]
-                            let rf = match &mv.prec {
-                                PrecisionKind::DenseScaled { .. } => dm as f64,
-                                PrecisionKind::SemiDefiniteScaled { rank, .. } => *rank as f64,
-                                PrecisionKind::Diagonal => unreachable!(),
-                            };
-                            let s_node = m.args[2 * dm];
-                            let s = vals[s_node as usize];
-                            // Residual mean `res_i = r0_i + sum_{(k, c)} c_{ik} w_k`.
-                            let mut res = vec![0.0; dm];
-                            for i in 0..dm {
-                                let mut v = vals[r[i].offset as usize];
-                                for &(k, c) in &r[i].terms {
-                                    v += vals[c as usize] * self.w[k];
-                                }
-                                res[i] = v;
-                            }
-                            // `q_res = Q0 * res` and `quad_mean = res^T Q0 res` (skips zero entries).
-                            let mut q_res = vec![0.0; dm];
-                            let mut quad_mean = 0.0;
-                            for i in 0..dm {
-                                let qrow = &q0[i * dm..(i + 1) * dm];
-                                let mut qri = 0.0;
-                                for j in 0..dm {
-                                    let qij = qrow[j];
-                                    if qij != 0.0 {
-                                        qri += qij * res[j];
-                                    }
-                                }
-                                q_res[i] = qri;
-                                quad_mean += res[i] * qri;
-                                adj[r[i].offset as usize] += -s * qri;
-                            }
-                            let any_nonconst_c = r
-                                .iter()
-                                .any(|f| f.terms.iter().any(|&(_, c)| !m.tape.is_const(c)));
-                            let all_single = r.iter().all(|f| f.terms.len() <= 1);
-                            if !any_nonconst_c && all_single {
-                                if !m.tape.is_const(s_node) {
-                                    let single: Vec<Option<(usize, f64)>> = r
-                                        .iter()
-                                        .map(|f| {
-                                            f.terms.first().map(|&(k, c)| (k, vals[c as usize]))
-                                        })
-                                        .collect();
-                                    let mut tr_term = 0.0;
-                                    for i in 0..dm {
-                                        let Some((ki, ci)) = single[i] else {
-                                            continue;
-                                        };
-                                        let qrow = &q0[i * dm..(i + 1) * dm];
-                                        let srow = &self.sigma[ki * d..(ki + 1) * d];
-                                        let mut acc = 0.0;
-                                        for j in 0..dm {
-                                            let qij = qrow[j];
-                                            if qij != 0.0
-                                                && let Some((kj, cj)) = single[j]
-                                            {
-                                                acc += qij * cj * srow[kj];
-                                            }
-                                        }
-                                        tr_term += ci * acc;
-                                    }
-                                    adj[s_node as usize] += 0.5 * (rf / s - (quad_mean + tr_term));
-                                }
-                            } else {
-                                // General sparse `C`: compute `(C Sigma)_{i, l}` for active `w`
-                                // coordinates `l`, then `(Q0 C Sigma)_{i, k}` for every `(k, c)`.
-                                let mut active_w: Vec<usize> = r
-                                    .iter()
-                                    .flat_map(|f| f.terms.iter().map(|&(k, _)| k))
-                                    .collect();
-                                active_w.sort_unstable();
-                                active_w.dedup();
-                                let a = active_w.len();
-                                let mut cs = vec![0.0; dm * a];
-                                for i in 0..dm {
-                                    let cs_row = &mut cs[i * a..(i + 1) * a];
-                                    for &(k, c) in &r[i].terms {
-                                        let cv = vals[c as usize];
-                                        let srow = &self.sigma[k * d..(k + 1) * d];
-                                        for (loc_l, &wl) in active_w.iter().enumerate() {
-                                            cs_row[loc_l] += cv * srow[wl];
-                                        }
-                                    }
-                                }
-                                let mut tr_term = 0.0;
-                                for i in 0..dm {
-                                    let qrow = &q0[i * dm..(i + 1) * dm];
-                                    for &(k, c) in &r[i].terms {
-                                        let loc_k = active_w
-                                            .binary_search(&k)
-                                            .expect("active_w contains every term index");
-                                        let mut qcs_ik = 0.0;
-                                        for j in 0..dm {
-                                            let qij = qrow[j];
-                                            if qij != 0.0 {
-                                                qcs_ik += qij * cs[j * a + loc_k];
-                                            }
-                                        }
-                                        tr_term += vals[c as usize] * qcs_ik;
-                                        adj[c as usize] += -s * (q_res[i] * self.w[k] + qcs_ik);
-                                    }
-                                }
-                                if !m.tape.is_const(s_node) {
-                                    adj[s_node as usize] += 0.5 * (rf / s - (quad_mean + tr_term));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            eval_one_member_adj(m, mult, form, &vals, &self.w, &sigma_get, &mut adj)?;
             m.tape.reverse_grad(&vals, &mut adj, slot_grad);
         }
         Ok(true)
     }
+}
+
+/// Accumulate Fisher-identity reverse-mode tape adjoints for one member factor `(m, form)`
+/// (with optional cell multiplicity `mult`) given conditional mean `w` and selected-inverse
+/// lookup `sigma_get(k1, k2) = (P^{-1})_{k1, k2}`.
+#[allow(clippy::too_many_lines)]
+fn eval_one_member_adj(
+    m: &FactorNode,
+    mult: f64,
+    form: &MemberForm,
+    vals: &[f64],
+    w: &[f64],
+    sigma_get: &dyn Fn(usize, usize) -> f64,
+    adj: &mut [f64],
+) -> IrResult<()> {
+    match form {
+        MemberForm::Scalar { r, family } => {
+            let r0 = vals[r.offset as usize];
+            let mut u = 0.0;
+            for &(k, c) in &r.terms {
+                u += w[k] * vals[c as usize];
+            }
+            let mut csc = 0.0;
+            for &(k1, c1) in &r.terms {
+                let v1 = vals[c1 as usize];
+                let mut s = 0.0;
+                for &(k2, c2) in &r.terms {
+                    s += sigma_get(k1, k2) * vals[c2 as usize];
+                }
+                csc += v1 * s;
+            }
+            let (beta, gamma, normal_scale): (f64, f64, Option<(u32, f64)>) = match family {
+                ScalarFamily::Normal => {
+                    let s_node = m.args[2];
+                    let s = vals[s_node as usize];
+                    (0.0, 1.0 / (s * s), Some((s_node, s)))
+                }
+                ScalarFamily::StdNormal => (0.0, 1.0, None),
+                ScalarFamily::Wiener { rt, boundary } => {
+                    let n0 = m.args[0];
+                    let n1 = m.args[1];
+                    let n2 = m.args[2];
+                    let x0 = vals[n0 as usize];
+                    let t0 = *rt - vals[n1 as usize];
+                    let v0 = vals[n2 as usize];
+                    let (_a, b, g) = wiener::drift_quadratic(&t0, &x0, &v0, *boundary)?;
+                    let res_m = r0 + u;
+                    let d_g = -0.5 * (res_m * res_m + csc);
+                    for (idx, node) in [n0, n1, n2].into_iter().enumerate() {
+                        let dx = Dual::seed(x0, if idx == 0 { 1.0 } else { 0.0 });
+                        let dt = Dual::seed(t0, if idx == 1 { -1.0 } else { 0.0 });
+                        let dv = Dual::seed(v0, if idx == 2 { 1.0 } else { 0.0 });
+                        let (da, db, dg) = wiener::drift_quadratic(&dt, &dx, &dv, *boundary)?;
+                        adj[node as usize] += mult * (da.d + db.d * res_m + dg.d * d_g);
+                    }
+                    (b, g, None)
+                }
+            };
+            let res_m = r0 + u;
+            adj[r.offset as usize] += mult * (beta - gamma * res_m);
+            for &(k1, c1) in &r.terms {
+                let mut sigma_c = 0.0;
+                for &(k2, c2) in &r.terms {
+                    sigma_c += sigma_get(k1, k2) * vals[c2 as usize];
+                }
+                adj[c1 as usize] +=
+                    mult * (w[k1] * (beta - gamma * r0) - gamma * (u * w[k1] + sigma_c));
+            }
+            if let Some((s_node, s)) = normal_scale {
+                adj[s_node as usize] += mult * ((gamma * (res_m * res_m + csc) - 1.0) / s);
+            }
+        }
+        MemberForm::LinearGaussian { cols } => {
+            let FactorKind::LinearGaussian(lg) = &m.kind else {
+                return Err(IrError::InvalidGraph("member form/kind mismatch".into()));
+            };
+            let off_count = match lg.offset {
+                OffsetKind::None => 0,
+                OffsetKind::Scalar => 1,
+                OffsetKind::PerRow => lg.n,
+            };
+            let noise0 = lg.p + off_count;
+            let elim_cols: Vec<(usize, usize)> = cols
+                .iter()
+                .enumerate()
+                .filter_map(|(j, c)| c.map(|k| (j, k)))
+                .collect();
+            let kept_cols: Vec<usize> = cols
+                .iter()
+                .enumerate()
+                .filter_map(|(j, c)| c.is_none().then_some(j))
+                .collect();
+
+            let use_hoisted = if let (Some(h), true, NoiseKind::SharedSigma) =
+                (&lg.hoisted, lg.hoistable(), lg.noise)
+            {
+                let p = lg.p;
+                #[allow(clippy::cast_precision_loss)]
+                let nf = lg.n as f64;
+                let s_node = m.args[noise0];
+                let sigma = vals[s_node as usize];
+                let tau = 1.0 / (sigma * sigma);
+                let o = matches!(lg.offset, OffsetKind::Scalar).then(|| vals[m.args[p] as usize]);
+                let z: Vec<f64> = cols
+                    .iter()
+                    .enumerate()
+                    .map(|(j, c)| match *c {
+                        Some(k) => w[k],
+                        None => vals[m.args[j] as usize],
+                    })
+                    .collect();
+                let mut gz = vec![0.0; p];
+                for j in 0..p {
+                    let grow = &h.gram[j * p..(j + 1) * p];
+                    let mut acc = 0.0;
+                    for (&gjl, &zl) in grow.iter().zip(&z) {
+                        acc += gjl * zl;
+                    }
+                    gz[j] = acc;
+                }
+                let mut quad_mean = h.yty + o.map_or(0.0, |ov| -2.0 * ov * h.sum_y + nf * ov * ov);
+                let mut abs_quad_mean =
+                    h.yty.abs() + o.map_or(0.0, |ov| 2.0 * ov.abs() * h.sum_y.abs() + nf * ov * ov);
+                for j in 0..p {
+                    let gj = h.aty[j] - o.map_or(0.0, |ov| ov * h.at1[j]);
+                    quad_mean += z[j] * (gz[j] - 2.0 * gj);
+                    let abs_gj = h.aty[j].abs() + o.map_or(0.0, |ov| ov.abs() * h.at1[j].abs());
+                    abs_quad_mean += z[j].abs() * (gz[j].abs() + 2.0 * abs_gj);
+                }
+                let cancelled = !quad_mean.is_finite()
+                    || quad_mean < 0.0
+                    || tau * f64::EPSILON * abs_quad_mean
+                        > REST_CANCEL_TOL * (1.0 + (tau * quad_mean).abs());
+                if cancelled {
+                    false
+                } else {
+                    for &j in &kept_cols {
+                        let gj = h.aty[j] - o.map_or(0.0, |ov| ov * h.at1[j]);
+                        adj[m.args[j] as usize] += tau * (gj - gz[j]);
+                    }
+                    if let Some(ov) = o {
+                        let at1_dot_z: f64 = h.at1.iter().zip(&z).map(|(&a, &zv)| a * zv).sum();
+                        adj[m.args[p] as usize] += tau * (h.sum_y - nf * ov - at1_dot_z);
+                    }
+                    if !m.tape.is_const(s_node) {
+                        let mut tr_term = 0.0;
+                        for &(j1, k1) in &elim_cols {
+                            let grow = &h.gram[j1 * p..(j1 + 1) * p];
+                            let mut acc = 0.0;
+                            for &(j2, k2) in &elim_cols {
+                                acc += grow[j2] * sigma_get(k1, k2);
+                            }
+                            tr_term += acc;
+                        }
+                        adj[s_node as usize] += (tau * (quad_mean + tr_term) - nf) / sigma;
+                    }
+                    true
+                }
+            } else {
+                false
+            };
+            if !use_hoisted {
+                for r in 0..lg.n {
+                    let row = &lg.design[r * lg.p..(r + 1) * lg.p];
+                    let mut r0 = lg.y[r];
+                    match lg.offset {
+                        OffsetKind::None => {}
+                        OffsetKind::Scalar => r0 -= vals[m.args[lg.p] as usize],
+                        OffsetKind::PerRow => r0 -= vals[m.args[lg.p + r] as usize],
+                    }
+                    for &j in &kept_cols {
+                        let aij = row[j];
+                        if aij != 0.0 {
+                            r0 -= aij * vals[m.args[j] as usize];
+                        }
+                    }
+                    let mut u = 0.0;
+                    let mut csc = 0.0;
+                    for &(j1, k1) in &elim_cols {
+                        let a1 = row[j1];
+                        if a1 == 0.0 {
+                            continue;
+                        }
+                        u -= a1 * w[k1];
+                        let mut sc = 0.0;
+                        for &(j2, k2) in &elim_cols {
+                            sc += sigma_get(k1, k2) * row[j2];
+                        }
+                        csc += a1 * sc;
+                    }
+                    let res_m = r0 + u;
+                    let quad_term = res_m * res_m + csc;
+                    let gamma = match lg.noise {
+                        NoiseKind::SharedSigma => {
+                            let s_node = m.args[noise0];
+                            let s = vals[s_node as usize];
+                            let g = 1.0 / (s * s);
+                            adj[s_node as usize] += (g * quad_term - 1.0) / s;
+                            g
+                        }
+                        NoiseKind::PerRowLogVariance => {
+                            let lv_node = m.args[noise0 + r];
+                            let g = (-vals[lv_node as usize]).exp();
+                            adj[lv_node as usize] += -0.5 + 0.5 * g * quad_term;
+                            g
+                        }
+                    };
+                    let d_off = gamma * res_m;
+                    match lg.offset {
+                        OffsetKind::None => {}
+                        OffsetKind::Scalar => adj[m.args[lg.p] as usize] += d_off,
+                        OffsetKind::PerRow => adj[m.args[lg.p + r] as usize] += d_off,
+                    }
+                    for &j in &kept_cols {
+                        let aij = row[j];
+                        if aij != 0.0 {
+                            adj[m.args[j] as usize] += d_off * aij;
+                        }
+                    }
+                }
+            }
+        }
+        MemberForm::Mvn { r } => {
+            let FactorKind::MultiNormalPrec(mv) = &m.kind else {
+                return Err(IrError::InvalidGraph("member form/kind mismatch".into()));
+            };
+            let dm = mv.d;
+            match &mv.prec {
+                PrecisionKind::Diagonal => {
+                    for i in 0..dm {
+                        let qi_node = m.args[2 * dm + i];
+                        let qi = vals[qi_node as usize];
+                        let ri = &r[i];
+                        let r0 = vals[ri.offset as usize];
+                        let mut u = 0.0;
+                        for &(k, c) in &ri.terms {
+                            u += w[k] * vals[c as usize];
+                        }
+                        let mut csc = 0.0;
+                        for &(k1, c1) in &ri.terms {
+                            let v1 = vals[c1 as usize];
+                            let mut s = 0.0;
+                            for &(k2, c2) in &ri.terms {
+                                s += sigma_get(k1, k2) * vals[c2 as usize];
+                            }
+                            csc += v1 * s;
+                        }
+                        let res_m = r0 + u;
+                        adj[qi_node as usize] += 0.5 * (1.0 / qi - (res_m * res_m + csc));
+                        adj[ri.offset as usize] += -qi * res_m;
+                        for &(k1, c1) in &ri.terms {
+                            let mut sigma_c = 0.0;
+                            for &(k2, c2) in &ri.terms {
+                                sigma_c += sigma_get(k1, k2) * vals[c2 as usize];
+                            }
+                            adj[c1 as usize] += -qi * (res_m * w[k1] + sigma_c);
+                        }
+                    }
+                }
+                PrecisionKind::DenseScaled { q0, .. }
+                | PrecisionKind::SemiDefiniteScaled { q0, .. } => {
+                    #[allow(clippy::cast_precision_loss)]
+                    let rf = match &mv.prec {
+                        PrecisionKind::DenseScaled { .. } => dm as f64,
+                        PrecisionKind::SemiDefiniteScaled { rank, .. } => *rank as f64,
+                        PrecisionKind::Diagonal => unreachable!(),
+                    };
+                    let s_node = m.args[2 * dm];
+                    let s = vals[s_node as usize];
+                    let mut res = vec![0.0; dm];
+                    for i in 0..dm {
+                        let mut v = vals[r[i].offset as usize];
+                        for &(k, c) in &r[i].terms {
+                            v += vals[c as usize] * w[k];
+                        }
+                        res[i] = v;
+                    }
+                    let mut q_res = vec![0.0; dm];
+                    let mut quad_mean = 0.0;
+                    for i in 0..dm {
+                        let qrow = &q0[i * dm..(i + 1) * dm];
+                        let mut qri = 0.0;
+                        for j in 0..dm {
+                            let qij = qrow[j];
+                            if qij != 0.0 {
+                                qri += qij * res[j];
+                            }
+                        }
+                        q_res[i] = qri;
+                        quad_mean += res[i] * qri;
+                        adj[r[i].offset as usize] += -s * qri;
+                    }
+                    let any_nonconst_c = r
+                        .iter()
+                        .any(|f| f.terms.iter().any(|&(_, c)| !m.tape.is_const(c)));
+                    let all_single = r.iter().all(|f| f.terms.len() <= 1);
+                    if !any_nonconst_c && all_single {
+                        if !m.tape.is_const(s_node) {
+                            let single: Vec<Option<(usize, f64)>> = r
+                                .iter()
+                                .map(|f| f.terms.first().map(|&(k, c)| (k, vals[c as usize])))
+                                .collect();
+                            let mut tr_term = 0.0;
+                            for i in 0..dm {
+                                let Some((ki, ci)) = single[i] else {
+                                    continue;
+                                };
+                                let qrow = &q0[i * dm..(i + 1) * dm];
+                                let mut acc = 0.0;
+                                for j in 0..dm {
+                                    let qij = qrow[j];
+                                    if qij != 0.0
+                                        && let Some((kj, cj)) = single[j]
+                                    {
+                                        acc += qij * cj * sigma_get(ki, kj);
+                                    }
+                                }
+                                tr_term += ci * acc;
+                            }
+                            adj[s_node as usize] += 0.5 * (rf / s - (quad_mean + tr_term));
+                        }
+                    } else {
+                        let mut active_w: Vec<usize> = r
+                            .iter()
+                            .flat_map(|f| f.terms.iter().map(|&(k, _)| k))
+                            .collect();
+                        active_w.sort_unstable();
+                        active_w.dedup();
+                        let a = active_w.len();
+                        let mut cs = vec![0.0; dm * a];
+                        for i in 0..dm {
+                            let cs_row = &mut cs[i * a..(i + 1) * a];
+                            for &(k, c) in &r[i].terms {
+                                let cv = vals[c as usize];
+                                for (loc_l, &wl) in active_w.iter().enumerate() {
+                                    cs_row[loc_l] += cv * sigma_get(k, wl);
+                                }
+                            }
+                        }
+                        let mut tr_term = 0.0;
+                        for i in 0..dm {
+                            let qrow = &q0[i * dm..(i + 1) * dm];
+                            for &(k, c) in &r[i].terms {
+                                let loc_k = active_w
+                                    .binary_search(&k)
+                                    .expect("active_w contains every term index");
+                                let mut qcs_ik = 0.0;
+                                for j in 0..dm {
+                                    let qij = qrow[j];
+                                    if qij != 0.0 {
+                                        qcs_ik += qij * cs[j * a + loc_k];
+                                    }
+                                }
+                                tr_term += vals[c as usize] * qcs_ik;
+                                adj[c as usize] += -s * (q_res[i] * w[k] + qcs_ik);
+                            }
+                        }
+                        if !m.tape.is_const(s_node) {
+                            adj[s_node as usize] += 0.5 * (rf / s - (quad_mean + tr_term));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Contracts first-order tangents of `(P, b, c)` with the adjoint of [`MarginalAdjoint`].

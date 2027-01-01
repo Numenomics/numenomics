@@ -1729,3 +1729,497 @@ fn p1_10_high_dim_multigroup_diagonal_mvn_memory_bounded() {
         "p1_10: 1000D diagonal MVN mismatch: fast={lp_fast} vs general={lp_gen}"
     );
 }
+
+#[test]
+fn coord_scales_and_aggregated_cell_hoisted_multigroup_radon_vis_nc_parity() {
+    // Non-centered varying-intercept/varying-slope hierarchy matching `radon_vis_nc`
+    // (including repeated identical `(county, floor, y)` observations that `cell_agg` folds
+    // into `FactorKind::AggregatedCell`, plus counties with only `floor == 0` producing 1D blocks
+    // and counties with both `floor == 0` and `floor == 1` producing 2D blocks).
+    let mut g = FactorGraph::new();
+    let mu_a = g
+        .add_block("mu_a", VarType::Continuous, &[], false)
+        .unwrap();
+    let mu_b = g
+        .add_block("mu_b", VarType::Continuous, &[], false)
+        .unwrap();
+    let sig_a = g.add_block("sig_a", POS, &[], false).unwrap();
+    let sig_b = g.add_block("sig_b", POS, &[], false).unwrap();
+    let sig_y = g.add_block("sig_y", POS, &[], false).unwrap();
+    let n_counties = 6usize;
+    let a_raw = g
+        .add_block("a_raw", VarType::Continuous, &[n_counties], false)
+        .unwrap();
+    let b_raw = g
+        .add_block("b_raw", VarType::Continuous, &[n_counties], false)
+        .unwrap();
+
+    // Non-Gaussian priors on `mu_a, mu_b` keep them in the reduced space (matching how large-J
+    // `radon_vis_nc` keeps the global means and eliminates each county's `(a_raw[j], b_raw[j])`
+    // block with dynamic `offsets` AND `coord_scales`).
+    g.add_factor(
+        "p_mu_a",
+        FactorKind::Cauchy,
+        &[g.var(mu_a, 0), Expr::c(0.0), Expr::c(10.0)],
+    )
+    .unwrap();
+    g.add_factor(
+        "p_mu_b",
+        FactorKind::Cauchy,
+        &[g.var(mu_b, 0), Expr::c(0.0), Expr::c(10.0)],
+    )
+    .unwrap();
+    g.add_factor(
+        "p_sig_a",
+        FactorKind::Normal,
+        &[g.var(sig_a, 0), Expr::c(0.0), Expr::c(2.0)],
+    )
+    .unwrap();
+    g.add_factor(
+        "p_sig_b",
+        FactorKind::Normal,
+        &[g.var(sig_b, 0), Expr::c(0.0), Expr::c(2.0)],
+    )
+    .unwrap();
+    g.add_factor(
+        "p_sig_y",
+        FactorKind::Normal,
+        &[g.var(sig_y, 0), Expr::c(0.0), Expr::c(2.0)],
+    )
+    .unwrap();
+
+    for j in 0..n_counties {
+        g.add_factor(
+            format!("ar[{j}]"),
+            FactorKind::StdNormal,
+            &[g.var(a_raw, j)],
+        )
+        .unwrap();
+        g.add_factor(
+            format!("br[{j}]"),
+            FactorKind::StdNormal,
+            &[g.var(b_raw, j)],
+        )
+        .unwrap();
+    }
+
+    // County 0: repeated identical floor=0 observations (triggers AggregatedCell + 1D block).
+    // Counties 1..6: repeated floor=0 and floor=1 observations (triggers AggregatedCell + 2D blocks).
+    let mut obs_idx = 0usize;
+    for j in 0..n_counties {
+        let floors: &[f64] = if j == 0 {
+            &[0.0, 0.0, 0.0]
+        } else {
+            &[0.0, 0.0, 1.0, 1.0, 0.5]
+        };
+        for &fl in floors {
+            let y_val = 1.1 + 0.15 * (j as f64) - 0.4 * fl;
+            let mu = (g.var(mu_a, 0) + g.var(sig_a, 0) * g.var(a_raw, j))
+                + Expr::c(fl) * (g.var(mu_b, 0) + g.var(sig_b, 0) * g.var(b_raw, j));
+            g.add_factor(
+                format!("y[{obs_idx}]"),
+                FactorKind::Normal,
+                &[Expr::c(y_val), mu, g.var(sig_y, 0)],
+            )
+            .unwrap();
+            obs_idx += 1;
+        }
+    }
+
+    let pcfg = PlannerConfig {
+        apply_wall_charts: false,
+        hoist_sufficient_statistics: false,
+        contract_discrete: false,
+        integrate_cutpoints: false,
+        eliminate_gaussian: true,
+        ..PlannerConfig::default()
+    };
+    let plan = compile(&g, &pcfg).unwrap();
+    let red = plan.reduced();
+    assert_eq!(
+        red.dim(),
+        5,
+        "all 2*J non-centered effects must collapse to 5 dims"
+    );
+
+    let mut gm_indices = Vec::new();
+    for (fi, f) in red.factors().iter().enumerate() {
+        if let FactorKind::GaussianMarginal(spec) = &f.kind {
+            assert_eq!(
+                fast_path_kind(spec),
+                Some("multigroup_hoisted"),
+                "every radon-style block must use multigroup_hoisted fast path"
+            );
+            gm_indices.push(fi);
+        }
+    }
+    assert_ne!(gm_indices.len(), 0);
+
+    let cd_non_gm = numenomics_ir::CompiledDensity::compile_non_gaussian_marginals(red)
+        .expect("compile_non_gaussian_marginals");
+    let mut scratch = numenomics_ir::DensityScratch::default();
+
+    let test_points = [
+        [0.8, -0.5, -0.3, -0.6, -0.2],
+        [-0.4, 0.7, 0.4, 0.2, 0.3],
+        [1.5, -1.2, -1.5, -1.0, -0.8],
+    ];
+    for (pi, theta) in test_points.iter().enumerate() {
+        assert_graph_parity(red, theta, &format!("radon_vis_nc_pt{pi}"));
+
+        // Verify exact parity of `CompiledDensity::eval_log_density_grad_with_gaussian_marginals`
+        // against `FactorGraph::eval_log_density_grad` AND against `marginal_log_density_general`.
+        let mut g_ref = vec![0.0_f64; 5];
+        let lp_ref = red.eval_log_density_grad(theta, &mut g_ref).unwrap();
+        let mut g_fast = vec![0.0_f64; 5];
+        let lp_fast = cd_non_gm
+            .eval_log_density_grad_with_gaussian_marginals(
+                red,
+                &gm_indices,
+                theta,
+                &mut g_fast,
+                &mut scratch,
+            )
+            .expect("Stage-0 compiled fast path must succeed");
+        let lp_val_only = cd_non_gm
+            .eval_log_density_with_gaussian_marginals(red, &gm_indices, theta, &mut scratch)
+            .expect("Stage-0 value-only fast path must succeed");
+        assert!(
+            (lp_fast - lp_ref).abs() <= 1e-12 * lp_ref.abs().max(1.0),
+            "pt{pi}: compiled lp {lp_fast} vs graph {lp_ref}"
+        );
+        assert!(
+            (lp_val_only - lp_ref).abs() <= 1e-12 * lp_ref.abs().max(1.0),
+            "pt{pi}: value-only lp {lp_val_only} vs graph {lp_ref}"
+        );
+        for c in 0..5 {
+            let gd = (g_fast[c] - g_ref[c]).abs();
+            assert!(
+                gd <= 1e-12 * g_ref[c].abs().max(1.0),
+                "pt{pi} coord {c}: compiled grad {} vs graph {} (diff {gd:.3e})",
+                g_fast[c],
+                g_ref[c]
+            );
+        }
+
+        // Direct fast-path vs general-path comparison on every GaussianMarginal spec.
+        let slots = [
+            theta[0],
+            theta[1],
+            theta[2].exp(),
+            theta[3].exp(),
+            theta[4].exp(),
+        ];
+        let src = SliceSrc { slots: &slots };
+        for &fi in &gm_indices {
+            let FactorKind::GaussianMarginal(spec) = &red.factors()[fi].kind else {
+                unreachable!();
+            };
+            let v_fast = marginal_log_density(spec, &src).unwrap();
+            let v_gen = marginal_log_density_general(spec, &src).unwrap();
+            assert!(
+                (v_fast - v_gen).abs() <= 1e-12 * v_gen.abs().max(1.0),
+                "pt{pi} fi={fi}: v_fast={v_fast} vs v_gen={v_gen}"
+            );
+            let mut gf = vec![0.0_f64; 5];
+            let mut gg = vec![0.0_f64; 5];
+            let lpf = marginal_log_density_grad(spec, &src, &mut gf).unwrap();
+            let lpg = marginal_log_density_grad_general(spec, &src, &mut gg).unwrap();
+            assert!((lpf - lpg).abs() <= 1e-12 * lpg.abs().max(1.0));
+            for c in 0..5 {
+                assert!(
+                    (gf[c] - gg[c]).abs() <= 1e-12 * gg[c].abs().max(1.0),
+                    "pt{pi} fi={fi} slot {c}: gf={} vs gg={}",
+                    gf[c],
+                    gg[c]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn dynamic_block_arrowhead_gdsem_parity_backsample_and_fail_closed_guards() {
+    // Heteroscedastic factor-score arrowhead matching `pdb_gdsem_heteroscedastic`:
+    //   Kept: `alpha0, alpha1`, `lambda_y[2]`, `sigma_y[3]`, `xi[N]`
+    //   Eliminated block (dim = 4 + N):
+    //     4 hubs: `nu_y_free[0..2], gamma0, gamma1`
+    //     N scalar leaves (`b_j = 1`): `z_eta[0..N]`
+    //   Likelihood: `y[n, j] ~ normal(nu_y[j] + lam_y[j] * (gamma0 + gamma1*xi[n] + exp(alpha0 + alpha1*xi[n])*z_eta[n]), sigma_y[j])`
+    let n = 16usize;
+    let mut g = FactorGraph::new();
+    let alpha0 = g
+        .add_block("alpha0", VarType::Continuous, &[], false)
+        .unwrap();
+    let alpha1 = g
+        .add_block("alpha1", VarType::Continuous, &[], false)
+        .unwrap();
+    let lam_y = g.add_block("lam_y", POS, &[2], false).unwrap();
+    let sig_y = g.add_block("sig_y", POS, &[3], false).unwrap();
+    let xi = g.add_block("xi", VarType::Continuous, &[n], false).unwrap();
+
+    // Eliminated hubs + scalar leaves:
+    let nu_y = g
+        .add_block("nu_y", VarType::Continuous, &[2], false)
+        .unwrap();
+    let gamma0 = g
+        .add_block("gamma0", VarType::Continuous, &[], false)
+        .unwrap();
+    let gamma1 = g
+        .add_block("gamma1", VarType::Continuous, &[], false)
+        .unwrap();
+    let z_eta = g
+        .add_block("z_eta", VarType::Continuous, &[n], false)
+        .unwrap();
+
+    // Priors on kept coords:
+    g.add_factor("p_a0", FactorKind::StdNormal, &[g.var(alpha0, 0)])
+        .unwrap();
+    g.add_factor("p_a1", FactorKind::StdNormal, &[g.var(alpha1, 0)])
+        .unwrap();
+    for j in 0..2 {
+        g.add_factor(
+            format!("p_ly[{j}]"),
+            FactorKind::Normal,
+            &[g.var(lam_y, j), Expr::c(1.0), Expr::c(0.5)],
+        )
+        .unwrap();
+    }
+    for j in 0..3 {
+        g.add_factor(
+            format!("p_sy[{j}]"),
+            FactorKind::Normal,
+            &[g.var(sig_y, j), Expr::c(0.0), Expr::c(1.0)],
+        )
+        .unwrap();
+    }
+    for i in 0..n {
+        // Non-quadratic (StudentT / Cauchy) likelihood on xi keeps xi un-eliminated.
+        g.add_factor(
+            format!("p_xi[{i}]"),
+            FactorKind::Cauchy,
+            &[g.var(xi, i), Expr::c(0.0), Expr::c(1.0)],
+        )
+        .unwrap();
+    }
+
+    // Priors on eliminated hubs + leaves (constant-only members exercises pre-hoisting!).
+    for j in 0..2 {
+        g.add_factor(
+            format!("p_ny[{j}]"),
+            FactorKind::Normal,
+            &[g.var(nu_y, j), Expr::c(0.0), Expr::c(5.0)],
+        )
+        .unwrap();
+    }
+    g.add_factor(
+        "p_g0",
+        FactorKind::Normal,
+        &[g.var(gamma0, 0), Expr::c(0.0), Expr::c(5.0)],
+    )
+    .unwrap();
+    g.add_factor(
+        "p_g1",
+        FactorKind::Normal,
+        &[g.var(gamma1, 0), Expr::c(0.0), Expr::c(5.0)],
+    )
+    .unwrap();
+    for i in 0..n {
+        g.add_factor(
+            format!("p_ze[{i}]"),
+            FactorKind::StdNormal,
+            &[g.var(z_eta, i)],
+        )
+        .unwrap();
+    }
+
+    // Dynamic heteroscedastic factor-loading likelihoods.
+    let mut rng = Substream::new(0x6D5E_0001, PhaseDomain::Pilot, 0, 0);
+    for i in 0..n {
+        let scale_i = (g.var(alpha0, 0) + g.var(alpha1, 0) * g.var(xi, i)).exp();
+        let eta_i = g.var(gamma0, 0) + g.var(gamma1, 0) * g.var(xi, i) + scale_i * g.var(z_eta, i);
+        for j in 0..3 {
+            let y_ij = 0.2 * (j as f64) + 0.5 * rng.normal_f64();
+            let mean_ij = if j == 0 {
+                eta_i.clone()
+            } else {
+                g.var(nu_y, j - 1) + g.var(lam_y, j - 1) * eta_i.clone()
+            };
+            g.add_factor(
+                format!("y[{i},{j}]"),
+                FactorKind::Normal,
+                &[Expr::c(y_ij), mean_ij, g.var(sig_y, j)],
+            )
+            .unwrap();
+        }
+    }
+
+    let pcfg = PlannerConfig {
+        apply_wall_charts: false,
+        hoist_sufficient_statistics: false,
+        contract_discrete: false,
+        integrate_cutpoints: false,
+        eliminate_gaussian: true,
+        ..PlannerConfig::default()
+    };
+    let plan = compile(&g, &pcfg).unwrap();
+    let red = plan.reduced();
+    let kept_dim = 1 + 1 + 2 + 3 + n;
+    assert_eq!(red.dim(), kept_dim, "must collapse 4 hubs + N leaves");
+
+    let spec = find_gaussian_spec(red);
+    assert_eq!(spec.dim, 4 + n);
+    assert_eq!(
+        fast_path_kind(spec),
+        Some("dynamic_block_arrowhead"),
+        "GDSEM-style arrowhead must select dynamic_block_arrowhead"
+    );
+
+    let gm_indices: Vec<usize> = red
+        .factors()
+        .iter()
+        .enumerate()
+        .filter_map(|(fi, f)| matches!(f.kind, FactorKind::GaussianMarginal(_)).then_some(fi))
+        .collect();
+    let cd_non_gm = numenomics_ir::CompiledDensity::compile_non_gaussian_marginals(red)
+        .expect("compile_non_gaussian_marginals");
+    let mut scratch = numenomics_ir::DensityScratch::default();
+
+    let theta: Vec<f64> = (0..kept_dim)
+        .map(|k| 0.25 * ((k % 5) as f64 - 2.0))
+        .collect();
+    assert_graph_parity(red, &theta, "gdsem_arrowhead");
+
+    // Exact parity between Stage-0 compiled+FastGM path and `FactorGraph::eval_log_density_grad`.
+    let mut g_ref = vec![0.0_f64; kept_dim];
+    let lp_ref = red.eval_log_density_grad(&theta, &mut g_ref).unwrap();
+    let mut g_fast = vec![0.0_f64; kept_dim];
+    let lp_fast = cd_non_gm
+        .eval_log_density_grad_with_gaussian_marginals(
+            red,
+            &gm_indices,
+            &theta,
+            &mut g_fast,
+            &mut scratch,
+        )
+        .expect("Stage-0 compiled fast path must succeed");
+    let lp_fast_val = cd_non_gm
+        .eval_log_density_with_gaussian_marginals(red, &gm_indices, &theta, &mut scratch)
+        .expect("Stage-0 compiled val fast path must succeed");
+    assert_eq!(
+        lp_fast_val.to_bits(),
+        lp_fast.to_bits(),
+        "Stage-0 compiled val and val+grad must be bit-identical"
+    );
+    assert!(
+        (lp_fast - lp_ref).abs() <= 1e-12 * lp_ref.abs().max(1.0),
+        "gdsem compiled lp {lp_fast} vs graph {lp_ref}"
+    );
+    for c in 0..kept_dim {
+        assert!(
+            (g_fast[c] - g_ref[c]).abs() <= 1e-11 * g_ref[c].abs().max(1.0),
+            "gdsem coord {c}: compiled grad {} vs graph {}",
+            g_fast[c],
+            g_ref[c]
+        );
+    }
+
+    // Direct fast-path vs general-path value + gradient parity (< 1e-12).
+    let mut slots = theta.clone();
+    for j in 0..2 {
+        slots[2 + j] = theta[2 + j].exp();
+    }
+    for j in 0..3 {
+        slots[4 + j] = theta[4 + j].exp();
+    }
+    let src = SliceSrc { slots: &slots };
+    let v_fast = marginal_log_density(spec, &src).unwrap();
+    let v_gen = marginal_log_density_general(spec, &src).unwrap();
+    assert!(
+        (v_fast - v_gen).abs() <= 1e-11 * v_gen.abs().max(1.0),
+        "gdsem v_fast={v_fast} vs v_gen={v_gen}"
+    );
+    let mut gf = vec![0.0_f64; kept_dim];
+    let mut gg = vec![0.0_f64; kept_dim];
+    let lpf = marginal_log_density_grad(spec, &src, &mut gf).unwrap();
+    let lpg = marginal_log_density_grad_general(spec, &src, &mut gg).unwrap();
+    assert!((lpf - lpg).abs() <= 1e-11 * lpg.abs().max(1.0));
+    for c in 0..kept_dim {
+        assert!(
+            (gf[c] - gg[c]).abs() <= 1e-11 * gg[c].abs().max(1.0),
+            "gdsem slot {c}: gf={} vs gg={}",
+            gf[c],
+            gg[c]
+        );
+    }
+
+    // Exact conditional back-sampling mean + variance parity against exact `(mean, cov)`.
+    let (exact_mean, _) = conditional(spec, &src).unwrap();
+    let exact_cov = conditional_covariance(spec, &src).unwrap();
+    let n_mc = 8_000usize;
+    let d_blk = spec.dim;
+    let mut sum = vec![0.0_f64; d_blk];
+    let mut sum_sq = vec![0.0_f64; d_blk];
+    let mut mc_rng = Substream::new(0x6D5E_0002, PhaseDomain::Pilot, 0, 0);
+    for _ in 0..n_mc {
+        let s = sample_conditional(spec, &src, &mut mc_rng).unwrap();
+        for k in 0..d_blk {
+            sum[k] += s[k];
+            sum_sq[k] += s[k] * s[k];
+        }
+    }
+    for k in 0..d_blk {
+        let emp_mean = sum[k] / (n_mc as f64);
+        let emp_var = sum_sq[k] / (n_mc as f64) - emp_mean * emp_mean;
+        let ex_var = exact_cov[k * d_blk + k];
+        let se = (ex_var / (n_mc as f64)).sqrt();
+        assert!(
+            (emp_mean - exact_mean[k]).abs() < 5.0 * se.max(1e-4),
+            "backsample mean mismatch at {k}: emp={emp_mean} vs exact={}",
+            exact_mean[k]
+        );
+        assert!(
+            (emp_var - ex_var).abs() < 0.12 * ex_var.max(1e-3),
+            "backsample var mismatch at {k}: emp={emp_var} vs exact={ex_var}"
+        );
+    }
+
+    // Fail-closed guard 1: out-of-support `sigma <= 0` returns `-inf` with zero gradient.
+    let mut bad_slots = slots.clone();
+    bad_slots[4] = -0.5;
+    let mut g_bad = vec![0.0_f64; kept_dim];
+    let lp_bad =
+        marginal_log_density_grad(spec, &SliceSrc { slots: &bad_slots }, &mut g_bad).unwrap();
+    assert_eq!(lp_bad, f64::NEG_INFINITY);
+    assert!(g_bad.iter().all(|&v| v == 0.0));
+
+    // Fail-closed guard 2 (#391 Schur cancellation): extreme leaf scale (`alpha0 = -20.0`,
+    // tiny `sigma_y` -> `p_hub` cancels > 12 digits) must still agree with general path via
+    // automatic `FastEval::Fallback` without returning NaN or panic.
+    let mut cancel_slots = slots;
+    cancel_slots[0] = -20.0;
+    cancel_slots[4] = 1e-4;
+    let mut g_fast_cancel = vec![0.0_f64; kept_dim];
+    let mut g_ref_cancel = vec![0.0_f64; kept_dim];
+    let lp_fast_cancel = marginal_log_density_grad(
+        spec,
+        &SliceSrc {
+            slots: &cancel_slots,
+        },
+        &mut g_fast_cancel,
+    )
+    .unwrap();
+    let lp_ref_cancel = marginal_log_density_grad_general(
+        spec,
+        &SliceSrc {
+            slots: &cancel_slots,
+        },
+        &mut g_ref_cancel,
+    )
+    .unwrap();
+    assert!(lp_fast_cancel.is_finite() && lp_ref_cancel.is_finite());
+    assert!(
+        (lp_fast_cancel - lp_ref_cancel).abs() <= 1e-8 * lp_ref_cancel.abs().max(1.0),
+        "Schur cancellation fallback mismatch: fast={lp_fast_cancel} vs gen={lp_ref_cancel}"
+    );
+}

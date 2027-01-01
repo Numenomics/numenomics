@@ -980,7 +980,7 @@ fn incompatible_curvatures(a: &[f64], b: &[f64], d: usize, rank: usize) -> bool 
             gram[j * d + i] = gram[i * d + j];
         }
     }
-    let (values, _) = linalg::sym_eig(&gram, d);
+    let values = linalg::sym_eigvals(&gram, d);
     values.iter().filter(|&&s| s > 1e-14).count() > 4 * rank
 }
 

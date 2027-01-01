@@ -2437,15 +2437,21 @@ fn recover_isolated_block(
     let start_idx = safe_depths.len().saturating_sub(3);
     let eval_depths = &safe_depths[start_idx..];
 
-    // Oblique projector K = I - v a^T (so K^T a = 0 and K v = 0).
-    let mut k_mat = vec![0.0_f64; d * d];
-    for i in 0..d {
-        for j in 0..d {
-            k_mat[i * d + j] = if i == j { 1.0 } else { 0.0 } - v[i] * a[j];
+    // Oblique projector `K = I - v a^T` (so `K^T a = 0` and `K v = 0`): for `d >= 32`,
+    // `K^T M K = M - u a^T - a u^T + (v^T u) a a^T` where `u = M v` (`O(d^2)` instead of `2 d^3`);
+    // for `d < 32`, keep the explicit matrix product bit-identical to the reference path.
+    let (k_mat, k_mat_t) = if d < 32 {
+        let mut km = vec![0.0_f64; d * d];
+        for i in 0..d {
+            for j in 0..d {
+                km[i * d + j] = if i == j { 1.0 } else { 0.0 } - v[i] * a[j];
+            }
         }
-    }
-    let k_mat_t = transpose_flat(&k_mat, d, d);
-
+        let kmt = transpose_flat(&km, d, d);
+        (km, kmt)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let mut prev_pk: Option<Vec<f64>> = None;
     let mut best_state: Option<(f64, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, f64)> = None;
 
@@ -2463,16 +2469,35 @@ fn recover_isolated_block(
         };
         let inv_w0 = 1.0 / w0;
         let m_scaled: Vec<f64> = h_x.iter().map(|&val| -val * inv_w0).collect();
-        let mk = matmul(&m_scaled, &k_mat, d, d, d);
-        let mut pk = matmul(&k_mat_t, &mk, d, d, d);
-        // Symmetrize P_k.
-        for i in 0..d {
-            for j in i + 1..d {
-                let avg = 0.5 * (pk[i * d + j] + pk[j * d + i]);
-                pk[i * d + j] = avg;
-                pk[j * d + i] = avg;
+        let pk = if d < 32 {
+            let mk = matmul(&m_scaled, &k_mat, d, d, d);
+            let mut pk = matmul(&k_mat_t, &mk, d, d, d);
+            for i in 0..d {
+                for j in i + 1..d {
+                    let avg = 0.5 * (pk[i * d + j] + pk[j * d + i]);
+                    pk[i * d + j] = avg;
+                    pk[j * d + i] = avg;
+                }
             }
-        }
+            pk
+        } else {
+            let mut u = vec![0.0_f64; d];
+            simd::gemv_row_major(&m_scaled, d, d, v, &mut u);
+            let v_u = simd::dot(v, &u);
+            let mut pk = vec![0.0_f64; d * d];
+            for i in 0..d {
+                let ui = u[i];
+                let ai = a[i];
+                let row = i * d;
+                pk[row + i] = m_scaled[row + i] - 2.0 * ui * ai + v_u * ai * ai;
+                for j in (i + 1)..d {
+                    let val = m_scaled[row + j] - ui * a[j] - ai * u[j] + v_u * ai * a[j];
+                    pk[row + j] = val;
+                    pk[j * d + i] = val;
+                }
+            }
+            pk
+        };
         let pk_norm = l2_norm(&pk);
         if !pk_norm.is_finite() || pk_norm <= 1e-18 {
             continue;
@@ -2503,7 +2528,7 @@ fn recover_isolated_block(
             rt_pk_r[j * d + i] = avg;
         }
     }
-    let (mut eigs, _) = linalg::sym_eig(&rt_pk_r, d);
+    let mut eigs = linalg::sym_eigvals(&rt_pk_r, d);
     eigs.sort_by(|a, b| b.total_cmp(a));
     if eigs[0] <= 0.0 || !eigs[0].is_finite() {
         return Err(format!("non-positive top eig {:.3e}", eigs[0]));
@@ -2563,12 +2588,20 @@ fn recover_isolated_block(
     //   g_w = -K^T g(x) / w0,  y_x = C_w^T g_w,
     //   m_v = K^T (M_scaled v), t_k = C_w^T (m_v + 2 g_w),
     //   C_true = C_tilde + t_k a^T,  d_true = C_true x - y_x.
-    let kt_g = linalg::matvec(&k_mat_t, d, d, &g_x);
+    let apply_kt = |w: &[f64]| -> Vec<f64> {
+        if d < 32 {
+            linalg::matvec(&k_mat_t, d, d, w)
+        } else {
+            let vw = simd::dot(v, w);
+            (0..d).map(|j| w[j] - vw * a[j]).collect()
+        }
+    };
+    let kt_g = apply_kt(&g_x);
     let gw: Vec<f64> = kt_g.iter().map(|&val| -val * inv_w0).collect();
     let yx = linalg::matvec(&cw_t, best_rank, d, &gw);
 
     let mv_raw = linalg::matvec(&m_scaled, d, d, v);
-    let mv = linalg::matvec(&k_mat_t, d, d, &mv_raw);
+    let mv = apply_kt(&mv_raw);
     let mv_plus_2gw: Vec<f64> = (0..d).map(|j| mv[j] + 2.0 * gw[j]).collect();
     let t_corr = linalg::matvec(&cw_t, best_rank, d, &mv_plus_2gw);
 
