@@ -852,6 +852,7 @@ mod tests {
         (gpu_grads, ref_grads)
     }
 
+    #[cfg(feature = "ndarray")]
     #[test]
     fn gmm_coupling_flow_trains_inverts_and_passes_numsbi_v1_parity_contract() {
         let dim = 4_usize;
@@ -890,7 +891,8 @@ mod tests {
             weight_decay: 1e-3,
             cautious_weight_decay: true,
         };
-        let device = Device::default();
+        #[allow(deprecated)]
+        let device = Device::ndarray();
         let (model, report) = fit_gmm_coupling_flow(&cfg, &train_u, &train_s, n_train, &device);
         assert!(
             report.final_nll < report.initial_nll,
