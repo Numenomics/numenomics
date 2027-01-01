@@ -3117,13 +3117,12 @@ impl ConditionedPrism<'_> {
         }
 
         let max_sat_retries: usize = 64;
-        let lp_us = self.log_prob_u_batch(&us, n_samples);
         let mut draws = Vec::with_capacity(n_samples);
-        let mut log_qs = Vec::with_capacity(n_samples);
+        let mut accepted_us = Vec::with_capacity(n_samples * d);
+        let mut lj_backs = Vec::with_capacity(n_samples);
         let mut u_roundtrip = vec![0.0; d];
         for i in 0..n_samples {
             let mut u_cur = us[i * d..(i + 1) * d].to_vec();
-            let mut lp_cur = lp_us[i];
             let mut theta = vec![0.0; d];
             let mut accepted = None;
             for attempt in 0..=max_sat_retries {
@@ -3134,7 +3133,6 @@ impl ConditionedPrism<'_> {
                         &self.member_caches[m],
                         rng,
                     );
-                    lp_cur = self.log_prob_u(&u_cur);
                 }
                 let (log_det_dtheta_du, sat_fwd) = self
                     .artifact
@@ -3149,18 +3147,31 @@ impl ConditionedPrism<'_> {
                         .support
                         .theta_to_u_checked(&theta, &mut u_roundtrip)?;
                     if !sat_back && lj_back.is_finite() {
-                        accepted = Some((theta.clone(), lp_cur - log_det_dtheta_du));
+                        accepted = Some((theta.clone(), u_roundtrip.clone(), lj_back));
                         break;
                     }
                 }
             }
-            let (th_ok, lq_ok) = accepted.ok_or_else(|| SbiError::NumericalFailure {
+            let (th_ok, u_rt_ok, lj_ok) = accepted.ok_or_else(|| SbiError::NumericalFailure {
                 detail: format!(
                     "posterior draw {i} saturated parameter support boundary after {max_sat_retries} retries"
                 ),
             })?;
             draws.push(th_ok);
-            log_qs.push(lq_ok);
+            accepted_us.extend_from_slice(&u_rt_ok);
+            lj_backs.push(lj_ok);
+        }
+
+        let lp_us = self.log_prob_u_batch(&accepted_us, n_samples);
+        let mut log_qs = Vec::with_capacity(n_samples);
+        for i in 0..n_samples {
+            let lq = lp_us[i] + lj_backs[i];
+            if !lq.is_finite() {
+                return Err(SbiError::NumericalFailure {
+                    detail: format!("non-finite posterior log_prob ({lq}) for sampled draw {i}"),
+                });
+            }
+            log_qs.push(lq);
         }
         Ok((draws, log_qs))
     }
@@ -3197,11 +3208,11 @@ impl ConditionedPrism<'_> {
         for (idx, th) in candidates.iter().enumerate() {
             let lp_new = new_prior_log_prob(th);
             let lp_tr = train_prior_log_prob(th);
-            if lp_new.is_nan()
-                || lp_tr.is_nan()
+            // Any non-finite `lp_tr` (including `-inf`, even when `lp_new == -inf`) yields an
+            // undefined importance ratio `p_new / p_train` and must fail closed.
+            if !lp_tr.is_finite()
+                || lp_new.is_nan()
                 || (lp_new.is_infinite() && lp_new.is_sign_positive())
-                || (lp_tr.is_infinite() && lp_tr.is_sign_positive())
-                || (lp_new.is_finite() && lp_tr.is_infinite() && lp_tr.is_sign_negative())
             {
                 return Err(SbiError::NumericalFailure {
                     detail: format!(
@@ -3209,7 +3220,7 @@ impl ConditionedPrism<'_> {
                     ),
                 });
             }
-            let lr = if lp_new.is_finite() && lp_tr.is_finite() {
+            let lr = if lp_new.is_finite() {
                 lp_new - lp_tr
             } else {
                 f64::NEG_INFINITY

@@ -2027,7 +2027,7 @@ mod tests {
             );
         }
 
-        // JointSetMafRqs must reject malformed CSR offsets without panicking.
+        // JointSetMafRqs must reject malformed CSR offsets and usize::MAX without panicking.
         let jcfg = joint_deepsets::JointSetMafRqsConfig::default();
         assert!(
             joint_deepsets::JointSetMafRqs::fit(
@@ -2037,6 +2037,20 @@ mod tests {
                 &[0.0; 6],
                 &[0.0; 6],
                 3,
+                2,
+                2,
+                &jcfg,
+            )
+            .is_err()
+        );
+        assert!(
+            joint_deepsets::JointSetMafRqs::fit(
+                &[0.0; 8],
+                &[0, 2, 4],
+                2,
+                &[0.0; 4],
+                &[0.0; 4],
+                usize::MAX,
                 2,
                 2,
                 &jcfg,
@@ -2086,6 +2100,18 @@ mod tests {
                 .log_prob_batch(&[1.0, 1.0, 0.5, 1.0], 2)
                 .expect("batch bdry")[0],
             f64::NEG_INFINITY
+        );
+        // Callback-based prior shift must fail closed when both priors return -inf (0/0 undefined).
+        assert!(
+            cond_b
+                .sample_with_prior_shift(
+                    8,
+                    4,
+                    |_| f64::NEG_INFINITY,
+                    |_| f64::NEG_INFINITY,
+                    &mut rng_b,
+                )
+                .is_err()
         );
     }
 

@@ -723,7 +723,7 @@ impl JointSetMafRqs {
         dim: usize,
         cfg: &JointSetMafRqsConfig,
     ) -> Result<Self, SbiError> {
-        if n_train < 2 || tr_offsets.len() != n_train + 1 {
+        if n_train < 2 || n_train.checked_add(1) != Some(tr_offsets.len()) {
             return Err(SbiError::InsufficientData {
                 detail: "JointSetMafRqs requires n_train >= 2 and valid CSR offsets".to_owned(),
             });
