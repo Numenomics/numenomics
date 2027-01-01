@@ -852,6 +852,27 @@ impl Emitter {
                 self.leaves.extend(leaves);
                 Ok(())
             }
+            StanStmt::CheckGrainsize { expr, line } => {
+                let at = |r: Refusal| r.at(*line);
+                let grain = self.scope.expr(expr, *line)?;
+                let valid = Expr::bin(BinOp::Gt, grain, Expr::int(0)).map_err(at)?;
+                let indicator = Expr::map("select", vec![valid, Expr::real(1.0), Expr::real(0.0)])
+                    .map_err(at)?;
+                // Guard the input to log, including for eager select backends.
+                let checked = if let Some(active) = self.active_guard().map_err(at)? {
+                    Expr::map("select", vec![active, indicator, Expr::real(1.0)]).map_err(at)?
+                } else {
+                    indicator
+                };
+                let leaf = self.leaf(
+                    Vec::new(),
+                    LeafKind::Potential(Expr::map1("log", checked)),
+                    *line,
+                );
+                self.leaves.push(leaf);
+                self.warnings.push(format!("Line {line}: lowered additive reduce_sum over contiguous normal GLM rows to a single observation plate."));
+                Ok(())
+            }
             StanStmt::TargetPlusEq { expr, line } => {
                 self.require_model_block("target +=", *line)?;
                 let leaves = self.target_terms(expr, *line)?;
@@ -6277,7 +6298,9 @@ fn stmts_have_disallowed_read(
                     return Some(*line);
                 }
             }
-            StanStmt::TargetPlusEq { expr, line } | StanStmt::VarPlusEq { expr, line, .. } => {
+            StanStmt::CheckGrainsize { expr, line }
+            | StanStmt::TargetPlusEq { expr, line }
+            | StanStmt::VarPlusEq { expr, line, .. } => {
                 if expr_has_disallowed_read(expr, target, expected_vars) {
                     return Some(*line);
                 }
@@ -7028,7 +7051,9 @@ fn collect_written_names(stmt: &StanStmt, out: &mut BTreeSet<String>) {
                 collect_written_names(s, out);
             }
         }
-        StanStmt::Sample { .. } | StanStmt::TargetPlusEq { .. } => {}
+        StanStmt::Sample { .. }
+        | StanStmt::CheckGrainsize { .. }
+        | StanStmt::TargetPlusEq { .. } => {}
     }
 }
 
@@ -7042,7 +7067,7 @@ fn statement_blocks(program: &StanProgram) -> [&[StanStmt]; 4] {
 }
 
 /// Data and parameter names, and all declared names.
-fn declared_names(program: &StanProgram) -> Res<(BTreeSet<String>, BTreeSet<String>)> {
+pub(crate) fn declared_names(program: &StanProgram) -> Res<(BTreeSet<String>, BTreeSet<String>)> {
     let mut globals = BTreeSet::new();
     for decl in program.data.iter().chain(&program.parameters) {
         if !globals.insert(decl.name.clone()) {

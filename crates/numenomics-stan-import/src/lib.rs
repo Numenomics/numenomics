@@ -20,6 +20,7 @@ mod lexer;
 mod order;
 mod parser;
 mod range;
+mod reduce_sum;
 mod refusal;
 mod render;
 mod translate;
@@ -131,7 +132,8 @@ pub fn import_stan(
     module: Option<&str>,
 ) -> Result<ImportedStan, StanImportError> {
     let safe_name = sanitize_model_name(model_name);
-    let program = parser::parse_stan(stan_source)?;
+    let mut program = parser::parse_stan(stan_source)?;
+    reduce_sum::normalize(&mut program)?;
     let (raw_num, warnings) = emit::emit_num(&program, &safe_name, module)?;
     let num_source =
         format_source(&raw_num).map_err(|err| StanImportError::Compile(err.to_string()))?;

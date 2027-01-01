@@ -2,8 +2,8 @@
 
 use crate::StanImportError;
 use crate::ast::{
-    StanBaseType, StanBinOp, StanConstraint, StanDecl, StanExpr, StanFnDef, StanFnParam, StanIndex,
-    StanNum, StanProgram, StanStmt, StanTrunc, StanType, StanUnOp,
+    LoopHelper, StanBaseType, StanBinOp, StanConstraint, StanDecl, StanExpr, StanFnDef,
+    StanFnParam, StanIndex, StanNum, StanProgram, StanStmt, StanTrunc, StanType, StanUnOp,
 };
 use crate::lexer::{Token, TokenKind, lex};
 
@@ -19,6 +19,16 @@ pub(crate) fn parse_stan(source: &str) -> Result<StanProgram, StanImportError> {
     };
     parser.parse_program()
 }
+
+fn has_effectful_suffix(name: &str) -> bool {
+    [
+        "_lp", "_lpdf", "_lpmf", "_lupdf", "_lupmf", "_rng", "_lcdf", "_lccdf",
+    ]
+    .iter()
+    .any(|suffix| name.ends_with(suffix))
+}
+
+type FnHeader = (Option<StanFnParam>, String, Vec<(String, StanFnParam)>);
 
 struct Parser {
     tokens: Vec<Token>,
@@ -245,13 +255,19 @@ impl Parser {
                     program.pure_functions.remove(&name);
                     continue;
                 }
-                let impure_suffix = [
-                    "_lp", "_lpdf", "_lpmf", "_lupdf", "_lupmf", "_rng", "_lcdf", "_lccdf",
-                ]
-                .iter()
-                .any(|s| name.ends_with(s));
-                if !impure_suffix {
+                if !has_effectful_suffix(&name) {
                     program.pure_functions.insert(name, fn_def);
+                }
+                continue;
+            }
+            self.pos = saved;
+            if let Some((name, helper)) = self.try_loop_helper() {
+                program.functions.insert(name.clone());
+                if defined_names.insert(name.clone()) {
+                    program.loop_helpers.insert(name, helper);
+                } else {
+                    program.overloaded_functions.insert(name.clone());
+                    program.pure_functions.remove(&name);
                 }
                 continue;
             }
@@ -369,8 +385,7 @@ impl Parser {
         Some(StanFnParam { base, array_rank })
     }
 
-    fn try_parse_pure_fn(&mut self) -> Option<StanFnDef> {
-        let fn_line = self.peek().line;
+    fn fn_header(&mut self) -> Option<FnHeader> {
         let ret_ty = if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "void") {
             self.advance();
             None
@@ -394,7 +409,41 @@ impl Parser {
         if self.peek().kind != TokenKind::LBrace {
             return None;
         }
-        self.advance(); // `{`
+        self.advance();
+        Some((ret_ty, name, params))
+    }
+
+    fn try_loop_helper(&mut self) -> Option<(String, LoopHelper)> {
+        let (ret_ty, name, params) = self.fn_header()?;
+        let ret_ty = ret_ty?;
+        if !matches!(
+            (ret_ty.base, ret_ty.array_rank),
+            (StanBaseType::Real, 0) | (StanBaseType::Int, 1)
+        ) {
+            return None;
+        }
+        let mut body = Vec::new();
+        while !matches!(&self.peek().kind, TokenKind::Ident(s) if s == "return") {
+            body.push(self.parse_stmt().ok()?);
+        }
+        self.advance();
+        let result = self.parse_expr(0).ok()?;
+        self.expect(&TokenKind::Semi, "`;`").ok()?;
+        self.expect(&TokenKind::RBrace, "`}`").ok()?;
+        Some((
+            name,
+            LoopHelper {
+                params,
+                ret_ty,
+                body,
+                result,
+            },
+        ))
+    }
+
+    fn try_parse_pure_fn(&mut self) -> Option<StanFnDef> {
+        let fn_line = self.peek().line;
+        let (ret_ty, name, params) = self.fn_header()?;
         let mut locals = Vec::new();
         let mut ret = None;
         while self.peek().kind != TokenKind::RBrace {
