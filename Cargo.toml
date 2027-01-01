@@ -12,6 +12,11 @@
 
 [workspace]
 resolver = "3"
+exclude = [
+    # Standalone Burn/CubeCL GPU SBI training leaf crate (isolated wgpu 30 Cargo.lock,
+    # keeping numenomics-gpu on wgpu 31 and numenomics-sbi 100% pure-Rust/WASM-clean).
+    "crates/numenomics-sbi-train-gpu",
+]
 members = [
     # Layer 0 — Native Rust pure-math core (also portable to wasm32): verified no_std kernels, traits, validation, Philox RNG, result value types, pure-Rust cert verifiers
     "crates/numenomics-kernels",
