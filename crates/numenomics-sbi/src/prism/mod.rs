@@ -15,6 +15,7 @@
 //!    HPD & Energy Score calibration, summary-space OOD detection, zero-retrain HZ-PSIS prior
 //!    shift, and [`crate::ExternalProposalAdapter`] integration for exact TCE oracle debiasing.
 
+pub mod artifact_v1;
 pub mod chart_mixture_rqs;
 pub mod encoder;
 pub mod joint_deepsets;
@@ -24,6 +25,13 @@ pub mod maf_rqs;
 pub mod portfolio;
 pub mod support;
 
+pub use artifact_v1::{
+    ArtifactCapability, ArtifactPayloadV1, CouplingVisitSpec, GpuArchTier, GradParityReceipt,
+    GraphTopologyKind, NUMSBI_SCHEMA_V1, NamedTensorBlob, NumsbiArtifactV1, NumsbiProvenanceV1,
+    ParityEvidence, TrainBackendKind, TrainPrecisionMode, TypedGraphIrArtifact,
+    backend_arch_precision_ok, gpu_config_admissible, grad_receipt_admissible,
+    parity_evidence_admissible,
+};
 pub use chart_mixture_rqs::{
     ChartMixtureRqs, ChartMixtureRqsConfig, PRISM_MAX_CHARTS, PrismHaarRqs, PrismHaarRqsConfig,
     PrismLinearGaussian, PrismMdn, PrismMdnConfig,

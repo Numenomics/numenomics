@@ -23,7 +23,7 @@ pub(crate) const RQS_MIN_BIN_HEIGHT: f64 = 1e-3;
 /// Minimum spline knot derivative for RQS.
 pub(crate) const RQS_MIN_DERIVATIVE: f64 = 1e-3;
 /// Maximum supported RQS bins for stack-resident arrays.
-pub(crate) const RQS_MAX_BINS: usize = 16;
+pub const RQS_MAX_BINS: usize = 16;
 
 /// `SiLU(x) = x * sigmoid(x)`.
 #[inline]
@@ -1207,7 +1207,8 @@ impl AdamState {
 
 /// Raw parameters per coordinate for an `n_bins`-bin 1D RQS transform: `3 * n_bins - 1`.
 #[inline]
-pub(crate) const fn rqs_params_per_dim(n_bins: usize) -> usize {
+#[must_use]
+pub const fn rqs_params_per_dim(n_bins: usize) -> usize {
     3 * n_bins - 1
 }
 
@@ -1307,7 +1308,8 @@ fn rqs_find_bin(val: f64, knots: &[f64], n_bins: usize) -> usize {
 }
 
 /// Forward 1D monotonic RQS transform `x -> (y, log |dy/dx|)` with linear identity tails outside `[-bound, bound]`.
-pub(crate) fn rqs_forward_1d(x: f64, raw: &[f64], n_bins: usize, bound: f64) -> (f64, f64) {
+#[must_use]
+pub fn rqs_forward_1d(x: f64, raw: &[f64], n_bins: usize, bound: f64) -> (f64, f64) {
     if !(-bound..bound).contains(&x) {
         return (x, 0.0);
     }
@@ -1355,7 +1357,8 @@ fn rqs_bisect_xi(dy_u: f64, s: f64, d0: f64, d1: f64) -> f64 {
 }
 
 /// Exact analytical inverse 1D RQS transform `y -> (x, log |dx/dy|)` with identity tails outside `[-bound, bound]`.
-pub(crate) fn rqs_inverse_1d(y: f64, raw: &[f64], n_bins: usize, bound: f64) -> (f64, f64) {
+#[must_use]
+pub fn rqs_inverse_1d(y: f64, raw: &[f64], n_bins: usize, bound: f64) -> (f64, f64) {
     if !(-bound..bound).contains(&y) {
         return (y, 0.0);
     }
@@ -1415,7 +1418,7 @@ pub(crate) fn rqs_inverse_1d(y: f64, raw: &[f64], n_bins: usize, bound: f64) -> 
 }
 
 /// Exact analytical backward pass for [`rqs_forward_1d`]: given `(dy, d_log_det)` returns `(dx, d_raw)`.
-pub(crate) fn rqs_backward_1d(
+pub fn rqs_backward_1d(
     x: f64,
     raw: &[f64],
     n_bins: usize,

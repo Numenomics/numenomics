@@ -44,6 +44,15 @@ pub(crate) use numenomics_kernels::pfn as pfn_kernels;
 pub mod prism;
 pub mod tailflow;
 
+/// Internal CPU `f64` RQS reference primitives exported for cross-crate differential parity
+/// verification (e.g. `numenomics-sbi-train-gpu`). Not part of the public stable API.
+#[doc(hidden)]
+pub mod rqs_ref {
+    pub use crate::nn::{
+        RQS_MAX_BINS, rqs_backward_1d, rqs_forward_1d, rqs_inverse_1d, rqs_params_per_dim,
+    };
+}
+
 pub use adapter::{
     AmortizationDecision, DefensiveComponent, DefensiveMixtureAdapter, ExternalProposalAdapter,
     PriorDefensiveProposal, PriorMarginal, ProposalContext, ProposalScope, SbiAmortizedResult,
