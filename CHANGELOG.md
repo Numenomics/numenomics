@@ -2,6 +2,45 @@
 
 All notable changes to Numenomics are documented in this file.
 
+## [0.10.0] - 2027-01-01
+
+### Lockstep Lean 4 Formal Verification & Compiler Certificates
+- Verified in lockstep with **`Numenomics/pudding`** (`8c71b251`): **5,024 combined audited declarations** across six `*Audit.lean` files (4,900 in `lean/src/` and 124 in `lean/plan/NumenomicsPlan/Audit.lean`), checked across six independent proof checkers (`Lean default`, `Lean paranoid`, `lean4lean`, `nanoda`, `con-leche`, `con-ron`), restricted strictly to `[propext, Classical.choice, Quot.sound]` (`#385`).
+- Added declarative `inference-plan/v3` and `contract-program/v3` plan emission (`numenomics plan` and `--plan-json`) with continuous Lean-vs-Rust differential verification against `plan_validator` (`#372`, `#385`).
+- Enforced compile-time `ExactNorm` vs. `UpToConstant` normalization typestates across `numenomics-core`, `numenomics-cascade`, and `numenomics-engine` so marginal-likelihood and evidence computations only accept exact normalized targets (`#361`).
+
+### Certified Compiler Passes & Modeling Language (`.num`)
+- Added certified Pass 4 exact non-Gaussian conjugacy (`Beta-Binomial`, `Gamma-Poisson`, `Dirichlet-Multinomial`) and Markov `normal_lpdf` lifts with scoped certificate receipts (`#374`, `#385`), plus exact 2D separable `KroneckerGp` (`kron(A, B)`) marginalization (`#377`).
+- Added certified Pass 5 rewrites: data-informed `ThinQr` orthogonalization (for regressions and `potential += normal_lpdf` sites), `HelmertCollapse` intercept-mean collapse, standalone `HelmertZeroMean` (`u - mean(u)`) dead-mean elimination with exact prior mean redraw, and continuous `PartialCenter` reparameterization (`#377`, `#383`, `#402`).
+- Wired data-informed pass compilation (`compile_plan_for_data`) and `audit_plan` certificate replay end-to-end across the CLI, Python, R, Julia, MCP, and WebAssembly bindings, alongside repeatable `--ablate-pass <name>` flags for pass-by-pass inspection and benchmarking (`#382`, `#391`).
+- Added Stage-0 `GaussianMarginal` fast paths (`AggregatedCell` deduplication, `HoistedMultiGroup`, and `DynamicBlockArrowhead` primal/adjoint evaluation) (`#406`).
+- Expanded the `.num` standard library to **62 built-in distributions** with **62/62 `<dist>_rng` samplers** for `emit` blocks, **13 typed supports** (including `positive_ordered`, `chol_cov`, `spd`, `unit_vector`, and plated structured supports), **16 linear-algebra operations** plus `kron`, and compiled AD CDFs and special functions (`#365`, `#370`, `#371`, `#375`, `#381`).
+- Broadened zero-C++ model importers for Stan and `brms` (including `generated quantities` → `emit`; `#367`, `#370`, `#381`), PyMC (`pm.Potential`, `Pareto`, `Erfcx`, Cholesky, reductions, and LKJ operations; `#365`), and NumPyro (`Pareto`, `log_ndtr`/`ndtr`/`erfc`, transpose, slices, concat/stack, iota, and closure constants; `#369`).
+
+### Cascade Sampler, Fast Inference Modes & Runtime Speedups
+- Made **Cascade** the default `.num` inference engine and added fast approximate modes — `optimize` (L-BFGS MAP / penalized MLE), `laplace` (Gaussian approximation at the MAP mode with exact `laplace_log_z`), and `pathfinder` (multi-path variational inference with PSIS resampling) — across the CLI, Python, R, Julia, and C FFI (`#366`).
+- Consolidated Cascade onto a single unified engine and worker dispatch path, removing legacy Cascade facades (`#386`).
+- Added `EssAsis` (Elliptical Slice Sampling with Ancillarity-Sufficiency Interweaving, `n_f_steps=16`) for uncollapsed Gaussian processes with compiler-verified provenance and strict evaluation-budget accounting (`#373`, `#400`).
+- Extended high-dimensional multimodal basin exploration up to `D = 128` with bimodal deferral, connected-stall basin pruning, fail-closed scout pilot matching, singleton forking, and cross-basin bridge guards (`#400`, `#403`).
+- Added bounded pure-MCMC collapsed-neck warmup continuation for narrow singularity necks, unbiased `RowMhmc` radial-shell sampling, and faster high-dimensional warmup metric and subspace linear algebra (`#399`, `#406`).
+- Compiled `CondBranchExpression` potentials and bounded `scan_all` recurrences directly into Level-2 `ModelGraph` `CompiledDensity` programs (`#401`).
+- Added AVX2+FMA multiversioned math kernels (preserving bit-exact diagonal momentum parity), sampler hot-path optimizations, opt-in `[profile.dist-bin]` (`panic = "abort"`) for batch CLI binaries, and a profile-guided optimization pipeline (`scripts/build_pgo.py`) (`#378`, `#379`, `#380`, `#382`).
+
+### Simulation-Based Inference (`Prism`)
+- Expanded `numenomics-sbi` with `NestedSet` ANOVA and joint dense/set MAF-RQS encoders, Student-t and Gaussian GMM-base MAF-RQS flows, `PrismModelComparison` with frozen conformal OOD abstention, `BoundedOrderedStickChart`, FFI prior-shift resampling, and the portable `.numsbi/v1` artifact contract (`#404`).
+- Added the standalone `numenomics-sbi-train-gpu` crate (Burn `0.22` / CubeCL `0.11`, supporting `ndarray`, `wgpu`, and `cuda` backends) with exact RQS prefix sums, batched Muon / C-AdamW / SODA optimizers, MADE routing, guarded L-BFGS, and robust dense preprocessing (`#405`, `#407`).
+
+### Bindings, CLI, WebAssembly & Packaging
+- Added native tabular data inputs across four file formats (JSON, CSV, TSV, Parquet) in the CLI (`--data` / `--newdata`) and DataFrame/table integration for Python (`pandas`, `polars`, `pyarrow`), R (`data.frame`, `tibble`), and Julia (`Tables.jl`, `DataFrames.jl`), persisting `dim_encodings` consistently across `predict`, `loo`, `loo_compare`, and `priorsense` (`#376`, `#388`, `#391`).
+- Unified `explain` output across CLI, Python, R, Julia, MCP, and WebAssembly; added R `predict_numfit`; and expanded `bindings/julia/README.md` and the runnable Julia test suite (`#366`, `#376`, `#391`).
+- Upgraded browser WebAssembly (`numenomics-wasm`) with multi-worker per-chain sampling (`sample_num_chain` + `combine_chain_fits`), real NUTS and Cascade treedepth tracking, combined-draw posterior predictive checks and PSIS-LOO (`compute_predictive_checks`), tabular CSV/TSV import, and Apache Arrow IPC / reproducible ZIP fit-bundle export (`#363`, `#368`).
+- Added `+simd128` WebAssembly release tarballs (`numenomics-wasm-vX.Y.Z.tar.gz`), headless browser-WASM CI, and automated `CHANGELOG.md` release-note extraction (`scripts/extract_release_notes.py`) (`#384`).
+
+### Reliability & Numerical Precision Fixes
+- Hardened SIMD, FFI, and CSR slice/buffer bounds against integer overflow and out-of-bounds access (`#380`, `#389`, `#404`).
+- Fixed extreme-dispersion overflow and subnormal underflow in `neg_binomial_2` and hurdle negative-binomial models, added cancellation-free log-rising-factorial evaluation, and switched binomial random-variate generation to `O(1)` BTPE/BINV sampling (`#374`, `#381`, `#387`, `#389`).
+- Tightened fail-closed `ModelGraph` assembly and Pass 6 bijector/Cholesky/support validation, along with range-safe QR rank checks and fallback handling (`#367`, `#375`, `#389`, `#398`, `#406`).
+
 ## [0.9.1] - 2026-12-30
 
 ### Lockstep Lean 4 Formal Verification

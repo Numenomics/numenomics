@@ -14,7 +14,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
-numenomics-core = { version = "0.9.1", path = "../numenomics-core" }
+numenomics-core = { version = "0.10.0", path = "../numenomics-core" }
 libloading.workspace = true
 serde.workspace = true
 serde_json.workspace = true
