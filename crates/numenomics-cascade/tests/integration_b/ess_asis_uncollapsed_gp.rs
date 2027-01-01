@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use numenomics_cascade::cascade::engine::elliptical_asis::{
     ESS_ASIS_CERT_PROBE_EVALS, ESS_ASIS_MIN_LATENT_DIM, ESS_ASIS_SHARPNESS_THRESHOLD,
-    EssAsisSpecModel, trsv_lower_in_place,
+    EssAsisConfig, EssAsisSpecModel, trsv_lower_in_place,
 };
 use numenomics_cascade::cascade::engine::whitebox::select_ess_asis_gp;
 use numenomics_cascade::{
@@ -1616,13 +1616,14 @@ fn cascade_ess_asis_respects_small_finite_eval_budgets_serial_and_parallel() {
 }
 
 #[test]
-fn weak_lgcp_finite_budgets_5k_10k_20k_produce_draws_and_40k_uses_ess_asis() {
+fn weak_lgcp_tight_budgets_fallback_and_affordable_budget_uses_ess_asis() {
     let target = weak_lgcp_target();
     let mg = target.build_model_graph();
 
     // Small/moderate finite budgets (5k, 10k, 20k) on 2x1000 weak LGCP cannot complete full
-    // ESS+ASIS warmup+production (~32k evals) — the upfront affordability gate must decline
-    // ESS+ASIS cleanly so standard Cascade routing produces draws instead of abstaining with 0 draws.
+    // ESS+ASIS warmup+production under `EssAsisConfig::default()` (`n_f_steps = 16`) — the
+    // upfront affordability gate must decline ESS+ASIS cleanly so standard Cascade routing
+    // produces draws instead of abstaining with 0 draws.
     for max_evals in [5_000_usize, 10_000, 20_000] {
         let out = run_cascade_with_model(
             &target,
@@ -1655,7 +1656,54 @@ fn weak_lgcp_finite_budgets_5k_10k_20k_produce_draws_and_40k_uses_ess_asis() {
         );
     }
 
-    // At 40,000 evals, ESS+ASIS affords full warmup + 2x1000 draws + post-audit and succeeds cleanly.
+    // At an affordable budget covering full warmup + 2x1000 draws + post-audit for the default
+    // `EssAsisConfig`, ESS+ASIS succeeds cleanly without falling back.
+    let ea_defaults = EssAsisConfig::default();
+    let affordable_budget = 2
+        * (600 + 1000)
+        * (ea_defaults.n_f_steps * 5
+            + ea_defaults.n_phi_centered_steps
+            + ea_defaults.n_phi_noncentered_steps * 2)
+        + 10_000;
+    let out_affordable = run_cascade_with_model(
+        &target,
+        Some(&mg),
+        &CascadeConfig {
+            max_evals: affordable_budget,
+            n_chains: 2,
+            draws_per_chain: 1000,
+            seed: 42,
+            parallel_chains: true,
+            ..CascadeConfig::default()
+        },
+    );
+    assert!(
+        !out_affordable.abstained,
+        "affordable budget ({affordable_budget}) should succeed cleanly with ESS+ASIS: reason={:?} notes={:?}",
+        out_affordable.abstain_reason, out_affordable.diagnostics.notes
+    );
+    assert_eq!(
+        out_affordable.diagnostics.kernel,
+        Some(CascadeKernel::EssAsis)
+    );
+    assert_eq!(out_affordable.chains.len(), 2);
+    assert_eq!(out_affordable.chains[0].len(), 1000);
+    assert_eq!(out_affordable.chains[1].len(), 1000);
+    assert!(
+        out_affordable.diagnostics.total_evals <= affordable_budget as u64,
+        "affordable budget ({affordable_budget}) exceeded: total_evals={}",
+        out_affordable.diagnostics.total_evals
+    );
+}
+
+#[test]
+fn weak_lgcp_40k_tight_budget_falls_back_cleanly_to_standard_cascade() {
+    let target = weak_lgcp_target();
+    let mg = target.build_model_graph();
+
+    // Under `EssAsisConfig::default()` (`n_f_steps = 16`), 40,000 forward evaluations cannot
+    // afford 2x(600+1000) ESS+ASIS sweeps, so the upfront affordability gate must decline
+    // ESS+ASIS cleanly and fall back to standard Cascade routing while respecting `max_evals`.
     let out_40k = run_cascade_with_model(
         &target,
         Some(&mg),
@@ -1669,14 +1717,20 @@ fn weak_lgcp_finite_budgets_5k_10k_20k_produce_draws_and_40k_uses_ess_asis() {
         },
     );
     assert!(
-        !out_40k.abstained,
-        "40k budget should succeed cleanly with ESS+ASIS: reason={:?} notes={:?}",
-        out_40k.abstain_reason, out_40k.diagnostics.notes
+        !out_40k.abstained
+            && !out_40k.chains.is_empty()
+            && out_40k.chains.iter().all(|c| !c.is_empty()),
+        "40k tight budget should fall back cleanly to standard Cascade with draws: abstained={} reason={:?} notes={:?}",
+        out_40k.abstained,
+        out_40k.abstain_reason,
+        out_40k.diagnostics.notes
     );
-    assert_eq!(out_40k.diagnostics.kernel, Some(CascadeKernel::EssAsis));
-    assert_eq!(out_40k.chains.len(), 2);
-    assert_eq!(out_40k.chains[0].len(), 1000);
-    assert_eq!(out_40k.chains[1].len(), 1000);
+    assert_ne!(
+        out_40k.diagnostics.kernel,
+        Some(CascadeKernel::EssAsis),
+        "40k tight budget must decline ESS+ASIS upfront under n_f_steps={}",
+        EssAsisConfig::default().n_f_steps
+    );
     assert!(
         out_40k.diagnostics.total_evals <= 40_000,
         "40k budget exceeded: total_evals={}",
@@ -1726,10 +1780,16 @@ fn cascade_ess_asis_production_budget_exhaustion_abstains_without_rerouting() {
         baseline.diagnostics.notes
     );
     // Upfront expected_required for 1 chain, 100 warmup + 200 draws (d = 12, dep_lik_phi = false):
-    // 8 (probe) + 32 (audit = 2*12 + 8) + 1 * (2 + 300 * 10) = 3042.
+    // 8 (probe) + 32 (audit = 2*12 + 8) + 1 * (2 + 300 * expected_per_sweep).
     // Choose a cap strictly between `expected_required` and `baseline.diagnostics.total_evals`
     // so ESS+ASIS passes upfront affordability + warmup and exhausts mid-production!
-    let cap_u64 = 3060_u64.max(baseline.diagnostics.warmup_evals + 50);
+    let ea_defaults = EssAsisConfig::default();
+    let expected_per_sweep = (ea_defaults.n_sub_sweeps.max(1) as u64)
+        * ((ea_defaults.n_f_steps.max(1) as u64) * 4
+            + (ea_defaults.n_phi_centered_steps as u64)
+            + (ea_defaults.n_phi_noncentered_steps as u64) * 2);
+    let expected_required = 8 + 32 + 2 + 300 * expected_per_sweep;
+    let cap_u64 = (expected_required + 20).max(baseline.diagnostics.warmup_evals + 50);
     assert!(
         baseline.diagnostics.total_evals > cap_u64,
         "expected baseline total_evals ({}) > cap ({cap_u64}) to exercise mid-production exhaustion",
@@ -2521,5 +2581,64 @@ fn post_sampling_audit_catches_non_dominant_coordinate_tail_extremum() {
     assert!(
         !tail_audit_ok,
         "per-coordinate extrema post-audit must catch non-dominant coordinate-0 excursion at draw 17 (evals={tail_audit_evals})"
+    );
+}
+
+/// Regression test for `#373` latent GP undermixing (`v09_synthetic_lgcp`):
+/// verifies `EssAsisConfig::default().n_f_steps >= 8` and strong latent GP mixing
+/// (`max_rhat < 1.05`, `0` divergences) across all latent cells and hyperparameters on a
+/// 5x5 synthetic Poisson-log Matérn-3/2 LGCP model.
+#[test]
+fn default_ess_asis_achieves_strong_latent_gp_mixing_on_synthetic_lgcp() {
+    assert!(
+        EssAsisConfig::default().n_f_steps >= 8,
+        "EssAsisConfig::default().n_f_steps must be >= 8 for latent GP mixing"
+    );
+    let mut coords = Vec::with_capacity(25);
+    for r in 0..5 {
+        for c in 0..5 {
+            coords.push([f64::from(r), f64::from(c)]);
+        }
+    }
+    let log_offset = vec![0.0; 25];
+    let counts: Vec<f64> = vec![
+        5.0, 3.0, 4.0, 6.0, 2.0, 4.0, 7.0, 5.0, 3.0, 5.0, 6.0, 8.0, 4.0, 5.0, 3.0, 3.0, 6.0, 7.0,
+        4.0, 6.0, 5.0, 4.0, 3.0, 6.0, 4.0,
+    ];
+    let mean_log_intensity = counts.iter().map(|&c| c.ln()).sum::<f64>() / counts.len() as f64;
+    let target = PoissonMatern32Target::new(
+        &coords,
+        log_offset,
+        counts,
+        mean_log_intensity,
+        -1.0,
+        0.5,
+        -1.0,
+        1.0,
+    );
+    let mg = target.build_model_graph();
+    let out = run_cascade_with_model(
+        &target,
+        Some(&mg),
+        &CascadeConfig {
+            n_chains: 4,
+            warmup_steps: Some(400),
+            draws_per_chain: 600,
+            seed: 0,
+            parallel_chains: true,
+            ..CascadeConfig::default()
+        },
+    );
+    assert!(
+        !out.abstained,
+        "synthetic LGCP abstained: {:?} notes={:?}",
+        out.abstain_reason, out.diagnostics.notes
+    );
+    assert_eq!(out.diagnostics.kernel, Some(CascadeKernel::EssAsis));
+    assert_eq!(out.diagnostics.n_divergent, 0);
+    let (_mean, _sd, max_rhat) = chain_moments_and_rhat(&out.chains);
+    assert!(
+        max_rhat < 1.05,
+        "synthetic LGCP latent GP undermixed: max_rhat={max_rhat:.4} >= 1.05"
     );
 }

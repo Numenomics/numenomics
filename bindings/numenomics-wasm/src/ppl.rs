@@ -6772,7 +6772,11 @@ model thin_ring(z: real) {
         let mut ring_flat = Vec::new();
         let mut ring_metas = Vec::new();
         let mut expected_hits = 0usize;
-        for c in 0..2u32 {
+        // Sample 4 independent single-chain Cascade runs on `thin_ring`: a single chain only
+        // symmetrizes its 2x2 dense metric globally when warmup crosses a D_4 coordinate axis
+        // (~45-50% per chain), so 4 chains robustly observe real max_treedepth hits without
+        // depending on a single lucky 2-chain starting angle.
+        for c in 0..4u32 {
             let mut ch =
                 sample_num_chain_typed(ring_src, ring_data, None, c, 0, 10, 19, Some("cascade"))
                     .expect("ring cascade chain");

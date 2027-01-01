@@ -330,7 +330,7 @@ impl Default for EssAsisConfig {
             n_warmup: 600,
             n_draws: 1000,
             n_sub_sweeps: 1,
-            n_f_steps: 1,
+            n_f_steps: 16,
             n_phi_centered_steps: 2,
             n_phi_noncentered_steps: 2,
             sharpness_threshold: ESS_ASIS_SHARPNESS_THRESHOLD,
@@ -3247,5 +3247,16 @@ mod tests {
             }
             other => panic!("expected ProductionFailed(EssBracketExhausted), got {other:?}"),
         }
+    }
+
+    #[test]
+    fn default_config_uses_multi_step_ess_for_latent_gp_mixing() {
+        let cfg = EssAsisConfig::default();
+        assert!(
+            cfg.n_f_steps >= 8,
+            "EssAsisConfig::default().n_f_steps must be >= 8 to prevent latent GP undermixing, got {}",
+            cfg.n_f_steps
+        );
+        assert_eq!(cfg.n_f_steps, 16);
     }
 }

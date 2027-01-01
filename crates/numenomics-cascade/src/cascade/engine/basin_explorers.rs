@@ -56,9 +56,9 @@ use super::adaptive_walnuts::{
     CascadeTargetEval, clamp_relative_scales, fit_structured_metric, mix,
 };
 use super::basin_evidence::{
-    Chain, LogMass, MAX_REFERENCE_DOF, align_chains, assign_chains, centre, draws_to_weigh,
-    group_chains, keeps_basin, log_mass, log_mass_frozen_t_pilot, needs_draws, negligible,
-    settled_from,
+    CONNECTED_DROP_NATS, Chain, LogMass, MAX_REFERENCE_DOF, align_chains, assign_chains, centre,
+    draws_to_weigh, group_chains, is_calibrated_mass, keeps_basin, log_mass,
+    log_mass_frozen_t_pilot, needs_draws, negligible, path_height, settled_from,
 };
 use super::coordinate_symmetry::{CoordinateSymmetry, SignedPermutation};
 use super::pair_search::pair_search;
@@ -98,6 +98,13 @@ const MAX_FURTHER_ROUNDS: usize = 2;
 const EXPLORERS_PER_BASIN: usize = 2;
 /// Transitions after a change of metric that are not kept as draws.
 const SETTLE_STEPS: usize = 20;
+/// Pre-evaluation grouping prefix carved from a newly forked explorer in Rounds 1+.
+const FORK_GROUP_PREFIX_STEPS: usize = 14;
+/// Minimum moves/draws required to carve a pre-evaluation grouping prefix.
+const MIN_GROUP_PREFIX_MOVES: usize = 4;
+/// Maximum per-dimension squared whitened distance `||L⁻¹(c - μ)||² / d` permitted between an
+/// explorer's pre-evaluation centre and a Phase-0 scout pilot reference.
+const MAX_PILOT_WHITENED_DIST_SQ_PER_DIM: f64 = 16.0;
 /// Transitions per window, no more than a chain's history holds.
 const WINDOW_STEPS: usize = 128;
 
@@ -370,6 +377,35 @@ impl ScoutPilotRef {
         self.chol = permuted_cov;
         true
     }
+
+    /// Compute `||L⁻¹(c - μ)||² / d`, failing closed (`None`) if dimensions mismatch, `L` is
+    /// absent/singular/non-positive on the diagonal, or any entry is non-finite.
+    #[allow(clippy::cast_precision_loss)]
+    fn whitened_dist_sq_per_dim(&self, c: &[f64]) -> Option<f64> {
+        let d = c.len();
+        if d == 0 || self.mean.len() != d || self.chol.len() != d * d {
+            return None;
+        }
+        if !c.iter().all(|v| v.is_finite())
+            || !self.mean.iter().all(|v| v.is_finite())
+            || !self.chol.iter().all(|v| v.is_finite())
+        {
+            return None;
+        }
+        for i in 0..d {
+            let diag = self.chol[i * d + i];
+            if !(diag.is_finite() && diag > 0.0) {
+                return None;
+            }
+        }
+        let mut z: Vec<f64> = c.iter().zip(&self.mean).map(|(a, b)| a - b).collect();
+        crate::linalg::solve_lower(&self.chol, d, &mut z);
+        if !z.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let dist_sq_per_dim = numenomics_core::simd::dot(&z, &z) / (d as f64);
+        dist_sq_per_dim.is_finite().then_some(dist_sq_per_dim)
+    }
 }
 
 /// Cached mass from a prior `weigh` call, keyed by the exact sorted `explorer.lane` set and
@@ -402,6 +438,12 @@ struct Explorer {
     cuts: u32,
     /// Dispersed starts that ended where this one did, itself included.
     starts: usize,
+    /// Whether this explorer was forked from a parent explorer inside Rounds 1+ (sharing the
+    /// parent's metric/initialization history). Fork-derived cross-fit evidence is pinned to
+    /// `upper = f64::INFINITY` (honestly uncertified for `negligible()` dropping under
+    /// `splitChainCrossFit_from_prod_evalue`), while still supplying accurate mass estimates for
+    /// `assign_chains`.
+    from_fork: bool,
     /// Optional Phase-0 scout reference frozen prior to launching this explorer.
     scout_pilot: PilotBinding,
     /// Cumulative coordinate symmetry applied to this explorer during `align`.
@@ -569,6 +611,7 @@ impl<T: Target + Sync> Tournament<'_, T> {
             levels: Vec::new(),
             cuts: 0,
             starts: usize::from(idx < N_DISPERSED),
+            from_fork: false,
             scout_pilot: match scout_pilot {
                 Some(p) => PilotBinding::Bound(p),
                 None => PilotBinding::Unbound,
@@ -817,40 +860,327 @@ impl<T: Target + Sync> Tournament<'_, T> {
         }
     }
 
-    /// Select the nearest frozen Phase-0 scout Student-`t` reference for a single-explorer basin,
-    /// applying exact linear equivariance (`P L Lᵀ Pᵀ`) under that explorer's cumulative alignment
-    /// moves. Fails closed (`None` -> `upper = f64::INFINITY`) with zero diagonal fallback if the
-    /// transformed Cholesky fails numerically.
+    /// Verify that a Phase-0 `pilot` lies in the same basin as `c` (an explorer's strictly
+    /// pre-evaluation `centre(&group_draws)`): requires BOTH a finite whitened squared distance
+    /// `||L⁻¹(c - μ)||² / d <= 16.0` AND no log-density barrier dropping more than
+    /// [`CONNECTED_DROP_NATS`] below `min(lp(c), lp(μ))` along the straight segment from `c` to
+    /// `μ`.
+    fn pilot_in_same_basin(
+        c: &[f64],
+        lp_c: f64,
+        pilot: &ScoutPilotRef,
+        mut log_density: impl FnMut(&[f64]) -> f64,
+    ) -> bool {
+        if !lp_c.is_finite() {
+            return false;
+        }
+        let Some(dist) = pilot.whitened_dist_sq_per_dim(c) else {
+            return false;
+        };
+        if dist > MAX_PILOT_WHITENED_DIST_SQ_PER_DIM {
+            return false;
+        }
+        let lp_p = log_density(&pilot.mean);
+        if !lp_p.is_finite() {
+            return false;
+        }
+        let floor = lp_c.min(lp_p) - CONNECTED_DROP_NATS;
+        path_height(c, &pilot.mean, floor, &mut log_density).is_some()
+    }
+
+    /// Select the nearest compatible frozen Phase-0 scout Student-`t` reference for a
+    /// single-explorer basin, applying exact linear equivariance (`P L Lᵀ Pᵀ`) under that
+    /// explorer's cumulative alignment moves. Fails closed (`None` -> uncertified or unweighed)
+    /// if the transformed Cholesky fails numerically, if the whitened squared distance exceeds
+    /// [`MAX_PILOT_WHITENED_DIST_SQ_PER_DIM`], or if a log-density barrier separates the explorer's
+    /// pre-evaluation centre from the pilot centre (including `Bound` explorers that migrated away
+    /// from their initial pilot).
     /// Returns `(pilot, n_pilot_choices)` for exact Bonferroni union bounding across `scout_pilots`.
-    fn match_scout_pilot(&self, explorer: &Explorer) -> Option<(ScoutPilotRef, usize)> {
+    fn match_scout_pilot_with(
+        &self,
+        explorer: &Explorer,
+        mut log_density: impl FnMut(&[f64]) -> f64,
+    ) -> Option<(ScoutPilotRef, usize)> {
+        if explorer.group_draws.is_empty() {
+            return None;
+        }
+        let c = centre(&explorer.group_draws);
         match &explorer.scout_pilot {
-            PilotBinding::Bound(pilot) => return Some((pilot.clone(), 1)),
+            PilotBinding::Bound(pilot) => {
+                // Cheap pre-filter before touching `log_density`.
+                if pilot
+                    .whitened_dist_sq_per_dim(&c)
+                    .is_none_or(|d| d > MAX_PILOT_WHITENED_DIST_SQ_PER_DIM)
+                {
+                    return None;
+                }
+                let lp_c = log_density(&c);
+                return Self::pilot_in_same_basin(&c, lp_c, pilot, &mut log_density)
+                    .then(|| (pilot.clone(), 1));
+            }
             PilotBinding::FailedAlignment => return None,
             PilotBinding::Unbound => {}
         }
         if self.scout_pilots.is_empty() {
             return None;
         }
-        let c = centre(&explorer.group_draws);
-        let mut best_idx: Option<(f64, usize)> = None;
-        for (idx, base) in self.scout_pilots.iter().enumerate() {
-            let mut mean = base.mean.clone();
+        let mut candidates: Vec<(f64, ScoutPilotRef)> = Vec::new();
+        for base in &self.scout_pilots {
+            let mut candidate = base.clone();
+            let mut aligned = true;
             for g in &explorer.align_moves {
-                mean = g.apply(&mean);
+                if !candidate.apply_symmetry(g) {
+                    aligned = false;
+                    break;
+                }
             }
-            let dist_sq: f64 = c.iter().zip(&mean).map(|(a, b)| (a - b) * (a - b)).sum();
-            if dist_sq.is_finite() && best_idx.as_ref().is_none_or(|(d, _)| dist_sq < *d) {
-                best_idx = Some((dist_sq, idx));
+            if !aligned {
+                continue;
+            }
+            if let Some(dist) = candidate.whitened_dist_sq_per_dim(&c)
+                && dist <= MAX_PILOT_WHITENED_DIST_SQ_PER_DIM
+            {
+                candidates.push((dist, candidate));
             }
         }
-        let (_, idx) = best_idx?;
-        let mut candidate = self.scout_pilots[idx].clone();
-        for g in &explorer.align_moves {
-            if !candidate.apply_symmetry(g) {
-                return None;
+        if candidates.is_empty() {
+            return None;
+        }
+        candidates.sort_by(|(da, _), (db, _)| da.total_cmp(db));
+        let lp_c = log_density(&c);
+        if !lp_c.is_finite() {
+            return None;
+        }
+        for (_, candidate) in candidates {
+            if Self::pilot_in_same_basin(&c, lp_c, &candidate, &mut log_density) {
+                return Some((candidate, self.scout_pilots.len()));
             }
         }
-        Some((candidate, self.scout_pilots.len()))
+        None
+    }
+
+    #[cfg(test)]
+    fn match_scout_pilot(&self, explorer: &Explorer) -> Option<(ScoutPilotRef, usize)> {
+        let guard = self.guard();
+        let matched = self.match_scout_pilot_with(explorer, |x| guard.log_density(x));
+        (!guard.exhausted()).then_some(matched).flatten()
+    }
+
+    /// Fork an auxiliary explorer inside `parent`'s basin for Rounds 1+, initialized from a
+    /// settled pre-evaluation draw of `parent` plus a fresh metric-scaled perturbation, so a
+    /// surviving singleton basin obtains an accurate cross-fit `value` for `assign_chains`
+    /// without relying on a fragile single Phase-0 pilot.
+    ///
+    /// Sets `starts = 0` (not an independent dispersed start for Good-Turing or `cut_short`
+    /// ranking) and `from_fork = true` (so `weigh` marks fork-derived cross-fit bounds as
+    /// uncertified for `negligible()` dropping under `splitChainCrossFit_from_prod_evalue`).
+    /// Leaves `group_draws` empty until [`Self::collect_fork_group_prefix`] collects and freezes
+    /// a fixed-budget pre-evaluation grouping prefix strictly before any evaluation draws run.
+    #[allow(clippy::cast_possible_truncation)]
+    fn fork_explorer(
+        &self,
+        parent: &Explorer,
+        fork_lane: u64,
+        round: u64,
+        metric: &LowRankDiagMetric,
+    ) -> Option<Explorer> {
+        if self.spent() {
+            return None;
+        }
+        let d = self.target.dim();
+        let anchor = parent
+            .group_draws
+            .last()
+            .or_else(|| parent.draws.last())
+            .map_or(parent.state.theta.as_slice(), Vec::as_slice);
+        if anchor.len() != d || !anchor.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let mut rng = sampling::stream(
+            self.seed,
+            PhaseDomain::Pilot,
+            20_000 + fork_lane,
+            StreamTag::Island,
+            round,
+        );
+        let mut z = vec![0.0_f64; d];
+        rng.fill_normal_f64(&mut z);
+        let mut jitter = vec![0.0_f64; d];
+        metric.apply_whiten_forward(&z, &mut jitter);
+        let position: Vec<f64> = anchor
+            .iter()
+            .zip(&jitter)
+            .map(|(&a, &j)| a + 0.12 * j)
+            .collect();
+        let guard = self.guard();
+        let mut eval = CascadeTargetEval::new(&guard, None, &[]);
+        let state = init_pooled_chain_with_metric(
+            &mut eval,
+            d,
+            fork_lane as u32,
+            mix(self.seed, 570 + round, fork_lane),
+            &self.nuts,
+            &[&position, anchor],
+            metric,
+        )
+        .ok()?;
+        if guard.exhausted() {
+            return None;
+        }
+        Some(Explorer {
+            lane: fork_lane,
+            state,
+            inv_mass: metric.inv_mass_diag().to_vec(),
+            log_det_inv_mass: metric.log_det_inv_mass(),
+            group_draws: Vec::new(),
+            group_levels: Vec::new(),
+            draws: Vec::new(),
+            grads: Vec::new(),
+            levels: Vec::new(),
+            cuts: 0,
+            starts: 0,
+            from_fork: true,
+            scout_pilot: PilotBinding::Unbound,
+            align_moves: parent.align_moves.clone(),
+            eval_batch_id: 0,
+            cached_mass: None,
+        })
+    }
+
+    /// Phase 1 for a newly forked explorer: adapt step size to `metric`, run `SETTLE_STEPS`
+    /// unrecorded transitions and a fixed `FORK_GROUP_PREFIX_STEPS` pre-evaluation grouping
+    /// window, then **freeze** `group_draws`/`group_levels` and clear `draws`/`grads`/`levels`
+    /// strictly BEFORE any evaluation transitions run.
+    ///
+    /// Because `group_draws` is finalized in its own prior phase, subsequent evaluation-window
+    /// divergences or budget cutoffs can never shift which draws enter `group_draws`.
+    fn collect_fork_group_prefix(
+        &self,
+        explorer: &mut Explorer,
+        round: u64,
+        metric: &LowRankDiagMetric,
+    ) -> bool {
+        let d = self.target.dim();
+        let lane = explorer.lane;
+        let guard = self.guard();
+        let mut eval = CascadeTargetEval::new(&guard, None, &[]);
+        let ratio = metric_scale_ratio(explorer.log_det_inv_mass, metric.log_det_inv_mass(), d);
+        explorer.state.reset_adapter_after_reparam();
+        let _ = adjust_step_size_after_metric_update(
+            &mut explorer.state,
+            &mut eval,
+            metric,
+            ratio,
+            true,
+            mix(self.seed, 571 + 2 * round, lane),
+            1 + round,
+            &self.nuts,
+        );
+        explorer.inv_mass = metric.inv_mass_diag().to_vec();
+        explorer.log_det_inv_mass = metric.log_det_inv_mass();
+
+        let total = SETTLE_STEPS + FORK_GROUP_PREFIX_STEPS;
+        let _ = run_pooled_warmup_window_until(
+            &mut explorer.state,
+            &mut eval,
+            metric,
+            0,
+            SETTLE_STEPS,
+            SETTLE_STEPS,
+            SETTLE_STEPS,
+            0,
+            mix(self.seed, 572 + 2 * round, lane),
+            &self.nuts,
+            |_, _| {},
+            || guard.exhausted(),
+        );
+        if guard.exhausted() {
+            return false;
+        }
+        explorer.state.reset_adapter_after_reparam();
+        let _ = run_pooled_warmup_window_until(
+            &mut explorer.state,
+            &mut eval,
+            metric,
+            SETTLE_STEPS,
+            total,
+            SETTLE_STEPS,
+            total,
+            0,
+            mix(self.seed, 573 + 2 * round, lane),
+            &self.nuts,
+            |_, _| {},
+            || guard.exhausted(),
+        );
+        let (draws, _) = explorer.state.adapter_histories();
+        let lp_hist = explorer.state.adapter_lp_hist();
+        let levels: Vec<f64> = if lp_hist.len() == draws.len() {
+            lp_hist.to_vec()
+        } else {
+            draws.iter().map(|x| guard.log_density(x)).collect()
+        };
+        explorer.group_draws = draws.to_vec();
+        explorer.group_levels = levels;
+        explorer.draws.clear();
+        explorer.grads.clear();
+        explorer.levels.clear();
+        explorer.cuts = 0;
+        explorer.state.reset_adapter_after_reparam();
+        !guard.exhausted()
+            && explorer.group_draws.len() >= MIN_GROUP_PREFIX_MOVES
+            && explorer.group_draws.len() == explorer.group_levels.len()
+    }
+
+    /// Phase 2 for a newly forked explorer: collect `steps` strictly post-grouping evaluation
+    /// draws under the already-settled `metric`, never modifying `group_draws` or `group_levels`.
+    fn collect_fork_eval_draws(
+        &self,
+        explorer: &mut Explorer,
+        round: u64,
+        metric: &LowRankDiagMetric,
+        steps: usize,
+    ) {
+        if steps == 0 {
+            return;
+        }
+        let lane = explorer.lane;
+        let guard = self.guard();
+        let mut eval = CascadeTargetEval::new(&guard, None, &[]);
+        let mut from = 0;
+        while from < steps {
+            let to = (from + WINDOW_STEPS).min(steps);
+            let _ = run_pooled_warmup_window_until(
+                &mut explorer.state,
+                &mut eval,
+                metric,
+                from,
+                to,
+                from,
+                to,
+                0,
+                mix(self.seed, 574 + 2 * round, lane),
+                &self.nuts,
+                |_, _| {},
+                || guard.exhausted(),
+            );
+            let (draws, grads) = explorer.state.adapter_histories();
+            let lp_hist = explorer.state.adapter_lp_hist();
+            if lp_hist.len() == draws.len() {
+                explorer.levels.extend_from_slice(lp_hist);
+            } else {
+                let levels = draws.iter().map(|x| guard.log_density(x));
+                explorer.levels.extend(levels);
+            }
+            explorer.draws.extend_from_slice(draws);
+            explorer.grads.extend_from_slice(grads);
+            if guard.exhausted() {
+                break;
+            }
+            if to < steps {
+                explorer.state.reset_adapter_after_reparam();
+            }
+            from = to;
+        }
     }
 
     /// Group explorers by basin using strictly pre-evaluation `group_draws` and weigh each basin
@@ -966,8 +1296,11 @@ impl<T: Target + Sync> Tournament<'_, T> {
                     return None;
                 }
                 let guard = self.guard();
-                let chains: Vec<Chain<'_>> =
-                    members.iter().map(|&i| explorers[i].chain()).collect();
+                let independent_members: Vec<usize> = members
+                    .iter()
+                    .copied()
+                    .filter(|&i| !explorers[i].from_fork)
+                    .collect();
                 let mut rng = sampling::stream(
                     self.seed,
                     PhaseDomain::Pilot,
@@ -975,24 +1308,51 @@ impl<T: Target + Sync> Tournament<'_, T> {
                     StreamTag::Proposal,
                     round,
                 );
-                let mut mass = if chains.len() == 1
-                    && let Some((pilot, n_choices)) = self.match_scout_pilot(&explorers[members[0]])
-                {
-                    // Single explorer: weigh against a prior-phase frozen Phase-0 scout
-                    // Student-t reference (`pilotFrozen_from_prod_evalue`) with an exact
-                    // Bonferroni union bound over `n_choices` pre-frozen references.
-                    log_mass_frozen_t_pilot(
-                        &pilot.mean,
-                        &pilot.chol,
-                        MAX_REFERENCE_DOF,
-                        &chains,
-                        n,
-                        n_choices,
-                        |x| guard.log_density(x),
-                        &mut rng,
-                    )?
+                let mut mass = if independent_members.len() >= 2 {
+                    // Certified multi-chain split cross-fitting strictly across genuinely
+                    // independent (non-forked) explorers (`splitChainCrossFit_from_prod_evalue`).
+                    let indep_chains: Vec<Chain<'_>> = independent_members
+                        .iter()
+                        .map(|&i| explorers[i].chain())
+                        .collect();
+                    log_mass(&indep_chains, n, |x| guard.log_density(x), &mut rng)?
+                } else if members.len() == 1 && !explorers[members[0]].from_fork {
+                    let chains = [explorers[members[0]].chain()];
+                    // Single non-forked explorer: try a compatible prior-phase frozen Phase-0
+                    // scout Student-t reference (`pilotFrozen_from_prod_evalue`) with an exact
+                    // Bonferroni union bound over `n_choices`. If no pilot matches or the pilot
+                    // bridge is rejected as overlap-collapsed, cleanly fall back to uncertified
+                    // single-chain `log_mass` (`upper = +inf`) rather than starving the basin.
+                    let pilot_mass = self
+                        .match_scout_pilot_with(&explorers[members[0]], |x| guard.log_density(x))
+                        .and_then(|(pilot, n_choices)| {
+                            log_mass_frozen_t_pilot(
+                                &pilot.mean,
+                                &pilot.chol,
+                                MAX_REFERENCE_DOF,
+                                &chains,
+                                n,
+                                n_choices,
+                                |x| guard.log_density(x),
+                                &mut rng,
+                            )
+                        });
+                    match pilot_mass {
+                        Some(m) => m,
+                        None => log_mass(&chains, n, |x| guard.log_density(x), &mut rng)?,
+                    }
                 } else {
-                    log_mass(&chains, n, |x| guard.log_density(x), &mut rng)?
+                    // Fork-derived pair (or lone fork): shares parent metric/initialization
+                    // history, so `splitChainCrossFit_from_prod_evalue` independence does NOT
+                    // hold. Weigh via cross-fitting to obtain an accurate `value` and valid
+                    // reference-only `lower` bound for `assign_chains`, while pinning `upper` to
+                    // `+inf` so fork-derived evidence NEVER triggers a certified `negligible()`
+                    // drop.
+                    let chains: Vec<Chain<'_>> =
+                        members.iter().map(|&i| explorers[i].chain()).collect();
+                    let mut m = log_mass(&chains, n, |x| guard.log_density(x), &mut rng)?;
+                    m.upper = f64::INFINITY;
+                    m
                 };
                 if let Some(symmetry) = self.symmetry {
                     // How many copies there are is an estimate, that there are no more than
@@ -1351,6 +1711,7 @@ pub(super) fn explore_basins<T: Target + Sync>(
     // Dispersed starts that ended in each basin that was dropped.
     let mut dropped: Vec<usize> = Vec::new();
     let mut last_complete: Option<BasinStarts> = None;
+    let mut next_lane: u64 = (N_DISPERSED + scouted.len()) as u64;
 
     for round in 1..=MAX_FURTHER_ROUNDS + 1 {
         let masses: Vec<Option<LogMass>> = basins.iter().map(|b| b.mass).collect();
@@ -1406,29 +1767,63 @@ pub(super) fn explore_basins<T: Target + Sync>(
                 rest.append(&mut members);
                 continue;
             };
+            // Always retain genuinely independent explorers (highest dispersed `starts` first)
+            // ahead of auxiliary forks so a migrated fork can never evict an independent pair
+            // and strip a multi-explorer basin of its certified `splitChainCrossFit` upper bound.
+            members.sort_by_key(|e| (e.from_fork, std::cmp::Reverse(e.starts), e.lane));
             for spare in members.split_off(members.len().min(EXPLORERS_PER_BASIN)) {
                 members[0].starts += spare.starts;
             }
+            let prior_draws = members.first().map_or(0, |e| e.draws.len());
             // Promote the prior round's evaluation draws into `group_draws` on EVERY round
             // `round >= 1` before collecting a fresh post-metric-refit, post-settling evaluation
             // batch (zero reuse of draws that fitted the pooled metric or decided continuation).
             for e in &mut members {
                 e.promote_draws_to_group_prefix();
             }
+            // Fork a 2nd auxiliary explorer in surviving non-forked singleton basins that could not
+            // yet be weighed or have fewer draws than `draws_to_weigh(d, 1)`, so cross-fit `value`
+            // replaces under-sampled single-chain half-splitting or single-pilot bridging without
+            // spawning redundant forks on already well-sampled low-dimensional curved ridges.
+            // Marked `from_fork = true` so `weigh` keeps `upper = +inf` and never claims a
+            // certified drop from fork-derived evidence.
+            if members.len() == 1
+                && !members[0].from_fork
+                && (basin.mass.is_none() || prior_draws < draws_to_weigh(d, 1))
+                && !run.spent()
+            {
+                let fork_lane = next_lane;
+                next_lane += 1;
+                if let Some(forked) =
+                    run.fork_explorer(&members[0], fork_lane, round as u64, &metric)
+                {
+                    members.push(forked);
+                }
+            }
             let wanted = draws_to_weigh(d, members.len()) << (round - 1);
             let steps = wanted.div_ceil(members.len());
             jobs.extend(members.into_iter().map(|e| (e, metric.clone(), steps)));
         }
-        let extend = |lane: usize, job: &mut (Explorer, LowRankDiagMetric, usize)| {
+        let extend = |_idx: usize, job: &mut (Explorer, LowRankDiagMetric, usize)| {
             let (explorer, metric, steps) = job;
-            run.explore(
-                explorer,
-                lane as u64,
-                round as u64,
-                metric.clone(),
-                SETTLE_STEPS,
-                *steps,
-            );
+            if explorer.group_draws.is_empty() {
+                // Newly forked explorer: collect and freeze a fixed-budget pre-evaluation
+                // grouping prefix STRICTLY BEFORE running evaluation draws so subsequent
+                // evaluation divergences or budget exhaustion cannot shift `group_draws`.
+                if run.collect_fork_group_prefix(explorer, round as u64, metric) {
+                    run.collect_fork_eval_draws(explorer, round as u64, metric, *steps);
+                }
+            } else {
+                let lane = explorer.lane;
+                run.explore(
+                    explorer,
+                    lane,
+                    round as u64,
+                    metric.clone(),
+                    SETTLE_STEPS,
+                    *steps,
+                );
+            }
         };
         if parallel {
             par_for_each_mut(&mut jobs, extend);
@@ -1442,7 +1837,7 @@ pub(super) fn explore_basins<T: Target + Sync>(
             return (last_complete, report);
         }
         let mut refreshed: Vec<Explorer> = jobs.into_iter().map(|(e, _, _)| e).collect();
-        refreshed.retain(|e| !e.draws.is_empty());
+        refreshed.retain(|e| !e.draws.is_empty() && !e.group_draws.is_empty());
         let explored = budget.used();
         // Only trim burn-in on newly refreshed explorers; unchanged `rest` explorers keep their
         // already-weighed draws untouched and reuse their cached `LogMass`.
@@ -1482,8 +1877,11 @@ pub(super) fn explore_basins<T: Target + Sync>(
 /// another explorer as far as they go, and at an earlier one after that. Also returns the number of
 /// basins in which no chain starts.
 ///
-/// If the search was `cut_short` before all basins were weighed, there are no proportions, and the
-/// chains take turns.
+/// If the search was `cut_short` before all basins were calibrated, calibrated basins retain
+/// priority (receiving at least `ceil(n_chains / 2)` chains) and uncalibrated basins are ranked
+/// strictly by independent dispersed `starts` (excluding zero-start forks) rather than raw member
+/// count. If all surviving basins have unresolved (`None`) masses, falls back to round-robin
+/// ranked by dispersed `starts` so legitimate unresolved survivors are never starved.
 fn starts<T: Target + Sync>(
     run: &Tournament<'_, T>,
     explorers: &[Explorer],
@@ -1491,17 +1889,79 @@ fn starts<T: Target + Sync>(
     n_chains: usize,
     cut_short: bool,
 ) -> (Option<BasinStarts>, usize) {
-    let assigned = if basins.len() == 1 {
+    let dispersed_starts =
+        |g: usize| -> usize { basins[g].members.iter().map(|&i| explorers[i].starts).sum() };
+    let independent_members = |g: usize| -> usize {
+        basins[g]
+            .members
+            .iter()
+            .filter(|&&i| !explorers[i].from_fork)
+            .count()
+    };
+    let rank_by_dispersed = |indices: &mut [usize]| {
+        indices.sort_by_key(|&g| {
+            (
+                std::cmp::Reverse(dispersed_starts(g)),
+                std::cmp::Reverse(independent_members(g)),
+                g,
+            )
+        });
+    };
+    let assigned = if basins.is_empty() {
+        Vec::new()
+    } else if basins.len() == 1 {
         vec![0; n_chains]
-    } else if cut_short && basins.iter().any(|b| b.mass.is_none()) {
-        // The basins that most explorers ended in come first, if there are too few chains.
-        let mut order: Vec<usize> = (0..basins.len()).collect();
-        order.sort_by_key(|&g| std::cmp::Reverse(basins[g].members.len()));
-        order.into_iter().cycle().take(n_chains).collect()
+    } else if cut_short
+        && basins
+            .iter()
+            .any(|b| !b.mass.is_some_and(is_calibrated_mass))
+    {
+        let mut calibrated: Vec<usize> = (0..basins.len())
+            .filter(|&g| basins[g].mass.is_some_and(is_calibrated_mass))
+            .collect();
+        let mut uncalibrated: Vec<usize> = (0..basins.len())
+            .filter(|&g| !basins[g].mass.is_some_and(is_calibrated_mass))
+            .collect();
+        rank_by_dispersed(&mut uncalibrated);
+        if calibrated.is_empty() {
+            uncalibrated.into_iter().cycle().take(n_chains).collect()
+        } else {
+            // Preserve calibrated-basin protection even when cut short: calibrated basins receive
+            // at least `ceil(n_chains / 2)` chains (never starved by uncalibrated basins), while
+            // remaining slots go to the top uncalibrated basins ranked by dispersed `starts`.
+            calibrated.sort_by(|&a, &b| {
+                let va = basins[a].mass.map_or(f64::NEG_INFINITY, |m| m.value);
+                let vb = basins[b].mass.map_or(f64::NEG_INFINITY, |m| m.value);
+                vb.total_cmp(&va)
+                    .then_with(|| dispersed_starts(b).cmp(&dispersed_starts(a)))
+                    .then_with(|| a.cmp(&b))
+            });
+            let n_uncal = (n_chains / 2).min(uncalibrated.len());
+            let n_cal = n_chains - n_uncal;
+            let cal_masses: Vec<Option<LogMass>> =
+                calibrated.iter().map(|&g| basins[g].mass).collect();
+            let mut rng = sampling::stream(run.seed, PhaseDomain::Pilot, 0, StreamTag::Resample, 0);
+            let mut out: Vec<usize> = assign_chains(&cal_masses, n_cal, rng.uniform_f64())
+                .into_iter()
+                .map(|local| calibrated[local])
+                .collect();
+            if out.len() < n_cal {
+                out.extend(calibrated.iter().copied().cycle().take(n_cal - out.len()));
+            }
+            out.extend(uncalibrated.into_iter().take(n_uncal));
+            out
+        }
     } else {
         let masses: Vec<Option<LogMass>> = basins.iter().map(|b| b.mass).collect();
         let mut rng = sampling::stream(run.seed, PhaseDomain::Pilot, 0, StreamTag::Resample, 0);
-        assign_chains(&masses, n_chains, rng.uniform_f64())
+        let assigned = assign_chains(&masses, n_chains, rng.uniform_f64());
+        if assigned.is_empty() {
+            let mut order: Vec<usize> = (0..basins.len()).collect();
+            rank_by_dispersed(&mut order);
+            order.into_iter().cycle().take(n_chains).collect()
+        } else {
+            assigned
+        }
     };
     let mut in_basin = vec![0_usize; basins.len()];
     let positions: Vec<Vec<f64>> = assigned
@@ -2712,6 +3172,579 @@ mod tests {
         assert!(
             empty_starts.is_none(),
             "starts must return None without panicking when all draw buffers are empty"
+        );
+    }
+
+    /// Regression test for `#397` Part 2: `match_scout_pilot` MUST fail closed (`None`) unless
+    /// BOTH `||L⁻¹(c - μ)||² / d <= 16.0` AND no log-density barrier separates the explorer's
+    /// pre-evaluation centre from the pilot centre — for both `Unbound` dispersed explorers AND
+    /// `Bound` explorers that migrated away from their initial scout pilot.
+    #[test]
+    fn match_scout_pilot_enforces_whitened_distance_barrier_and_bound_migration() {
+        let d = 6;
+        let target = RidgeTrap {
+            d,
+            c: 4.0,
+            gap: 32.0,
+            distance: 14.0,
+        };
+        let [trap_scout, true_scout] = target.scouted();
+        let true_pilot = ScoutPilotRef {
+            mean: true_scout.mode.clone(),
+            chol: ScoutPilotRef::diag_chol(&vec![1.0; d]),
+        };
+        // A wide pilot centered at the true mode whose whitened distance reaches the trap
+        // (`||L⁻¹(c - μ)||² / d <= 16.0`) while STILL separated by a deep log-density barrier.
+        let wide_true_pilot = ScoutPilotRef {
+            mean: true_scout.mode.clone(),
+            chol: ScoutPilotRef::diag_chol(&vec![4.0; d]),
+        };
+        let budget = EvalBudget::new(u64::MAX);
+        let run_true_only = Tournament {
+            target: &target,
+            seed: 397,
+            budget: &budget,
+            window: WarmupWindow {
+                stop: u64::MAX,
+                deadline: None,
+            },
+            parallel: false,
+            nuts: NutsConfig::default(),
+            symmetry: None,
+            scout_pilots: vec![true_pilot.clone()],
+        };
+        let unit = LowRankDiagMetric::diagonal(&vec![1.0; d]);
+
+        // 1. Unbound explorer sitting in the `-32`-nat trap (14σ away from true mode):
+        //    MUST NOT bind to the true mode's pilot.
+        let mut trap_explorer = run_true_only
+            .start(
+                0,
+                trap_scout.mode.clone(),
+                false,
+                &unit,
+                false,
+                20,
+                8,
+                28,
+                None,
+            )
+            .expect("trap explorer");
+        assert!(
+            !target.in_round_basin(&centre(&trap_explorer.group_draws)),
+            "trap explorer unexpectedly left trap"
+        );
+        assert!(
+            run_true_only.match_scout_pilot(&trap_explorer).is_none(),
+            "Unbound trap explorer must reject distant true-mode pilot"
+        );
+
+        // 2. Wide pilot that satisfies `||L⁻¹(c - μ)||² / d <= 16.0` at the trap centre,
+        //    but is separated from the trap by a log-density barrier: MUST STILL be rejected.
+        let dist_wide = wide_true_pilot
+            .whitened_dist_sq_per_dim(&centre(&trap_explorer.group_draws))
+            .expect("finite whitened dist");
+        assert!(
+            dist_wide <= MAX_PILOT_WHITENED_DIST_SQ_PER_DIM,
+            "test setup requires wide pilot within whitened radius: {dist_wide}"
+        );
+        let run_wide_only = Tournament {
+            target: &target,
+            seed: 397,
+            budget: &budget,
+            window: WarmupWindow {
+                stop: u64::MAX,
+                deadline: None,
+            },
+            parallel: false,
+            nuts: NutsConfig::default(),
+            symmetry: None,
+            scout_pilots: vec![wide_true_pilot.clone()],
+        };
+        assert!(
+            run_wide_only.match_scout_pilot(&trap_explorer).is_none(),
+            "barrier-separated pilot must be rejected even within whitened radius"
+        );
+
+        // 3. `Bound` explorer that migrated away from its initial pilot (bound to `true_pilot`
+        //    or `wide_true_pilot` while sitting in the trap): MUST be rejected (no stale pilot).
+        trap_explorer.scout_pilot = PilotBinding::Bound(true_pilot.clone());
+        assert!(
+            run_true_only.match_scout_pilot(&trap_explorer).is_none(),
+            "Bound explorer that migrated away from its pilot must be rejected"
+        );
+        trap_explorer.scout_pilot = PilotBinding::Bound(wide_true_pilot);
+        assert!(
+            run_true_only.match_scout_pilot(&trap_explorer).is_none(),
+            "Bound explorer separated by a barrier from its pilot must be rejected"
+        );
+
+        // 4. Positive control: explorer genuinely in the true mode matches `true_pilot`.
+        let true_explorer = run_true_only
+            .start(
+                1,
+                true_scout.mode.clone(),
+                false,
+                &unit,
+                false,
+                20,
+                8,
+                28,
+                Some(true_pilot),
+            )
+            .expect("true explorer");
+        assert!(
+            target.in_round_basin(&centre(&true_explorer.group_draws)),
+            "true explorer unexpectedly left true mode"
+        );
+        assert!(
+            run_true_only.match_scout_pilot(&true_explorer).is_some(),
+            "same-basin Bound explorer must keep its valid scout pilot"
+        );
+    }
+
+    /// Regression test for `#397` Part 2: when a singleton explorer lands in a `-32`-nat trap
+    /// with ONLY the true mode scouted (zero scout pilot for the trap), Round 1+ MUST fork a
+    /// 2nd independent explorer in the singleton trap basin so cross-chain `log_mass` weighs and
+    /// drops the trap, routing all 4 production chains to the true mode.
+    #[test]
+    fn singleton_trap_forks_second_explorer_and_drops_trap_in_rounds() {
+        let target = RidgeTrap {
+            d: 6,
+            c: 4.0,
+            gap: 32.0,
+            distance: 14.0,
+        };
+        let [trap_scout, true_scout] = target.scouted();
+        let budget = EvalBudget::new(u64::MAX);
+        // Only the true mode is scouted (mirroring `friends_hmm_regime` where the trap was
+        // entered by a dispersed explorer with no matching scout pilot).
+        let (starts, report) = explore_basins(
+            &target,
+            1,
+            &[&true_scout],
+            1,
+            4,
+            &budget,
+            WarmupWindow {
+                stop: u64::MAX,
+                deadline: None,
+            },
+            false,
+            None,
+        );
+        let starts = starts.expect("starts");
+        assert_eq!(starts.positions.len(), 4);
+        for x in &starts.positions {
+            assert!(
+                target.in_round_basin(x),
+                "every chain must start in the heavy mode, not the -32 nat trap: {report}"
+            );
+        }
+
+        // Direct unit check on `fork_explorer`: produces a distinct lane, `starts == 0`
+        // (preserving Good-Turing), empty `group_draws`, and valid initialized state in the trap.
+        let run = Tournament {
+            target: &target,
+            seed: 1,
+            budget: &budget,
+            window: WarmupWindow {
+                stop: u64::MAX,
+                deadline: None,
+            },
+            parallel: false,
+            nuts: NutsConfig::default(),
+            symmetry: None,
+            scout_pilots: Vec::new(),
+        };
+        let unit = LowRankDiagMetric::diagonal(&vec![1.0; target.d]);
+        let parent = run
+            .start(
+                0,
+                trap_scout.mode.clone(),
+                false,
+                &unit,
+                false,
+                20,
+                8,
+                28,
+                None,
+            )
+            .expect("parent in trap");
+        let forked = run
+            .fork_explorer(&parent, 99, 1, &unit)
+            .expect("forked explorer");
+        assert_eq!(forked.lane, 99);
+        assert_eq!(
+            forked.starts, 0,
+            "forked explorer must not count as dispersed start"
+        );
+        assert_eq!(forked.group_draws.len(), 0);
+        assert!(forked.from_fork);
+        assert!(matches!(forked.scout_pilot, PilotBinding::Unbound));
+        assert!(!target.in_round_basin(&forked.state.theta));
+    }
+
+    /// Regression test for Astra R1 P0:
+    /// 1. Collecting a forked explorer's grouping prefix in a separate prior phase freezes
+    ///    `group_draws`/`group_levels` BEFORE evaluation starts, so subsequent divergences or
+    ///    failures during the evaluation phase CANNOT alter `group_draws` or `group_chains`
+    ///    membership.
+    /// 2. Fork-derived cross-fit pairs (`from_fork == true`) MUST receive `upper = f64::INFINITY`
+    ///    (honestly uncertified for `negligible()` dropping under
+    ///    `splitChainCrossFit_from_prod_evalue`), while still supplying an accurate cross-fit
+    ///    `value` so `assign_chains` routes all production chains to the heavy true mode.
+    #[test]
+    fn fork_grouping_prefix_is_frozen_before_eval_and_fork_evidence_is_uncertified_for_dropping() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct PostGroupDivergeTarget {
+            inner: RidgeTrap,
+            evals: AtomicU64,
+            diverge_after: u64,
+        }
+
+        impl Target for PostGroupDivergeTarget {
+            fn dim(&self) -> usize {
+                self.inner.dim()
+            }
+
+            fn log_density(&self, x: &[f64]) -> f64 {
+                let n = self.evals.fetch_add(1, Ordering::AcqRel);
+                if n >= self.diverge_after {
+                    f64::NEG_INFINITY
+                } else {
+                    self.inner.log_density(x)
+                }
+            }
+
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                let n = self.evals.fetch_add(1, Ordering::AcqRel);
+                if n >= self.diverge_after {
+                    grad.fill(0.0);
+                    f64::NEG_INFINITY
+                } else {
+                    self.inner.log_density_grad(x, grad)
+                }
+            }
+
+            fn normalization(&self) -> NormalizationProvenance {
+                NormalizationProvenance::Unknown
+            }
+        }
+
+        let base = RidgeTrap {
+            d: 6,
+            c: 4.0,
+            gap: 32.0,
+            distance: 14.0,
+        };
+        let [trap_scout, true_scout] = base.scouted();
+        let unit = LowRankDiagMetric::diagonal(&vec![1.0; base.d]);
+
+        // Run A (clean target): fork -> Phase 1 frozen grouping prefix -> measure exact evals ->
+        // Phase 2 evaluation draws.
+        let clean_target = PostGroupDivergeTarget {
+            inner: RidgeTrap {
+                d: base.d,
+                c: base.c,
+                gap: base.gap,
+                distance: base.distance,
+            },
+            evals: AtomicU64::new(0),
+            diverge_after: u64::MAX,
+        };
+        let clean_budget = EvalBudget::new(u64::MAX);
+        let clean_run = Tournament {
+            target: &clean_target,
+            seed: 41,
+            budget: &clean_budget,
+            window: WarmupWindow {
+                stop: u64::MAX,
+                deadline: None,
+            },
+            parallel: false,
+            nuts: NutsConfig::default(),
+            symmetry: None,
+            scout_pilots: Vec::new(),
+        };
+        let parent_clean = clean_run
+            .start(
+                0,
+                trap_scout.mode.clone(),
+                false,
+                &unit,
+                false,
+                20,
+                8,
+                28,
+                None,
+            )
+            .expect("clean parent");
+        let mut forked_clean = clean_run
+            .fork_explorer(&parent_clean, 50, 1, &unit)
+            .expect("clean fork");
+        assert!(clean_run.collect_fork_group_prefix(&mut forked_clean, 1, &unit));
+        let evals_after_group_prefix = clean_target.evals.load(Ordering::Acquire);
+        clean_run.collect_fork_eval_draws(&mut forked_clean, 1, &unit, 40);
+
+        // Run B (diverges immediately after the grouping prefix finishes, during evaluation):
+        let div_target = PostGroupDivergeTarget {
+            inner: RidgeTrap {
+                d: base.d,
+                c: base.c,
+                gap: base.gap,
+                distance: base.distance,
+            },
+            evals: AtomicU64::new(0),
+            diverge_after: evals_after_group_prefix + 5,
+        };
+        let div_budget = EvalBudget::new(u64::MAX);
+        let div_run = Tournament {
+            target: &div_target,
+            seed: 41,
+            budget: &div_budget,
+            window: WarmupWindow {
+                stop: u64::MAX,
+                deadline: None,
+            },
+            parallel: false,
+            nuts: NutsConfig::default(),
+            symmetry: None,
+            scout_pilots: Vec::new(),
+        };
+        let parent_div = div_run
+            .start(
+                0,
+                trap_scout.mode.clone(),
+                false,
+                &unit,
+                false,
+                20,
+                8,
+                28,
+                None,
+            )
+            .expect("div parent");
+        let mut forked_div = div_run
+            .fork_explorer(&parent_div, 50, 1, &unit)
+            .expect("div fork");
+        assert!(div_run.collect_fork_group_prefix(&mut forked_div, 1, &unit));
+        div_run.collect_fork_eval_draws(&mut forked_div, 1, &unit, 40);
+
+        // Grouping prefix & grouping membership MUST be bit-for-bit identical despite later
+        // evaluation-window divergences!
+        assert_eq!(forked_clean.group_draws, forked_div.group_draws);
+        assert_eq!(forked_clean.group_levels, forked_div.group_levels);
+        let g_clean = group_chains(
+            &[parent_clean.group_chain(), forked_clean.group_chain()],
+            |x| base.log_density(x),
+        );
+        let g_div = group_chains(&[parent_div.group_chain(), forked_div.group_chain()], |x| {
+            base.log_density(x)
+        });
+        assert_eq!(g_clean, g_div);
+
+        // Now verify `weigh`: a fork-derived pair in the `-32`-nat trap weighed alongside 2
+        // genuinely independent explorers in the true mode MUST pin the forked trap's `upper` to
+        // `+inf` (never claiming a certified `negligible()` drop), while still giving `assign_chains`
+        // an accurate `-32`-nat gap so all 4 production chains go to the true mode!
+        let mut parent_trap = parent_clean;
+        let parent_lane = parent_trap.lane;
+        parent_trap.promote_draws_to_group_prefix();
+        clean_run.explore(&mut parent_trap, parent_lane, 1, unit.clone(), 20, 40);
+        let true_a = clean_run
+            .start(
+                1,
+                true_scout.mode.clone(),
+                false,
+                &unit,
+                false,
+                20,
+                8,
+                40,
+                None,
+            )
+            .expect("true_a");
+        let true_b = clean_run
+            .start(
+                2,
+                true_scout.mode.clone(),
+                false,
+                &unit,
+                false,
+                20,
+                8,
+                40,
+                None,
+            )
+            .expect("true_b");
+        let mut all = vec![parent_trap, forked_clean, true_a, true_b];
+        let (basins, _) = clean_run.weigh(&mut all, 1).expect("weigh");
+        assert_eq!(
+            basins.len(),
+            2,
+            "expected 2 basins (forked trap + true mode)"
+        );
+        let trap_basin = basins
+            .iter()
+            .find(|b| b.members.iter().any(|&i| all[i].from_fork))
+            .expect("forked trap basin");
+        let true_basin = basins
+            .iter()
+            .find(|b| b.members.iter().all(|&i| !all[i].from_fork))
+            .expect("independent true basin");
+        let trap_mass = trap_basin.mass.expect("forked trap weighed");
+        let true_mass = true_basin.mass.expect("true basin weighed");
+        assert!(
+            trap_mass.upper.is_infinite() && trap_mass.upper.is_sign_positive(),
+            "fork-derived pair MUST remain uncertified (upper = +inf) for dropping: {trap_mass:?}"
+        );
+        assert!(
+            true_mass.upper.is_finite(),
+            "independent pair must keep finite certified upper: {true_mass:?}"
+        );
+        assert_eq!(
+            negligible(&[Some(true_mass), Some(trap_mass)]),
+            [false, false],
+            "fork-derived pair must NEVER be dropped via negligible()"
+        );
+        assert!(
+            true_mass.value - trap_mass.value > 20.0,
+            "fork cross-fit should still estimate ~32-nat trap gap: true={true_mass:?}, trap={trap_mass:?}"
+        );
+        for u in [0.01, 0.25, 0.5, 0.75, 0.99] {
+            assert_eq!(
+                assign_chains(&[Some(true_mass), Some(trap_mass)], 4, u),
+                [0, 0, 0, 0],
+                "all 4 chains must go to the true mode at u={u}"
+            );
+        }
+    }
+
+    /// Regression test for Astra R1 P1 #1 & P1 #2 fallback:
+    /// 1. On `cut_short` with 2 uncalibrated 2-member basins (each containing 1 dispersed start +
+    ///    1 zero-start fork) + 1 calibrated singleton + 2 production chains, the calibrated
+    ///    singleton MUST be guaranteed a chain (never starved by fork-inflated member counts).
+    /// 2. Among uncalibrated basins on `cut_short`, ranking uses dispersed `starts` (excluding
+    ///    `starts == 0` forks) rather than raw `members.len()`.
+    /// 3. When all surviving basins have unresolved `mass == None` (non-`cut_short`), `starts`
+    ///    still falls back cleanly to dispersed-start round-robin without starving survivors.
+    #[test]
+    fn cut_short_ranks_by_dispersed_starts_and_protects_calibrated_singleton() {
+        let target = RidgeTrap {
+            d: 4,
+            c: 4.0,
+            gap: 0.0,
+            distance: 14.0,
+        };
+        let [ridge, round] = target.scouted();
+        let budget = EvalBudget::new(u64::MAX);
+        let run = Tournament {
+            target: &target,
+            seed: 77,
+            budget: &budget,
+            window: WarmupWindow {
+                stop: u64::MAX,
+                deadline: None,
+            },
+            parallel: false,
+            nuts: NutsConfig::default(),
+            symmetry: None,
+            scout_pilots: Vec::new(),
+        };
+        let unit = LowRankDiagMetric::diagonal(&vec![1.0; target.d]);
+
+        let make_exp = |lane: usize, pos: &Vec<f64>, starts_cnt: usize, from_fork: bool| {
+            let mut e = run
+                .start(lane, pos.clone(), false, &unit, false, 16, 4, 16, None)
+                .expect("explorer");
+            e.starts = starts_cnt;
+            e.from_fork = from_fork;
+            e
+        };
+
+        // Basin 0: uncalibrated (None), 2 members (1 dispersed start + 1 zero-start fork) in ridge.
+        // Basin 1: uncalibrated (+inf), 2 members (1 dispersed start + 1 zero-start fork) in ridge.
+        // Basin 2: calibrated singleton (1 dispersed start) in round.
+        let explorers = vec![
+            make_exp(0, &ridge.mode, 1, false),
+            make_exp(1, &ridge.mode, 0, true),
+            make_exp(2, &ridge.mode, 1, false),
+            make_exp(3, &ridge.mode, 0, true),
+            make_exp(4, &round.mode, 1, false),
+        ];
+        let basins = vec![
+            Basin {
+                members: vec![0, 1],
+                mass: None,
+            },
+            Basin {
+                members: vec![2, 3],
+                mass: Some(LogMass {
+                    value: 10.0,
+                    lower: -5.0,
+                    upper: f64::INFINITY,
+                }),
+            },
+            Basin {
+                members: vec![4],
+                mass: Some(LogMass {
+                    value: 0.0,
+                    lower: -1.5,
+                    upper: 1.5,
+                }),
+            },
+        ];
+
+        // Astra's exact scenario: `n_chains = 2`, `cut_short = true`.
+        let (found, _) = starts(&run, &explorers, &basins, 2, true);
+        let positions = found.expect("starts").positions;
+        assert_eq!(positions.len(), 2);
+        let in_calibrated_round = positions
+            .iter()
+            .filter(|x| target.in_round_basin(x))
+            .count();
+        assert!(
+            in_calibrated_round >= 1,
+            "calibrated singleton MUST be guaranteed a chain on cut_short: got {in_calibrated_round} in round"
+        );
+
+        // All-uncalibrated `cut_short` ranking: 1-member basin with 2 dispersed starts MUST
+        // outrank 2-member basin with 1 dispersed start + 1 zero-start fork.
+        let explorers_rank = vec![
+            make_exp(0, &ridge.mode, 1, false),
+            make_exp(1, &ridge.mode, 0, true),
+            make_exp(2, &round.mode, 2, false),
+        ];
+        let basins_rank = vec![
+            Basin {
+                members: vec![0, 1],
+                mass: None,
+            },
+            Basin {
+                members: vec![2],
+                mass: None,
+            },
+        ];
+        let (found_1, _) = starts(&run, &explorers_rank, &basins_rank, 1, true);
+        let pos_1 = found_1.expect("1-chain start").positions;
+        assert!(
+            target.in_round_basin(&pos_1[0]),
+            "2-dispersed-start singleton must outrank 1-start+1-fork basin on cut_short"
+        );
+
+        // Unresolved-survivor fallback (`cut_short = false`, all surviving basins have `None`):
+        // must still return `n_chains` valid starts instead of starving all basins.
+        let (found_unresolved, _) = starts(&run, &explorers_rank, &basins_rank, 2, false);
+        let pos_u = found_unresolved
+            .expect("unresolved fallback starts")
+            .positions;
+        assert_eq!(pos_u.len(), 2);
+        assert_eq!(
+            pos_u.iter().filter(|x| target.in_round_basin(x)).count(),
+            1,
+            "unresolved survivors must receive balanced round-robin allocation"
         );
     }
 }
