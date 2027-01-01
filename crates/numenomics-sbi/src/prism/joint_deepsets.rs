@@ -291,7 +291,8 @@ impl CountAwareDeepSets {
         let mut z0 = vec![0.0; n_items * h];
         let mut h0 = vec![0.0; n_items * h];
         let mut h1 = vec![0.0; n_items * h];
-        self.phi0.forward_batch_blocked(&norm_items, n_items, &mut z0);
+        self.phi0
+            .forward_batch_blocked(&norm_items, n_items, &mut z0);
         for i in 0..(n_items * h) {
             h0[i] = silu(z0[i]);
         }
@@ -734,9 +735,27 @@ impl JointSetMafRqs {
                 ),
             });
         }
-        if tr_base_s.len() != n_train * base_summary_dim || tr_u.len() != n_train * dim {
+        super::encoder::validate_csr_offsets(tr_offsets, tr_items.len(), item_dim)?;
+        let expected_s =
+            n_train
+                .checked_mul(base_summary_dim)
+                .ok_or_else(|| SbiError::InvalidConfig {
+                    detail: "n_train * base_summary_dim overflow".to_owned(),
+                })?;
+        let expected_u = n_train
+            .checked_mul(dim)
+            .ok_or_else(|| SbiError::InvalidConfig {
+                detail: "n_train * dim overflow".to_owned(),
+            })?;
+        if tr_base_s.len() != expected_s {
             return Err(SbiError::DimensionMismatch {
-                expected: n_train * dim,
+                expected: expected_s,
+                actual: tr_base_s.len(),
+            });
+        }
+        if tr_u.len() != expected_u {
+            return Err(SbiError::DimensionMismatch {
+                expected: expected_u,
                 actual: tr_u.len(),
             });
         }
@@ -828,10 +847,7 @@ impl JointSetMafRqs {
         let total_params = model.encoder.param_count() + gmm_params + model.flow.param_count();
         let mut adam = AdamState::new(total_params);
         let mut enc_grads = DeepSetsGrads::zeros_like(&model.encoder);
-        let mut gmm_grads = model
-            .base_gmm
-            .as_ref()
-            .map(ConditionalGmmGrads::zeros_like);
+        let mut gmm_grads = model.base_gmm.as_ref().map(ConditionalGmmGrads::zeros_like);
         let mut gmm_ws = ConditionalGmmWorkspace::default();
         let mut flow_grads = MafRqsStackGrads::zeros_like(&model.flow);
         let mut enc_cache = DeepSetsBatchCache::default();
@@ -1106,7 +1122,8 @@ impl JointSetMafRqs {
         }
         let mut zs = vec![0.0; n * d];
         let mut lds = vec![0.0; n];
-        self.flow.forward_batch(&us, &joint_ss, n, &mut zs, &mut lds);
+        self.flow
+            .forward_batch(&us, &joint_ss, n, &mut zs, &mut lds);
         let mut nll = 0.0;
         if let Some(gmm) = &self.base_gmm {
             let mut blps = vec![0.0; n];
@@ -1315,13 +1332,7 @@ mod tests {
 
         let mut analytic = Vec::new();
         for slice in [
-            &grads.gw0,
-            &grads.gb0,
-            &grads.gw1,
-            &grads.gb1,
-            &grads.gq,
-            &grads.gwp,
-            &grads.gbp,
+            &grads.gw0, &grads.gb0, &grads.gw1, &grads.gb1, &grads.gq, &grads.gwp, &grads.gbp,
         ] {
             analytic.extend_from_slice(slice);
         }

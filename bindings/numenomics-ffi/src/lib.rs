@@ -5527,8 +5527,9 @@ pub unsafe extern "C" fn numenomics_prism_fit_dense(
     })
 }
 
-/// Fit a [`PrismArtifact`] with `ExchangeableSet` (`schema_kind == 1`) or `Sequence1D`
-/// (`schema_kind == 2`) on CSR-packed ragged observations (`set_offsets` of length `n_train + 1`).
+/// Fit a [`PrismArtifact`] with `ExchangeableSet` (`schema_kind == 1`), `Sequence1D`
+/// (`schema_kind == 2`), or `NestedSet` (`schema_kind == 3`) on CSR-packed ragged observations
+/// (`set_offsets` of length `n_train + 1`).
 ///
 /// # Safety
 /// - `set_offsets` must point to `n_train + 1` readable `size_t` values (`set_offsets[n_train]`
@@ -6232,6 +6233,9 @@ pub unsafe extern "C" fn numenomics_prism_from_json(
             Ok(a) => a,
             Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
         };
+        if let Err(e) = artifact.validate_weights_consistency() {
+            return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string());
+        }
         let handle = Box::new(NumenomicsPrismModel { artifact });
         // SAFETY: `out_model` is non-null and writable.
         unsafe {
@@ -6254,8 +6258,18 @@ pub unsafe extern "C" fn numenomics_prism_from_json(
 /// Writes `out_draws [n_out * d_theta]`, `*out_ess`, and `*out_psis_k_hat` (`NaN` if unavailable).
 ///
 /// # Safety
-/// Pointer lengths must match `n_candidates * d_theta`, `n_candidates`, and `n_out * d_theta`.
+/// - `candidates` must be non-null, aligned for `f64`, and point to `n_candidates * d_theta`
+///   readable `f64` elements (`bytes <= isize::MAX`).
+/// - `log_ratios` must be non-null, aligned for `f64`, and point to `n_candidates` readable
+///   `f64` elements (`bytes <= isize::MAX`).
+/// - `out_draws` must be non-null, aligned for `f64`, and point to `n_out * d_theta` writable
+///   `f64` elements (`bytes <= isize::MAX`). Construction of the mutable output slice is
+///   deferred until input slices are dropped, so `out_draws` may safely alias `candidates` or
+///   `log_ratios` when capacities suffice, but must not alias `out_ess` or `out_psis_k_hat`.
+/// - `out_ess` and `out_psis_k_hat` must be non-null, distinct, aligned writable `f64` pointers.
+/// - `out_err` must be null or a valid writable pointer to `*mut NumenomicsError`.
 #[unsafe(no_mangle)]
+#[allow(clippy::too_many_lines)]
 pub unsafe extern "C" fn numenomics_prism_prior_shift_resample(
     candidates: *const f64,
     log_ratios: *const f64,
@@ -6282,6 +6296,13 @@ pub unsafe extern "C" fn numenomics_prism_prior_shift_resample(
                 "required pointer is null in numenomics_prism_prior_shift_resample",
             );
         }
+        if !out_ess.is_aligned() || !out_psis_k_hat.is_aligned() {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "misaligned out_ess or out_psis_k_hat pointer",
+            );
+        }
         let Some(cand_len) = n_candidates.checked_mul(d_theta) else {
             return write_error(
                 out_err,
@@ -6296,40 +6317,72 @@ pub unsafe extern "C" fn numenomics_prism_prior_shift_resample(
                 "n_out * d_theta overflow",
             );
         };
-        // SAFETY: Caller guarantees `candidates` is valid and readable for `cand_len` f64 elements.
-        let cand_slice = unsafe { std::slice::from_raw_parts(candidates, cand_len) };
-        // SAFETY: Caller guarantees `log_ratios` is valid and readable for `n_candidates` f64 elements.
-        let lr_slice = unsafe { std::slice::from_raw_parts(log_ratios, n_candidates) };
-        // SAFETY: Caller guarantees `out_draws` is valid and writable for `out_len` f64 elements.
-        let draws_out = unsafe { std::slice::from_raw_parts_mut(out_draws, out_len) };
-
-        let mut rng = numenomics_core::rng::Substream::new(
-            seed,
-            numenomics_core::rng::PhaseDomain::Production,
-            0x5053_4646,
-            0,
-        );
-        match prior_shift_resample_from_log_ratios(
-            cand_slice,
-            lr_slice,
-            n_candidates,
-            d_theta,
-            n_out,
-            &mut rng,
-        ) {
-            Ok(shifted) => {
-                for (i, row) in shifted.draws.iter().enumerate() {
-                    draws_out[i * d_theta..(i + 1) * d_theta].copy_from_slice(row);
-                }
-                // SAFETY: `out_ess` and `out_psis_k_hat` are non-null writable pointers.
-                unsafe {
-                    *out_ess = shifted.ess;
-                    *out_psis_k_hat = shifted.psis_k_hat.unwrap_or(f64::NAN);
-                }
-                NUMENOMICS_OK
-            }
-            Err(e) => write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e.to_string()),
+        if !out_draws.is_aligned()
+            || out_len
+                .checked_mul(core::mem::size_of::<f64>())
+                .is_none_or(|bytes| bytes > isize::MAX as usize)
+        {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "invalid or misaligned out_draws slice",
+            );
         }
+
+        let shifted = {
+            // SAFETY: Caller guarantees `candidates` is valid and readable for `cand_len` f64 elements.
+            let Some(cand_slice) = (unsafe { checked_slice(candidates, cand_len) }) else {
+                return write_error(
+                    out_err,
+                    NUMENOMICS_ERR_INVALID_ARG,
+                    "invalid or misaligned candidates slice",
+                );
+            };
+            // SAFETY: Caller guarantees `log_ratios` is valid and readable for `n_candidates` f64 elements.
+            let Some(lr_slice) = (unsafe { checked_slice(log_ratios, n_candidates) }) else {
+                return write_error(
+                    out_err,
+                    NUMENOMICS_ERR_INVALID_ARG,
+                    "invalid or misaligned log_ratios slice",
+                );
+            };
+            let mut rng = numenomics_core::rng::Substream::new(
+                seed,
+                numenomics_core::rng::PhaseDomain::Production,
+                0x5053_4646,
+                0,
+            );
+            match prior_shift_resample_from_log_ratios(
+                cand_slice,
+                lr_slice,
+                n_candidates,
+                d_theta,
+                n_out,
+                &mut rng,
+            ) {
+                Ok(shifted) => shifted,
+                Err(e) => return write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e.to_string()),
+            }
+        };
+
+        // Immutable input slices are dropped before constructing the mutable output slice.
+        // SAFETY: Caller guarantees `out_draws` is valid and writable for `out_len` f64 elements.
+        let Some(draws_out) = (unsafe { checked_slice_mut(out_draws, out_len) }) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "invalid or misaligned out_draws slice",
+            );
+        };
+        for (i, row) in shifted.draws.iter().enumerate() {
+            draws_out[i * d_theta..(i + 1) * d_theta].copy_from_slice(row);
+        }
+        // SAFETY: `out_ess` and `out_psis_k_hat` are non-null, aligned writable pointers.
+        unsafe {
+            *out_ess = shifted.ess;
+            *out_psis_k_hat = shifted.psis_k_hat.unwrap_or(f64::NAN);
+        }
+        NUMENOMICS_OK
     }));
     res.unwrap_or_else(|_| {
         write_error(
@@ -6588,5 +6641,73 @@ mod tests {
             let free_rc = numenomics_oracle_free(oracle, &raw mut out_err);
             assert_eq!(free_rc, NUMENOMICS_OK);
         }
+    }
+
+    #[test]
+    #[allow(clippy::cast_ptr_alignment, clippy::undocumented_unsafe_blocks)]
+    fn prism_prior_shift_ffi_rejects_misaligned_and_handles_in_place_output() {
+        let mut buf = [0.0_f64, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
+        let lrs = [0.0_f64, 0.2, -0.1, 0.3];
+        let mut ess = 0.0_f64;
+        let mut k_hat = 0.0_f64;
+        let mut out_err: *mut NumenomicsError = ptr::null_mut();
+
+        // Misaligned pointer must return INVALID_ARG cleanly (no UB).
+        let unaligned_ptr = unsafe { (buf.as_mut_ptr().cast::<u8>()).add(1).cast::<f64>() };
+        let rc_mis = unsafe {
+            numenomics_prism_prior_shift_resample(
+                unaligned_ptr,
+                lrs.as_ptr(),
+                4,
+                2,
+                4,
+                123,
+                buf.as_mut_ptr(),
+                &raw mut ess,
+                &raw mut k_hat,
+                &raw mut out_err,
+            )
+        };
+        assert_eq!(rc_mis, NUMENOMICS_ERR_INVALID_ARG);
+        unsafe { numenomics_error_free(out_err) };
+
+        // Byte-length overflow (> isize::MAX) must return INVALID_ARG cleanly.
+        out_err = ptr::null_mut();
+        let rc_ovf = unsafe {
+            numenomics_prism_prior_shift_resample(
+                buf.as_ptr(),
+                lrs.as_ptr(),
+                (isize::MAX as usize) / 4,
+                1,
+                4,
+                123,
+                buf.as_mut_ptr(),
+                &raw mut ess,
+                &raw mut k_hat,
+                &raw mut out_err,
+            )
+        };
+        assert_eq!(rc_ovf, NUMENOMICS_ERR_INVALID_ARG);
+        unsafe { numenomics_error_free(out_err) };
+
+        // In-place output (`out_draws == candidates`) must succeed cleanly without aliasing UB.
+        out_err = ptr::null_mut();
+        let rc_ok = unsafe {
+            numenomics_prism_prior_shift_resample(
+                buf.as_ptr(),
+                lrs.as_ptr(),
+                4,
+                2,
+                4,
+                123,
+                buf.as_mut_ptr(),
+                &raw mut ess,
+                &raw mut k_hat,
+                &raw mut out_err,
+            )
+        };
+        assert_eq!(rc_ok, NUMENOMICS_OK);
+        assert!(out_err.is_null());
+        assert!(ess.is_finite() && ess > 1.0);
     }
 }

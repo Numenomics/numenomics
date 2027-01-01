@@ -906,10 +906,7 @@ fn screen_dense_sparse_active_cols(
         }
     }
 
-    if scored.is_empty()
-        || scored.len() > MAX_DENSE_SPARSE_ACTIVE_COLS
-        || scored.len() * 2 > d_y
-    {
+    if scored.is_empty() || scored.len() > MAX_DENSE_SPARSE_ACTIVE_COLS || scored.len() * 2 > d_y {
         return Vec::new();
     }
     let mut active: Vec<usize> = scored.into_iter().map(|(j, _)| j).collect();
@@ -1184,7 +1181,14 @@ impl PrismEncoder {
                 }
                 let (t1, q1) = build_moment_targets(train_u, n_train, d_theta, false, false);
                 let stage1 = fit_cv_ridge_filtered(
-                    &prim_feats, n_train, prim_dim, &t1, q1, d_theta, 0.01, 0.02,
+                    &prim_feats,
+                    n_train,
+                    prim_dim,
+                    &t1,
+                    q1,
+                    d_theta,
+                    0.01,
+                    0.02,
                 );
                 let mut coord_imp = vec![0.0; d_y];
                 let mut nl_off = d_y;
@@ -1576,9 +1580,11 @@ impl PrismEncoder {
             | ObservationSchema::DenseVector { .. } => None,
         };
         let set_discrete_keys = match schema {
-            ObservationSchema::ExchangeableSet { item_dim } => {
-                discover_set_discrete_keys(&items_flat[..total_items * elem_dim], total_items, item_dim)
-            }
+            ObservationSchema::ExchangeableSet { item_dim } => discover_set_discrete_keys(
+                &items_flat[..total_items * elem_dim],
+                total_items,
+                item_dim,
+            ),
             ObservationSchema::NestedSet { .. }
             | ObservationSchema::Sequence1D { .. }
             | ObservationSchema::DenseVector { .. } => Vec::new(),
@@ -2449,14 +2455,19 @@ impl PrismEncoder {
         let val_dim = item_dim.saturating_sub(1);
         let n_f = n_items as f64;
 
-        // Group items by quantized group identifier (column 0).
-        let mut group_map: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
+        // Group items by canonical exact IEEE-754 bit pattern of finite group identifier
+        // (normalizing `-0.0` to `+0.0`). Because per-group statistics are sorted canonically
+        // after grouping, distinct finite identifiers never collide under arbitrary bijective
+        // renaming (including large IDs such as `1e12 + 1` vs `1e12 + 2`).
+        let mut group_map: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
         for i in 0..n_items {
             let g = items[i * item_dim];
-            let key = if g.is_finite() {
-                (g.clamp(-1e12, 1e12) * 1e6).round() as i64
+            let key = if g == 0.0 {
+                0.0_f64.to_bits()
+            } else if g.is_finite() {
+                g.to_bits()
             } else {
-                i64::MIN
+                u64::MAX
             };
             group_map.entry(key).or_default().push(i);
         }

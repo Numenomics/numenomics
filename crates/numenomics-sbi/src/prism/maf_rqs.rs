@@ -207,8 +207,10 @@ impl ConditionalGmmBase {
         offset: &mut usize,
         step: AdamStep,
     ) {
-        self.l0.adam_step(&grads.gw0, &grads.gb0, adam, offset, step);
-        self.l1.adam_step(&grads.gw1, &grads.gb1, adam, offset, step);
+        self.l0
+            .adam_step(&grads.gw0, &grads.gb0, adam, offset, step);
+        self.l1
+            .adam_step(&grads.gw1, &grads.gb1, adam, offset, step);
     }
 
     /// Evaluate raw GMM parameters `[K * (1 + 2 * dim)]` for a single conditioning summary.
@@ -576,7 +578,8 @@ impl MadeMasks {
         let mut m2 = vec![0.0; out_dim * hidden_dim];
         for k in 0..dim {
             for p in 0..per_dim {
-                let row = &mut m2[(k * per_dim + p) * hidden_dim..(k * per_dim + p + 1) * hidden_dim];
+                let row =
+                    &mut m2[(k * per_dim + p) * hidden_dim..(k * per_dim + p + 1) * hidden_dim];
                 for i in 0..hidden_dim {
                     if (i % dim) <= k {
                         row[i] = 1.0;
@@ -901,8 +904,7 @@ impl MafRqsStack {
                 for k in 0..d {
                     mi[k] = cx[blk.perm[k]];
                 }
-                mi[d..in_dim]
-                    .copy_from_slice(&cond[b * self.cond_dim..(b + 1) * self.cond_dim]);
+                mi[d..in_dim].copy_from_slice(&cond[b * self.cond_dim..(b + 1) * self.cond_dim]);
             }
             blk.net
                 .forward_batch_blocked(&made_in, batch, &mut raw, &mut mlp_ws);
@@ -1074,8 +1076,7 @@ impl MafRqsStack {
                     xp[k] = v;
                     mi[k] = v;
                 }
-                mi[d..in_dim]
-                    .copy_from_slice(&cond[b * self.cond_dim..(b + 1) * self.cond_dim]);
+                mi[d..in_dim].copy_from_slice(&cond[b * self.cond_dim..(b + 1) * self.cond_dim]);
             }
 
             blk.net.forward_batch_cached(
@@ -1269,9 +1270,7 @@ impl MaskedAutoregressiveRqs {
             && (!df.is_finite() || df <= 0.0)
         {
             return Err(SbiError::InvalidConfig {
-                detail: format!(
-                    "MaskedAutoregressiveRqs base_df must be finite > 0, got {df}"
-                ),
+                detail: format!("MaskedAutoregressiveRqs base_df must be finite > 0, got {df}"),
             });
         }
         let base_gmm = if cfg.n_base_components >= 2 {
@@ -1353,10 +1352,7 @@ impl MaskedAutoregressiveRqs {
             .map_or(0, ConditionalGmmBase::param_count);
         let total_params = gmm_param_cnt + model.flow.param_count();
         let mut adam = AdamState::new(total_params);
-        let mut gmm_grads = model
-            .base_gmm
-            .as_ref()
-            .map(ConditionalGmmGrads::zeros_like);
+        let mut gmm_grads = model.base_gmm.as_ref().map(ConditionalGmmGrads::zeros_like);
         let mut gmm_ws = ConditionalGmmWorkspace::default();
         let mut grads = MafRqsStackGrads::zeros_like(&model.flow);
         let mut ws = MafRqsStackWorkspace::new(&model.flow);
@@ -1844,8 +1840,8 @@ mod tests {
                     let mut zm = zs.clone();
                     zp[idx] += eps;
                     zm[idx] -= eps;
-                    let fd = (eval_loss(&gmm, &zp, &conds) - eval_loss(&gmm, &zm, &conds))
-                        / (2.0 * eps);
+                    let fd =
+                        (eval_loss(&gmm, &zp, &conds) - eval_loss(&gmm, &zm, &conds)) / (2.0 * eps);
                     assert!(
                         (fd - d_z[idx]).abs() < 1e-5,
                         "df={base_df:?} beta={beta} dL/dz[{idx}] mismatch: analytic={} fd={fd}",
@@ -1880,8 +1876,8 @@ mod tests {
                     let (mut op, mut om) = (0, 0);
                     gp.load_params(&pp, &mut op);
                     gm.load_params(&pm, &mut om);
-                    let fd = (eval_loss(&gp, &zs, &conds) - eval_loss(&gm, &zs, &conds))
-                        / (2.0 * eps);
+                    let fd =
+                        (eval_loss(&gp, &zs, &conds) - eval_loss(&gm, &zs, &conds)) / (2.0 * eps);
                     assert!(
                         (fd - analytic_p[idx]).abs() < 1e-5,
                         "df={base_df:?} beta={beta} param grad[{idx}] mismatch: analytic={} fd={fd}",

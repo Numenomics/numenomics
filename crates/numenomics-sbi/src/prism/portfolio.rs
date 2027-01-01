@@ -907,8 +907,8 @@ impl Prism {
         )?;
 
         finalize_portfolio_artifact(
-            support, encoder, &tr_s, n_tr, &sel_s, n_sel, &cal_s, &cal_th, n_cal, n_total,
-            cal_obs, selected, config,
+            support, encoder, &tr_s, n_tr, &sel_s, n_sel, &cal_s, &cal_th, n_cal, n_total, cal_obs,
+            selected, config,
         )
     }
 }
@@ -1331,10 +1331,7 @@ fn fit_portfolio_candidate(
     };
 
     let fit_maf = || -> Option<Result<PrismMember, String>> {
-        if !config.enable_maf_rqs
-            || !(2..=MAF_RQS_MAX_AUTO_DIM).contains(&d_theta)
-            || n_tr < 256
-        {
+        if !config.enable_maf_rqs || !(2..=MAF_RQS_MAX_AUTO_DIM).contains(&d_theta) || n_tr < 256 {
             return None;
         }
         let maf_blocks = if n_tr < 160 {
@@ -1437,15 +1434,7 @@ fn fit_portfolio_candidate(
                 };
                 Some(
                     JointSetMafRqs::fit(
-                        items,
-                        offsets,
-                        item_dim,
-                        tr_s,
-                        tr_u,
-                        n_tr,
-                        s_dim,
-                        d_theta,
-                        &ds_cfg,
+                        items, offsets, item_dim, tr_s, tr_u, n_tr, s_dim, d_theta, &ds_cfg,
                     )
                     .map(PrismMember::JointSetMafRqs)
                     .map_err(|e| e.to_string()),
@@ -1568,10 +1557,7 @@ fn fit_portfolio_candidate(
     let mut lp_u_buf = vec![0.0; n_sel];
     for (m, member) in candidates.iter().enumerate() {
         match (member, sel_obs) {
-            (
-                PrismMember::JointSetMafRqs(j),
-                Some(ObsSplit::Ragged { items, offsets, .. }),
-            ) => {
+            (PrismMember::JointSetMafRqs(j), Some(ObsSplit::Ragged { items, offsets, .. })) => {
                 j.log_prob_u_ragged_split(sel_u, sel_s, items, offsets, n_sel, &mut lp_u_buf);
             }
             (PrismMember::JointDenseMafRqs(j), Some(ObsSplit::Dense { ys, .. })) => {
@@ -2388,6 +2374,67 @@ impl PrismArtifact {
         &self.weights
     }
 
+    /// Log convex mixture weights corresponding to [`Self::members`].
+    #[must_use]
+    pub fn log_weights(&self) -> &[f64] {
+        &self.log_weights
+    }
+
+    /// Verify that `members`, `weights`, and `log_weights` have matching non-empty lengths,
+    /// `weights` form a valid finite simplex summing to `1.0`, and every `log_weights[i]` is
+    /// consistent with `weights[i].ln()` (or `-inf` when `weights[i] == 0.0`).
+    ///
+    /// # Errors
+    /// Returns [`SbiError::InvalidConfig`] on any inconsistency or non-simplex weight vector.
+    pub fn validate_weights_consistency(&self) -> Result<(), SbiError> {
+        if self.members.is_empty()
+            || self.members.len() != self.weights.len()
+            || self.log_weights.len() != self.weights.len()
+        {
+            return Err(SbiError::InvalidConfig {
+                detail: format!(
+                    "NUMSBI_INVALID_MEMBERS: mismatched lengths members={}, weights={}, log_weights={}",
+                    self.members.len(),
+                    self.weights.len(),
+                    self.log_weights.len()
+                ),
+            });
+        }
+        let mut w_sum = 0.0_f64;
+        for (i, (&w, &lw)) in self.weights.iter().zip(self.log_weights.iter()).enumerate() {
+            if !w.is_finite() || w < 0.0 {
+                return Err(SbiError::InvalidConfig {
+                    detail: format!("NUMSBI_NONFINITE_WEIGHT: invalid weight[{i}]={w}"),
+                });
+            }
+            if w > 0.0 {
+                let expected_lw = w.ln();
+                if !lw.is_finite() || (lw - expected_lw).abs() > 1e-6 {
+                    return Err(SbiError::InvalidConfig {
+                        detail: format!(
+                            "NUMSBI_INCONSISTENT_LOG_WEIGHT: weights[{i}]={w} (ln={expected_lw}) disagrees with log_weights[{i}]={lw}"
+                        ),
+                    });
+                }
+            } else if !(lw.is_infinite() && lw.is_sign_negative()) {
+                return Err(SbiError::InvalidConfig {
+                    detail: format!(
+                        "NUMSBI_INCONSISTENT_LOG_WEIGHT: zero weight[{i}] must have log_weight=-inf, got {lw}"
+                    ),
+                });
+            }
+            w_sum += w;
+        }
+        if (w_sum - 1.0).abs() > 1e-6 {
+            return Err(SbiError::InvalidConfig {
+                detail: format!(
+                    "NUMSBI_UNNORMALIZED_SIMPLEX: weights sum to {w_sum}, expected 1.0"
+                ),
+            });
+        }
+        Ok(())
+    }
+
     fn condition_from_summary_and_obs(
         &self,
         summary_s: Vec<f64>,
@@ -2432,7 +2479,29 @@ impl PrismArtifact {
             let clw: Vec<f64> = cw.iter().map(|&w| w.ln()).collect();
             (cw, clw)
         } else {
-            (self.weights.clone(), self.log_weights.clone())
+            // Derive log-weights safely if an unvalidated deserialized artifact omitted or
+            // corrupted `log_weights`, preventing indexing panics or unnormalized densities.
+            let consistent = self.log_weights.len() == self.weights.len()
+                && self
+                    .weights
+                    .iter()
+                    .zip(self.log_weights.iter())
+                    .all(|(&w, &lw)| {
+                        if w > 0.0 {
+                            lw.is_finite() && (lw - w.ln()).abs() <= 1e-6
+                        } else {
+                            lw.is_infinite() && lw.is_sign_negative()
+                        }
+                    });
+            let clw = if consistent {
+                self.log_weights.clone()
+            } else {
+                self.weights
+                    .iter()
+                    .map(|&w| if w > 0.0 { w.ln() } else { f64::NEG_INFINITY })
+                    .collect()
+            };
+            (self.weights.clone(), clw)
         };
         ConditionedPrism {
             artifact: self,
@@ -2844,10 +2913,12 @@ impl ConditionedPrism<'_> {
         for i in 0..n {
             let th = &thetas[i * d..(i + 1) * d];
             if self.artifact.support.is_in_strict_support(th) {
-                let lj = self.artifact.support.theta_to_u(th, &mut u_tmp)?;
-                in_indices.push(i);
-                us.extend_from_slice(&u_tmp);
-                log_jacs.push(lj);
+                let (lj, saturated) = self.artifact.support.theta_to_u_checked(th, &mut u_tmp)?;
+                if !saturated && lj.is_finite() {
+                    in_indices.push(i);
+                    us.extend_from_slice(&u_tmp);
+                    log_jacs.push(lj);
+                }
             }
         }
         let mut out = vec![f64::NEG_INFINITY; n];
@@ -2862,7 +2933,8 @@ impl ConditionedPrism<'_> {
 
     /// Evaluate exact normalized `log q_theta(theta | y_obs)` in original constrained `theta`-space.
     ///
-    /// Returns `f64::NEG_INFINITY` for points outside strict parameter support.
+    /// Returns `f64::NEG_INFINITY` for points outside strict parameter support or points that
+    /// saturate the support chart's floating-point boundary transform.
     ///
     /// # Errors
     /// Returns [`SbiError::DimensionMismatch`] if `theta.len() != dim`.
@@ -2878,7 +2950,10 @@ impl ConditionedPrism<'_> {
             return Ok(f64::NEG_INFINITY);
         }
         let mut u = vec![0.0; d];
-        let log_jac = self.artifact.support.theta_to_u(theta, &mut u)?;
+        let (log_jac, saturated) = self.artifact.support.theta_to_u_checked(theta, &mut u)?;
+        if saturated || !log_jac.is_finite() {
+            return Ok(f64::NEG_INFINITY);
+        }
         Ok(self.log_prob_u(&u) + log_jac)
     }
 
@@ -3041,17 +3116,51 @@ impl ConditionedPrism<'_> {
             }
         }
 
+        let max_sat_retries: usize = 64;
         let lp_us = self.log_prob_u_batch(&us, n_samples);
         let mut draws = Vec::with_capacity(n_samples);
         let mut log_qs = Vec::with_capacity(n_samples);
+        let mut u_roundtrip = vec![0.0; d];
         for i in 0..n_samples {
+            let mut u_cur = us[i * d..(i + 1) * d].to_vec();
+            let mut lp_cur = lp_us[i];
             let mut theta = vec![0.0; d];
-            let log_det_dtheta_du = self
-                .artifact
-                .support
-                .u_to_theta(&us[i * d..(i + 1) * d], &mut theta)?;
-            draws.push(theta);
-            log_qs.push(lp_us[i] - log_det_dtheta_du);
+            let mut accepted = None;
+            for attempt in 0..=max_sat_retries {
+                if attempt > 0 {
+                    let m = sample_categorical(&self.cond_weights, rng);
+                    u_cur = self.artifact.members[m].sample_u(
+                        &self.summary_s,
+                        &self.member_caches[m],
+                        rng,
+                    );
+                    lp_cur = self.log_prob_u(&u_cur);
+                }
+                let (log_det_dtheta_du, sat_fwd) = self
+                    .artifact
+                    .support
+                    .u_to_theta_checked(&u_cur, &mut theta)?;
+                if !sat_fwd
+                    && log_det_dtheta_du.is_finite()
+                    && self.artifact.support.is_in_strict_support(&theta)
+                {
+                    let (lj_back, sat_back) = self
+                        .artifact
+                        .support
+                        .theta_to_u_checked(&theta, &mut u_roundtrip)?;
+                    if !sat_back && lj_back.is_finite() {
+                        accepted = Some((theta.clone(), lp_cur - log_det_dtheta_du));
+                        break;
+                    }
+                }
+            }
+            let (th_ok, lq_ok) = accepted.ok_or_else(|| SbiError::NumericalFailure {
+                detail: format!(
+                    "posterior draw {i} saturated parameter support boundary after {max_sat_retries} retries"
+                ),
+            })?;
+            draws.push(th_ok);
+            log_qs.push(lq_ok);
         }
         Ok((draws, log_qs))
     }
@@ -3085,9 +3194,21 @@ impl ConditionedPrism<'_> {
         let mut log_ratios = Vec::with_capacity(n_candidates);
         let mut max_lr = f64::NEG_INFINITY;
 
-        for th in &candidates {
+        for (idx, th) in candidates.iter().enumerate() {
             let lp_new = new_prior_log_prob(th);
             let lp_tr = train_prior_log_prob(th);
+            if lp_new.is_nan()
+                || lp_tr.is_nan()
+                || (lp_new.is_infinite() && lp_new.is_sign_positive())
+                || (lp_tr.is_infinite() && lp_tr.is_sign_positive())
+                || (lp_new.is_finite() && lp_tr.is_infinite() && lp_tr.is_sign_negative())
+            {
+                return Err(SbiError::NumericalFailure {
+                    detail: format!(
+                        "invalid prior log density at candidate {idx}: lp_new={lp_new}, lp_train={lp_tr}"
+                    ),
+                });
+            }
             let lr = if lp_new.is_finite() && lp_tr.is_finite() {
                 lp_new - lp_tr
             } else {
@@ -3155,10 +3276,17 @@ pub fn prior_shift_resample_from_log_ratios(
             actual: log_ratios.len(),
         });
     }
-    let clean_lr: Vec<f64> = log_ratios
-        .iter()
-        .map(|&v| if v.is_finite() { v } else { f64::NEG_INFINITY })
-        .collect();
+    let mut clean_lr = Vec::with_capacity(n_candidates);
+    for (idx, &v) in log_ratios.iter().enumerate() {
+        if v.is_nan() || (v.is_infinite() && v.is_sign_positive()) {
+            return Err(SbiError::NumericalFailure {
+                detail: format!(
+                    "invalid log importance ratio {v} at candidate {idx} (expected finite or -inf)"
+                ),
+            });
+        }
+        clean_lr.push(v);
+    }
     if !clean_lr.iter().any(|v| v.is_finite()) {
         return Err(SbiError::NumericalFailure {
             detail: "zero finite importance weights under new prior".to_owned(),

@@ -226,13 +226,203 @@ pub struct TypedGraphIrArtifact {
     pub tensors: Vec<NamedTensorBlob>,
 }
 
+/// Minimal zero-dependency RFC 8259 JSON object validator so `numenomics-sbi` stays free of
+/// runtime `serde_json` dependencies while rejecting malformed `config_json` payloads.
+#[allow(clippy::too_many_lines)]
+fn is_valid_json_object(s: &str) -> bool {
+    struct Parser<'a> {
+        b: &'a [u8],
+        pos: usize,
+    }
+    impl Parser<'_> {
+        fn skip_ws(&mut self) {
+            while self.pos < self.b.len()
+                && matches!(self.b[self.pos], b' ' | b'\t' | b'\r' | b'\n')
+            {
+                self.pos += 1;
+            }
+        }
+        fn peek(&self) -> Option<u8> {
+            self.b.get(self.pos).copied()
+        }
+        fn parse_string(&mut self) -> bool {
+            if self.peek() != Some(b'"') {
+                return false;
+            }
+            self.pos += 1;
+            while let Some(c) = self.peek() {
+                self.pos += 1;
+                match c {
+                    b'"' => return true,
+                    b'\\' => {
+                        let Some(esc) = self.peek() else {
+                            return false;
+                        };
+                        self.pos += 1;
+                        if esc == b'u' {
+                            for _ in 0..4 {
+                                let Some(h) = self.peek() else {
+                                    return false;
+                                };
+                                if !h.is_ascii_hexdigit() {
+                                    return false;
+                                }
+                                self.pos += 1;
+                            }
+                        } else if !matches!(
+                            esc,
+                            b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't'
+                        ) {
+                            return false;
+                        }
+                    }
+                    0x00..=0x1F => return false,
+                    _ => {}
+                }
+            }
+            false
+        }
+        fn parse_number(&mut self) -> bool {
+            if self.peek() == Some(b'-') {
+                self.pos += 1;
+            }
+            match self.peek() {
+                Some(b'0') => self.pos += 1,
+                Some(b'1'..=b'9') => {
+                    self.pos += 1;
+                    while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                        self.pos += 1;
+                    }
+                }
+                _ => return false,
+            }
+            if self.peek() == Some(b'.') {
+                self.pos += 1;
+                if !self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                    return false;
+                }
+                while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                    self.pos += 1;
+                }
+            }
+            if matches!(self.peek(), Some(b'e' | b'E')) {
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'+' | b'-')) {
+                    self.pos += 1;
+                }
+                if !self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                    return false;
+                }
+                while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                    self.pos += 1;
+                }
+            }
+            true
+        }
+        fn parse_value(&mut self, depth: usize) -> bool {
+            if depth > 64 {
+                return false;
+            }
+            self.skip_ws();
+            match self.peek() {
+                Some(b'{') => self.parse_object(depth + 1),
+                Some(b'[') => self.parse_array(depth + 1),
+                Some(b'"') => self.parse_string(),
+                Some(b'-' | b'0'..=b'9') => self.parse_number(),
+                Some(b't') => self.consume_lit(b"true"),
+                Some(b'f') => self.consume_lit(b"false"),
+                Some(b'n') => self.consume_lit(b"null"),
+                _ => false,
+            }
+        }
+        fn consume_lit(&mut self, lit: &[u8]) -> bool {
+            if self.b[self.pos..].starts_with(lit) {
+                self.pos += lit.len();
+                true
+            } else {
+                false
+            }
+        }
+        fn parse_array(&mut self, depth: usize) -> bool {
+            self.pos += 1; // '['
+            self.skip_ws();
+            if self.peek() == Some(b']') {
+                self.pos += 1;
+                return true;
+            }
+            loop {
+                if !self.parse_value(depth) {
+                    return false;
+                }
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => self.pos += 1,
+                    Some(b']') => {
+                        self.pos += 1;
+                        return true;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        fn parse_object(&mut self, depth: usize) -> bool {
+            if self.peek() != Some(b'{') {
+                return false;
+            }
+            self.pos += 1;
+            self.skip_ws();
+            if self.peek() == Some(b'}') {
+                self.pos += 1;
+                return true;
+            }
+            loop {
+                self.skip_ws();
+                if !self.parse_string() {
+                    return false;
+                }
+                self.skip_ws();
+                if self.peek() != Some(b':') {
+                    return false;
+                }
+                self.pos += 1;
+                if !self.parse_value(depth) {
+                    return false;
+                }
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => self.pos += 1,
+                    Some(b'}') => {
+                        self.pos += 1;
+                        return true;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+    }
+    let mut p = Parser {
+        b: s.as_bytes(),
+        pos: 0,
+    };
+    p.skip_ws();
+    if !p.parse_object(0) {
+        return false;
+    }
+    p.skip_ws();
+    p.pos == p.b.len()
+}
+
 impl TypedGraphIrArtifact {
     /// Verify every tensor has non-empty name, shape matching `data.len()`, and strictly finite values,
-    /// and verify structural `SbiDagFlowRef` topology invariants (causal acyclicity, bipartite coupling
-    /// visits covering all coordinates when present, and inversion depth).
+    /// `config_json` parses as a valid JSON object, and structural `SbiDagFlowRef` topology invariants
+    /// hold (causal acyclicity, topology-required bipartite coupling visits covering all coordinates,
+    /// and exact inversion depth).
     #[must_use]
     pub fn validate_tensors(&self) -> bool {
-        if self.param_dim == 0 || self.tensors.is_empty() || self.config_json.trim().is_empty() {
+        if self.param_dim == 0
+            || self.tensors.is_empty()
+            || !is_valid_json_object(&self.config_json)
+        {
             return false;
         }
         if self.inversion_depth_executed < self.required_inversion_depth {
@@ -242,6 +432,16 @@ impl TypedGraphIrArtifact {
             if src >= dst || dst >= self.param_dim {
                 return false;
             }
+        }
+        let requires_coupling_schedule = matches!(
+            self.topology,
+            GraphTopologyKind::GmmCouplingFlow
+                | GraphTopologyKind::JetCouplingViT
+                | GraphTopologyKind::HierarchicalPlateFlow
+                | GraphTopologyKind::RecurrentDepthFlow
+        ) && self.param_dim >= 2;
+        if requires_coupling_schedule && self.coupling_visits.is_empty() {
+            return false;
         }
         if !self.coupling_visits.is_empty() {
             let mut covered = vec![false; self.param_dim];
@@ -274,7 +474,10 @@ impl TypedGraphIrArtifact {
             }
         }
         self.tensors.iter().all(|t| {
-            let expected = t.shape.iter().try_fold(1usize, |acc, &d| acc.checked_mul(d));
+            let expected = t
+                .shape
+                .iter()
+                .try_fold(1usize, |acc, &d| acc.checked_mul(d));
             !t.name.trim().is_empty()
                 && expected == Some(t.data.len())
                 && t.data.iter().all(|v| v.is_finite())
@@ -312,11 +515,7 @@ pub const fn backend_arch_precision_ok(
 ) -> bool {
     match (backend, arch, precision) {
         (TrainBackendKind::CpuF64, GpuArchTier::CpuOnly, TrainPrecisionMode::IeeeF64)
-        | (
-            TrainBackendKind::BurnNdarrayF32,
-            GpuArchTier::CpuOnly,
-            TrainPrecisionMode::NativeF32,
-        )
+        | (TrainBackendKind::BurnNdarrayF32, GpuArchTier::CpuOnly, TrainPrecisionMode::NativeF32)
         | (
             TrainBackendKind::BurnWgpuVulkan,
             GpuArchTier::NvidiaSm75T4
@@ -330,11 +529,9 @@ pub const fn backend_arch_precision_ok(
             GpuArchTier::AppleMetal,
             TrainPrecisionMode::NativeF32,
         )
-        | (
-            TrainBackendKind::BurnCuda,
-            GpuArchTier::NvidiaSm75T4,
-            TrainPrecisionMode::NativeF32,
-        ) => true,
+        | (TrainBackendKind::BurnCuda, GpuArchTier::NvidiaSm75T4, TrainPrecisionMode::NativeF32) => {
+            true
+        }
         (
             TrainBackendKind::BurnCuda,
             GpuArchTier::NvidiaSm80To90 | GpuArchTier::NvidiaSm120Blackwell,
@@ -480,32 +677,12 @@ impl NumsbiArtifactV1 {
         }
         match &self.payload {
             ArtifactPayloadV1::Prism(prism) => {
-                if prism.members().is_empty() || prism.members().len() != prism.weights().len() {
-                    return Err(SbiError::InvalidConfig {
-                        detail: "NUMSBI_INVALID_MEMBERS: PrismArtifact must contain non-empty aligned members and weights".to_owned(),
-                    });
-                }
-                let mut w_sum = 0.0_f64;
-                for &w in prism.weights() {
-                    if !w.is_finite() || w < 0.0 {
-                        return Err(SbiError::InvalidConfig {
-                            detail: format!("NUMSBI_NONFINITE_WEIGHT: invalid member weight {w}"),
-                        });
-                    }
-                    w_sum += w;
-                }
-                if (w_sum - 1.0).abs() > 1e-6 {
-                    return Err(SbiError::InvalidConfig {
-                        detail: format!(
-                            "NUMSBI_UNNORMALIZED_SIMPLEX: weights sum to {w_sum}, expected 1.0"
-                        ),
-                    });
-                }
+                prism.validate_weights_consistency()?;
             }
             ArtifactPayloadV1::GraphIr(graph) => {
                 if !graph.validate_tensors() {
                     return Err(SbiError::InvalidConfig {
-                        detail: "NUMSBI_INVALID_GRAPH_TENSORS: GraphIr payload has empty config/tensors, shape mismatch, or non-finite weights".to_owned(),
+                        detail: "NUMSBI_INVALID_GRAPH_TENSORS: GraphIr payload failed JSON config, topology, shape, or finiteness validation".to_owned(),
                     });
                 }
                 if matches!(graph.topology, GraphTopologyKind::SemigroupFlowMap)
@@ -513,6 +690,13 @@ impl NumsbiArtifactV1 {
                 {
                     return Err(SbiError::InvalidConfig {
                         detail: "NUMSBI_CAPABILITY_MISMATCH: SemigroupFlowMap must declare ArtifactCapability::PosteriorSampler".to_owned(),
+                    });
+                }
+                if p.capability == ArtifactCapability::NormalizedPosterior
+                    && graph.required_inversion_depth == 0
+                {
+                    return Err(SbiError::InvalidConfig {
+                        detail: "NUMSBI_MISSING_INVERSION_DEPTH: NormalizedPosterior GraphIr must declare required_inversion_depth >= 1".to_owned(),
                     });
                 }
             }
@@ -678,6 +862,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn graph_ir_payload_validates_tensors_and_rejects_sampler_as_normalized() {
         let base_prov = NumsbiProvenanceV1 {
             schema: NUMSBI_SCHEMA_V1.to_owned(),
@@ -773,12 +958,89 @@ mod tests {
         assert!(bad_nan.verify_contract().is_err());
 
         // Reject SemigroupFlowMap claiming NormalizedPosterior capability
-        let mut flow_map = valid_graph;
+        let mut flow_map = valid_graph.clone();
         flow_map.topology = GraphTopologyKind::SemigroupFlowMap;
         let bad_cap = NumsbiArtifactV1 {
-            provenance: base_prov,
+            provenance: base_prov.clone(),
             payload: ArtifactPayloadV1::GraphIr(flow_map),
         };
         assert!(bad_cap.verify_contract().is_err());
+
+        // Reject coupling topology missing coupling_visits schedule
+        let mut no_visits = valid_graph.clone();
+        no_visits.coupling_visits.clear();
+        assert!(
+            NumsbiArtifactV1 {
+                provenance: base_prov.clone(),
+                payload: ArtifactPayloadV1::GraphIr(no_visits),
+            }
+            .verify_contract()
+            .is_err()
+        );
+
+        // Reject NormalizedPosterior GraphIr with required_inversion_depth == 0
+        let mut zero_depth = valid_graph.clone();
+        zero_depth.required_inversion_depth = 0;
+        zero_depth.inversion_depth_executed = 0;
+        assert!(
+            NumsbiArtifactV1 {
+                provenance: base_prov.clone(),
+                payload: ArtifactPayloadV1::GraphIr(zero_depth),
+            }
+            .verify_contract()
+            .is_err()
+        );
+
+        // Reject malformed non-JSON config_json
+        let mut bad_cfg = valid_graph;
+        bad_cfg.config_json = "not valid json".to_owned();
+        assert!(
+            NumsbiArtifactV1 {
+                provenance: base_prov,
+                payload: ArtifactPayloadV1::GraphIr(bad_cfg),
+            }
+            .verify_contract()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn prism_artifact_contract_rejects_inconsistent_or_empty_log_weights() {
+        use crate::prism::{Prism, PrismArtifact, PrismConfig};
+        use numenomics_core::rng::{PhaseDomain, Substream};
+
+        let mut rng = Substream::new(2026_1231, PhaseDomain::Pilot, 0x4152_5431, 0);
+        let n = 48_usize;
+        let mut ys = Vec::with_capacity(n * 2);
+        let mut ths = Vec::with_capacity(n * 2);
+        for _ in 0..n {
+            let t0 = rng.normal_f64();
+            let t1 = rng.normal_f64();
+            ths.extend_from_slice(&[t0, t1]);
+            ys.extend_from_slice(&[t0 + 0.2 * rng.normal_f64(), t1 + 0.2 * rng.normal_f64()]);
+        }
+        let cfg = PrismConfig {
+            enable_haar_rqs: false,
+            enable_maf_rqs: false,
+            enable_gmm_maf_rqs: false,
+            ..PrismConfig::default()
+        };
+        let art = Prism::fit_dense(&ys, n, 2, &ths, 2, None, &cfg).expect("fit prism");
+        assert!(art.validate_weights_consistency().is_ok());
+
+        let mut val = serde_json::to_value(&art).expect("to_value");
+        let n_m = art.members().len();
+        let inv_n = 1.0 / f64::from(u32::try_from(n_m).expect("n_m fits u32"));
+        val["weights"] = serde_json::json!(vec![inv_n; n_m]);
+        val["log_weights"] = serde_json::json!(vec![0.0_f64; n_m]);
+        let bad_lw: PrismArtifact = serde_json::from_value(val.clone()).expect("from_value");
+        assert!(bad_lw.validate_weights_consistency().is_err());
+
+        val["log_weights"] = serde_json::json!(Vec::<f64>::new());
+        let empty_lw: PrismArtifact = serde_json::from_value(val).expect("from_value");
+        assert!(empty_lw.validate_weights_consistency().is_err());
+        // Even if conditioned directly without calling validate_weights_consistency, must not panic.
+        let cond = empty_lw.condition_dense(&[0.0, 0.0]).expect("cond");
+        assert!(cond.log_prob(&[0.0, 0.0]).expect("lp").is_finite());
     }
 }

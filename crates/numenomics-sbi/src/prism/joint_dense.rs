@@ -762,10 +762,7 @@ impl JointDenseMafRqs {
         let total_params = model.encoder.param_count() + gmm_params + model.flow.param_count();
         let mut adam = AdamState::new(total_params);
         let mut enc_grads = DenseEmbedGrads::zeros_like(&model.encoder);
-        let mut gmm_grads = model
-            .base_gmm
-            .as_ref()
-            .map(ConditionalGmmGrads::zeros_like);
+        let mut gmm_grads = model.base_gmm.as_ref().map(ConditionalGmmGrads::zeros_like);
         let mut gmm_ws = ConditionalGmmWorkspace::default();
         let mut flow_grads = MafRqsStackGrads::zeros_like(&model.flow);
         let mut enc_cache = DenseEmbedCache::default();
@@ -1017,7 +1014,8 @@ impl JointDenseMafRqs {
         }
         let mut zs = vec![0.0; n * d];
         let mut lds = vec![0.0; n];
-        self.flow.forward_batch(&us, &joint_ss, n, &mut zs, &mut lds);
+        self.flow
+            .forward_batch(&us, &joint_ss, n, &mut zs, &mut lds);
         let mut nll = 0.0;
         if let Some(gmm) = &self.base_gmm {
             let mut blps = vec![0.0; n];

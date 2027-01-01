@@ -18,9 +18,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::SbiError;
 
-/// Minimum strictly positive simplex gap floor preventing log(0) saturation near boundary.
-const STICK_EPS: f64 = 1e-12;
-
 /// Bounded stick-breaking chart over `K` strictly ordered coordinates in `(lo, hi)`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BoundedOrderedStickChart {
@@ -57,8 +54,12 @@ impl BoundedOrderedStickChart {
 
     /// Forward bijection `z in R^K -> (omega in (lo, hi)^K ordered, log |det(d omega / d z)|)`.
     ///
+    /// Computes exact log-softmax gaps without artificial clamping, failing closed if extreme
+    /// logits cause `f64` rounding to collapse strict ordering or reach an endpoint.
+    ///
     /// # Errors
-    /// Returns [`SbiError::DimensionMismatch`] if `z.len() != self.k`.
+    /// Returns [`SbiError::DimensionMismatch`] if `z.len() != self.k`, or
+    /// [`SbiError::NumericalFailure`] if `z` is non-finite or saturates `f64` ordering in `(lo, hi)`.
     pub fn z_to_omega(&self, z: &[f64]) -> Result<(Vec<f64>, f64), SbiError> {
         if z.len() != self.k {
             return Err(SbiError::DimensionMismatch {
@@ -66,40 +67,56 @@ impl BoundedOrderedStickChart {
                 actual: z.len(),
             });
         }
-        let max_z = z.iter().copied().fold(0.0_f64, f64::max);
-        let mut exps = Vec::with_capacity(self.k + 1);
-        let mut sum = 0.0_f64;
-        for &zi in z {
-            let e = (zi - max_z).exp();
-            exps.push(e);
-            sum += e;
+        if !z.iter().all(|v| v.is_finite()) {
+            return Err(SbiError::NumericalFailure {
+                detail: "non-finite logit z in BoundedOrderedStickChart::z_to_omega".to_owned(),
+            });
         }
-        let e_last = (-max_z).exp();
-        exps.push(e_last);
-        sum += e_last;
+        let max_z = z.iter().copied().fold(0.0_f64, f64::max);
+        let mut sum = (-max_z).exp();
+        for &zi in z {
+            sum += (zi - max_z).exp();
+        }
+        let lse = max_z + sum.ln();
 
         let span = self.hi - self.lo;
-        let inv_sum = 1.0 / sum;
         let mut omega = Vec::with_capacity(self.k);
         let mut cum = 0.0_f64;
-        let mut sum_ln_g = 0.0_f64;
-        for i in 0..self.k {
-            let gi = (exps[i] * inv_sum).max(STICK_EPS);
+        let mut prev = self.lo;
+        let mut sum_ln_g = -lse;
+        for &zi in z {
+            let ln_gi = zi - lse;
+            let gi = ln_gi.exp();
             cum += gi;
-            omega.push(self.lo + span * cum);
-            sum_ln_g += gi.ln();
+            let wi = self.lo + span * cum;
+            if !wi.is_finite() || wi <= prev || wi >= self.hi {
+                return Err(SbiError::NumericalFailure {
+                    detail: format!(
+                        "BoundedOrderedStickChart::z_to_omega saturated f64 strict ordering in ({}, {})",
+                        self.lo, self.hi
+                    ),
+                });
+            }
+            prev = wi;
+            omega.push(wi);
+            sum_ln_g += ln_gi;
         }
-        let g_last = (exps[self.k] * inv_sum).max(STICK_EPS);
-        sum_ln_g += g_last.ln();
 
         let log_det = (self.k as f64) * span.ln() + sum_ln_g;
+        if !log_det.is_finite() {
+            return Err(SbiError::NumericalFailure {
+                detail: "non-finite log-determinant in BoundedOrderedStickChart::z_to_omega"
+                    .to_owned(),
+            });
+        }
         Ok((omega, log_det))
     }
 
     /// Exact inverse bijection `omega (strictly ordered in (lo, hi)) -> (z in R^K, log |det(d z / d omega)|)`.
     ///
     /// # Errors
-    /// Returns [`SbiError`] if `omega.len() != self.k` or `omega` violates strict ordering in `(lo, hi)`.
+    /// Returns [`SbiError`] if `omega.len() != self.k`, `omega` violates strict ordering in
+    /// `(lo, hi)`, or any normalized gap underflows to non-positive / non-finite log-gap.
     pub fn omega_to_z(&self, omega: &[f64]) -> Result<(Vec<f64>, f64), SbiError> {
         if omega.len() != self.k {
             return Err(SbiError::DimensionMismatch {
@@ -119,22 +136,46 @@ impl BoundedOrderedStickChart {
                     ),
                 });
             }
-            gaps.push((w - prev) / span);
+            let gap = (w - prev) / span;
+            if !gap.is_finite() || gap <= 0.0 {
+                return Err(SbiError::NumericalFailure {
+                    detail: "underflowed normalized gap in BoundedOrderedStickChart::omega_to_z"
+                        .to_owned(),
+                });
+            }
+            gaps.push(gap);
             prev = w;
         }
-        gaps.push((self.hi - prev) / span);
+        let g_last = (self.hi - prev) / span;
+        if !g_last.is_finite() || g_last <= 0.0 {
+            return Err(SbiError::NumericalFailure {
+                detail: "underflowed final gap in BoundedOrderedStickChart::omega_to_z".to_owned(),
+            });
+        }
+        gaps.push(g_last);
 
-        let g_last = gaps[self.k].max(STICK_EPS);
         let ln_g_last = g_last.ln();
         let mut z = Vec::with_capacity(self.k);
         let mut sum_ln_g = ln_g_last;
-        for i in 0..self.k {
-            let gi = gaps[i].max(STICK_EPS);
+        for &gi in &gaps[..self.k] {
             let ln_gi = gi.ln();
-            z.push(ln_gi - ln_g_last);
+            let zi = ln_gi - ln_g_last;
+            if !zi.is_finite() {
+                return Err(SbiError::NumericalFailure {
+                    detail: "non-finite logit in BoundedOrderedStickChart::omega_to_z".to_owned(),
+                });
+            }
+            z.push(zi);
             sum_ln_g += ln_gi;
         }
         let log_det_inv = -((self.k as f64) * span.ln() + sum_ln_g);
+        if !log_det_inv.is_finite() {
+            return Err(SbiError::NumericalFailure {
+                detail:
+                    "non-finite inverse log-determinant in BoundedOrderedStickChart::omega_to_z"
+                        .to_owned(),
+            });
+        }
         Ok((z, log_det_inv))
     }
 }
@@ -260,5 +301,33 @@ mod tests {
         assert_eq!(sorted[14], 16.0);
         // Trailing coordinates 16..24 strictly untouched!
         assert_eq!(&sorted[16..24], &th[16..24]);
+    }
+
+    #[test]
+    fn ordered_stick_chart_rejects_saturated_extreme_logits_and_near_coincident_inputs() {
+        let chart = BoundedOrderedStickChart::new(2, 0.0, 1.0).expect("chart");
+        // Extreme logits `z = [100.0, 0.0]` would escape `(0, 1)` if floored without renormalization.
+        assert!(
+            chart.z_to_omega(&[100.0, 0.0]).is_err(),
+            "extreme logit saturating upper boundary must fail closed"
+        );
+        assert!(chart.z_to_omega(&[f64::NAN, 0.0]).is_err());
+        assert!(chart.z_to_omega(&[0.0, f64::INFINITY]).is_err());
+
+        // Extreme negative logits saturating lower boundary / ordering must fail closed.
+        assert!(chart.z_to_omega(&[-1000.0, -1000.0]).is_err());
+
+        // Non-strict or boundary omega inputs must fail closed.
+        assert!(chart.omega_to_z(&[0.0, 0.5]).is_err());
+        assert!(chart.omega_to_z(&[0.5, 0.5]).is_err());
+        assert!(chart.omega_to_z(&[0.5, 1.0]).is_err());
+
+        // Distinct representable near-coincident points within f64 precision roundtrip accurately.
+        let near = [0.25_f64, 0.25 + 1e-12];
+        let (z_near, ld_inv) = chart.omega_to_z(&near).expect("near-coincident inv");
+        let (w_rt, ld_fwd) = chart.z_to_omega(&z_near).expect("near-coincident fwd");
+        assert!(w_rt[0] > 0.0 && w_rt[0] < w_rt[1] && w_rt[1] < 1.0);
+        assert!((w_rt[0] - near[0]).abs() < 1e-12 && (w_rt[1] - near[1]).abs() < 1e-12);
+        assert!((ld_fwd + ld_inv).abs() < 1e-9);
     }
 }

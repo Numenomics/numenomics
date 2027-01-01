@@ -1930,7 +1930,10 @@ mod tests {
         assert!(!sat_ok);
         // Extreme positive w rounds sigmoid(w) onto hi = 1.0 => MUST flag saturation!
         let (th_hi, _, sat_hi) = supports[0].w_to_theta_checked(40.0);
-        assert!(sat_hi, "Bounded w=40.0 must flag endpoint saturation (theta={th_hi})");
+        assert!(
+            sat_hi,
+            "Bounded w=40.0 must flag endpoint saturation (theta={th_hi})"
+        );
         // LowerBounded extreme negative w clamps => MUST flag saturation!
         let (_, _, sat_lo) = supports[1].w_to_theta_checked(-750.0);
         assert!(sat_lo, "LowerBounded w=-750.0 must flag clamp saturation");
@@ -1960,6 +1963,129 @@ mod tests {
         assert!(
             mean_x0 > 0.2,
             "prior-shift resampled draws should shift toward +0.8, got {mean_x0:.3}"
+        );
+
+        // Positive infinity or NaN log importance ratios must fail closed (never silently zeroed).
+        let mut bad_inf = lrs.clone();
+        bad_inf[0] = f64::INFINITY;
+        assert!(
+            prior_shift_resample_from_log_ratios(&cands, &bad_inf, n_cand, d_theta, 8, &mut rng)
+                .is_err()
+        );
+        let mut bad_nan = lrs.clone();
+        bad_nan[1] = f64::NAN;
+        assert!(
+            prior_shift_resample_from_log_ratios(&cands, &bad_nan, n_cand, d_theta, 8, &mut rng)
+                .is_err()
+        );
+        // Legitimate -inf (zero new-prior mass) is preserved cleanly.
+        let mut neg_inf = lrs;
+        neg_inf[0] = f64::NEG_INFINITY;
+        assert!(
+            prior_shift_resample_from_log_ratios(&cands, &neg_inf, n_cand, d_theta, 8, &mut rng)
+                .is_ok()
+        );
+
+        // Large group-ID renaming (1 -> 1e12+1, 2 -> 1e12+2) must not collide in NestedSet.
+        let mut items_a = Vec::new();
+        let mut items_b = Vec::new();
+        for &(gid, val) in &[(1.0, 0.3), (1.0, 0.5), (2.0, -0.4), (2.0, -0.1)] {
+            items_a.extend_from_slice(&[gid, val]);
+            items_b.extend_from_slice(&[1e12 + gid, val]);
+        }
+        let mut tr_items = Vec::new();
+        let mut tr_off = vec![0_usize];
+        let mut tr_th = Vec::new();
+        for i in 0..24_i32 {
+            let shift = (f64::from(i) - 12.0) * 0.1;
+            for &(gid, val) in &[
+                (1.0, 0.3 + shift),
+                (1.0, 0.5 + shift),
+                (2.0, -0.4 + shift),
+                (2.0, -0.1 + shift),
+            ] {
+                tr_items.extend_from_slice(&[gid, val]);
+            }
+            tr_off.push(tr_items.len() / 2);
+            tr_th.push(shift);
+        }
+        let (enc_ns, _) = PrismEncoder::fit_ragged_with_train_summaries(
+            ObservationSchema::NestedSet { item_dim: 2 },
+            &tr_items,
+            &tr_off,
+            &tr_th,
+            1,
+            77,
+        )
+        .expect("fit nested encoder");
+        let s_a = enc_ns.encode_ragged(&items_a, 4).expect("enc a");
+        let s_b = enc_ns.encode_ragged(&items_b, 4).expect("enc b");
+        for (va, vb) in s_a.iter().zip(s_b.iter()) {
+            assert!(
+                (va - vb).abs() < 1e-12,
+                "large group-ID renaming collided in NestedSet: {va} vs {vb}"
+            );
+        }
+
+        // JointSetMafRqs must reject malformed CSR offsets without panicking.
+        let jcfg = joint_deepsets::JointSetMafRqsConfig::default();
+        assert!(
+            joint_deepsets::JointSetMafRqs::fit(
+                &[0.0; 8],
+                &[0, 3, 1, 4],
+                2,
+                &[0.0; 6],
+                &[0.0; 6],
+                3,
+                2,
+                2,
+                &jcfg,
+            )
+            .is_err()
+        );
+
+        // Bounded-support Prism sampling and log_prob must agree consistently (no saturated endpoint leaks).
+        let mut rng_b = Substream::new(2026_1231, PhaseDomain::Pilot, 0x424F_554E, 0);
+        let nb = 64_usize;
+        let mut ys_b = Vec::with_capacity(nb * 2);
+        let mut ths_b = Vec::with_capacity(nb * 2);
+        for _ in 0..nb {
+            let t0 = 0.05 + 0.90 * rng_b.uniform_f64();
+            let t1 = 0.6 + 1.5 * rng_b.uniform_f64();
+            ths_b.extend_from_slice(&[t0, t1]);
+            ys_b.extend_from_slice(&[t0 + 0.1 * rng_b.normal_f64(), t1 + 0.1 * rng_b.normal_f64()]);
+        }
+        let cfg_b = PrismConfig {
+            enable_haar_rqs: false,
+            enable_maf_rqs: false,
+            enable_gmm_maf_rqs: false,
+            ..PrismConfig::default()
+        };
+        let art_b = Prism::fit_dense(&ys_b, nb, 2, &ths_b, 2, Some(supports.to_vec()), &cfg_b)
+            .expect("fit bounded prism");
+        let cond_b = art_b.condition_dense(&[0.5, 1.2]).expect("cond bounded");
+        let (draws_b, lqs_b) = cond_b.sample(32, &mut rng_b).expect("sample bounded");
+        for (th, &lq) in draws_b.iter().zip(lqs_b.iter()) {
+            let lp_chk = cond_b.log_prob(th).expect("log_prob draw");
+            assert!(
+                lp_chk.is_finite(),
+                "sampled draw produced non-finite log_prob: {th:?}"
+            );
+            assert!(
+                (lp_chk - lq).abs() < 1e-6,
+                "sampled log_q ({lq}) disagreed with log_prob ({lp_chk}) for {th:?}"
+            );
+        }
+        // Saturated exact-boundary point must return -inf in both log_prob and log_prob_batch.
+        assert_eq!(
+            cond_b.log_prob(&[1.0, 1.0]).expect("bdry"),
+            f64::NEG_INFINITY
+        );
+        assert_eq!(
+            cond_b
+                .log_prob_batch(&[1.0, 1.0, 0.5, 1.0], 2)
+                .expect("batch bdry")[0],
+            f64::NEG_INFINITY
         );
     }
 
@@ -2080,8 +2206,14 @@ mod tests {
         };
 
         for (label, schema) in [
-            ("flat_ExchangeableSet", ObservationSchema::ExchangeableSet { item_dim: 2 }),
-            ("native_NestedSet", ObservationSchema::NestedSet { item_dim: 2 }),
+            (
+                "flat_ExchangeableSet",
+                ObservationSchema::ExchangeableSet { item_dim: 2 },
+            ),
+            (
+                "native_NestedSet",
+                ObservationSchema::NestedSet { item_dim: 2 },
+            ),
         ] {
             let t0 = Instant::now();
             let art = Prism::fit_ragged(schema, &tr_items, &tr_off, &tr_th, 3, None, &cfg)
@@ -2356,7 +2488,10 @@ mod tests {
         let s1 = enc.encode_ragged(set_a, n_a).expect("encode a");
         let s2 = enc.encode_ragged(&set_rev, n_a).expect("encode rev");
         for (a, b) in s1.iter().zip(s2.iter()) {
-            assert!((a - b).abs() < 1e-10, "discrete-key pooling broke permutation invariance: {a} vs {b}");
+            assert!(
+                (a - b).abs() < 1e-10,
+                "discrete-key pooling broke permutation invariance: {a} vs {b}"
+            );
         }
         // Drop all subject-0 rows to test empty-level zero-fill safety
         let mut set_drop = Vec::new();

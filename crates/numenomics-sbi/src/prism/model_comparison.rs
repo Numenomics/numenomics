@@ -110,13 +110,7 @@ struct FrozenModelOodCalibrator {
 }
 
 impl FrozenModelOodCalibrator {
-    fn fit_frozen(
-        train_s: &[f64],
-        n_tr: usize,
-        cal_s: &[f64],
-        n_cal: usize,
-        s_dim: usize,
-    ) -> Self {
+    fn fit_frozen(train_s: &[f64], n_tr: usize, cal_s: &[f64], n_cal: usize, s_dim: usize) -> Self {
         let mut mean = vec![0.0; s_dim];
         if n_tr > 0 {
             let inv_n = 1.0 / (n_tr as f64);
@@ -142,7 +136,11 @@ impl FrozenModelOodCalibrator {
         }
         let mut cal_scores = Vec::with_capacity(n_cal);
         for i in 0..n_cal {
-            cal_scores.push(Self::score_with(&mean, &inv_var, &cal_s[i * s_dim..(i + 1) * s_dim]));
+            cal_scores.push(Self::score_with(
+                &mean,
+                &inv_var,
+                &cal_s[i * s_dim..(i + 1) * s_dim],
+            ));
         }
         cal_scores.sort_by(f64::total_cmp);
         Self {
@@ -224,6 +222,7 @@ impl ResMlpClassifier {
         out
     }
 
+    #[allow(clippy::too_many_lines)]
     fn fit(
         train_s: &[f64],
         train_labels: &[usize],
@@ -259,7 +258,8 @@ impl ResMlpClassifier {
         for epoch in 0..epochs {
             shuffle_indices(&mut order, &mut rng);
             let prog = (epoch as f64) / (epochs as f64);
-            let lr = cfg.learning_rate * (0.05 + 0.95 * 0.5 * (1.0 + (core::f64::consts::PI * prog).cos()));
+            let lr = cfg.learning_rate
+                * (0.05 + 0.95 * 0.5 * (1.0 + (core::f64::consts::PI * prog).cos()));
 
             let mut start = 0;
             while start < n_tr {
@@ -313,15 +313,21 @@ impl ResMlpClassifier {
                 let mut d_z0 = vec![0.0; bs * h];
                 let mut d_s = vec![0.0; bs * in_dim];
 
-                model.l2.backward_batch(&h1, &d_logits, bs, &mut gw2, &mut gb2, &mut d_h1);
+                model
+                    .l2
+                    .backward_batch(&h1, &d_logits, bs, &mut gw2, &mut gb2, &mut d_h1);
                 for i in 0..(bs * h) {
                     d_z1[i] = d_h1[i] * silu_deriv(z1[i]);
                 }
-                model.l1.backward_batch(&h0, &d_z1, bs, &mut gw1, &mut gb1, &mut d_h0);
+                model
+                    .l1
+                    .backward_batch(&h0, &d_z1, bs, &mut gw1, &mut gb1, &mut d_h0);
                 for i in 0..(bs * h) {
                     d_z0[i] = (d_h0[i] + d_h1[i]) * silu_deriv(z0[i]);
                 }
-                model.l0.backward_batch(&s_b, &d_z0, bs, &mut gw0, &mut gb0, &mut d_s);
+                model
+                    .l0
+                    .backward_batch(&s_b, &d_z0, bs, &mut gw0, &mut gb0, &mut d_s);
 
                 step_idx += 1;
                 let t_i = i32::try_from(step_idx).unwrap_or(i32::MAX);
@@ -358,6 +364,7 @@ impl LinearLogisticClassifier {
         out
     }
 
+    #[allow(clippy::too_many_lines)]
     fn fit(
         train_s: &[f64],
         train_labels: &[usize],
@@ -366,7 +373,12 @@ impl LinearLogisticClassifier {
         n_models: usize,
         cfg: &ModelComparisonConfig,
     ) -> Self {
-        let mut rng = Substream::new(cfg.seed.wrapping_add(17), PhaseDomain::Pilot, 0x4D43_4C47, 0);
+        let mut rng = Substream::new(
+            cfg.seed.wrapping_add(17),
+            PhaseDomain::Pilot,
+            0x4D43_4C47,
+            0,
+        );
         let mut head = Linear::new_zeros(in_dim, n_models);
         let mut adam = AdamState::new(head.param_count());
         let mut order: Vec<usize> = (0..n_tr).collect();
@@ -514,9 +526,12 @@ fn stratified_three_way_split(
             detail: format!("PrismModelComparison requires n_models >= 2, got {n_models}"),
         });
     }
-    if !(0.0 < cfg.alpha_ood && cfg.alpha_ood < 1.0) {
+    if !(0.0 <= cfg.alpha_ood && cfg.alpha_ood < 1.0) {
         return Err(SbiError::InvalidConfig {
-            detail: format!("alpha_ood must lie in (0, 1), got {}", cfg.alpha_ood),
+            detail: format!(
+                "alpha_ood must lie in [0, 1) (0.0 disables abstention), got {}",
+                cfg.alpha_ood
+            ),
         });
     }
     let mut by_model: Vec<Vec<usize>> = vec![Vec::new(); n_models];
@@ -547,6 +562,15 @@ fn stratified_three_way_split(
         let n_k = idxs.len();
         let n_cal_k = (n_k / 5).max(2);
         let n_sel_k = (n_k / 5).max(2);
+        if cfg.alpha_ood > 0.0 && (1.0 / ((n_cal_k + 1) as f64)) >= cfg.alpha_ood {
+            return Err(SbiError::InsufficientData {
+                detail: format!(
+                    "model {k} has n_cal={n_cal_k} (min conformal p-value {:.4} >= alpha_ood={:.4}); need more samples per model or set alpha_ood = 0.0 to disable abstention",
+                    1.0 / ((n_cal_k + 1) as f64),
+                    cfg.alpha_ood
+                ),
+            });
+        }
         let n_tr_k = n_k - n_cal_k - n_sel_k;
         tr_counts[k] = n_tr_k;
         tr_idx.extend_from_slice(&idxs[..n_tr_k]);
@@ -606,13 +630,8 @@ impl PrismModelComparison {
             tr_one_hot[row_i * n_models + y] = 1.0;
         }
 
-        let (encoder, tr_s) = PrismEncoder::fit_dense_with_train_summaries(
-            &tr_ys,
-            n_tr,
-            d_y,
-            &tr_one_hot,
-            n_models,
-        )?;
+        let (encoder, tr_s) =
+            PrismEncoder::fit_dense_with_train_summaries(&tr_ys, n_tr, d_y, &tr_one_hot, n_models)?;
         let s_dim = encoder.summary_dim();
 
         let mut sel_s = Vec::with_capacity(sel_idx.len() * s_dim);
@@ -658,6 +677,13 @@ impl PrismModelComparison {
         n_models: usize,
         cfg: &ModelComparisonConfig,
     ) -> Result<Self, SbiError> {
+        if matches!(schema, ObservationSchema::DenseVector { .. }) {
+            return Err(SbiError::InvalidConfig {
+                detail: "PrismModelComparison::fit_ragged requires a ragged ObservationSchema"
+                    .to_owned(),
+            });
+        }
+        schema.validate()?;
         let elem_dim = schema.elem_dim();
         if offsets.len() != model_labels.len() + 1 {
             return Err(SbiError::DimensionMismatch {
@@ -665,6 +691,7 @@ impl PrismModelComparison {
                 actual: offsets.len(),
             });
         }
+        super::encoder::validate_csr_offsets(offsets, items_flat.len(), elem_dim)?;
         let ThreeWaySplit {
             tr_idx,
             sel_idx,
@@ -886,10 +913,7 @@ impl PrismModelComparison {
             .iter()
             .map(|cal| cal.conformal_p_value(s))
             .collect();
-        let union_p_value = conformal_p_values
-            .iter()
-            .copied()
-            .fold(0.0_f64, f64::max);
+        let union_p_value = conformal_p_values.iter().copied().fold(0.0_f64, f64::max);
         let ood_score = (1.0 - union_p_value).clamp(0.0, 1.0);
 
         if union_p_value < self.alpha_ood {
@@ -1054,5 +1078,54 @@ mod tests {
         }
         let auroc = wins / ((ood_scores.len() * id_ood_scores.len()) as f64);
         assert!(auroc > 0.95, "expected OOD AUROC > 0.95, got {auroc:.4}");
+    }
+
+    #[test]
+    fn model_comparison_rejects_malformed_csr_and_unreachable_conformal_alpha() {
+        let cfg = ModelComparisonConfig::default();
+        // 1. Non-monotone CSR offsets must return Err rather than panicking.
+        let bad_offsets = vec![0_usize, 4, 2, 6];
+        let items = vec![0.0_f64; 12];
+        let labels = vec![0_usize, 1, 0];
+        assert!(
+            PrismModelComparison::fit_ragged(
+                ObservationSchema::ExchangeableSet { item_dim: 2 },
+                &items,
+                &bad_offsets,
+                &labels,
+                2,
+                &cfg,
+            )
+            .is_err()
+        );
+        // 2. Out-of-bounds final CSR offset must return Err.
+        let oob_offsets = vec![0_usize, 2, 4, 99];
+        assert!(
+            PrismModelComparison::fit_ragged(
+                ObservationSchema::ExchangeableSet { item_dim: 2 },
+                &items,
+                &oob_offsets,
+                &labels,
+                2,
+                &cfg,
+            )
+            .is_err()
+        );
+        // 3. Unreachable alpha_ood (n_per_model = 10 -> n_cal = 2 -> min p = 1/3 >= 0.05) must fail closed.
+        let ys_small = vec![0.1_f64; 20 * 2];
+        let labels_small: Vec<usize> = (0..20).map(|i| i % 2).collect();
+        assert!(
+            PrismModelComparison::fit_dense(&ys_small, 2, &labels_small, 2, &cfg).is_err(),
+            "alpha_ood=0.05 with n_cal=2 must fail closed"
+        );
+        // Disabling abstention (alpha_ood = 0.0) succeeds cleanly at n_per_model = 10.
+        let cfg_no_abstain = ModelComparisonConfig {
+            alpha_ood: 0.0,
+            ..cfg
+        };
+        assert!(
+            PrismModelComparison::fit_dense(&ys_small, 2, &labels_small, 2, &cfg_no_abstain)
+                .is_ok()
+        );
     }
 }
