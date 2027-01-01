@@ -10,7 +10,10 @@
 //! - [`jet_vit`]: `Jet` cross-attention coupling flow over [`ConditioningRep::TokenSequence`] (`NormalizedPosterior`).
 //! - [`hierarchical`]: Batched `[B * J]` weight-shared two-level flow (`NormalizedPosterior`).
 //! - [`set_transformer`]: Length-bucketed count-aware `SetTransformerEncoder`.
-//! - [`uhfm`]: JVP-free conditional flow map (`PosteriorSampler`).
+//! - [`uhfm`]: JVP-free conditional flow map (`PosteriorSampler`, `Velocity` & `EndpointX` with
+//!   collapse-guarded curriculum warmup).
+//! - [`orthogonal_basis`]: Fixed real orthonormal DCT-II / IDCT-II basis (`Q^T Q = I`, `log|det Q| = 0`).
+//! - [`ortho_affine`]: High-D ActNorm + Householder Orthogonal-Mixed Affine Coupling flow (`NormalizedPosterior`).
 //! - [`ema`]: Post-hoc `EDM2` power-law EMA (`gamma_1 = 16.9721986`, `gamma_2 = 5.2537650`).
 //! - [`optimizers`]: Parameter-group-routed GPU optimizer building blocks (single & shape-batched
 //!   `Muon`, `C-AdamW`, `SODA`, guarded `Val_inner` L-BFGS).
@@ -22,6 +25,8 @@ pub mod gmm_coupling;
 pub mod hierarchical;
 pub mod jet_vit;
 pub mod optimizers;
+pub mod ortho_affine;
+pub mod orthogonal_basis;
 pub mod parity;
 pub mod robust_dense;
 pub mod rqs;
@@ -40,6 +45,8 @@ pub use optimizers::{
     cautious_update_mask, classify_param_group, guarded_val_inner_lbfgs_polish,
     polar_express_muon_update, routed_batched_muon_update, routed_muon_update, soda_anchor_step,
 };
+pub use ortho_affine::{OrthoAffineConfig, OrthoAffineFlow};
+pub use orthogonal_basis::OrthonormalDctBasis;
 pub use parity::{
     build_grad_parity_receipt, build_log_density_parity_evidence, quantiles_abs_diff,
 };
@@ -48,4 +55,4 @@ pub use rqs::{rqs_forward_1d_f32, rqs_forward_burn, rqs_inverse_burn, rqs_params
 pub use set_transformer::{
     BucketedSetBatch, SET_BUCKETS, SetTransformerConfig, SetTransformerEncoder, bucket_set_len,
 };
-pub use uhfm::{UhfmConfig, UhfmFlowMap};
+pub use uhfm::{UhfmConfig, UhfmFlowMap, UhfmPredictionKind, semigroup_warmup_weight};
