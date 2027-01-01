@@ -633,6 +633,18 @@ fn is_ref(d: &Density<Constrained>, e: ExprId, var: VarId) -> bool {
     )
 }
 
+/// Matches ANY `Atom::Ref(var)` regardless of `dims` metadata so adversarial uncentered
+/// references with nonempty `dims` can never slip past fail-closed rejection.
+fn is_any_var_ref(d: &Density<Constrained>, e: ExprId, var: VarId) -> bool {
+    matches!(
+        d.exprs.get(e).map(|n| &n.kind),
+        Some(ExprKind::Atom {
+            atom: Atom::Ref(v),
+            ..
+        }) if *v == var
+    )
+}
+
 fn is_const_real_val(d: &Density<Constrained>, e: ExprId, expected: f64) -> bool {
     d.exprs.get(e).is_some_and(|node| match &node.kind {
         ExprKind::Atom {
@@ -870,7 +882,7 @@ fn expr_uses_only_centered_diff(
             Some(idx) => expr_uses_only_centered_diff(d, idx, u, plate_dim, saw_centered),
         };
     }
-    if is_ref(d, e, u) {
+    if is_any_var_ref(d, e, u) {
         return false;
     }
     let Some(node) = d.exprs.get(e) else {

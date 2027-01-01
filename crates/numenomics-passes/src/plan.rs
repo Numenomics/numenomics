@@ -808,6 +808,62 @@ impl CompiledPlan {
             verify_partial_center_wrapper_matches_cert(step_pre, pc)?;
             step_pre = &pc.rewrite.post;
         }
+        self.verify_bijectors()?;
+        Ok(())
+    }
+
+    /// Validates that executable `self.bijectors` (and `self.unconstrained.jacobians`) match
+    /// `derive_bijectors(&self.post_constrained)` verbatim with zero missing, replaced, or
+    /// duplicate entries, and that every certified [`HelmertZeroMeanRewrite`] carries its exact
+    /// Pass 6 `ZeroSum` Helmert bijector (rejecting un-charted `optimize = 5` plans).
+    fn verify_bijectors(&self) -> Result<(), CertError> {
+        let expected = derive_bijectors(&self.post_constrained);
+        match self.coordinates {
+            CoordinateSpace::Unconstrained => {
+                let mut seen = std::collections::BTreeSet::new();
+                for bt in &self.bijectors {
+                    if !seen.insert(bt.var) {
+                        return Err(CertError::InvalidHelmertZeroMean(format!(
+                            "duplicate bijector entry for {:?}",
+                            bt.var
+                        )));
+                    }
+                }
+                if self.bijectors != expected || self.unconstrained.jacobians != expected {
+                    return Err(CertError::InvalidHelmertZeroMean(
+                        "plan.bijectors does not match derive_bijectors(post_constrained)".into(),
+                    ));
+                }
+                for hz in &self.helmert_zero_means {
+                    let count = self
+                        .bijectors
+                        .iter()
+                        .filter(|bt| bt.var == hz.u_zs_var)
+                        .count();
+                    let has_exact = self.bijectors.iter().any(|bt| {
+                        bt.var == hz.u_zs_var
+                            && bt.bijector == BijectorKind::ZeroSum { dim: hz.plate_dim }
+                    });
+                    if count != 1 || !has_exact {
+                        return Err(CertError::InvalidHelmertZeroMean(format!(
+                            "HelmertZeroMean `{}` requires exact ZeroSum bijector on `{}`",
+                            hz.group_name, hz.u_zs_name
+                        )));
+                    }
+                }
+            }
+            CoordinateSpace::Constrained => {
+                if !self.bijectors.is_empty() || !self.unconstrained.jacobians.is_empty() {
+                    return Err(CertError::UnexpectedJacobians);
+                }
+                if !self.helmert_zero_means.is_empty() {
+                    return Err(CertError::InvalidHelmertZeroMean(
+                        "HelmertZeroMean requires Pass 6 ZeroSum bijectors (`optimize >= 6` or `with_charts`)"
+                            .into(),
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 

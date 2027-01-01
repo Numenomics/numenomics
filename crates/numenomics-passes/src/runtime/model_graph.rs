@@ -160,6 +160,13 @@ pub(crate) fn build_native_model_graph(
     }
 
     let dim_sizes = resolve_all_dims(&plan.model, data).ok()?;
+    if plan
+        .helmert_zero_means
+        .iter()
+        .any(|hz| dim_sizes.get(&hz.plate_dim).copied().unwrap_or(0) < 2)
+    {
+        return None;
+    }
     let data_vars = load_data_tensors(density, &dim_sizes, data).ok()?;
     let bijector_map: BTreeMap<VarId, &BijectorKind> = plan
         .bijectors
@@ -971,30 +978,52 @@ impl FgLowerCtx<'_> {
             }
             Some(BijectorKind::ZeroSum { dim }) => {
                 let k_dim = self.dim_sizes[dim];
-                let rows = c_len / k_dim;
-                let z_u_len = k_dim.saturating_sub(1);
-                if rows == 1 && v.ty.dims.len() == 1 {
-                    self.zero_sum_unconstrained_slots
-                        .insert(v.id, (u_offset, z_u_len));
-                }
-                let mut out = Vec::with_capacity(c_len);
-                for r in 0..rows {
-                    let u_base = u_offset + r * z_u_len;
-                    let mut row_out = vec![Expr::c(0.0); k_dim];
-                    for j in 0..z_u_len {
-                        #[allow(clippy::cast_precision_loss)]
-                        let jf = (j + 1) as f64;
-                        let u = Expr::slot(u_base + j);
-                        let pos = 1.0 / (jf * (jf + 1.0)).sqrt();
-                        let neg = -jf * pos;
-                        for slot in row_out.iter_mut().take(j + 1) {
-                            *slot = slot.clone() + Expr::c(pos) * u.clone();
-                        }
-                        row_out[j + 1] = row_out[j + 1].clone() + Expr::c(neg) * u;
+                if k_dim == 0 {
+                    if c_len == 0 {
+                        Vec::new()
+                    } else {
+                        return Err(format!(
+                            "ZeroSum `{}` has dim len 0 with c_len {c_len}",
+                            v.name
+                        ));
                     }
-                    out.extend(row_out.into_iter().map(FgVal::Pure));
+                } else if !c_len.is_multiple_of(k_dim) {
+                    return Err(format!("ZeroSum `{}` shape mismatch", v.name));
+                } else if k_dim < 2
+                    && self
+                        .plan
+                        .is_some_and(|p| p.helmert_zero_means.iter().any(|hz| hz.u_zs_var == v.id))
+                {
+                    return Err(format!(
+                        "HelmertZeroMean `{}` requires dim len >= 2, got {k_dim}",
+                        v.name
+                    ));
+                } else {
+                    let rows = c_len / k_dim;
+                    let z_u_len = k_dim.saturating_sub(1);
+                    if rows == 1 && v.ty.dims.len() == 1 {
+                        self.zero_sum_unconstrained_slots
+                            .insert(v.id, (u_offset, z_u_len));
+                    }
+                    let mut out = Vec::with_capacity(c_len);
+                    for r in 0..rows {
+                        let u_base = u_offset + r * z_u_len;
+                        let mut row_out = vec![Expr::c(0.0); k_dim];
+                        for j in 0..z_u_len {
+                            #[allow(clippy::cast_precision_loss)]
+                            let jf = (j + 1) as f64;
+                            let u = Expr::slot(u_base + j);
+                            let pos = 1.0 / (jf * (jf + 1.0)).sqrt();
+                            let neg = -jf * pos;
+                            for slot in row_out.iter_mut().take(j + 1) {
+                                *slot = slot.clone() + Expr::c(pos) * u.clone();
+                            }
+                            row_out[j + 1] = row_out[j + 1].clone() + Expr::c(neg) * u;
+                        }
+                        out.extend(row_out.into_iter().map(FgVal::Pure));
+                    }
+                    out
                 }
-                out
             }
             Some(BijectorKind::CholCorr { dim }) => {
                 let n = self.dim_sizes[dim];
@@ -10157,5 +10186,53 @@ model batched_subnormal_cdf[N](y: real[N]) {
                 "11-node DAG must fit max_nodes=11"
             );
         }
+    }
+
+    #[test]
+    fn build_native_model_graph_guards_dynamic_k_lt_2_without_div_by_zero() {
+        // Astra R1 P1 #3: data-independent `HelmertZeroMean` compiled with dynamic `K` alongside
+        // a surviving scalar parameter MUST return `None` cleanly (no division-by-zero panic) when
+        // lifted against `K = 0` or `K = 1`.
+        let src = r"
+model hzm_dyn_mg[K](y: real[K]) {
+    mu ~ normal(0, 2)
+    u: real[K] ~ normal(0, 1)
+    u_c = u - mean(u)
+    plate k in K {
+        observe y[k] ~ normal(mu + u_c[k], 1)
+    }
+}
+";
+        let reg = numenomics_syntax::ModuleRegistry::new();
+        let model = numenomics_syntax::compile_source(src, &reg, None).expect("compile");
+        let plan =
+            crate::compile_plan(&model, crate::CompileOptions::default()).expect("compile_plan");
+        assert_eq!(plan.helmert_zero_means.len(), 1);
+
+        let bound_k0 = BoundData::new().with_dim("K", 0).with_reals("y", vec![]);
+        assert!(
+            build_native_model_graph(&plan, &bound_k0, "num", 1).is_none(),
+            "build_native_model_graph MUST bail out cleanly for HelmertZeroMean at K=0"
+        );
+        let bound_k1 = BoundData::new().with_dim("K", 1).with_reals("y", vec![0.2]);
+        assert!(
+            build_native_model_graph(&plan, &bound_k1, "num", 1).is_none(),
+            "build_native_model_graph MUST bail out cleanly for HelmertZeroMean at K=1"
+        );
+
+        // Also guard a direct `zero_sum[K]` parameter with `K = 0` alongside a surviving scalar
+        // parameter so `BijectorKind::ZeroSum` never panics on `c_len / k_dim`.
+        let zs_src = r"
+model zs_empty_mg[K](y: real) {
+    mu ~ normal(0, 2)
+    z: zero_sum[K] ~ normal(0, 1)
+    observe y ~ normal(mu, 1)
+}
+";
+        let zs_model = numenomics_syntax::compile_source(zs_src, &reg, None).expect("compile zs");
+        let zs_plan = crate::compile_plan(&zs_model, crate::CompileOptions::default())
+            .expect("compile zs plan");
+        let zs_bound = BoundData::new().with_dim("K", 0).with_reals("y", vec![0.5]);
+        let _ = build_native_model_graph(&zs_plan, &zs_bound, "num", 1);
     }
 }

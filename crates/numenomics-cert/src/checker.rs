@@ -9786,8 +9786,21 @@ fn exprs_match_helmert_zero_mean_inner(
         return matched;
     }
 
-    // Standalone reference to `u` outside `u - mean(u)` is FORBIDDEN!
-    if is_direct_var_ref(pre, pre_e, u) || is_direct_var_ref(post, post_e, u_zs) {
+    // Standalone reference to `u` (or stray `u_zs`) outside `u - mean(u)` is FORBIDDEN,
+    // strictly by `VarId` regardless of `dims` metadata!
+    let is_any_var_ref = |d: &Density<Constrained>, e: ExprId, target: VarId| -> bool {
+        matches!(
+            d.exprs.get(e).map(|n| &n.kind),
+            Some(ExprKind::Atom {
+                atom: Atom::Ref(v),
+                ..
+            }) if *v == target
+        )
+    };
+    if is_any_var_ref(pre, pre_e, u)
+        || is_any_var_ref(post, post_e, u)
+        || is_any_var_ref(post, post_e, u_zs)
+    {
         return false;
     }
     let (Some(pre_n), Some(post_n)) = (pre.exprs.get(pre_e), post.exprs.get(post_e)) else {
@@ -16265,6 +16278,118 @@ mod tests {
                 &seal(&no_use_pre, &no_use_post, &w)
             )
             .is_err()
+        );
+
+        // Tamper 11 (Astra R1 P1 #2): uncentered `Atom::Ref(u)` carrying nonempty `dims`
+        // metadata in a surviving deterministic or likelihood MUST be rejected even with
+        // freshly sealed certificate hashes.
+        let mut dims_det_pre = pre.clone();
+        let bad_ref_pre = dims_det_pre.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(u_var),
+                dims: vec![g_dim],
+            },
+            sp,
+        );
+        let leak_det_var = VarId(u_zs_var.0 + 1);
+        let leak_det_decl = VarDecl {
+            id: leak_det_var,
+            name: "u_leak".into(),
+            kind: VarKind::Deterministic,
+            ty: Ty {
+                dtype: Dtype::Real,
+                dims: vec![g_dim],
+                support: Support::Real,
+                stage: Stage::Param,
+            },
+            init: Some(bad_ref_pre),
+            span: sp,
+        };
+        dims_det_pre.deterministic_vars.push(leak_det_decl.clone());
+        let mut dims_det_post = post.clone();
+        let bad_ref_post = dims_det_post.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(u_var),
+                dims: vec![g_dim],
+            },
+            sp,
+        );
+        dims_det_post.deterministic_vars.push(VarDecl {
+            init: Some(bad_ref_post),
+            ..leak_det_decl
+        });
+        assert!(
+            verify_certificate(
+                &dims_det_pre,
+                &dims_det_post,
+                &seal(&dims_det_pre, &dims_det_post, &w)
+            )
+            .is_err(),
+            "verify_helmert_zero_mean MUST reject uncentered Atom::Ref(u) with nonempty dims in deterministic"
+        );
+
+        let mut dims_lik_pre = pre.clone();
+        let bad_ref_lik_pre = dims_lik_pre.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(u_var),
+                dims: vec![g_dim],
+            },
+            sp,
+        );
+        let bad_g_pre = dims_lik_pre.exprs.push(
+            ExprKind::Gather {
+                source: bad_ref_lik_pre,
+                dim: g_dim,
+                axis: 0,
+                index: g_idx,
+            },
+            sp,
+        );
+        let bad_sum_pre = dims_lik_pre.exprs.push(
+            ExprKind::Map {
+                op: MapOp::Add,
+                args: vec![u_centered, bad_g_pre],
+            },
+            sp,
+        );
+        if let FactorKind::Dist { args, .. } = &mut dims_lik_pre.factors[2].kind {
+            args[0] = bad_sum_pre;
+        }
+        let mut dims_lik_post = post.clone();
+        let bad_ref_lik_post = dims_lik_post.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(u_var),
+                dims: vec![g_dim],
+            },
+            sp,
+        );
+        let bad_g_post = dims_lik_post.exprs.push(
+            ExprKind::Gather {
+                source: bad_ref_lik_post,
+                dim: g_dim,
+                axis: 0,
+                index: g_idx,
+            },
+            sp,
+        );
+        let bad_sum_post = dims_lik_post.exprs.push(
+            ExprKind::Map {
+                op: MapOp::Add,
+                args: vec![u_zs_g, bad_g_post],
+            },
+            sp,
+        );
+        if let FactorKind::Dist { args, .. } = &mut dims_lik_post.factors[1].kind {
+            args[0] = bad_sum_post;
+        }
+        assert!(
+            verify_certificate(
+                &dims_lik_pre,
+                &dims_lik_post,
+                &seal(&dims_lik_pre, &dims_lik_post, &w)
+            )
+            .is_err(),
+            "verify_helmert_zero_mean MUST reject uncentered Atom::Ref(u) with nonempty dims in likelihood"
         );
     }
 }

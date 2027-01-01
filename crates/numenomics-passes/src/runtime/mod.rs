@@ -137,6 +137,26 @@ struct HelmertZeroMeanBlock {
     non_centered_zs: bool,
 }
 
+impl HelmertZeroMeanBlock {
+    fn validate_scale_and_sd_m(&self, theta: &[f64]) -> Result<(f64, f64), String> {
+        let sigma = self.sigma.eval(theta);
+        if !(sigma > 0.0 && sigma.is_finite()) {
+            return Err(format!(
+                "Helmert zero-mean prior scale for `{}` must be strictly positive and finite (got {sigma})",
+                self.group_name
+            ));
+        }
+        let sd_m = helmert_zero_mean_prior_sd(sigma, self.group_len);
+        if !(sd_m > 0.0 && sd_m.is_finite()) {
+            return Err(format!(
+                "Helmert zero-mean prior mean SD for `{}` must be strictly positive and finite (got {sd_m})",
+                self.group_name
+            ));
+        }
+        Ok((sigma, sd_m))
+    }
+}
+
 /// Bound concrete data for executing a [`CompiledPlan`].
 #[derive(Debug, Clone, Default)]
 pub struct BoundData {
@@ -651,6 +671,12 @@ impl ReducedPosterior {
         let mut helmert_zero_mean_blocks = Vec::with_capacity(plan.helmert_zero_means.len());
         for hz in &plan.helmert_zero_means {
             let group_len = resolve_dim_len_checked(&plan.model, hz.plate_dim, &data.dim_sizes)?;
+            if group_len < 2 {
+                return Err(format!(
+                    "Helmert zero-mean elimination on `{}` requires group dimension `{}` >= 2 (got {group_len}); recompile with data via `compile_plan_with_data` or disable `helmert_zero_mean`",
+                    hz.group_name, hz.plate_dim_name
+                ));
+            }
             let &u_zs_offset = var_c_offset_map
                 .get(&hz.u_zs_var)
                 .ok_or_else(|| format!("missing state offset for `{}`", hz.u_zs_name))?;
@@ -1644,19 +1670,12 @@ impl ReducedPosterior {
             .helmert_zero_mean_blocks
             .get(block_idx)
             .ok_or_else(|| format!("Helmert zero-mean block {block_idx} out of range"))?;
-        let sigma = blk.sigma.eval(&theta);
-        if !(sigma > 0.0 && sigma.is_finite()) {
-            return Err("Helmert zero-mean prior scale must be strictly positive".into());
-        }
-        if blk.group_len == 0 {
-            return Ok((0.0, Vec::new()));
-        }
+        let (sigma, sd_m) = blk.validate_scale_and_sd_m(&theta)?;
         let scale_u = if blk.non_centered_zs { sigma } else { 1.0 };
         let u_zs: Vec<f64> = theta[blk.u_zs_offset..blk.u_zs_offset + blk.group_len]
             .iter()
             .map(|&v| scale_u * v)
             .collect();
-        let sd_m = helmert_zero_mean_prior_sd(sigma, blk.group_len);
         Ok((sd_m, u_zs))
     }
 
@@ -2278,11 +2297,7 @@ impl ReducedPosterior {
             .enumerate()
         {
             let mut rng = ReconstructedBlock::HelmertZeroMean.stream(seed, b_idx);
-            if blk.group_len == 0 {
-                continue;
-            }
-            let sigma = blk.sigma.eval(theta);
-            let sd_m = helmert_zero_mean_prior_sd(sigma, blk.group_len);
+            let (sigma, sd_m) = blk.validate_scale_and_sd_m(theta)?;
             let m = sd_m * rng.normal_f64();
             let u_rel = u_abs - plan.theta_buf_len;
             let scale_u = if blk.non_centered_zs { sigma } else { 1.0 };
@@ -3156,12 +3171,7 @@ impl Posterior for ReducedPosterior {
         // standalone Helmert `u - mean(u)` dead-mean elimination
         for (b_idx, blk) in self.helmert_zero_mean_blocks.iter().enumerate() {
             let mut rng = ReconstructedBlock::HelmertZeroMean.stream(seed, b_idx);
-            if blk.group_len == 0 {
-                draw.values.insert(blk.group_name.clone(), Vec::new());
-                continue;
-            }
-            let sigma = blk.sigma.eval(&theta);
-            let sd_m = helmert_zero_mean_prior_sd(sigma, blk.group_len);
+            let (sigma, sd_m) = blk.validate_scale_and_sd_m(&theta)?;
             let m = sd_m * rng.normal_f64();
             let scale_u = if blk.non_centered_zs { sigma } else { 1.0 };
             let u_vals: Vec<f64> = (0..blk.group_len)
@@ -3568,4 +3578,55 @@ fn verify_nc_matches_post_det(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod helmert_zero_mean_scale_tests {
+    use super::*;
+    use crate::CompileOptions;
+    use numenomics_syntax::{ModuleRegistry, compile_source};
+
+    #[test]
+    fn helmert_zero_mean_reconstruction_rejects_zero_negative_and_nan_scale() {
+        let src = r"
+model hzm_scale_check[K = 4](y: real[K]) {
+    sigma: positive ~ half_normal(1.0)
+    u: real[K] ~ normal(0.0, sigma)
+    u_c = u - mean(u)
+    plate k in K {
+        observe y[k] ~ normal(u_c[k], 1.0)
+    }
+}
+";
+        let reg = ModuleRegistry::new();
+        let model = compile_source(src, &reg, None).expect("compile");
+        let bound = BoundData::new().with_reals("y", vec![0.3, -0.2, 0.5, -0.6]);
+        let plan = crate::compile_plan(&model, CompileOptions::default()).expect("compile_plan");
+        assert_eq!(plan.helmert_zero_means.len(), 1);
+        let mut post = ReducedPosterior::bind(plan, &bound).expect("bind");
+        let flat_plan = post
+            .compile_flat_reconstruct_plan(&[("sigma", 0), ("u", 0), ("u_c", 0)], &[])
+            .expect("compile flat plan");
+        let q_valid = [0.0_f64, 0.1, -0.2, 0.15];
+
+        for bad_sigma in [0.0_f64, -1.0, f64::NAN, f64::INFINITY] {
+            post.helmert_zero_mean_blocks[0].sigma = ScalarParamRef::Const(bad_sigma);
+            assert!(
+                post.conditional_helmert_zero_mean_moments(&q_valid, 0)
+                    .is_err(),
+                "conditional_helmert_zero_mean_moments MUST reject sigma={bad_sigma}"
+            );
+            assert!(
+                post.reconstruct(&q_valid, 7).is_err(),
+                "Posterior::reconstruct MUST reject sigma={bad_sigma}"
+            );
+            let mut scratch = ReconstructScratch::default();
+            let mut out = vec![0.0_f64; flat_plan.out_dim()];
+            assert!(
+                post.reconstruct_flat_into(&q_valid, 7, &flat_plan, &mut scratch, &mut out)
+                    .is_err(),
+                "reconstruct_flat_into MUST reject sigma={bad_sigma}"
+            );
+        }
+    }
 }

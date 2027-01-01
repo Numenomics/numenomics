@@ -3267,3 +3267,247 @@ model neg_dyn_k1[K](y: real[K]) {
         "dynamic K=1 must decline helmert_zero_mean"
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn helmert_zero_mean_astra_r1_bijectors_dims_dynamic_k_and_scale_validation() {
+    use numenomics_model::{
+        Atom, BijectorKind, BijectorTerm, DecisionStatus, Dtype, ExprKind, Posterior, SourceSpan,
+        Stage, Support, Ty, VarDecl, VarId, VarKind,
+    };
+    use numenomics_passes::{
+        CoordinateSpace, derive_bijectors, helmert_zero_mean_one_with_reserved,
+    };
+
+    let src = r#"
+model hzm_r1[K](y: real[K]) {
+    mu ~ normal(0.0, 2.0)
+    sigma: positive ~ half_normal(1.5)
+    u: real[K] ~ normal(0.0, sigma)
+    u_c = u - mean(u)
+    plate k in K {
+        observe y[k] ~ normal(mu + u_c[k], 1.0)
+    }
+}
+"#;
+    let model = parse_model(src, "hzm_r1");
+    let bound_k4 = BoundData::new()
+        .with_dim("K", 4)
+        .with_reals("y", vec![0.3, -0.5, 0.8, -0.2]);
+
+    // 1. P1 #1: Tampered `plan.bijectors` (removed, replaced, duplicate `u_zs` bijectors)
+    //    MUST be rejected by BOTH `plan.replay_certificates()` and `ReducedPosterior::bind`.
+    let plan = compile_plan(&model, CompileOptions::default()).expect("compile opt=6");
+    assert_eq!(plan.helmert_zero_means.len(), 1);
+    let u_zs_var = plan.helmert_zero_means[0].u_zs_var;
+    let plate_dim = plan.helmert_zero_means[0].plate_dim;
+
+    // 1a. Removed `u_zs` bijector.
+    let mut removed = plan.clone();
+    removed.bijectors.retain(|bt| bt.var != u_zs_var);
+    removed
+        .unconstrained
+        .jacobians
+        .retain(|bt| bt.var != u_zs_var);
+    assert!(
+        removed.replay_certificates().is_err(),
+        "removed u_zs bijector MUST fail replay_certificates"
+    );
+    assert!(
+        ReducedPosterior::bind(removed, &bound_k4).is_err(),
+        "removed u_zs bijector MUST fail bind"
+    );
+
+    // 1b. Replaced `u_zs` bijector (`ZeroSum` -> `Identity` and `Simplex`).
+    for replacement in [
+        BijectorKind::Identity,
+        BijectorKind::Simplex { dim: plate_dim },
+    ] {
+        let mut replaced = plan.clone();
+        for bt in &mut replaced.bijectors {
+            if bt.var == u_zs_var {
+                bt.bijector = replacement.clone();
+            }
+        }
+        for bt in &mut replaced.unconstrained.jacobians {
+            if bt.var == u_zs_var {
+                bt.bijector = replacement.clone();
+            }
+        }
+        assert!(
+            replaced.replay_certificates().is_err(),
+            "replaced u_zs bijector ({replacement:?}) MUST fail replay_certificates"
+        );
+        assert!(
+            ReducedPosterior::bind(replaced, &bound_k4).is_err(),
+            "replaced u_zs bijector ({replacement:?}) MUST fail bind"
+        );
+    }
+
+    // 1c. Duplicate `u_zs` bijector entry (appending an extra `Identity` or `ZeroSum` term).
+    for dup_kind in [
+        BijectorKind::Identity,
+        BijectorKind::ZeroSum { dim: plate_dim },
+    ] {
+        let mut dup = plan.clone();
+        dup.bijectors.push(BijectorTerm {
+            var: u_zs_var,
+            bijector: dup_kind.clone(),
+            span: SourceSpan::SYNTHETIC,
+        });
+        assert!(
+            dup.replay_certificates().is_err(),
+            "duplicate u_zs bijector ({dup_kind:?}) MUST fail replay_certificates"
+        );
+        assert!(
+            ReducedPosterior::bind(dup, &bound_k4).is_err(),
+            "duplicate u_zs bijector ({dup_kind:?}) MUST fail bind"
+        );
+    }
+
+    // 1d. Direct `optimize = 5` compilation/binding: Pass 5 fires `helmert_zero_mean` without
+    //     Pass 6 bijectors (`coordinates == Constrained`); both `replay_certificates()` and
+    //     direct `ReducedPosterior::bind` MUST fail closed until Pass 6 charts are attached.
+    let plan_opt5 = compile_plan(
+        &model,
+        CompileOptions {
+            optimize: 5,
+            ..CompileOptions::default()
+        },
+    )
+    .expect("compile opt=5");
+    assert_eq!(plan_opt5.helmert_zero_means.len(), 1);
+    assert_eq!(plan_opt5.coordinates, CoordinateSpace::Constrained);
+    assert_eq!(plan_opt5.bijectors.len(), 0);
+    assert!(
+        plan_opt5.replay_certificates().is_err(),
+        "direct optimize=5 plan with HelmertZeroMean MUST fail replay_certificates without Pass 6 charts"
+    );
+    assert!(
+        ReducedPosterior::bind(plan_opt5.clone(), &bound_k4).is_err(),
+        "direct optimize=5 plan with HelmertZeroMean MUST fail bind without Pass 6 charts"
+    );
+    // Applying Pass 6 charts restores the exact ZeroSum bijector and succeeds cleanly.
+    let mut plan_charted = plan_opt5;
+    let bijectors = derive_bijectors(&plan_charted.post_constrained);
+    plan_charted.unconstrained = plan_charted
+        .post_constrained
+        .clone()
+        .into_unconstrained(bijectors.clone());
+    plan_charted.bijectors = bijectors;
+    plan_charted.coordinates = CoordinateSpace::Unconstrained;
+    plan_charted
+        .replay_certificates()
+        .expect("charted opt=5 plan must pass replay_certificates");
+    let post_charted =
+        ReducedPosterior::bind(plan_charted, &bound_k4).expect("charted opt=5 plan must bind");
+    assert_eq!(post_charted.layout().total_dim, 5); // mu(1) + sigma(1) + u_zs(3)
+
+    // 2. P1 #2: Production pass MUST reject an adversarial `Density<Constrained>` containing
+    //    an uncentered `Atom::Ref(u)` with nonempty `dims` metadata.
+    let mut adv_pre = model.to_constrained_density();
+    let u_var = adv_pre
+        .state_vars
+        .iter()
+        .find(|v| v.name == "u")
+        .expect("u decl")
+        .id;
+    let k_dim = adv_pre
+        .dims
+        .iter()
+        .find(|d| d.name == "K")
+        .expect("K dim")
+        .id;
+    let bad_u_ref = adv_pre.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(u_var),
+            dims: vec![k_dim],
+        },
+        SourceSpan::SYNTHETIC,
+    );
+    let next_vid = VarId(
+        adv_pre
+            .state_vars
+            .iter()
+            .chain(&adv_pre.data_vars)
+            .chain(&adv_pre.deterministic_vars)
+            .map(|v| v.id.0)
+            .max()
+            .unwrap_or(0)
+            + 1,
+    );
+    adv_pre.deterministic_vars.push(VarDecl {
+        id: next_vid,
+        name: "u_nonempty_dims_leak".into(),
+        kind: VarKind::Deterministic,
+        ty: Ty {
+            dtype: Dtype::Real,
+            dims: vec![k_dim],
+            support: Support::Real,
+            stage: Stage::Param,
+        },
+        init: Some(bad_u_ref),
+        span: SourceSpan::SYNTHETIC,
+    });
+    let mut adv_decisions = Vec::new();
+    let adv_res = helmert_zero_mean_one_with_reserved(&adv_pre, &[], &[], &mut adv_decisions)
+        .expect("pass should decline cleanly");
+    assert!(
+        adv_res.is_none(),
+        "helmert_zero_mean pass MUST decline when uncentered Atom::Ref(u) has nonempty dims"
+    );
+    assert!(
+        adv_decisions
+            .iter()
+            .any(|d| d.status == DecisionStatus::Refused),
+        "expected Refused decision for adversarial nonempty-dims uncentered Atom::Ref(u)"
+    );
+
+    // 3. P1 #3: Dynamic `K = 0` and `K = 1` bound to a data-independent `HelmertZeroMean` plan
+    //    alongside surviving scalar parameters (`mu`, `sigma`) MUST fail closed at bind time.
+    let bound_k0 = BoundData::new().with_dim("K", 0).with_reals("y", vec![]);
+    let bound_k1 = BoundData::new().with_dim("K", 1).with_reals("y", vec![0.4]);
+    let err_k0 = ReducedPosterior::bind(plan.clone(), &bound_k0)
+        .expect_err("binding dynamic K=0 to HelmertZeroMean plan MUST fail closed");
+    assert!(
+        err_k0.contains(">= 2"),
+        "expected clear K >= 2 error for K=0, got: {err_k0}"
+    );
+    let err_k1 = ReducedPosterior::bind(plan.clone(), &bound_k1)
+        .expect_err("binding dynamic K=1 to HelmertZeroMean plan MUST fail closed");
+    assert!(
+        err_k1.contains(">= 2"),
+        "expected clear K >= 2 error for K=1, got: {err_k1}"
+    );
+
+    // 4. P2 #4: Underflowed `sigma = exp(-1000.0) == 0.0` MUST be rejected across ALL
+    //    reconstruction paths (`conditional_helmert_zero_mean_moments`, `reconstruct`, and
+    //    `reconstruct_flat_into`).
+    let post = ReducedPosterior::bind(plan, &bound_k4).expect("bind k4");
+    let q_underflow = [0.0_f64, -1000.0, 0.1, -0.2, 0.15];
+    assert!(
+        post.conditional_helmert_zero_mean_moments(&q_underflow, 0)
+            .is_err(),
+        "conditional_helmert_zero_mean_moments MUST reject underflowed sigma == 0.0"
+    );
+    assert!(
+        post.reconstruct(&q_underflow, 123).is_err(),
+        "Posterior::reconstruct MUST reject underflowed sigma == 0.0"
+    );
+    let flat_plan = post
+        .compile_flat_reconstruct_plan(&[("mu", 0), ("sigma", 0), ("u", 0), ("u_c", 0)], &[])
+        .expect("compile flat plan");
+    let mut flat_scratch = numenomics_passes::runtime::ReconstructScratch::default();
+    let mut out_row = vec![0.0_f64; flat_plan.out_dim()];
+    assert!(
+        post.reconstruct_flat_into(
+            &q_underflow,
+            123,
+            &flat_plan,
+            &mut flat_scratch,
+            &mut out_row,
+        )
+        .is_err(),
+        "reconstruct_flat_into MUST reject underflowed sigma == 0.0"
+    );
+}

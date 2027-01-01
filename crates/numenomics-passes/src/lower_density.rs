@@ -456,12 +456,47 @@ pub(crate) fn lower_post_constrained(
     let dim_sizes = resolve_all_dims(&plan.model, data)?;
     let unconstrained = plan.coordinates == CoordinateSpace::Unconstrained;
 
-    // 1. Assign canonical declaration-order offsets for every surviving state variable.
+    // 1. Validate executable `plan.bijectors` against `derive_bijectors(post_constrained)` and
+    //    assign canonical declaration-order offsets for every surviving state variable.
+    if unconstrained {
+        let mut seen = BTreeSet::new();
+        for bt in &plan.bijectors {
+            if !seen.insert(bt.var) {
+                return Err(format!("duplicate bijector entry for {:?}", bt.var));
+            }
+        }
+        let expected_bijectors = crate::logquad::derive_bijectors(density);
+        if plan.bijectors != expected_bijectors {
+            return Err(
+                "plan.bijectors does not match derive_bijectors(post_constrained)".to_owned(),
+            );
+        }
+    } else {
+        if !plan.bijectors.is_empty() {
+            return Err("constrained-coordinate plan must not carry Pass 6 bijectors".to_owned());
+        }
+        if !plan.helmert_zero_means.is_empty() {
+            return Err(
+                "HelmertZeroMean requires Pass 6 ZeroSum bijectors (`optimize >= 6` or `with_charts`)"
+                    .to_owned(),
+            );
+        }
+    }
     let bijector_map: BTreeMap<VarId, &BijectorKind> = plan
         .bijectors
         .iter()
         .map(|bt| (bt.var, &bt.bijector))
         .collect();
+    for hz in &plan.helmert_zero_means {
+        if bijector_map.get(&hz.u_zs_var).copied()
+            != Some(&BijectorKind::ZeroSum { dim: hz.plate_dim })
+        {
+            return Err(format!(
+                "HelmertZeroMean `{}` missing exact ZeroSum bijector on `{}`",
+                hz.group_name, hz.u_zs_name
+            ));
+        }
+    }
 
     let mut lowered_vars = Vec::with_capacity(density.state_vars.len());
     let mut c_offset = 0usize;
