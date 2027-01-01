@@ -896,7 +896,12 @@ impl CompiledDensity {
         scratch: &mut DensityScratch,
     ) -> ObjectiveOutcome {
         let ProgramScratch {
-            vals, adj, ta, tb, ..
+            vals,
+            aux,
+            adj,
+            ta,
+            tb,
+            ..
         } = &mut scratch.program;
         let mut lp = self.offset + lj;
         for t in &self.linear {
@@ -908,7 +913,7 @@ impl CompiledDensity {
                 t.atoms.scatter_add(adj, ta, k);
             }
         }
-        if !lp.is_finite() && self.program.has_failed_pos_finite_guard(vals) {
+        if !lp.is_finite() && self.program.has_failed_pos_finite_guard(vals, aux) {
             return ObjectiveOutcome::Done(ObjectiveResult::OutsideSupport);
         }
         for g in &self.gaussians {
@@ -1020,7 +1025,7 @@ impl CompiledDensity {
         }
         ObjectiveOutcome::Done(if lp.is_finite() {
             ObjectiveResult::Finite(lp)
-        } else if self.program.has_failed_pos_finite_guard(vals) {
+        } else if self.program.has_failed_pos_finite_guard(vals, aux) {
             ObjectiveResult::OutsideSupport
         } else {
             ObjectiveResult::NonFinite
@@ -5330,5 +5335,178 @@ mod tests {
             "arithmetic overflow grad with valid positive-finite sigma must return None"
         );
         assert_eq!(g_ov_sig, [0.0; 2]);
+    }
+
+    #[test]
+    fn cond_branch_assert_pos_finite_taken_vs_untaken_classification() {
+        use crate::density_builder::BranchCmp;
+        use crate::planner::{PlannerConfig, compile as plan_compile};
+
+        // Astra R3: `UnOp::AssertPosFinite` inside `CondBranch` (1-lane `Op::Map`) and
+        // `CondBranchBatch` (8-lane `Op::CondBranchBatch`):
+        //  (a) taken branch failing `AssertPosFinite` -> `Some(-inf)` with zero grad
+        //  (b) untaken branch failing `AssertPosFinite` while taken branch is finite -> exact `Some(lp)`
+        //  (c) untaken branch failing `AssertPosFinite` while taken branch hits arithmetic overflow
+        //      (`-exp(1000)`) -> `None` (clean fallback, NEVER false `OutsideSupport` from untaken arm!)
+        let make_spec = || {
+            let mut then_tape = LocalTape::new();
+            // `AssertPosFinite(cap[0]) + cap[0]` (fails when `cap[0] <= 0` or non-finite).
+            let then_root =
+                then_tape.push_expr(&(Expr::slot(0).apply(UnOp::AssertPosFinite) + Expr::slot(0)));
+            let mut else_tape = LocalTape::new();
+            // `-exp(cap[1])` (no `AssertPosFinite`; finite at `cap[1] = 0`, overflows to `-inf` at `1000`).
+            let else_root = else_tape.push_expr(&(-Expr::slot(1).exp()));
+            CondBranchFactorSpec {
+                cmp: BranchCmp::Ge,
+                scale: 1.0,
+                n_captured: 2,
+                then_tape,
+                then_root,
+                else_tape,
+                else_root,
+            }
+        };
+
+        let mut sc = DensityScratch::default();
+        for n_lanes in [1_usize, 8_usize] {
+            let mut fg = FactorGraph::new();
+            // Slots: `cond[0..n_lanes]`, `guard_arg` (`n_lanes`), `ov_arg` (`n_lanes + 1`), `z` (`n_lanes + 2`).
+            fg.add_block("cond", VarType::Continuous, &[n_lanes], false)
+                .unwrap();
+            fg.add_block("guard_arg", VarType::Continuous, &[], false)
+                .unwrap();
+            fg.add_block("ov_arg", VarType::Continuous, &[], false)
+                .unwrap();
+            fg.add_block("z", VarType::Continuous, &[], false).unwrap();
+
+            let guard_slot = n_lanes;
+            let ov_slot = n_lanes + 1;
+            let z_slot = n_lanes + 2;
+            for i in 0..n_lanes {
+                fg.add_factor(
+                    format!("cb_{i}"),
+                    FactorKind::CondBranchExpression(Box::new(make_spec())),
+                    &[
+                        Expr::slot(i),
+                        Expr::c(0.0),
+                        Expr::slot(guard_slot),
+                        Expr::slot(ov_slot),
+                    ],
+                )
+                .unwrap();
+            }
+            fg.add_factor("z_prior", FactorKind::StdNormal, &[Expr::slot(z_slot)])
+                .unwrap();
+            fg.add_factor(
+                "obs_z",
+                FactorKind::Normal,
+                &[Expr::c(0.0), Expr::slot(z_slot), Expr::c(1.0)],
+            )
+            .unwrap();
+
+            let plan = plan_compile(&fg, &PlannerConfig::default()).expect("plan");
+            let red = plan.reduced();
+            let dim = n_lanes + 2;
+            assert_eq!(red.dim(), dim);
+            let gm_indices: Vec<usize> = red
+                .factors()
+                .iter()
+                .enumerate()
+                .filter_map(|(fi, f)| {
+                    matches!(f.kind, FactorKind::GaussianMarginal(_)).then_some(fi)
+                })
+                .collect();
+            assert_eq!(gm_indices.len(), 1);
+            let cd = CompiledDensity::compile_non_gaussian_marginals(red).expect("compile");
+            let summary = cd.cond_branch_summary();
+            if n_lanes == 1 {
+                assert_eq!(summary.scalar_count, 1, "expected 1-lane CondBranch");
+            } else {
+                assert_eq!(summary.batch_count, 1, "expected 8-lane CondBranchBatch");
+            }
+
+            // (a) Taken branch (`cond >= 0`) fails `AssertPosFinite` (`guard_arg = -1.0`):
+            //     MUST return `Some(-inf)` with zero gradient!
+            let mut theta_taken_fail = vec![1.0_f64; dim];
+            theta_taken_fail[guard_slot] = -1.0;
+            theta_taken_fail[ov_slot] = 0.0;
+            assert_eq!(
+                cd.eval_log_density_with_gaussian_marginals(
+                    red,
+                    &gm_indices,
+                    &theta_taken_fail,
+                    &mut sc
+                ),
+                Some(f64::NEG_INFINITY),
+                "n_lanes={n_lanes}: taken AssertPosFinite failure must return Some(-inf)"
+            );
+            let mut g_fail = vec![42.0; dim];
+            assert_eq!(
+                cd.eval_log_density_grad_with_gaussian_marginals(
+                    red,
+                    &gm_indices,
+                    &theta_taken_fail,
+                    &mut g_fail,
+                    &mut sc
+                ),
+                Some(f64::NEG_INFINITY),
+                "n_lanes={n_lanes}: taken AssertPosFinite grad failure must return Some(-inf)"
+            );
+            assert_eq!(g_fail, vec![0.0; dim]);
+
+            // (b) Untaken branch has failing `AssertPosFinite` (`guard_arg = -1.0`), taken
+            //     branch (`cond = -1.0 < 0`) is finite (`ov_arg = 0.0`): MUST return exact `Some(lp)`!
+            let mut theta_untaken_ok = vec![-1.0_f64; dim];
+            theta_untaken_ok[guard_slot] = -1.0;
+            theta_untaken_ok[ov_slot] = 0.0;
+            let mut g_ref = vec![0.0; dim];
+            let lp_ref = red
+                .eval_log_density_grad(&theta_untaken_ok, &mut g_ref)
+                .expect("ref untaken ok");
+            let mut g_ok = vec![f64::NAN; dim];
+            let lp_ok = cd
+                .eval_log_density_grad_with_gaussian_marginals(
+                    red,
+                    &gm_indices,
+                    &theta_untaken_ok,
+                    &mut g_ok,
+                    &mut sc,
+                )
+                .expect("untaken AssertPosFinite must not poison taken finite branch");
+            assert!((lp_ok - lp_ref).abs() <= 1e-12 * lp_ref.abs().max(1.0));
+            for j in 0..dim {
+                assert!((g_ok[j] - g_ref[j]).abs() <= 1e-12 * g_ref[j].abs().max(1.0));
+            }
+
+            // (c) Untaken branch has failing `AssertPosFinite` (`guard_arg = -1.0`), while the
+            //     TAKEN branch (`cond = -1.0 < 0`) hits arithmetic overflow (`-exp(1000)`):
+            //     MUST return `None` (clean fallback), NEVER false `Some(-inf)` from untaken arm!
+            let mut theta_untaken_ov = vec![-1.0_f64; dim];
+            theta_untaken_ov[guard_slot] = -1.0;
+            theta_untaken_ov[ov_slot] = 1_000.0;
+            assert_eq!(
+                cd.eval_log_density_with_gaussian_marginals(
+                    red,
+                    &gm_indices,
+                    &theta_untaken_ov,
+                    &mut sc
+                ),
+                None,
+                "n_lanes={n_lanes}: untaken AssertPosFinite must NOT trigger OutsideSupport on taken overflow"
+            );
+            let mut g_ov = vec![7.0; dim];
+            assert_eq!(
+                cd.eval_log_density_grad_with_gaussian_marginals(
+                    red,
+                    &gm_indices,
+                    &theta_untaken_ov,
+                    &mut g_ov,
+                    &mut sc
+                ),
+                None,
+                "n_lanes={n_lanes}: untaken AssertPosFinite grad must NOT trigger OutsideSupport on taken overflow"
+            );
+            assert_eq!(g_ov, vec![0.0; dim]);
+        }
     }
 }

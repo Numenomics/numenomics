@@ -315,6 +315,73 @@ impl Program {
         }
     }
 
+    /// Returns `true` iff any of the `k` active `SoA` lanes in this sub-program failed an
+    /// [`UnOp::AssertPosFinite`] domain guard (recursing into any nested taken sub-programs).
+    #[must_use]
+    pub(crate) fn has_failed_pos_finite_guard_soa(
+        &self,
+        k: usize,
+        vals_soa: &[f64],
+        aux_soa: &[f64],
+    ) -> bool {
+        if k == 0 {
+            return false;
+        }
+        for b in &self.batches {
+            match &b.op {
+                Op::Un(UnOp::AssertPosFinite, _) => {
+                    for j in 0..b.n {
+                        let row = self.dyn_row(b.out + j).expect("computed node is dynamic");
+                        if vals_soa[row * k..(row + 1) * k]
+                            .iter()
+                            .any(|v| !v.is_finite())
+                        {
+                            return true;
+                        }
+                    }
+                }
+                Op::Un(_, _) | Op::Tanh(_) | Op::Bin(_, _, _) | Op::SelectBatch { .. } => {}
+                Op::Steps(steps) => {
+                    for (j, s) in steps.iter().enumerate() {
+                        if matches!(s.op, OpKind::Un(UnOp::AssertPosFinite)) {
+                            let row = self.dyn_row(b.out + j).expect("computed node is dynamic");
+                            if vals_soa[row * k..(row + 1) * k]
+                                .iter()
+                                .any(|v| !v.is_finite())
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                Op::Map(map, _) | Op::Map2(map, _, _) => {
+                    let nw = map.n_work();
+                    for l in 0..k {
+                        if map.has_failed_pos_finite_guard(
+                            &aux_soa[b.aux * k + l * nw..b.aux * k + (l + 1) * nw],
+                        ) {
+                            return true;
+                        }
+                    }
+                }
+                Op::CondBranchBatch {
+                    branch, n_lanes, ..
+                } => {
+                    let nw = branch.batch_work_len(*n_lanes);
+                    for l in 0..k {
+                        if branch.has_failed_pos_finite_guard_batch(
+                            *n_lanes,
+                            &aux_soa[b.aux * k + l * nw..b.aux * k + (l + 1) * nw],
+                        ) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
     #[allow(clippy::inline_always, clippy::too_many_arguments)]
     #[inline(always)]
     fn forward_one_op<const FMA: bool>(
@@ -1636,6 +1703,52 @@ impl CondBranch {
             );
             ls.adj_soa = adj_soa;
         }
+    }
+
+    /// Returns `true` iff any taken lane in the last batched `CondBranchBatch` forward pass
+    /// failed an [`UnOp::AssertPosFinite`] domain guard (inspecting only taken lanes/arms).
+    #[must_use]
+    pub(crate) fn has_failed_pos_finite_guard_batch(&self, n_lanes: usize, work: &[f64]) -> bool {
+        if n_lanes == 0
+            || work.is_empty()
+            || work[0].to_bits() == super::COND_BRANCH_ALL_THEN_FAST.to_bits()
+        {
+            return false;
+        }
+        let (flags, state) = work.split_at(n_lanes);
+        let k_t = flags
+            .iter()
+            .filter(|&&f| f.to_bits() == 1.0_f64.to_bits())
+            .count();
+        let k_e = flags
+            .iter()
+            .filter(|&&f| f.to_bits() == 0.0_f64.to_bits())
+            .count();
+        let then_nv = self.then_prog.n_dynamic();
+        let then_na = self.then_prog.n_aux();
+        let else_nv = self.else_prog.n_dynamic();
+        let else_na = self.else_prog.n_aux();
+        let (then_state, rest_state) = state.split_at(k_t * (then_nv + then_na));
+        let else_state = &rest_state[..k_e * (else_nv + else_na)];
+        if k_t > 0 {
+            let (vals_soa, aux_soa) = then_state.split_at(k_t * then_nv);
+            if self
+                .then_prog
+                .has_failed_pos_finite_guard_soa(k_t, vals_soa, aux_soa)
+            {
+                return true;
+            }
+        }
+        if k_e > 0 {
+            let (vals_soa, aux_soa) = else_state.split_at(k_e * else_nv);
+            if self
+                .else_prog
+                .has_failed_pos_finite_guard_soa(k_e, vals_soa, aux_soa)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Flat `SoA` forward entry point for [`ArrayMap::CondBranchBatch::forward`].

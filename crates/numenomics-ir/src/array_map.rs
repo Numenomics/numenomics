@@ -123,6 +123,27 @@ impl CondBranch {
             fnv_mix_u64(h, u64::from(o));
         }
     }
+
+    /// Returns `true` iff the taken branch sub-program in the last scalar [`ArrayMap::CondBranch`]
+    /// forward evaluation had a failed [`UnOp::AssertPosFinite`] domain guard.
+    ///
+    /// Never inspects the untaken branch (or either branch when the condition operand was `NaN`).
+    #[must_use]
+    pub(crate) fn has_failed_pos_finite_guard_single(&self, work: &[f64]) -> bool {
+        if work.is_empty() {
+            return false;
+        }
+        let prog = if work[0].to_bits() == 1.0_f64.to_bits() {
+            &self.then_prog
+        } else if work[0].to_bits() == 0.0_f64.to_bits() {
+            &self.else_prog
+        } else {
+            return false;
+        };
+        let nv = prog.n_vals();
+        let na = prog.n_aux();
+        prog.has_failed_pos_finite_guard(&work[1..=nv], &work[1 + nv..1 + nv + na])
+    }
 }
 
 thread_local! {
@@ -331,6 +352,51 @@ pub(crate) enum ArrayMap {
 }
 
 impl ArrayMap {
+    /// Returns `true` iff this map holds a conditional sub-program whose taken branch failed an
+    /// [`UnOp::AssertPosFinite`] domain guard during the last forward pass.
+    ///
+    /// Matches [`ArrayMap`] exhaustively so any future subprogram-carrying variant must be
+    /// handled explicitly.
+    #[must_use]
+    pub(crate) fn has_failed_pos_finite_guard(&self, work: &[f64]) -> bool {
+        match self {
+            Self::CondBranch(br) => br.has_failed_pos_finite_guard_single(work),
+            Self::CondBranchBatch { branch, n_lanes } => {
+                branch.has_failed_pos_finite_guard_batch(*n_lanes, work)
+            }
+            Self::Cholesky { .. }
+            | Self::SolveLower { .. }
+            | Self::SolveLowerMulti { .. }
+            | Self::Hypot
+            | Self::HypotBatch { .. }
+            | Self::SelectBatch { .. }
+            | Self::Eigen { .. }
+            | Self::LowerSelfTranspose { .. }
+            | Self::MatMul { .. }
+            | Self::ConstMatMul { .. }
+            | Self::Recurrence { .. }
+            | Self::LogSumExpRows { .. }
+            | Self::FusedDenseMlp(_)
+            | Self::SparseRows(_)
+            | Self::Hmm(_)
+            | Self::GaussTransport(_)
+            | Self::GaussMarginal(_)
+            | Self::Rk45(_)
+            | Self::GammaP
+            | Self::GammaQ
+            | Self::LogGammaP
+            | Self::LogGammaQ
+            | Self::IncBeta
+            | Self::LogIncBeta
+            | Self::LogIncBetaComp
+            | Self::LogIncBetaRatio
+            | Self::StudentTLccdf
+            | Self::HalfStudentTLcdf
+            | Self::Floor
+            | Self::Ceil => false,
+        }
+    }
+
     /// Mix all immutable structural content of this [`ArrayMap`] into `h` (zero pointer hashing).
     pub(crate) fn mix_fingerprint(&self, h: &mut u64) {
         use crate::program::{fnv_mix_bytes, fnv_mix_u64};
