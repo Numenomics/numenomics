@@ -1616,13 +1616,14 @@ fn cascade_ess_asis_respects_small_finite_eval_budgets_serial_and_parallel() {
 }
 
 #[test]
-fn weak_lgcp_finite_budgets_5k_10k_20k_produce_draws_and_40k_uses_ess_asis() {
+fn weak_lgcp_tight_budgets_fallback_and_affordable_budget_uses_ess_asis() {
     let target = weak_lgcp_target();
     let mg = target.build_model_graph();
 
     // Small/moderate finite budgets (5k, 10k, 20k) on 2x1000 weak LGCP cannot complete full
-    // ESS+ASIS warmup+production (~32k evals) — the upfront affordability gate must decline
-    // ESS+ASIS cleanly so standard Cascade routing produces draws instead of abstaining with 0 draws.
+    // ESS+ASIS warmup+production under `EssAsisConfig::default()` (`n_f_steps = 16`) — the
+    // upfront affordability gate must decline ESS+ASIS cleanly so standard Cascade routing
+    // produces draws instead of abstaining with 0 draws.
     for max_evals in [5_000_usize, 10_000, 20_000] {
         let out = run_cascade_with_model(
             &target,
@@ -1692,6 +1693,48 @@ fn weak_lgcp_finite_budgets_5k_10k_20k_produce_draws_and_40k_uses_ess_asis() {
         out_affordable.diagnostics.total_evals <= affordable_budget as u64,
         "affordable budget ({affordable_budget}) exceeded: total_evals={}",
         out_affordable.diagnostics.total_evals
+    );
+}
+
+#[test]
+fn weak_lgcp_40k_tight_budget_falls_back_cleanly_to_standard_cascade() {
+    let target = weak_lgcp_target();
+    let mg = target.build_model_graph();
+
+    // Under `EssAsisConfig::default()` (`n_f_steps = 16`), 40,000 forward evaluations cannot
+    // afford 2x(600+1000) ESS+ASIS sweeps, so the upfront affordability gate must decline
+    // ESS+ASIS cleanly and fall back to standard Cascade routing while respecting `max_evals`.
+    let out_40k = run_cascade_with_model(
+        &target,
+        Some(&mg),
+        &CascadeConfig {
+            max_evals: 40_000,
+            n_chains: 2,
+            draws_per_chain: 1000,
+            seed: 42,
+            parallel_chains: true,
+            ..CascadeConfig::default()
+        },
+    );
+    assert!(
+        !out_40k.abstained
+            && !out_40k.chains.is_empty()
+            && out_40k.chains.iter().all(|c| !c.is_empty()),
+        "40k tight budget should fall back cleanly to standard Cascade with draws: abstained={} reason={:?} notes={:?}",
+        out_40k.abstained,
+        out_40k.abstain_reason,
+        out_40k.diagnostics.notes
+    );
+    assert_ne!(
+        out_40k.diagnostics.kernel,
+        Some(CascadeKernel::EssAsis),
+        "40k tight budget must decline ESS+ASIS upfront under n_f_steps={}",
+        EssAsisConfig::default().n_f_steps
+    );
+    assert!(
+        out_40k.diagnostics.total_evals <= 40_000,
+        "40k budget exceeded: total_evals={}",
+        out_40k.diagnostics.total_evals
     );
 }
 

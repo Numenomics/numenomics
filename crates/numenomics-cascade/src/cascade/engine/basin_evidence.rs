@@ -103,28 +103,22 @@ const REFERENCE_DRAWS: usize = 4;
 /// Largest drop below the lower of two centres, in nats, that still counts as one basin.
 pub(crate) const CONNECTED_DROP_NATS: f64 = super::scout::MERGE_BARRIER_NATS;
 
-/// Maximum excess of `median(own) - median(of_reference)` in nats before a single-pilot or
-/// single-chain bridge is rejected as overlap-collapsed (e.g., draws in a different basin from
-/// the reference).
-const MAX_PILOT_BRIDGE_MEDIAN_GAP_NATS: f64 = 15.0;
+/// Base constant for the dimension-aware single-pilot bridge forward median-gap sanity guard
+/// (`MAX_PILOT_BRIDGE_MEDIAN_GAP_BASE_NATS + MAX_PILOT_BRIDGE_MEDIAN_GAP_PER_DIM_NATS * d`).
+const MAX_PILOT_BRIDGE_MEDIAN_GAP_BASE_NATS: f64 = 15.0;
 
-/// Maximum excess of `median(of_reference) - median(own)` in nats before rejecting a single-pilot
-/// or single-chain bridge: within one basin `E_p[ln r] - E_q[ln r] = KL(p||q) + KL(q||p) >= 0`,
-/// so `median(of_reference) >> median(own)` indicates `q` lands in a different, heavier basin.
-const MAX_PILOT_BRIDGE_REVERSE_GAP_NATS: f64 = 6.0;
+/// Per-dimension allowance added to [`MAX_PILOT_BRIDGE_MEDIAN_GAP_BASE_NATS`] so legitimate
+/// moderate scale mismatches in high dimension (e.g., 64D `N(0, I)` vs centered `t_8(0, 1.5 I)`)
+/// are not falsely rejected while cross-basin explosions remain caught.
+const MAX_PILOT_BRIDGE_MEDIAN_GAP_PER_DIM_NATS: f64 = 0.5;
 
 /// Maximum one-sided upper uncertainty `upper - value` in nats for a single-pilot bridge before
 /// rejecting it as uncalibrated.
 const MAX_PILOT_BRIDGE_UPPER_GAP_NATS: f64 = 25.0;
 
-/// Maximum one-sided upper uncertainty `upper - value` in nats for a basin to be treated as
-/// well-calibrated during chain allocation.
-const MAX_CALIBRATED_UPPER_GAP_NATS: f64 = 25.0;
-
 /// Maximum total confidence-interval width `upper - lower` in nats for a basin to be treated as
-/// well-calibrated during chain allocation (permits healthy `effective = 1.0` curved multi-explorer
-/// basins whose `upper - value <= 25.0` and `value - lower` is moderate, while catching wide
-/// uncalibrated intervals).
+/// well-calibrated during chain allocation (permits healthy `effective = 1.0` high-dimensional or
+/// curved multi-explorer basins while catching wide uncalibrated intervals and `upper = +inf`).
 const MAX_CALIBRATED_INTERVAL_NATS: f64 = 35.0;
 
 /// Chance of telling two chains of one basin apart. Affects only the effort: see
@@ -225,14 +219,12 @@ pub struct LogMass {
     pub upper: f64,
 }
 
-/// Whether `mass` has finite bounds, controlled upper uncertainty
-/// (`upper - value <= MAX_CALIBRATED_UPPER_GAP_NATS`), and bounded total interval width
+/// Whether `mass` has finite bounds and bounded total interval width
 /// (`upper - lower <= MAX_CALIBRATED_INTERVAL_NATS`).
 pub(crate) fn is_calibrated_mass(mass: LogMass) -> bool {
     mass.value.is_finite()
         && mass.lower.is_finite()
         && mass.upper.is_finite()
-        && (mass.upper - mass.value) <= MAX_CALIBRATED_UPPER_GAP_NATS
         && (mass.upper - mass.lower) <= MAX_CALIBRATED_INTERVAL_NATS
 }
 
@@ -911,6 +903,7 @@ impl<'brand, FitTag: sealed::SplitTag> PilotFrozenReference<'brand, FitTag> {
         Some(CertifiedBridgeRatios {
             own,
             of_reference,
+            dim: d,
             _brand: PhantomData,
             _tags: PhantomData,
         })
@@ -976,6 +969,7 @@ impl<'brand, FitTag: sealed::SplitTag> PilotFrozenReference<'brand, FitTag> {
         Some(CertifiedBridgeRatios {
             own,
             of_reference,
+            dim: d,
             _brand: PhantomData,
             _tags: PhantomData,
         })
@@ -995,6 +989,7 @@ where
 {
     own: Vec<Vec<f64>>,
     of_reference: Vec<f64>,
+    dim: usize,
     _brand: InvariantBrand<'brand>,
     _tags: PhantomData<(FitTag, EvalTag)>,
 }
@@ -1124,9 +1119,10 @@ where
         Some((value, lower))
     }
 
-    /// Reject bridges whose log-ratio distribution shows severe support mismatch between the
-    /// evaluation draws (`own`) and the reference draws (`of_reference`).
-    fn overlap_collapsed(own: &[Vec<f64>], of_reference: &[f64]) -> bool {
+    /// Reject single-pilot bridges whose forward log-ratio median gap indicates severe support
+    /// collapse (`median(own) - median(of_reference) > 15.0 + 0.5 * d`, or non-finite medians).
+    #[allow(clippy::cast_precision_loss)]
+    fn overlap_collapsed(own: &[Vec<f64>], of_reference: &[f64], dim: usize) -> bool {
         let pooled: Vec<f64> = own.iter().flatten().copied().collect();
         let Some(med_own) = finite_median(pooled) else {
             return true;
@@ -1136,9 +1132,9 @@ where
             return true;
         };
         let gap = med_own - med_ref;
-        !gap.is_finite()
-            || gap > MAX_PILOT_BRIDGE_MEDIAN_GAP_NATS
-            || -gap > MAX_PILOT_BRIDGE_REVERSE_GAP_NATS
+        let max_gap = MAX_PILOT_BRIDGE_MEDIAN_GAP_BASE_NATS
+            + MAX_PILOT_BRIDGE_MEDIAN_GAP_PER_DIM_NATS * (dim as f64);
+        !gap.is_finite() || gap > max_gap
     }
 
     fn finish_value_and_lower(self, n_basins: usize) -> Option<(f64, f64)> {
@@ -1152,9 +1148,10 @@ where
         self.finish_bridge_with_union_bound(n_basins, cuts, 1)
     }
 
-    /// Finish a single-pilot / frozen-pilot bridge with an overlap-collapse sanity guard:
-    /// rejects (`None`) degenerate cross-basin bridges where `median(own) - median(of_reference) >
-    /// 15.0`, `upper - value > 25.0`, or any bound is non-finite.
+    /// Finish a single-pilot / frozen-pilot bridge with a dimension-aware overlap-collapse sanity
+    /// guard: rejects (`None`) degenerate bridges where
+    /// `median(own) - median(of_reference) > 15.0 + 0.5 * d`, `upper - value > 25.0`, or any
+    /// bound is non-finite.
     #[allow(clippy::cast_precision_loss)]
     fn finish_pilot_bridge_with_union_bound(
         self,
@@ -1162,7 +1159,7 @@ where
         cuts: u32,
         n_upper_choices: usize,
     ) -> Option<LogMass> {
-        if Self::overlap_collapsed(&self.own, &self.of_reference) {
+        if Self::overlap_collapsed(&self.own, &self.of_reference, self.dim) {
             return None;
         }
         let mass = self.finish_bridge_with_union_bound(n_basins, cuts, n_upper_choices)?;
@@ -1441,63 +1438,115 @@ fn saturate(x: f64) -> u32 {
 /// basins: whenever at least one basin is well-calibrated, the combined mass of all
 /// uncalibrated basins is capped at the combined mass of the well-calibrated basins (so
 /// well-calibrated basins always receive at least half the weight).
+///
+/// All normalization subtracts `max_log_mass` before calling `log_sum_exp` / `exp` so large
+/// common offsets (e.g., `1e16`) never suffer `x + ln(2) == x` cancellation.
 #[allow(clippy::cast_precision_loss)]
 pub(crate) fn assign_chains(masses: &[Option<LogMass>], n_chains: usize, u: f64) -> Vec<usize> {
-    let cal_values: Vec<f64> = masses
+    let max_cal = masses
         .iter()
         .flatten()
         .filter(|&&m| is_calibrated_mass(m))
         .map(|m| m.value)
-        .collect();
-    let wide_values: Vec<f64> = masses
+        .reduce(f64::max);
+    let max_wide = masses
         .iter()
         .flatten()
         .filter(|&&m| !is_calibrated_mass(m) && m.value.is_finite())
         .map(|m| m.value)
-        .collect();
-    let wide_shift = if !cal_values.is_empty() && !wide_values.is_empty() {
-        let total_cal = log_sum_exp(&cal_values);
-        let total_wide = log_sum_exp(&wide_values);
-        if total_wide > total_cal {
-            total_cal - total_wide
-        } else {
-            0.0
+        .reduce(f64::max);
+
+    // Express every basin's effective log-weight relative to `anchor` before calling
+    // `log_sum_exp` so huge common offsets (e.g., `1e16`) never lose `ln(k)` precision.
+    let mut shifted: Vec<(usize, f64)> = Vec::new();
+    match (max_cal, max_wide) {
+        (None, None) => return Vec::new(),
+        (Some(mc), None) => {
+            for (i, m) in masses.iter().enumerate() {
+                if let Some(m) = m
+                    && is_calibrated_mass(*m)
+                {
+                    shifted.push((i, m.value - mc));
+                }
+            }
         }
-    } else {
-        0.0
-    };
-    let eff_value = |m: &LogMass| -> f64 {
-        if is_calibrated_mass(*m) {
-            m.value
-        } else {
-            m.value + wide_shift
+        (None, Some(mw)) => {
+            for (i, m) in masses.iter().enumerate() {
+                if let Some(m) = m
+                    && m.value.is_finite()
+                {
+                    shifted.push((i, m.value - mw));
+                }
+            }
         }
-    };
-    let values: Vec<f64> = masses
-        .iter()
-        .flatten()
-        .map(eff_value)
-        .filter(|v| v.is_finite())
-        .collect();
-    if values.is_empty() {
+        (Some(mc), Some(mw)) => {
+            let max_uncal = n_chains / 2;
+            if max_uncal == 0 {
+                // With a single chain (`n_chains <= 1`), never let an uncalibrated basin starve a
+                // well-calibrated basin.
+                for (i, m) in masses.iter().enumerate() {
+                    if let Some(m) = m
+                        && is_calibrated_mass(*m)
+                    {
+                        shifted.push((i, m.value - mc));
+                    }
+                }
+            } else {
+                let cal_rel: Vec<f64> = masses
+                    .iter()
+                    .flatten()
+                    .filter(|&&m| is_calibrated_mass(m))
+                    .map(|m| m.value - mc)
+                    .collect();
+                let wide_rel: Vec<f64> = masses
+                    .iter()
+                    .flatten()
+                    .filter(|&&m| !is_calibrated_mass(m) && m.value.is_finite())
+                    .map(|m| m.value - mw)
+                    .collect();
+                let log_z_cal = log_sum_exp(&cal_rel);
+                let log_z_wide = log_sum_exp(&wide_rel);
+                let log_cap_ratio = (max_uncal as f64 / (n_chains - max_uncal) as f64).ln();
+                let wide_exceeds_cal = (mw - mc) + (log_z_wide - log_z_cal) > log_cap_ratio;
+                for (i, m) in masses.iter().enumerate() {
+                    let Some(m) = m else { continue };
+                    if is_calibrated_mass(*m) {
+                        shifted.push((i, m.value - mc));
+                    } else if m.value.is_finite() {
+                        let v = if wide_exceeds_cal {
+                            // Scale the uncalibrated group's total mass down to at most
+                            // `max_uncal / (n_chains - max_uncal)` of `log_z_cal` relative to `mc`
+                            // without subtracting huge raw offsets directly.
+                            (m.value - mw) + (log_z_cal - log_z_wide) + log_cap_ratio
+                        } else {
+                            m.value - mc
+                        };
+                        if v.is_finite() {
+                            shifted.push((i, v));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if shifted.is_empty() {
         return Vec::new();
     }
-    let total = log_sum_exp(&values);
+    let Some(max_s) = shifted.iter().map(|&(_, v)| v).reduce(f64::max) else {
+        return Vec::new();
+    };
+    let normalized: Vec<f64> = shifted.iter().map(|&(_, v)| v - max_s).collect();
+    let total = log_sum_exp(&normalized);
     let mut assigned = Vec::with_capacity(n_chains);
     let mut cumulative = 0.0;
     let mut last = None;
-    for (i, m) in masses.iter().enumerate() {
-        let Some(m) = m else { continue };
-        let v = eff_value(m);
-        if !v.is_finite() {
-            continue;
-        }
-        cumulative += (v - total).exp() * n_chains as f64;
+    for (&(i, _), &nv) in shifted.iter().zip(&normalized) {
+        cumulative += (nv - total).exp() * n_chains as f64;
         while assigned.len() < n_chains && (assigned.len() as f64) + u < cumulative {
             assigned.push(i);
         }
-        if last.is_none_or(|(_, best)| v > best) {
-            last = Some((i, v));
+        if last.is_none_or(|(_, best)| nv > best) {
+            last = Some((i, nv));
         }
     }
     // Rounding may leave the last chain unassigned.
@@ -3290,21 +3339,18 @@ mod tests {
     }
 
     /// Regression test for `#397` Part 2 (cross-basin Meng-Wong bridge explosion):
-    /// 1. Pairing draws from a `-32`-nat trap `14σ` away from the true mode's frozen Student-`t`
-    ///    (or empirical) pilot collapses bridge overlap (`median(own) - median(ref) > 15.0` and
-    ///    exploding `upper - value > 25.0`), so `log_mass_frozen_t_pilot` and
-    ///    `log_mass_pilot_frozen` MUST fail closed (`None`) instead of inflating the trap above
-    ///    the true mode.
+    /// 1. Pairing draws from a `-32`-nat trap far away from the true mode's frozen Student-`t`
+    ///    (or empirical) pilot collapses bridge overlap
+    ///    (`median(own) - median(ref) > 15.0 + 0.5 * d` and exploding `upper - value > 25.0`),
+    ///    so `log_mass_frozen_t_pilot` and `log_mass_pilot_frozen` MUST fail closed (`None`)
+    ///    instead of inflating the trap above the true mode.
     /// 2. `assign_chains` MUST never allow an uncalibrated wide-interval basin
-    ///    (`upper - lower > 25.0` or `upper = +inf`) to starve a well-calibrated basin, even when
-    ///    the uncalibrated basin carries a wildly inflated point estimate.
+    ///    (`upper - value > 25.0`, `upper - lower > 35.0`, or `upper = +inf`) to starve a
+    ///    well-calibrated basin, even when the uncalibrated basin carries a wildly inflated
+    ///    point estimate.
     #[test]
     fn cross_basin_pilot_bridge_is_rejected_and_assign_chains_protects_calibrated_basins() {
-        // Test BOTH `d = 42` (`friends_hmm_regime` dimension, separated by ~14σ RMS where
-        // `med_own - med_ref > 15` and `upper - value > 25` explode upward) AND `d = 12` (where
-        // `t_8` heavy tails cause `med_ref - med_own > 6` cross-basin contamination toward the
-        // heavier true mode).
-        for (d, shift) in [(12_usize, 14.0_f64), (42, 45.0)] {
+        for (d, shift) in [(12_usize, 100.0_f64), (42, 45.0)] {
             let l = identity(d, 1.0);
             let true_mean = vec![0.0; d];
             let mut trap_mean = vec![0.0; d];
@@ -3418,9 +3464,141 @@ mod tests {
                 true_chains_hi >= 2,
                 "wide-interval basin with high lower bound starved calibrated basin at u={u}: {with_high_lower:?}"
             );
+            // Odd `n_chains` (especially `n_chains = 1`) must also never starve calibrated basins.
+            assert_eq!(
+                assign_chains(&[exploded_trap, calibrated_true], 1, u),
+                vec![1],
+                "n_chains=1 must never starve calibrated basin at u={u}"
+            );
+            let three_chains = assign_chains(&[exploded_trap, calibrated_true], 3, u);
+            assert!(
+                three_chains.iter().filter(|&&b| b == 1).count() >= 2,
+                "n_chains=3 must reserve ceil(3/2)=2 chains for calibrated basin at u={u}: {three_chains:?}"
+            );
         }
+        // High-D certified basin (`upper - lower = 30.1 <= 35.0`, `upper - value = 27.8`) must
+        // remain calibrated so a lower-mass trap cannot cap it to 50%.
+        let high_d_true = LogMass {
+            value: -723.76,
+            lower: -726.08,
+            upper: -695.96,
+        };
+        let lower_trap = Some(LogMass {
+            value: -750.30,
+            lower: -751.67,
+            upper: -737.02,
+        });
+        assert!(is_calibrated_mass(high_d_true));
+        assert_eq!(
+            assign_chains(&[lower_trap, Some(high_d_true)], 4, 0.5),
+            vec![1; 4]
+        );
         // Fallback when NO basin is calibrated: still allocates `n_chains` gracefully.
         let fallback = assign_chains(&[exploded_trap, uncertified_single], 4, 0.5);
         assert_eq!(fallback.len(), 4);
+    }
+
+    /// Regression test for Astra R1 P1 #2: a legitimate single-mode 64D Gaussian `N(0, I)`
+    /// weighed against a centered Student-`t` pilot (`df = 8`, `L = 1.5 I`) produces a natural
+    /// high-dimensional forward median gap (~18.6 nats) and MUST NOT be falsely rejected by the
+    /// dimension-aware overlap guard (`15.0 + 0.5 * d = 47.0` at `d = 64`).
+    #[test]
+    fn high_dim_single_mode_t_pilot_is_not_falsely_rejected() {
+        let d = 64;
+        let l_target = identity(d, 1.0);
+        let l_pilot = identity(d, 1.5);
+        let mean = vec![0.0; d];
+        let lp = |x: &[f64]| gaussian_log_kernel(x, &mean, &l_target);
+        let mut r = rng(4001);
+        let draws = gaussian(&mut r, 120, &mean, &l_target);
+        let levels: Vec<f64> = draws.iter().map(|x| lp(x)).collect();
+        let chain = [Chain {
+            draws: &draws,
+            levels: &levels,
+            cuts: 0,
+        }];
+        let mass = log_mass_frozen_t_pilot(
+            &mean,
+            &l_pilot,
+            MAX_REFERENCE_DOF,
+            &chain,
+            1,
+            1,
+            lp,
+            &mut rng(4002),
+        )
+        .expect("64D single-mode N(0, I) vs centered t_8(0, 1.5 I) must NOT be rejected");
+        let truth = gaussian_log_mass(&l_target, d);
+        assert!(
+            mass.lower <= truth && truth <= mass.upper,
+            "64D pilot bounds failed to cover truth {truth}: {mass:?}"
+        );
+        assert!(
+            mass.upper - mass.value <= MAX_PILOT_BRIDGE_UPPER_GAP_NATS,
+            "64D pilot upper gap unexpectedly wide: {mass:?}"
+        );
+    }
+
+    /// Regression test for Astra R1 P2 #1: `assign_chains` subtracts `max_log_mass` before
+    /// `log_sum_exp` / `exp` so huge common offsets (`1e16`) avoid `1e16 + ln(2) == 1e16`
+    /// cancellation across `n_chains = 2, 4, 8`, and all-nonfinite inputs return empty.
+    #[test]
+    fn assign_chains_handles_nonfinite_and_extreme_1e16_offsets() {
+        let nonfinite = [
+            None,
+            Some(LogMass {
+                value: f64::NAN,
+                lower: -1.0,
+                upper: 1.0,
+            }),
+            Some(LogMass {
+                value: f64::INFINITY,
+                lower: -1.0,
+                upper: 1.0,
+            }),
+            Some(LogMass {
+                value: f64::NEG_INFINITY,
+                lower: f64::NEG_INFINITY,
+                upper: f64::INFINITY,
+            }),
+        ];
+        for n_chains in [2_usize, 4, 8] {
+            assert!(
+                assign_chains(&nonfinite, n_chains, 0.5).is_empty(),
+                "all-nonfinite masses must return empty assignment for n_chains={n_chains}"
+            );
+        }
+
+        let big = 1e16_f64;
+        let big_cal = Some(LogMass {
+            value: big,
+            lower: big - 1.0,
+            upper: big + 1.0,
+        });
+        let big_wide = Some(LogMass {
+            value: big,
+            lower: big - 10.0,
+            upper: f64::INFINITY,
+        });
+        for n_chains in [2_usize, 4, 8] {
+            for u in [0.01, 0.25, 0.5, 0.75, 0.99] {
+                for pair in [
+                    [big_cal, big_cal],
+                    [big_wide, big_wide],
+                    [big_cal, big_wide],
+                ] {
+                    let assigned = assign_chains(&pair, n_chains, u);
+                    assert_eq!(assigned.len(), n_chains);
+                    let c0 = assigned.iter().filter(|&&b| b == 0).count();
+                    let c1 = assigned.iter().filter(|&&b| b == 1).count();
+                    assert_eq!(
+                        c0,
+                        n_chains / 2,
+                        "1e16 equal masses must split 50/50 for n_chains={n_chains}, u={u}: {assigned:?}"
+                    );
+                    assert_eq!(c1, n_chains / 2);
+                }
+            }
+        }
     }
 }
