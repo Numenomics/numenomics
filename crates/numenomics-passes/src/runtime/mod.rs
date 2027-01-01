@@ -13,6 +13,7 @@ mod non_center;
 mod priors;
 
 use crate::helmert_collapse::helmert_conditional_redraw_moments;
+use crate::helmert_zero_mean::helmert_zero_mean_prior_sd;
 use bijectors::{VarBijector, resolve_var_bijector};
 pub use collapsed_core::{
     Pass4CollapsedCore1D, Pass4CollapsedGroup, Pass4CollapsedMu, Pass4ScalePrior1D,
@@ -83,7 +84,8 @@ fn build_posterior_facts(plan: &CompiledPlan, data: &BoundData) -> Facts {
         1 + plan.non_centerings.len()
             + plan.partial_centerings.len()
             + plan.thin_qr_rewrites.len()
-            + 2 * plan.helmert_collapses.len(),
+            + 2 * plan.helmert_collapses.len()
+            + plan.helmert_zero_means.len(),
     );
     notes.push(plan.explain(&data.dim_sizes));
     for nc in &plan.non_centerings {
@@ -98,6 +100,9 @@ fn build_posterior_facts(plan: &CompiledPlan, data: &BoundData) -> Facts {
     for hc in &plan.helmert_collapses {
         notes.push(format!("{PASS5_AUX_FACT_PREFIX}{}", hc.mu_eff_name));
         notes.push(format!("{PASS5_AUX_FACT_PREFIX}{}", hc.u_zs_name));
+    }
+    for hz in &plan.helmert_zero_means {
+        notes.push(format!("{PASS5_AUX_FACT_PREFIX}{}", hz.u_zs_name));
     }
     Facts {
         plate_count: plan.model.dims.len(),
@@ -117,6 +122,17 @@ struct HelmertBlock {
     u_zs_offset: usize,
     mu_0: ScalarParamRef,
     tau_0: ScalarParamRef,
+    sigma: ScalarParamRef,
+    non_centered_zs: bool,
+}
+
+/// Precomputed data-bound representation of one certified Pass 5 standalone Helmert `u - mean(u)`
+/// dead-mean elimination (`u = m * 1 + u_zs`, `m ~ N(0, sigma^2 / K)`).
+#[derive(Debug, Clone)]
+struct HelmertZeroMeanBlock {
+    group_name: String,
+    group_len: usize,
+    u_zs_offset: usize,
     sigma: ScalarParamRef,
     non_centered_zs: bool,
 }
@@ -275,6 +291,7 @@ pub struct FlatReconstructPlan {
     dense_gp_block_offsets: Vec<usize>,
     kronecker_gp_block_offsets: Vec<Option<usize>>,
     helmert_block_offsets: Vec<(usize, usize)>,
+    helmert_zero_mean_block_offsets: Vec<usize>,
     dynamic_block_offsets: Vec<usize>,
     conjugate_block_offsets: Vec<usize>,
     hmm_block_offsets: Vec<usize>,
@@ -375,6 +392,7 @@ pub struct ReducedPosterior {
     dense_gp_blocks: Vec<DenseGpBlock>,
     kronecker_gp_blocks: Vec<KroneckerGpBlock>,
     helmert_blocks: Vec<HelmertBlock>,
+    helmert_zero_mean_blocks: Vec<HelmertZeroMeanBlock>,
     nc_blocks: Vec<NonCenterBlock>,
     nc_obs: Vec<NonCenterObsFactor>,
     compiled_general: Option<LoweredDensity>,
@@ -485,6 +503,7 @@ impl ReducedPosterior {
             && plan.kronecker_gp_eliminations.is_empty()
             && plan.thin_qr_rewrites.is_empty()
             && plan.helmert_collapses.is_empty()
+            && plan.helmert_zero_means.is_empty()
             && plan.partial_centerings.is_empty();
         if can_try_specialized {
             match Self::bind_specialized(plan.clone(), data) {
@@ -629,6 +648,21 @@ impl ReducedPosterior {
                 non_centered_zs: hc.non_centered_zs,
             });
         }
+        let mut helmert_zero_mean_blocks = Vec::with_capacity(plan.helmert_zero_means.len());
+        for hz in &plan.helmert_zero_means {
+            let group_len = resolve_dim_len_checked(&plan.model, hz.plate_dim, &data.dim_sizes)?;
+            let &u_zs_offset = var_c_offset_map
+                .get(&hz.u_zs_var)
+                .ok_or_else(|| format!("missing state offset for `{}`", hz.u_zs_name))?;
+            let sigma = resolve_scalar_expr(&plan, hz.sigma, &var_c_offset_map, data)?;
+            helmert_zero_mean_blocks.push(HelmertZeroMeanBlock {
+                group_name: hz.group_name.clone(),
+                group_len,
+                u_zs_offset,
+                sigma,
+                non_centered_zs: hz.non_centered_zs,
+            });
+        }
 
         // Build `storage` for all surviving variables whenever all bijectors have
         // static/data bounds (used by `inverse_transform` and hybrid Pass 3/4 VJP).
@@ -693,6 +727,7 @@ impl ReducedPosterior {
             dense_gp_blocks,
             kronecker_gp_blocks,
             helmert_blocks,
+            helmert_zero_mean_blocks,
             nc_blocks,
             nc_obs: Vec::new(),
             compiled_general: Some(lowered),
@@ -1048,6 +1083,7 @@ impl ReducedPosterior {
             dense_gp_blocks,
             kronecker_gp_blocks: Vec::new(),
             helmert_blocks: Vec::new(),
+            helmert_zero_mean_blocks: Vec::new(),
             nc_blocks,
             nc_obs,
             compiled_general: None,
@@ -1591,6 +1627,39 @@ impl ReducedPosterior {
         Ok((mean_m, sd_m, mu_eff, u_zs))
     }
 
+    /// Computes exact independent marginal prior standard deviation and scaled contrast vector
+    /// `(sd_m, u_zs_scaled)` for Pass 5 standalone Helmert `u - mean(u)` dead-mean block
+    /// `block_idx` given unconstrained coordinates `q`.
+    ///
+    /// # Errors
+    /// Returns an error string if `q` has the wrong length, lies outside support,
+    /// or `block_idx` is out of range.
+    pub fn conditional_helmert_zero_mean_moments(
+        &self,
+        q: &[f64],
+        block_idx: usize,
+    ) -> Result<(f64, Vec<f64>), String> {
+        let (theta, _) = self.unconstrain_to_constrained(q)?;
+        let blk = self
+            .helmert_zero_mean_blocks
+            .get(block_idx)
+            .ok_or_else(|| format!("Helmert zero-mean block {block_idx} out of range"))?;
+        let sigma = blk.sigma.eval(&theta);
+        if !(sigma > 0.0 && sigma.is_finite()) {
+            return Err("Helmert zero-mean prior scale must be strictly positive".into());
+        }
+        if blk.group_len == 0 {
+            return Ok((0.0, Vec::new()));
+        }
+        let scale_u = if blk.non_centered_zs { sigma } else { 1.0 };
+        let u_zs: Vec<f64> = theta[blk.u_zs_offset..blk.u_zs_offset + blk.group_len]
+            .iter()
+            .map(|&v| scale_u * v)
+            .collect();
+        let sd_m = helmert_zero_mean_prior_sd(sigma, blk.group_len);
+        Ok((sd_m, u_zs))
+    }
+
     fn unconstrain_to_constrained_into(
         &self,
         q: &[f64],
@@ -1777,6 +1846,16 @@ impl ReducedPosterior {
             var_ranges.insert(blk.group_name.clone(), (u_off, blk.group_len));
         }
 
+        // 2a3d. Pass 5 certified standalone Helmert `u - mean(u)` dead-mean blocks (`u[K]`).
+        let mut helmert_zero_mean_block_offsets =
+            Vec::with_capacity(self.helmert_zero_mean_blocks.len());
+        for blk in &self.helmert_zero_mean_blocks {
+            let u_off = cursor;
+            cursor += blk.group_len;
+            helmert_zero_mean_block_offsets.push(u_off);
+            var_ranges.insert(blk.group_name.clone(), (u_off, blk.group_len));
+        }
+
         // 2a4. Pass 4 certified dynamic sparse Gaussian blocks (exact L^T triangular solve).
         let mut dynamic_block_offsets =
             Vec::with_capacity(self.plan.dynamic_block_eliminations.len());
@@ -1948,6 +2027,7 @@ impl ReducedPosterior {
             dense_gp_block_offsets,
             kronecker_gp_block_offsets,
             helmert_block_offsets,
+            helmert_zero_mean_block_offsets,
             dynamic_block_offsets,
             conjugate_block_offsets,
             hmm_block_offsets,
@@ -2182,6 +2262,28 @@ impl ReducedPosterior {
                 helmert_conditional_redraw_moments(mu_eff, mu_0, tau_0, sigma, blk.group_len);
             let m = mean_m + sd_m * rng.normal_f64();
             rest[mu_abs - plan.theta_buf_len] = mu_eff - m;
+            let u_rel = u_abs - plan.theta_buf_len;
+            let scale_u = if blk.non_centered_zs { sigma } else { 1.0 };
+            for g in 0..blk.group_len {
+                rest[u_rel + g] = m + scale_u * theta[blk.u_zs_offset + g];
+            }
+        }
+
+        // 2a3d. Exact independent Gaussian mean redraw `m ~ N(0, sigma^2 / K)` for Pass 5
+        // standalone Helmert `u - mean(u)` dead-mean elimination.
+        for (b_idx, (blk, &u_abs)) in self
+            .helmert_zero_mean_blocks
+            .iter()
+            .zip(&plan.helmert_zero_mean_block_offsets)
+            .enumerate()
+        {
+            let mut rng = ReconstructedBlock::HelmertZeroMean.stream(seed, b_idx);
+            if blk.group_len == 0 {
+                continue;
+            }
+            let sigma = blk.sigma.eval(theta);
+            let sd_m = helmert_zero_mean_prior_sd(sigma, blk.group_len);
+            let m = sd_m * rng.normal_f64();
             let u_rel = u_abs - plan.theta_buf_len;
             let scale_u = if blk.non_centered_zs { sigma } else { 1.0 };
             for g in 0..blk.group_len {
@@ -3050,6 +3152,24 @@ impl Posterior for ReducedPosterior {
             draw.values.insert(blk.group_name.clone(), u_vals);
         }
 
+        // 2a3d. Exact independent Gaussian mean redraw `m ~ N(0, sigma^2 / K)` for Pass 5
+        // standalone Helmert `u - mean(u)` dead-mean elimination
+        for (b_idx, blk) in self.helmert_zero_mean_blocks.iter().enumerate() {
+            let mut rng = ReconstructedBlock::HelmertZeroMean.stream(seed, b_idx);
+            if blk.group_len == 0 {
+                draw.values.insert(blk.group_name.clone(), Vec::new());
+                continue;
+            }
+            let sigma = blk.sigma.eval(&theta);
+            let sd_m = helmert_zero_mean_prior_sd(sigma, blk.group_len);
+            let m = sd_m * rng.normal_f64();
+            let scale_u = if blk.non_centered_zs { sigma } else { 1.0 };
+            let u_vals: Vec<f64> = (0..blk.group_len)
+                .map(|g| m + scale_u * theta[blk.u_zs_offset + g])
+                .collect();
+            draw.values.insert(blk.group_name.clone(), u_vals);
+        }
+
         // 2a4. Exact sparse Cholesky L^T conditional reconstruction for every Pass 4 dynamic block
         if !self.plan.dynamic_block_eliminations.is_empty() {
             let recon = self
@@ -3166,6 +3286,7 @@ enum ReconstructedBlock {
     NonGaussianConjugate = 8,
     KroneckerGp = 9,
     Helmert = 10,
+    HelmertZeroMean = 11,
 }
 
 /// Samples `ln(X)` where `X ~ Gamma(shape, rate = 1)` using exact Marsaglia–Tsang for

@@ -8,11 +8,12 @@
 //! - Rejects cyclic `Support` bound dependencies and stage violations (`Static < Data < Param < Draw`).
 
 use crate::expr::{
-    Atom, DensityKernel, ExprKind, ExprStore, HELMERT_COLLAPSED_PRIOR_KERNEL, LinOp, LinalgKernel,
-    Literal, MATRIX_INVERSE_KERNEL, MapOp, PARTIAL_CENTER_FWD_KERNEL, PARTIAL_CENTER_PRIOR_KERNEL,
-    QR_THIN_Q_KERNEL, QR_THIN_R_KERNEL, SCATTER_KERNEL, ScanOutput, THIN_QR_LOG_ABS_DET_INV_KERNEL,
-    THIN_QR_Q_AST_KERNEL, THIN_QR_R_AST_INV_KERNEL, VEC_LIKE_KERNEL, is_ode_kernel,
-    is_rk45_ode_kernel, parse_user_ode_kernel,
+    Atom, DensityKernel, ExprKind, ExprStore, HELMERT_COLLAPSED_PRIOR_KERNEL,
+    HELMERT_ZERO_MEAN_PRIOR_KERNEL, LinOp, LinalgKernel, Literal, MATRIX_INVERSE_KERNEL, MapOp,
+    PARTIAL_CENTER_FWD_KERNEL, PARTIAL_CENTER_PRIOR_KERNEL, QR_THIN_Q_KERNEL, QR_THIN_R_KERNEL,
+    SCATTER_KERNEL, ScanOutput, THIN_QR_LOG_ABS_DET_INV_KERNEL, THIN_QR_Q_AST_KERNEL,
+    THIN_QR_R_AST_INV_KERNEL, VEC_LIKE_KERNEL, is_ode_kernel, is_rk45_ode_kernel,
+    parse_user_ode_kernel,
 };
 use crate::factor::{DistFamily, DistModifier, Factor, FactorKind, FactorRole, PotentialRole};
 use crate::model::{Model, VarKind};
@@ -1799,7 +1800,7 @@ impl<'a> Checker<'a> {
         {
             return self.infer_qr_thin_call(kernel, &arg_tys, span);
         }
-        if kernel == HELMERT_COLLAPSED_PRIOR_KERNEL {
+        if kernel == HELMERT_COLLAPSED_PRIOR_KERNEL || kernel == HELMERT_ZERO_MEAN_PRIOR_KERNEL {
             return Ty::scalar_real(stage);
         }
         if kernel == PARTIAL_CENTER_FWD_KERNEL {

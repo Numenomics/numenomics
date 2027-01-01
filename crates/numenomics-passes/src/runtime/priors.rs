@@ -375,6 +375,7 @@ pub(super) fn certified_marginal_kernels(
             | CertWitness::FpStabilize(_)
             | CertWitness::ThinQr(_)
             | CertWitness::HelmertCollapse(_)
+            | CertWitness::HelmertZeroMean(_)
             | CertWitness::PartialCenter(_) => None,
         };
         if let Some((fid, kernel)) = entry

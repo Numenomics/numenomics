@@ -12,7 +12,7 @@ use std::sync::Arc;
 ///
 /// Bump it whenever a change to the pass stack alters the plan, or the reduced posterior bound from
 /// it, for an unchanged model and options.
-pub const COMPILER_ABI_VERSION: u32 = 14;
+pub const COMPILER_ABI_VERSION: u32 = 15;
 
 /// Default number of plans held by a [`PlanCache`].
 pub const DEFAULT_PLAN_CACHE_CAP: usize = 32;
@@ -148,6 +148,7 @@ fn plan_key(model: &Model, opts: CompileOptions) -> ContentHash {
         enable_kronecker_gp,
         enable_thin_qr,
         enable_helmert_collapse,
+        enable_helmert_zero_mean,
         enable_partial_centering,
         ablated,
     } = opts;
@@ -161,6 +162,7 @@ fn plan_key(model: &Model, opts: CompileOptions) -> ContentHash {
     enc.write_bool(enable_kronecker_gp);
     enc.write_bool(enable_thin_qr);
     enc.write_bool(enable_helmert_collapse);
+    enc.write_bool(enable_helmert_zero_mean);
     enc.write_bool(enable_partial_centering);
     enc.write_u32(ablated.bits());
     enc.write_slice(&source_fingerprint(model).0, |e, &b| e.write_tag(b));
@@ -252,6 +254,7 @@ model cache_test(y: real) {
         enc_old.write_bool(base_opts.enable_kronecker_gp);
         enc_old.write_bool(base_opts.enable_thin_qr);
         enc_old.write_bool(base_opts.enable_helmert_collapse);
+        enc_old.write_bool(base_opts.enable_helmert_zero_mean);
         enc_old.write_bool(base_opts.enable_partial_centering);
         enc_old.write_u32(base_opts.ablated.bits());
         enc_old.write_slice(&source_fingerprint(&model).0, |e, &b| e.write_tag(b));
@@ -274,6 +277,7 @@ model cache_test(y: real) {
             AblatablePass::KroneckerGp,
             AblatablePass::ThinQr,
             AblatablePass::HelmertCollapse,
+            AblatablePass::HelmertZeroMean,
             AblatablePass::PartialCenter,
         ] {
             let ab_opts = base_opts.with_ablated_pass(pass);

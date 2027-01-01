@@ -798,6 +798,9 @@ pub const THIN_QR_LOG_ABS_DET_INV_KERNEL: &str = "thin_qr.log_abs_det_inv";
 /// Registered kernel name for Helmert intercept-mean collapsed joint prior
 /// `N(mu_eff | mu_0, tau_0^2 + sigma^2 / K) * N(v | 0, sigma^2 I_{K-1})`.
 pub const HELMERT_COLLAPSED_PRIOR_KERNEL: &str = "helmert.intercept_mean_prior";
+/// Registered kernel name for standalone Helmert zero-mean contrast prior
+/// `N(v | 0, sigma^2 I_{K-1})` (`NumenomicsPPL.helmert_isoGaussian_factorization`).
+pub const HELMERT_ZERO_MEAN_PRIOR_KERNEL: &str = "helmert.zero_mean_prior";
 /// Registered kernel name for partial-centering forward diffeomorphism
 /// `theta[g] = mu_g + sigma_g^(alpha_g) * z[g]` (`NumenomicsPPL.partialCenterFwd`).
 pub const PARTIAL_CENTER_FWD_KERNEL: &str = "partial_center.fwd";

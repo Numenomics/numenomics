@@ -1263,7 +1263,8 @@ fn tool_num_explain(plans: &mut PlanCache, args: &Value) -> (Value, bool) {
                 || !plan.kronecker_gp_eliminations.is_empty()
                 || !plan.dynamic_block_eliminations.is_empty()
                 || !plan.conjugate_eliminations.is_empty()
-                || !plan.helmert_collapses.is_empty();
+                || !plan.helmert_collapses.is_empty()
+                || !plan.helmert_zero_means.is_empty();
             let next = match (
                 doc.get("orig_dim").and_then(Value::as_u64),
                 doc.get("reduced_dim").and_then(Value::as_u64),
@@ -2141,6 +2142,7 @@ fn tool_num_capabilities() -> (Value, bool) {
                     { "pass": 4, "name": "conjugate", "description": "Certified non-Gaussian conjugate marginalization (Beta-Binomial, Gamma-Poisson, Dirichlet-Multinomial)." },
                     { "pass": 5, "name": "thin_qr", "description": "Certified data-informed Stan-scaled thin-QR regression orthogonalization." },
                     { "pass": 5, "name": "helmert_collapse", "description": "Certified Helmert intercept-mean collapse with fiberwise conditional redraw." },
+                    { "pass": 5, "name": "helmert_zero_mean", "description": "Certified standalone Helmert u - mean(u) dead-mean elimination with exact prior mean redraw." },
                     { "pass": 5, "name": "partial_center", "description": "Certified data-informed per-group continuous partial centering." },
                     { "pass": 5, "name": "non_center_chart", "description": "Certified automatic Gaussian non-centering chart selection." },
                     { "pass": 6, "name": "bijectors", "description": "Constrained-to-unconstrained support bijectors." }

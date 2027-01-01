@@ -31,10 +31,10 @@ pub use tabular_io::{
 use atomic_write::write_atomic;
 use numenomics_cert::{
     AssumedEntry, AssumptionLedger, LedgerStatus, RECEIPT_SCHEMA_VERSION, RULE_FP_STABILIZE,
-    RULE_HELMERT_COLLAPSE, RULE_HMM_MARGINAL, RULE_KRONECKER_GP_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG,
-    RULE_LOGQUAD_BLOCK_DIAG_MV, RULE_LOGQUAD_MULTI_OBS_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG,
-    RULE_LOGQUAD_NC_BLOCK_DIAG_MV, RULE_NON_CENTER, RULE_PARTIAL_CENTER, RULE_THIN_QR,
-    VerificationReceipt,
+    RULE_HELMERT_COLLAPSE, RULE_HELMERT_ZERO_MEAN, RULE_HMM_MARGINAL, RULE_KRONECKER_GP_MARGINAL,
+    RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV, RULE_LOGQUAD_MULTI_OBS_BLOCK_DIAG,
+    RULE_LOGQUAD_NC_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG_MV, RULE_NON_CENTER,
+    RULE_PARTIAL_CENTER, RULE_THIN_QR, VerificationReceipt,
 };
 use numenomics_lower::{
     AUDIT_TOL, DEFAULT_POWER_SCALE_ALPHA, EngineMeta, InferenceMode, LooResult, NumFit,
@@ -1372,6 +1372,21 @@ pub fn plan_to_mermaid(plan: &CompiledPlan, dim_sizes: &BTreeMap<String, usize>)
         prev = id;
     }
 
+    for hz in &plan.helmert_zero_means {
+        step += 1;
+        let id = format!("P5HZM_{step}");
+        let target = escape_mermaid_label(&hz.group_name);
+        let theorem = escape_mermaid_label(&hz.certificate.theorem);
+        let digest_hex = hz.certificate.digest.to_hex();
+        let short_digest = short_hex(&digest_hex);
+        let _ = writeln!(
+            out,
+            "  {id}[\"Pass 5: HelmertZeroMean {target}<br/>{theorem} ({short_digest})\"]"
+        );
+        let _ = writeln!(out, "  {prev} --> {id}");
+        prev = id;
+    }
+
     for pc in &plan.partial_centerings {
         step += 1;
         let id = format!("P5PC_{step}");
@@ -1581,6 +1596,7 @@ fn collect_explain_decisions(plan: &CompiledPlan) -> Vec<Value> {
     let mut conj_iter = plan.conjugate_eliminations.iter();
     let mut qr_iter = plan.thin_qr_rewrites.iter();
     let mut hc_iter = plan.helmert_collapses.iter();
+    let mut hz_iter = plan.helmert_zero_means.iter();
     let mut pc_iter = plan.partial_centerings.iter();
     let mut nc_iter = plan.non_centerings.iter();
     plan.decisions
@@ -1634,6 +1650,9 @@ fn collect_explain_decisions(plan: &CompiledPlan) -> Vec<Value> {
                     }
                     (5, RULE_HELMERT_COLLAPSE) => {
                         hc_iter.next().map(|item| item.certificate.digest.to_hex())
+                    }
+                    (5, RULE_HELMERT_ZERO_MEAN) => {
+                        hz_iter.next().map(|item| item.certificate.digest.to_hex())
                     }
                     (5, RULE_PARTIAL_CENTER) => {
                         pc_iter.next().map(|item| item.certificate.digest.to_hex())

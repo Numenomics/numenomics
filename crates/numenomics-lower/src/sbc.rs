@@ -44,7 +44,7 @@ pub const JOINT_LOG_LIK_NAME: &str = "joint_log_lik";
 ///
 /// Bump it whenever a change to the simulation loop, tie-breaking, tracked quantities, or
 /// statistics alters the report for a fixed model, data, and configuration.
-pub const SBC_ABI_VERSION: u32 = 6;
+pub const SBC_ABI_VERSION: u32 = 7;
 
 /// Configuration for [`run_sbc`].
 #[derive(Debug, Clone)]

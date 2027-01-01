@@ -29,12 +29,13 @@ use numenomics_ir::{CompiledDensity, ProgramScratch};
 use numenomics_model::{
     Atom, BijectorKind, Bounds, Density, DensityKernel, DimId, DistFamily, DistModifier, Dtype,
     ExprId, ExprKind, Factor, FactorId, FactorKind, GpKernel, HELMERT_COLLAPSED_PRIOR_KERNEL,
-    LinOp, LinalgKernel, Literal, MATRIX_INVERSE_KERNEL, MapOp, Model, ODE_RK45_DEFAULT_ATOL,
-    ODE_RK45_DEFAULT_MAX_STEPS, ODE_RK45_DEFAULT_RTOL, ODE_RK45_LOTKA_VOLTERRA,
-    ODE_RK45_ONE_COMP_MM, ODE_RK45_SIR, PARTIAL_CENTER_FWD_KERNEL, PARTIAL_CENTER_PRIOR_KERNEL,
-    QR_THIN_Q_KERNEL, QR_THIN_R_KERNEL, ReduceOp, SCATTER_KERNEL, ScanOutput, Support,
-    THIN_QR_LOG_ABS_DET_INV_KERNEL, THIN_QR_Q_AST_KERNEL, THIN_QR_R_AST_INV_KERNEL,
-    VEC_LIKE_KERNEL, VarDecl, VarId, VarKind, expr_uses_plate_index, project_broadcast_flat_index,
+    HELMERT_ZERO_MEAN_PRIOR_KERNEL, LinOp, LinalgKernel, Literal, MATRIX_INVERSE_KERNEL, MapOp,
+    Model, ODE_RK45_DEFAULT_ATOL, ODE_RK45_DEFAULT_MAX_STEPS, ODE_RK45_DEFAULT_RTOL,
+    ODE_RK45_LOTKA_VOLTERRA, ODE_RK45_ONE_COMP_MM, ODE_RK45_SIR, PARTIAL_CENTER_FWD_KERNEL,
+    PARTIAL_CENTER_PRIOR_KERNEL, QR_THIN_Q_KERNEL, QR_THIN_R_KERNEL, ReduceOp, SCATTER_KERNEL,
+    ScanOutput, Support, THIN_QR_LOG_ABS_DET_INV_KERNEL, THIN_QR_Q_AST_KERNEL,
+    THIN_QR_R_AST_INV_KERNEL, VEC_LIKE_KERNEL, VarDecl, VarId, VarKind, expr_uses_plate_index,
+    project_broadcast_flat_index,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{FRAC_1_SQRT_2, LN_2, PI};
@@ -6494,6 +6495,56 @@ impl<'a> LowerCtx<'a> {
                 Expr::c(-g_f * HALF_LN_2PI) - Expr::c(g_f) * sigma.ln() - Expr::c(0.5) * sum_sq / s2
             };
             let total = self.builder.bind(&(lp_mu + lp_v))?;
+            return Ok(SymTensor::scalar(total));
+        }
+        if kernel == HELMERT_ZERO_MEAN_PRIOR_KERNEL {
+            if args.len() != 2 && args.len() != 3 {
+                return Err(format!(
+                    "`{HELMERT_ZERO_MEAN_PRIOR_KERNEL}` expects 2 or 3 args, got {}",
+                    args.len()
+                ));
+            }
+            let u_zs = self.lower_expr(args[0])?;
+            let sigma = self.lower_expr(args[1])?.as_scalar()?.clone();
+            let non_centered_zs = if args.len() == 3 {
+                let flag = self
+                    .lower_expr(args[2])?
+                    .as_scalar()?
+                    .as_const()
+                    .ok_or_else(|| {
+                        format!(
+                            "`{HELMERT_ZERO_MEAN_PRIOR_KERNEL}` 3rd arg must be a static constant"
+                        )
+                    })?;
+                flag != 0.0
+            } else {
+                false
+            };
+            let k = u_zs.data.len();
+            if k <= 1 {
+                let guard = if sigma.as_const().is_some() {
+                    Expr::c(0.0)
+                } else {
+                    sigma.apply(UnOp::AssertPosFinite)
+                };
+                let total = self.builder.bind(&guard)?;
+                return Ok(SymTensor::scalar(total));
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let g_f = (k - 1) as f64;
+            let sum_sq = sum_exprs(u_zs.data.into_iter().map(Expr::square).collect());
+            let lp_v = if non_centered_zs {
+                let guard = if sigma.as_const().is_some() {
+                    Expr::c(0.0)
+                } else {
+                    sigma.apply(UnOp::AssertPosFinite)
+                };
+                guard + Expr::c(-g_f * HALF_LN_2PI) - Expr::c(0.5) * sum_sq
+            } else {
+                let s2 = self.builder.bind(&sigma.clone().square())?;
+                Expr::c(-g_f * HALF_LN_2PI) - Expr::c(g_f) * sigma.ln() - Expr::c(0.5) * sum_sq / s2
+            };
+            let total = self.builder.bind(&lp_v)?;
             return Ok(SymTensor::scalar(total));
         }
         if kernel == PARTIAL_CENTER_FWD_KERNEL {

@@ -18,12 +18,13 @@ use crate::tensor::{
 };
 use numenomics_model::{
     Atom, DensityKernel, DimId, DistFamily, DistModifier, Dtype, Evaluator, ExprId, ExprKind,
-    FactorKind, FaultKind, GpKernel, HELMERT_COLLAPSED_PRIOR_KERNEL, Layout, LinOp, LinalgKernel,
-    Literal, MATRIX_INVERSE_KERNEL, MapOp, Model, Outcome, PARTIAL_CENTER_FWD_KERNEL,
-    PARTIAL_CENTER_PRIOR_KERNEL, PotentialRole, QR_THIN_Q_KERNEL, QR_THIN_R_KERNEL, SCATTER_KERNEL,
-    ScanOutput, Size, SourceSpan, Support, THIN_QR_LOG_ABS_DET_INV_KERNEL, THIN_QR_Q_AST_KERNEL,
-    THIN_QR_R_AST_INV_KERNEL, VEC_LIKE_KERNEL, VarId, VarKind, VarLayout, expr_uses_plate_index,
-    infer_expr_dims, is_ode_kernel, parse_user_ode_kernel, project_broadcast_flat_index,
+    FactorKind, FaultKind, GpKernel, HELMERT_COLLAPSED_PRIOR_KERNEL,
+    HELMERT_ZERO_MEAN_PRIOR_KERNEL, Layout, LinOp, LinalgKernel, Literal, MATRIX_INVERSE_KERNEL,
+    MapOp, Model, Outcome, PARTIAL_CENTER_FWD_KERNEL, PARTIAL_CENTER_PRIOR_KERNEL, PotentialRole,
+    QR_THIN_Q_KERNEL, QR_THIN_R_KERNEL, SCATTER_KERNEL, ScanOutput, Size, SourceSpan, Support,
+    THIN_QR_LOG_ABS_DET_INV_KERNEL, THIN_QR_Q_AST_KERNEL, THIN_QR_R_AST_INV_KERNEL,
+    VEC_LIKE_KERNEL, VarId, VarKind, VarLayout, expr_uses_plate_index, infer_expr_dims,
+    is_ode_kernel, parse_user_ode_kernel, project_broadcast_flat_index,
 };
 use std::collections::BTreeMap;
 
@@ -2169,6 +2170,49 @@ impl<'a> EvalContext<'a> {
                             }
                         };
                         Ok(Tensor::scalar(Scalar::Real(lp_mu + lp_v)))
+                    } else if kernel.0 == HELMERT_ZERO_MEAN_PRIOR_KERNEL {
+                        if args.len() != 2 && args.len() != 3 {
+                            return Err(Outcome::Fault {
+                                site,
+                                kind: FaultKind::DimensionMismatch,
+                                message: format!(
+                                    "`{HELMERT_ZERO_MEAN_PRIOR_KERNEL}` expects 2 or 3 arguments, got {}",
+                                    args.len()
+                                ),
+                            });
+                        }
+                        let u_zs_t = self.eval_expr_inner(args[0], custom_kernel.as_deref_mut())?;
+                        let u_zs = u_zs_t.to_f64_vec(site)?;
+                        let sigma = self
+                            .eval_expr_inner(args[1], custom_kernel.as_deref_mut())?
+                            .to_scalar(site)?
+                            .as_f64(site)?;
+                        let non_centered_zs = args.len() == 3
+                            && self
+                                .eval_expr_inner(args[2], custom_kernel.as_deref_mut())?
+                                .to_scalar(site)?
+                                .as_f64(site)?
+                                != 0.0;
+                        if !(sigma > 0.0 && sigma.is_finite()) {
+                            return Err(Outcome::OutsideSupport);
+                        }
+                        let k = u_zs.len();
+                        let lp_v = if k <= 1 {
+                            0.0
+                        } else {
+                            let ln_2pi = (2.0 * std::f64::consts::PI).ln();
+                            #[allow(clippy::cast_precision_loss)]
+                            let g_f = (k - 1) as f64;
+                            let sum_sq: f64 = u_zs.iter().map(|v| v * v).sum();
+                            if non_centered_zs {
+                                -0.5 * g_f * ln_2pi - 0.5 * sum_sq
+                            } else {
+                                -0.5 * g_f * ln_2pi
+                                    - g_f * sigma.ln()
+                                    - 0.5 * sum_sq / (sigma * sigma)
+                            }
+                        };
+                        Ok(Tensor::scalar(Scalar::Real(lp_v)))
                     } else if kernel.0 == PARTIAL_CENTER_FWD_KERNEL {
                         if args.len() < 4 {
                             return Err(Outcome::Fault {

@@ -10,6 +10,9 @@ use crate::fp_stabilize::{FpStabilizeRewrite, stabilize_fp_expressions};
 use crate::helmert_collapse::{
     HelmertCollapseRewrite, helmert_collapse_one_with_data_and_centering,
 };
+use crate::helmert_zero_mean::{
+    HelmertZeroMeanRewrite, helmert_zero_mean_one_with_data_and_centering,
+};
 use crate::hmm_marginal::{HmmEmissionArgSpec, HmmMarginalElimination, eliminate_hmm_marginal};
 use crate::kronecker_gp::{
     KroneckerGpDecline, KroneckerGpElimination, collect_kronecker_gp_referenced_vars,
@@ -99,6 +102,8 @@ pub enum AblatablePass {
     HelmertCollapse = 1 << 15,
     /// Pass 5: data-informed continuous per-group partial centering.
     PartialCenter = 1 << 16,
+    /// Pass 5: standalone Helmert `u - mean(u)` dead-mean elimination.
+    HelmertZeroMean = 1 << 17,
 }
 
 impl AblatablePass {
@@ -114,6 +119,7 @@ impl AblatablePass {
         Self::Conjugate,
         Self::ThinQr,
         Self::HelmertCollapse,
+        Self::HelmertZeroMean,
         Self::PartialCenter,
         Self::NonCenter,
         Self::AffinePeel,
@@ -137,6 +143,7 @@ impl AblatablePass {
             Self::Conjugate => "conjugate",
             Self::ThinQr => "thin_qr",
             Self::HelmertCollapse => "helmert_collapse",
+            Self::HelmertZeroMean => "helmert_zero_mean",
             Self::PartialCenter => "partial_center",
             Self::NonCenter => "non_center",
             Self::AffinePeel => "affine_peel",
@@ -160,7 +167,11 @@ impl AblatablePass {
             | Self::DynamicBlock
             | Self::Markov
             | Self::Conjugate => 4,
-            Self::ThinQr | Self::HelmertCollapse | Self::PartialCenter | Self::NonCenter => 5,
+            Self::ThinQr
+            | Self::HelmertCollapse
+            | Self::HelmertZeroMean
+            | Self::PartialCenter
+            | Self::NonCenter => 5,
             Self::HoistInvDiv | Self::SparseRows | Self::BatchedMvNormal | Self::CheckElision => 6,
         }
     }
@@ -192,6 +203,7 @@ impl AblatablePass {
             "conjugate" => Ok(Self::Conjugate),
             "thin_qr" | "qr" => Ok(Self::ThinQr),
             "helmert_collapse" | "helmert" => Ok(Self::HelmertCollapse),
+            "helmert_zero_mean" | "zero_mean" => Ok(Self::HelmertZeroMean),
             "partial_center" | "partial_centering" => Ok(Self::PartialCenter),
             "non_center" | "noncenter" => Ok(Self::NonCenter),
             "affine_peel" => Ok(Self::AffinePeel),
@@ -299,6 +311,9 @@ pub struct CompileOptions {
     /// Enables certified Pass 5 Helmert intercept-mean collapse (`pudding@8c71b251`,
     /// `NumenomicsPPL.helmert_interceptMean_collapse_fiberwise`).
     pub enable_helmert_collapse: bool,
+    /// Enables certified Pass 5 standalone Helmert `u - mean(u)` dead-mean elimination
+    /// (`pudding@8c71b251`, `NumenomicsPPL.helmert_isoGaussian_factorization`).
+    pub enable_helmert_zero_mean: bool,
     /// Enables certified Pass 5 data-informed continuous per-group partial centering
     /// (`alpha_g in [0, 1]`) when concrete data is supplied via [`compile_plan_with_data`]
     /// (`pudding@8c71b251`, `NumenomicsPPL.partialCenter_hierarchical_sound`).
@@ -317,6 +332,7 @@ impl Default for CompileOptions {
             enable_kronecker_gp: true,
             enable_thin_qr: true,
             enable_helmert_collapse: true,
+            enable_helmert_zero_mean: true,
             enable_partial_centering: true,
             ablated: AblatedPasses::EMPTY,
         }
@@ -359,6 +375,13 @@ impl CompileOptions {
         self
     }
 
+    /// Returns a copy of these options with [`Self::enable_helmert_zero_mean`] set.
+    #[must_use]
+    pub const fn with_helmert_zero_mean(mut self, enable: bool) -> Self {
+        self.enable_helmert_zero_mean = enable;
+        self
+    }
+
     /// Returns a copy of these options with [`Self::enable_partial_centering`] set.
     #[must_use]
     pub const fn with_partial_centering(mut self, enable: bool) -> Self {
@@ -392,6 +415,7 @@ impl CompileOptions {
             AblatablePass::DynamicBlock => self.enable_dynamic_block,
             AblatablePass::ThinQr => self.enable_thin_qr,
             AblatablePass::HelmertCollapse => self.enable_helmert_collapse,
+            AblatablePass::HelmertZeroMean => self.enable_helmert_zero_mean,
             AblatablePass::PartialCenter => self.enable_partial_centering,
             _ => true,
         }
@@ -472,6 +496,8 @@ pub struct CompiledPlan {
     pub thin_qr_rewrites: Vec<ThinQrRewrite>,
     /// Certified Pass 5 Helmert intercept-mean collapses applied in order.
     pub helmert_collapses: Vec<HelmertCollapseRewrite>,
+    /// Certified Pass 5 standalone Helmert `u - mean(u)` dead-mean eliminations applied in order.
+    pub helmert_zero_means: Vec<HelmertZeroMeanRewrite>,
     /// Certified Pass 5 continuous per-group partial centerings (`alpha_g in [0, 1]`) applied in order.
     pub partial_centerings: Vec<PartialCenterRewrite>,
     /// Certified Pass 5 automatic Gaussian non-centerings applied in order.
@@ -508,6 +534,7 @@ impl CompiledPlan {
                 + self.conjugate_eliminations.len()
                 + self.thin_qr_rewrites.len()
                 + self.helmert_collapses.len()
+                + self.helmert_zero_means.len()
                 + self.partial_centerings.len()
                 + self.non_centerings.len(),
         );
@@ -652,6 +679,16 @@ impl CompiledPlan {
                 certificate: &hc.certificate,
             });
         }
+        for hz in &self.helmert_zero_means {
+            steps.push(PlanCertificateStep {
+                pass: 5,
+                target: Cow::Borrowed(&hz.group_name),
+                family: "Helmert zero-mean elimination",
+                evidence: &hz.rewrite.evidence,
+                post: &hz.rewrite.post,
+                certificate: &hz.certificate,
+            });
+        }
         for pc in &self.partial_centerings {
             steps.push(PlanCertificateStep {
                 pass: 5,
@@ -763,6 +800,10 @@ impl CompiledPlan {
             verify_helmert_wrapper_matches_cert(step_pre, hc)?;
             step_pre = &hc.rewrite.post;
         }
+        for hz in &self.helmert_zero_means {
+            verify_helmert_zero_mean_wrapper_matches_cert(step_pre, hz)?;
+            step_pre = &hz.rewrite.post;
+        }
         for pc in &self.partial_centerings {
             verify_partial_center_wrapper_matches_cert(step_pre, pc)?;
             step_pre = &pc.rewrite.post;
@@ -822,7 +863,7 @@ impl CompiledPlan {
             "non-deduplicating Matheron GP reconstruction enabled"
         } else if has_gauss_elim {
             "exact conditional reconstruction enabled"
-        } else if !self.helmert_collapses.is_empty() {
+        } else if !self.helmert_collapses.is_empty() || !self.helmert_zero_means.is_empty() {
             "Helmert exact conditional redraw enabled"
         } else if !self.partial_centerings.is_empty() || !self.thin_qr_rewrites.is_empty() {
             "certified Pass 5 reparameterization reconstruction enabled"
@@ -953,6 +994,7 @@ pub fn compile_black_box(model: &Model) -> Result<CompiledPlan, PassError> {
             enable_kronecker_gp: false,
             enable_thin_qr: false,
             enable_helmert_collapse: false,
+            enable_helmert_zero_mean: false,
             enable_partial_centering: false,
             ablated: AblatedPasses::EMPTY,
         },
@@ -990,6 +1032,7 @@ fn compile_with_passes(
     let mut dense_gp_cert_declines = Vec::new();
     let mut thin_qr_rewrites = Vec::new();
     let mut helmert_collapses = Vec::new();
+    let mut helmert_zero_means = Vec::new();
     let mut partial_centerings = Vec::new();
     let mut non_centerings = Vec::new();
 
@@ -1543,6 +1586,29 @@ fn compile_with_passes(
                 helmert_collapses.push(hc);
             }
         }
+        if opts.is_pass_enabled(AblatablePass::HelmertZeroMean) {
+            let mut hz_done = nc_done.clone();
+            for &vid in &db_all_refs {
+                if !hz_done.contains(&vid) {
+                    hz_done.push(vid);
+                }
+            }
+            while let Some(hz) = helmert_zero_mean_one_with_data_and_centering(
+                &current,
+                &hz_done,
+                &reserved_names,
+                data,
+                opts.is_pass_enabled(AblatablePass::PartialCenter),
+                &mut decisions,
+            )? {
+                opts.admit(&hz.rewrite, &hz.certificate)?;
+                hz_done.push(hz.u_zs_var);
+                nc_done.push(hz.u_zs_var);
+                decisions.push(hz.rewrite.explain.clone());
+                current = hz.rewrite.post.clone();
+                helmert_zero_means.push(hz);
+            }
+        }
         if opts.is_pass_enabled(AblatablePass::PartialCenter)
             && let Some(bound_data) = data
         {
@@ -1619,6 +1685,7 @@ fn compile_with_passes(
         dense_gp_cert_declines,
         thin_qr_rewrites,
         helmert_collapses,
+        helmert_zero_means,
         partial_centerings,
         non_centerings,
         bijectors,
@@ -2610,6 +2677,70 @@ fn verify_helmert_wrapper_matches_cert(
         return Err(CertError::InvalidHelmertCollapse(format!(
             "HelmertCollapseRewrite `({}, {})` post bindings or reconstruction kernel diverge from witness",
             hc.intercept_name, hc.group_name
+        )));
+    }
+    Ok(())
+}
+
+fn verify_helmert_zero_mean_wrapper_matches_cert(
+    step_pre: &Density<Constrained>,
+    hz: &HelmertZeroMeanRewrite,
+) -> Result<(), CertError> {
+    let CertWitness::HelmertZeroMean(w) = &hz.certificate.witness else {
+        return Err(CertError::InvalidHelmertZeroMean(format!(
+            "HelmertZeroMeanRewrite `{}` does not carry a HelmertZeroMeanWitness",
+            hz.group_name
+        )));
+    };
+    let Some(group_name) = lookup_var_name(step_pre, w.group_var) else {
+        return Err(CertError::InvalidHelmertZeroMean(
+            "group_var missing from step pre-density".into(),
+        ));
+    };
+    let Some(plate_dim_name) = lookup_dim_name(step_pre, w.plate_dim) else {
+        return Err(CertError::InvalidHelmertZeroMean(
+            "plate_dim missing from step pre-density".into(),
+        ));
+    };
+    if hz.group_var != w.group_var
+        || hz.group_name != group_name
+        || hz.plate_dim != w.plate_dim
+        || hz.plate_dim_name != plate_dim_name
+        || hz.u_zs_var != w.u_zs_var
+        || hz.group_prior_factor != w.group_prior_factor
+        || hz.sigma != w.sigma
+        || hz.collapsed_prior_factor != w.collapsed_prior_factor
+        || hz.non_centered_zs != w.non_centered_zs
+    {
+        return Err(CertError::InvalidHelmertZeroMean(format!(
+            "HelmertZeroMeanRewrite `{}` wrapper fields diverge from certified witness",
+            hz.group_name
+        )));
+    }
+    let post = &hz.rewrite.post;
+    let u_zs_ok = post.state_vars.iter().any(|v| {
+        v.id == hz.u_zs_var
+            && v.name == hz.u_zs_name
+            && v.kind == numenomics_model::VarKind::Param
+            && v.ty.stage == numenomics_model::Stage::Param
+            && v.init.is_none()
+            && v.ty.dims.as_slice() == [hz.plate_dim]
+            && v.ty.support == Support::ZeroSum(hz.plate_dim)
+    });
+    let recon_ok = matches!(
+        &hz.rewrite.reconstruct.kind,
+        KernelKind::HelmertZeroMeanPriorDraw {
+            group_var,
+            u_zs_var,
+            plate_dim,
+        } if *group_var == w.group_var
+            && *u_zs_var == w.u_zs_var
+            && *plate_dim == w.plate_dim
+    );
+    if !u_zs_ok || !recon_ok {
+        return Err(CertError::InvalidHelmertZeroMean(format!(
+            "HelmertZeroMeanRewrite `{}` post bindings or reconstruction kernel diverge from witness",
+            hz.group_name
         )));
     }
     Ok(())
