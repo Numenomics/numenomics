@@ -1465,23 +1465,180 @@ fn is_strictly_unimodal_scout(
     basins.len() == 1 && !pruned_basins.iter().any(|b| b.converged)
 }
 
-/// Exact local Laplace log-evidence proxy at `x` using central-difference Hessian `-H(x)`:
-/// - When `-H(x)` is positive definite (`cholesky_f64` succeeds), returns the exact Gaussian
-///   log-mass `lp(x) + 0.5 * g(x)^T (-H)^{-1} g(x) - 0.5 * ln det(-H)` (exact to numerical
-///   precision for any correlated Gaussian at any offset `x`). When `cap_newton_quad` is `true`
-///   (used for the donor), caps `g^T (-H)^{-1} g` at `2 * d` so non-quadratic donor curvature can
-///   never inflate donor mass; when `false` (used for the candidate), leaves the Newton correction
-///   uncapped so off-mode candidate starts never understate candidate mass.
-/// - When `-H(x)` has a few indefinite directions (e.g. heteroscedastic SEM curvature), returns
-///   the positive-spectrum regularized Laplace proxy `lp(x) - 0.5 * sum_j ln(max(eig_j, floor))`.
+/// Detailed output from central-difference local Hessian Laplace evaluation.
+#[derive(Clone, Copy, Debug)]
+struct LocalLaplaceDetail {
+    log_z: f64,
+    is_spd: bool,
+    n_neg: usize,
+}
+
+/// Deterministic 16-probe Gaussian importance-sampling lower bound around the local SPD Laplace
+/// mode `x_mode = x + P^{-1} g0` with `P = L L^T`.
+///
+/// Exact to machine precision on any Gaussian (`lp(x_mode + L^{-T} z) + 0.5 ||z||^2 == lp_peak`),
+/// while recovering heavy-tailed mass (e.g. Student-t / Cauchy) where point Gaussian Laplace at
+/// the mode underestimates true posterior volume.
 #[allow(clippy::cast_precision_loss)]
-fn local_laplace_log_mass(
+fn candidate_spd_is_log_mass(
+    eval_grad: &mut dyn FnMut(&[f64], &mut [f64]) -> f64,
+    exhausted: &dyn Fn() -> bool,
+    x_mode: &[f64],
+    chol: &[f64],
+    log_det_p: f64,
+) -> Option<f64> {
+    const N_PROBES: usize = 16;
+    let d = x_mode.len();
+    let mut rng = numenomics_core::rng::Substream::new(
+        0x4C41_504C_4143_4549_u64,
+        PhaseDomain::Pilot,
+        d as u32,
+        0,
+    );
+    let mut z = vec![0.0_f64; d];
+    let mut u = vec![0.0_f64; d];
+    let mut y = vec![0.0_f64; d];
+    let mut g_tmp = vec![0.0_f64; d];
+    let mut log_weights = Vec::with_capacity(N_PROBES);
+    for _ in 0..N_PROBES {
+        if exhausted() {
+            return None;
+        }
+        rng.fill_normal_f64(&mut z);
+        // Solve `L^T u = z` by backward substitution.
+        for i in (0..d).rev() {
+            let mut sum = z[i];
+            for k in (i + 1)..d {
+                sum -= chol[k * d + i] * u[k];
+            }
+            let diag = chol[i * d + i];
+            if !diag.is_finite() || diag.abs() <= 1e-15 {
+                return None;
+            }
+            u[i] = sum / diag;
+        }
+        let mut z_sq = 0.0_f64;
+        for i in 0..d {
+            y[i] = x_mode[i] + u[i];
+            z_sq += z[i] * z[i];
+        }
+        if !y.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        let lp_y = eval_grad(&y, &mut g_tmp);
+        if exhausted() {
+            return None;
+        }
+        if lp_y.is_finite() {
+            log_weights.push(lp_y + 0.5 * z_sq);
+        }
+    }
+    if log_weights.is_empty() {
+        return None;
+    }
+    let max_lw = log_weights
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
+    let mean_exp: f64 =
+        log_weights.iter().map(|&w| (w - max_lw).exp()).sum::<f64>() / (log_weights.len() as f64);
+    let log_z_is = max_lw + mean_exp.ln() - 0.5 * log_det_p;
+    log_z_is.is_finite().then_some(log_z_is)
+}
+
+/// Preconditioned Barzilai-Borwein backtracking gradient ascent (`<= 25` steps) used when a
+/// candidate's initial settled mean has indefinite `-H(x)`. Heavy-tailed off-mode starts (such as
+/// Student-t `df = 1..10` at `k = 20..40`) climb directly to their strictly SPD local mode, while
+/// unbounded Heywood singularities (`sigma -> 0`) sink deeper into vanishing volume.
+#[allow(clippy::cast_precision_loss)]
+fn climb_candidate_mode_bb(
+    eval_grad: &mut dyn FnMut(&[f64], &mut [f64]) -> f64,
+    exhausted: &dyn Fn() -> bool,
+    x0: &[f64],
+    scales: &[f64],
+) -> Option<Vec<f64>> {
+    const MAX_STEPS: usize = 25;
+    const MAX_BT: usize = 14;
+    let d = x0.len();
+    let s: Vec<f64> = scales.iter().map(|&v| v.clamp(1e-4, 1e2)).collect();
+    let mut x = x0.to_vec();
+    let mut gx = vec![0.0_f64; d];
+    let mut lp = eval_grad(&x, &mut gx);
+    if exhausted() || !lp.is_finite() || !gx.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let mut gy: Vec<f64> = gx.iter().zip(&s).map(|(&g, &si)| g * si).collect();
+    let init_norm = gy.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let mut step = 1.0 / init_norm.max(1.0);
+    let mut xn = vec![0.0_f64; d];
+    let mut gxn = vec![0.0_f64; d];
+    for _ in 0..MAX_STEPS {
+        if exhausted() {
+            return None;
+        }
+        let gn2: f64 = gy.iter().map(|v| v * v).sum();
+        if !gn2.is_finite() || gn2 < 1e-10 {
+            break;
+        }
+        let mut accepted = false;
+        for _ in 0..MAX_BT {
+            if exhausted() {
+                return None;
+            }
+            for i in 0..d {
+                xn[i] = x[i] + step * s[i] * gy[i];
+            }
+            if !xn.iter().all(|v| v.is_finite()) {
+                step *= 0.5;
+                continue;
+            }
+            let lpn = eval_grad(&xn, &mut gxn);
+            if exhausted() {
+                return None;
+            }
+            if lpn.is_finite() && gxn.iter().all(|v| v.is_finite()) && lpn > lp + 1e-4 * step * gn2
+            {
+                let mut sy = 0.0_f64;
+                let mut ss = 0.0_f64;
+                for i in 0..d {
+                    let gyn_i = gxn[i] * s[i];
+                    let dy_i = (xn[i] - x[i]) / s[i];
+                    let dg_i = gy[i] - gyn_i;
+                    sy += dy_i * dg_i;
+                    ss += dy_i * dy_i;
+                    gy[i] = gyn_i;
+                }
+                x.copy_from_slice(&xn);
+                gx.copy_from_slice(&gxn);
+                lp = lpn;
+                if sy > 1e-16 && ss.is_finite() {
+                    step = (ss / sy).clamp(1e-8, 1e4);
+                } else {
+                    step = (step * 2.0).min(1e4);
+                }
+                accepted = true;
+                break;
+            }
+            step *= 0.5;
+        }
+        if !accepted {
+            break;
+        }
+    }
+    Some(x)
+}
+
+/// Core central-difference Hessian Laplace evaluation returning SPD status and negative-eigenvalue
+/// count alongside `log_z`.
+#[allow(clippy::cast_precision_loss)]
+fn eval_local_laplace_detail(
     eval_grad: &mut dyn FnMut(&[f64], &mut [f64]) -> f64,
     exhausted: &dyn Fn() -> bool,
     x: &[f64],
     scales: &[f64],
     cap_newton_quad: bool,
-) -> Option<f64> {
+    allow_non_spd: bool,
+) -> Option<LocalLaplaceDetail> {
     let d = x.len();
     if d == 0 || d > COLLAPSED_LAPLACE_MAX_DIM || exhausted() {
         return None;
@@ -1537,13 +1694,30 @@ fn local_laplace_log_mass(
         } else {
             raw_quad
         };
-        let log_z = lp0 + 0.5 * quad - 0.5 * log_det_p;
-        log_z.is_finite().then_some(log_z)
+        let mut log_z = lp0 + 0.5 * quad - 0.5 * log_det_p;
+        if !cap_newton_quad {
+            let x_mode: Vec<f64> = x.iter().zip(&delta).map(|(&xi, &di)| xi + di).collect();
+            if x_mode.iter().all(|v| v.is_finite())
+                && let Some(is_z) =
+                    candidate_spd_is_log_mass(eval_grad, exhausted, &x_mode, &chol, log_det_p)
+            {
+                log_z = log_z.max(is_z);
+            }
+        }
+        log_z.is_finite().then_some(LocalLaplaceDetail {
+            log_z,
+            is_spd: true,
+            n_neg: 0,
+        })
     } else {
+        if !allow_non_spd {
+            return None;
+        }
         let (vals, _vecs) = crate::linalg::sym_eig(&p, d);
         if !vals.iter().all(|v| v.is_finite()) {
             return None;
         }
+        let n_neg = vals.iter().filter(|&&v| v <= 1e-8).count();
         let pos_min = vals
             .iter()
             .copied()
@@ -1556,8 +1730,42 @@ fn local_laplace_log_mass(
         };
         let log_det_p: f64 = vals.iter().map(|&v| v.max(floor).ln()).sum();
         let log_z = lp0 - 0.5 * log_det_p;
-        log_z.is_finite().then_some(log_z)
+        log_z.is_finite().then_some(LocalLaplaceDetail {
+            log_z,
+            is_spd: false,
+            n_neg,
+        })
     }
+}
+
+/// Exact local Laplace log-evidence proxy at `x` using central-difference Hessian `-H(x)`:
+/// - When `-H(x)` is positive definite (`cholesky_f64` succeeds), returns the Gaussian Laplace
+///   log-mass `lp(x) + 0.5 * g(x)^T (-H)^{-1} g(x) - 0.5 * ln det(-H)` (exact to numerical
+///   precision for any correlated Gaussian at any offset `x`). When `cap_newton_quad` is `true`
+///   (donor evaluation), caps `g^T (-H)^{-1} g` at `2 * d` so non-quadratic donor curvature can
+///   never inflate donor mass; when `false` (candidate evaluation), leaves the Newton correction
+///   uncapped and takes the maximum against a 16-probe Gaussian IS check around the local mode so
+///   off-mode or heavy-tailed candidates never understate candidate mass.
+/// - When `-H(x)` is NOT positive definite: returns the conservative regularized Laplace proxy
+///   `lp(x) - 0.5 * sum_j ln(max(eig_j, floor))` for donor evaluations (`cap_newton_quad = true`),
+///   and **fails closed (`None`)** for candidate evaluations (`cap_newton_quad = false`) so a
+///   non-SPD candidate cannot have its local mass understated by dropping the Newton term.
+fn local_laplace_log_mass(
+    eval_grad: &mut dyn FnMut(&[f64], &mut [f64]) -> f64,
+    exhausted: &dyn Fn() -> bool,
+    x: &[f64],
+    scales: &[f64],
+    cap_newton_quad: bool,
+) -> Option<f64> {
+    eval_local_laplace_detail(
+        eval_grad,
+        exhausted,
+        x,
+        scales,
+        cap_newton_quad,
+        cap_newton_quad,
+    )
+    .map(|res| res.log_z)
 }
 
 /// Detect and schedule warmup-only rescues for strict-minority chains trapped in a
@@ -1760,12 +1968,12 @@ fn augment_plan_with_collapsed_singularity_rescues(
                 .total_cmp(&(med_lps[b] - ref_lp).abs())
         })
         .unwrap_or(donors[0]);
-    let Some(donor_z) = (if let (Some(eval_fn), Some(d_mean), Some(d_scales)) = (
+    let Some(donor_detail) = (if let (Some(eval_fn), Some(d_mean), Some(d_scales)) = (
         eval_grad.as_deref_mut(),
         chain_means[donor_ref_idx].as_deref(),
         chain_scales[donor_ref_idx].as_deref(),
     ) {
-        local_laplace_log_mass(eval_fn, exhausted, d_mean, d_scales, true)
+        eval_local_laplace_detail(eval_fn, exhausted, d_mean, d_scales, true, true)
     } else {
         None
     }) else {
@@ -1774,18 +1982,59 @@ fn augment_plan_with_collapsed_singularity_rescues(
 
     let mut flagged = Vec::new();
     for idx in candidates {
-        let confirmed_deficit = if let (Some(eval_fn), Some(c_mean), Some(c_scales)) = (
-            eval_grad.as_deref_mut(),
-            chain_means[idx].as_deref(),
-            chain_scales[idx].as_deref(),
-        ) && let Some(cand_z) =
-            local_laplace_log_mass(eval_fn, exhausted, c_mean, c_scales, false)
-        {
-            (donor_z - cand_z) >= COLLAPSED_SINGULARITY_MASS_DEFICIT_NATS
-        } else {
-            false
+        let Some(eval_fn) = eval_grad.as_deref_mut() else {
+            break;
         };
-        if confirmed_deficit {
+        let (Some(c_mean), Some(c_scales)) =
+            (chain_means[idx].as_deref(), chain_scales[idx].as_deref())
+        else {
+            continue;
+        };
+        let cand_z = if donor_detail.is_spd {
+            // When the donor bulk is strictly SPD, fail closed immediately on any non-SPD
+            // candidate via `local_laplace_log_mass(..., cap_newton_quad = false)`.
+            let Some(z) = local_laplace_log_mass(eval_fn, exhausted, c_mean, c_scales, false)
+            else {
+                continue;
+            };
+            z
+        } else {
+            let Some(init_detail) =
+                eval_local_laplace_detail(eval_fn, exhausted, c_mean, c_scales, false, true)
+            else {
+                continue;
+            };
+            if init_detail.is_spd {
+                init_detail.log_z
+            } else {
+                // Non-SPD candidate against an already-indefinite bulk (e.g. bilinear SEM or
+                // heavy-tailed bulk): climb via preconditioned Barzilai-Borwein ascent (`<= 25`
+                // steps) so heavy-tailed off-mode starts (e.g. Student-t `df = 1..10`, `k = 20..40`)
+                // reach their SPD mode and get exact SPD + IS mass. If the climbed point is still
+                // non-SPD, fail closed unless `<= 5%` of eigenvalues are negative AND climbing did
+                // NOT increase `log Z` (confirming a vanishing-volume singularity rather than a
+                // heavy tail climbing toward a mode).
+                let Some(x_climbed) = climb_candidate_mode_bb(eval_fn, exhausted, c_mean, c_scales)
+                else {
+                    continue;
+                };
+                let Some(climbed_detail) = eval_local_laplace_detail(
+                    eval_fn, exhausted, &x_climbed, c_scales, false, true,
+                ) else {
+                    continue;
+                };
+                if climbed_detail.is_spd {
+                    climbed_detail.log_z
+                } else if climbed_detail.n_neg * 20 > d.max(20)
+                    || climbed_detail.log_z > init_detail.log_z + 1.0
+                {
+                    continue;
+                } else {
+                    init_detail.log_z.max(climbed_detail.log_z)
+                }
+            }
+        };
+        if (donor_detail.log_z - cand_z) >= COLLAPSED_SINGULARITY_MASS_DEFICIT_NATS {
             flagged.push(idx);
         }
     }
@@ -7303,5 +7552,286 @@ mod tests {
         // Healthy chains 0 and 1 remain untouched.
         assert!((states[0].final_step_size() - 0.26).abs() < 1e-12);
         assert!((states[1].final_step_size() - 0.28).abs() < 1e-12);
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn local_laplace_log_mass_off_mode_newton_cap_and_non_spd_fail_closed() {
+        // 1. Direct off-mode Gaussian check (`d = 8`, `prec = 1600`, `offset = 50.0`,
+        //    `x = [5.0 / 40.0; 8]` so `g^T P^{-1} g = d * 25 = 200.0 >> 2 * d = 16.0`):
+        //    - `cap_newton_quad = false` (candidate) recovers the exact uncapped `log Z`.
+        //    - `cap_newton_quad = true` (donor) caps the Newton term at `2 * d`.
+        let d = 8_usize;
+        let prec = 1600.0_f64;
+        let offset = 50.0_f64;
+        let x = vec![5.0 / prec.sqrt(); d];
+        let scales = vec![prec.sqrt().recip(); d];
+        let mut gauss_eval = |q: &[f64], g: &mut [f64]| -> f64 {
+            let mut sq = 0.0_f64;
+            for (gi, &qi) in g.iter_mut().zip(q) {
+                sq += qi * qi;
+                *gi = -prec * qi;
+            }
+            offset - 0.5 * prec * sq
+        };
+        let exact_log_z = offset - 0.5 * (d as f64) * prec.ln();
+        let lp0 = offset - 0.5 * (d as f64) * 25.0;
+        let capped_expected = lp0 + 0.5 * (2.0 * d as f64) - 0.5 * (d as f64) * prec.ln();
+
+        let cand_z = local_laplace_log_mass(&mut gauss_eval, &|| false, &x, &scales, false)
+            .expect("SPD Gaussian candidate must succeed");
+        let donor_z = local_laplace_log_mass(&mut gauss_eval, &|| false, &x, &scales, true)
+            .expect("SPD Gaussian donor must succeed");
+        assert!(
+            (cand_z - exact_log_z).abs() < 1e-4,
+            "uncapped candidate Laplace must recover exact log Z={exact_log_z:.4}, got {cand_z:.4}"
+        );
+        assert!(
+            (donor_z - capped_expected).abs() < 1e-4,
+            "capped donor Laplace must cap g^T P^-1 g at 2*d (expected {capped_expected:.4}), got {donor_z:.4}"
+        );
+        assert!(
+            cand_z - donor_z > 90.0,
+            "candidate uncapped log Z must exceed 2*d-capped donor log Z on off-mode start"
+        );
+
+        // 2. Non-SPD point (heavy-tailed Student-t `df = 5` at `k = 20`, radial eigenvalue < 0):
+        //    - `cap_newton_quad = false` (candidate) MUST fail closed (`None`).
+        //    - `cap_newton_quad = true` (donor) returns the conservative regularized proxy.
+        let df = 5.0_f64;
+        let x_tail = vec![20.0 / prec.sqrt(); d];
+        let mut t_eval = |q: &[f64], g: &mut [f64]| -> f64 {
+            let r2: f64 = q.iter().map(|v| v * v).sum();
+            let u = prec * r2 / df;
+            let coeff = -((df + d as f64) / df) * prec / (1.0 + u);
+            for (gi, &qi) in g.iter_mut().zip(q) {
+                *gi = coeff * qi;
+            }
+            -0.5 * (df + d as f64) * (1.0 + u).ln()
+        };
+        assert!(
+            local_laplace_log_mass(&mut t_eval, &|| false, &x_tail, &scales, false).is_none(),
+            "non-SPD candidate evaluation must fail closed (None)"
+        );
+        assert!(
+            local_laplace_log_mass(&mut t_eval, &|| false, &x_tail, &scales, true).is_some(),
+            "non-SPD donor evaluation returns conservative regularized proxy"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+    fn collapsed_singularity_rescue_rejects_heavy_tailed_student_t_off_mode_starts() {
+        // Opus R3 exact reproduction: 3 unit-Gaussian bulk chains + 1 narrow Student-t mode
+        // (`d = 24`, `prec = 1600`, 32-step warmup) at `df in {5, 10}`, `k in {20, 40}`, equal-mass
+        // (`Delta = 0`) and `e^5` (~150x) heavier (`Delta = +5`) across 10 seeds each -> MUST
+        // produce 0/10 false rescues on every configuration. Also verifies non-SPD Student-t bulk
+        // + non-SPD Student-t narrow mode gives 0 false rescues via BB mode climb + IS mass.
+        fn ln_gamma_half_int(two_x: usize) -> f64 {
+            let mut acc = if two_x.is_multiple_of(2) {
+                0.0
+            } else {
+                0.5 * std::f64::consts::PI.ln()
+            };
+            let mut cur = if two_x.is_multiple_of(2) { 2 } else { 1 };
+            while cur < two_x {
+                acc += (0.5 * cur as f64).ln();
+                cur += 2;
+            }
+            acc
+        }
+
+        struct ShiftedStudentTTarget {
+            dim: usize,
+            df: f64,
+            prec: f64,
+            offset_lp: f64,
+            center_shift: f64,
+        }
+        impl Target for ShiftedStudentTTarget {
+            fn dim(&self) -> usize {
+                self.dim
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                let sq: f64 = x
+                    .iter()
+                    .enumerate()
+                    .map(|(j, &v)| {
+                        let diff = if j == 0 { v - self.center_shift } else { v };
+                        diff * diff
+                    })
+                    .sum();
+                let u = self.prec * sq / self.df;
+                self.offset_lp - 0.5 * (self.df + self.dim as f64) * (1.0 + u).ln()
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                let mut sq = 0.0_f64;
+                for (j, &v) in x.iter().enumerate() {
+                    let diff = if j == 0 { v - self.center_shift } else { v };
+                    sq += diff * diff;
+                }
+                let u = self.prec * sq / self.df;
+                let coeff = -((self.df + self.dim as f64) / self.df) * self.prec / (1.0 + u);
+                for (j, (g, &v)) in grad.iter_mut().zip(x).enumerate() {
+                    let diff = if j == 0 { v - self.center_shift } else { v };
+                    *g = coeff * diff;
+                }
+                self.offset_lp - 0.5 * (self.df + self.dim as f64) * (1.0 + u).ln()
+            }
+        }
+
+        struct UnitGaussTarget(usize);
+        impl Target for UnitGaussTarget {
+            fn dim(&self) -> usize {
+                self.0
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                -0.5 * x.iter().map(|v| v * v).sum::<f64>()
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                for (g, &v) in grad.iter_mut().zip(x) {
+                    *g = -v;
+                }
+                self.log_density(x)
+            }
+        }
+
+        let d = 24_usize;
+        let prec = 1600.0_f64;
+        let metric = LowRankDiagMetric::diagonal(&vec![1.0; d]);
+        let cfg = NutsConfig::default();
+        let log_z_gauss = 0.5 * (d as f64) * (2.0 * std::f64::consts::PI).ln();
+
+        let run_chain = |target: &dyn Target, chain_id: u32, init: &[f64], seed: u64| {
+            let mut eval = CascadeTargetEval::new(target, None, &[]);
+            let starts: [&[f64]; 1] = [init];
+            let mut st =
+                init_pooled_chain_with_metric(&mut eval, d, chain_id, seed, &cfg, &starts, &metric)
+                    .expect("init chain");
+            let _ = run_pooled_warmup_window_stats_until(
+                &mut st,
+                &mut eval,
+                &metric,
+                0,
+                32,
+                0,
+                32,
+                0,
+                seed,
+                &cfg,
+                |_, _| {},
+                || false,
+            )
+            .expect("warmup window");
+            st
+        };
+
+        let bulk_target = UnitGaussTarget(d);
+        let bulk_init = vec![0.1_f64; d];
+        for df_int in [5_usize, 10] {
+            let df = df_int as f64;
+            let log_z_t_unnorm = 0.5 * (d as f64) * (std::f64::consts::PI * df / prec).ln()
+                + ln_gamma_half_int(df_int)
+                - ln_gamma_half_int(df_int + d);
+            for log_mass_delta in [0.0_f64, 5.0] {
+                let offset = (log_z_gauss - log_z_t_unnorm) + log_mass_delta;
+                let narrow_target = ShiftedStudentTTarget {
+                    dim: d,
+                    df,
+                    prec,
+                    offset_lp: offset,
+                    center_shift: 100.0,
+                };
+                for init_k in [20.0_f64, 40.0] {
+                    let mut narrow_init = vec![init_k / prec.sqrt(); d];
+                    narrow_init[0] += 100.0;
+                    for seed in 0..10_u64 {
+                        let states = vec![
+                            run_chain(&bulk_target, 0, &bulk_init, 1000 + seed),
+                            run_chain(&bulk_target, 1, &bulk_init, 1000 + seed),
+                            run_chain(&narrow_target, 2, &narrow_init, 1000 + seed),
+                            run_chain(&bulk_target, 3, &bulk_init, 1000 + seed),
+                        ];
+                        let mut two_well = |x: &[f64], grad: &mut [f64]| -> f64 {
+                            if x[0] >= 50.0 {
+                                narrow_target.log_density_grad(x, grad)
+                            } else {
+                                bulk_target.log_density_grad(x, grad)
+                            }
+                        };
+                        let mut plan: Vec<Option<(usize, Vec<f64>)>> = vec![None; 4];
+                        augment_plan_with_collapsed_singularity_rescues(
+                            &states,
+                            &metric,
+                            &mut plan,
+                            true,
+                            123 + seed,
+                            1,
+                            Some(&mut two_well),
+                            &|| false,
+                        );
+                        assert!(
+                            plan.iter().all(Option::is_none),
+                            "Gaussian bulk + Student-t narrow mode (df={df_int}, k={init_k}, delta={log_mass_delta}, seed={seed}) must NEVER be falsely rescued"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Also test non-SPD Student-t bulk (`df = 5`, `k = 20`) + non-SPD Student-t narrow mode
+        // (`df = 5`, `prec = 1600`, `k = 20, 40`, equal-mass and +5 heavier): BB mode climb +
+        // 16-probe IS must recover the narrow mode's true mass and produce 0 false rescues!
+        let df5 = 5.0_f64;
+        let bulk_t = ShiftedStudentTTarget {
+            dim: d,
+            df: df5,
+            prec: 1.0,
+            offset_lp: 0.0,
+            center_shift: 0.0,
+        };
+        let bulk_t_init = vec![1.0_f64; d];
+        for log_mass_delta in [0.0_f64, 5.0] {
+            let offset = 0.5 * (d as f64) * prec.ln() + log_mass_delta;
+            let narrow_t = ShiftedStudentTTarget {
+                dim: d,
+                df: df5,
+                prec,
+                offset_lp: offset,
+                center_shift: 100.0,
+            };
+            for init_k in [20.0_f64, 40.0] {
+                let mut narrow_init = vec![init_k / prec.sqrt(); d];
+                narrow_init[0] += 100.0;
+                let states = vec![
+                    run_chain(&bulk_t, 0, &bulk_t_init, 42),
+                    run_chain(&bulk_t, 1, &bulk_t_init, 42),
+                    run_chain(&narrow_t, 2, &narrow_init, 42),
+                    run_chain(&bulk_t, 3, &bulk_t_init, 42),
+                ];
+                let mut two_well = |x: &[f64], grad: &mut [f64]| -> f64 {
+                    if x[0] >= 50.0 {
+                        narrow_t.log_density_grad(x, grad)
+                    } else {
+                        bulk_t.log_density_grad(x, grad)
+                    }
+                };
+                let mut plan: Vec<Option<(usize, Vec<f64>)>> = vec![None; 4];
+                augment_plan_with_collapsed_singularity_rescues(
+                    &states,
+                    &metric,
+                    &mut plan,
+                    true,
+                    123,
+                    1,
+                    Some(&mut two_well),
+                    &|| false,
+                );
+                assert!(
+                    plan.iter().all(Option::is_none),
+                    "Student-t bulk + Student-t narrow mode (k={init_k}, delta={log_mass_delta}) must NEVER be falsely rescued"
+                );
+            }
+        }
     }
 }
