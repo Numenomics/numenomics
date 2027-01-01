@@ -69,8 +69,14 @@ use crate::par::{par_for_each_mut, par_map};
 use crate::sampling::{self, StreamTag};
 use crate::target::Target;
 
-/// Largest dimension for which basins are explored: weighing one takes about `d² / 10` draws.
+/// Largest dimension for which basins are explored unconditionally: weighing one takes about
+/// `d² / 10` draws.
 pub(super) const MAX_EXPLORED_DIM: usize = 80;
+
+/// Extended dimension cap for basin exploration strictly when Phase-0 scout flags
+/// multimodality (so unimodal high-D targets in `(MAX_EXPLORED_DIM, 128]` pay zero
+/// basin-exploration overhead).
+pub(super) const MAX_MULTIMODAL_EXPLORED_DIM: usize = 128;
 
 /// Explorers that start tempered, to leave the traps closest to the origin.
 const N_TEMPERED: usize = 6;
@@ -83,7 +89,7 @@ const N_DISPERSED: usize = 12;
 /// indices are launched on escalation.
 const STAGE_A_DISPERSED: [usize; 4] = [0, 3, 6, 7];
 /// Explorers that start at a scouted basin.
-const MAX_SCOUTED: usize = 8;
+pub(super) const MAX_SCOUTED: usize = 8;
 /// Transitions of the first round that find the typical set, settle under the local diagonal
 /// metric, screen, and follow.
 const APPROACH_STEPS: usize = 35;

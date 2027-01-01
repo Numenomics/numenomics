@@ -240,6 +240,24 @@ pub struct PromotedFisherMetric {
     pub min_damped_eig: f64,
     /// Maximum damped generalized eigenvalue `max_i φ(λ_i) ∈ [lo, hi]`.
     pub max_damped_eig: f64,
+    /// Maximum raw generalized eigenvalue `max_i λ_i` of the Fisher pencil `(F, B)`.
+    pub max_raw_gen_eig: f64,
+    /// Fraction of raw generalized eigenvalues whose powered value `λ_i^γ` exceeded `hi`.
+    pub hi_clipped_frac: f64,
+}
+
+impl PromotedFisherMetric {
+    /// Returns `true` when the dense Fisher pencil `(F, B)` shows severe bimodal or
+    /// nonlinear curvature mismatch (`Cov(q)` and `Cov(g)^{-1}` disagreeing by orders of
+    /// magnitude and saturating the upper spectral clamp `hi`). For any unimodal affine
+    /// Gaussian (regardless of condition number), `F ≈ B` so all `λ_i ≈ 1` and this is `false`.
+    #[must_use]
+    pub fn has_severe_pencil_mismatch(&self) -> bool {
+        !self.max_raw_gen_eig.is_finite()
+            || !self.hi_clipped_frac.is_finite()
+            || self.max_raw_gen_eig > 512.0
+            || self.hi_clipped_frac >= 0.25
+    }
 }
 
 /// Result of executing [`run_capped_warmup_schedule`] (mirrors `WarmupResult` in Lean).
@@ -942,12 +960,23 @@ pub fn promote_metric_with_fisher_damping(
         inv_mass_to_low_rank_metric(&damped.inv_mass, dim)?
     };
 
+    let max_raw_gen_eig = damped.raw_gen_eigs.iter().copied().fold(0.0_f64, f64::max);
+    let hi_clipped = damped
+        .raw_gen_eigs
+        .iter()
+        .filter(|&&lam| !lam.is_finite() || lam.max(0.0).powf(cfg.gamma) > cfg.hi)
+        .count();
+    #[allow(clippy::cast_precision_loss)]
+    let hi_clipped_frac = hi_clipped as f64 / (dim as f64);
+
     Some(PromotedFisherMetric {
         metric,
         shrinkage_alpha: shrunk.alpha,
         n_samples: shrunk.n_samples,
         min_damped_eig: min_eig,
         max_damped_eig: max_eig,
+        max_raw_gen_eig,
+        hi_clipped_frac,
     })
 }
 
@@ -1142,12 +1171,23 @@ pub fn fit_whitened_fisher_damped_metric(
         inv_mass_to_low_rank_metric(&inv_mass_orig, dim)?
     };
 
+    let max_raw_gen_eig = damped.raw_gen_eigs.iter().copied().fold(0.0_f64, f64::max);
+    let hi_clipped = damped
+        .raw_gen_eigs
+        .iter()
+        .filter(|&&lam| !lam.is_finite() || lam.max(0.0).powf(cfg.gamma) > cfg.hi)
+        .count();
+    #[allow(clippy::cast_precision_loss)]
+    let hi_clipped_frac = hi_clipped as f64 / (dim as f64);
+
     Some(PromotedFisherMetric {
         metric,
         shrinkage_alpha: shrunk_v.alpha,
         n_samples: n,
         min_damped_eig: min_eig,
         max_damped_eig: max_eig,
+        max_raw_gen_eig,
+        hi_clipped_frac,
     })
 }
 
