@@ -1774,6 +1774,7 @@ pub(super) fn explore_basins<T: Target + Sync>(
             for spare in members.split_off(members.len().min(EXPLORERS_PER_BASIN)) {
                 members[0].starts += spare.starts;
             }
+            let prior_draws = members.first().map_or(0, |e| e.draws.len());
             // Promote the prior round's evaluation draws into `group_draws` on EVERY round
             // `round >= 1` before collecting a fresh post-metric-refit, post-settling evaluation
             // batch (zero reuse of draws that fitted the pooled metric or decided continuation).
@@ -1781,12 +1782,16 @@ pub(super) fn explore_basins<T: Target + Sync>(
                 e.promote_draws_to_group_prefix();
             }
             // Fork a 2nd auxiliary explorer in surviving non-forked singleton basins that could not
-            // yet be weighed (`basin.mass.is_none()`, e.g., high-dimensional singletons whose
-            // cross-basin pilot was rejected and whose single chain lacks `2*(d+2)` draws to split),
-            // so cross-fit `value` guides `assign_chains` accurately without spawning redundant fork
-            // pairs on already-weighed low-dimensional curved ridges. Marked `from_fork = true` so
-            // `weigh` keeps `upper = +inf` and never claims a certified drop from fork-derived evidence.
-            if members.len() == 1 && !members[0].from_fork && basin.mass.is_none() && !run.spent() {
+            // yet be weighed or have fewer draws than `draws_to_weigh(d, 1)`, so cross-fit `value`
+            // replaces under-sampled single-chain half-splitting or single-pilot bridging without
+            // spawning redundant forks on already well-sampled low-dimensional curved ridges.
+            // Marked `from_fork = true` so `weigh` keeps `upper = +inf` and never claims a
+            // certified drop from fork-derived evidence.
+            if members.len() == 1
+                && !members[0].from_fork
+                && (basin.mass.is_none() || prior_draws < draws_to_weigh(d, 1))
+                && !run.spent()
+            {
                 let fork_lane = next_lane;
                 next_lane += 1;
                 if let Some(forked) =
