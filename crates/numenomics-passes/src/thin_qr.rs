@@ -414,25 +414,41 @@ pub fn stan_scaled_thin_qr(
         f64::INFINITY
     };
     let cond_est = frob_cond.max(diag_cond);
-    for j1 in 0..p {
-        for j2 in (j1 + 1)..p {
-            let corr =
-                if col_stds[j1] > 1e-12 * col_norms[j1] && col_stds[j2] > 1e-12 * col_norms[j2] {
-                    let mut cov = 0.0;
-                    for i in 0..n {
-                        cov += (x[i * p + j1] - col_means[j1]) * (x[i * p + j2] - col_means[j2]);
-                    }
-                    (cov / (col_stds[j1] * col_stds[j2])).abs()
-                } else if col_norms[j1] > 0.0 && col_norms[j2] > 0.0 {
-                    let mut dot = 0.0;
-                    for i in 0..n {
-                        dot += x[i * p + j1] * x[i * p + j2];
-                    }
-                    (dot / (col_norms[j1] * col_norms[j2])).abs()
-                } else {
-                    0.0
-                };
-            max_abs_col_corr = max_abs_col_corr.max(corr);
+    // Accumulate all pairs while the row is hot. For pairs with a
+    // constant column use the original cosine similarity convention.
+    let centered: Vec<_> = (0..p).map(|j| col_stds[j] > 1e-12 * col_norms[j]).collect();
+    let mut products = vec![0.0; p * p];
+    let mut deviations = vec![0.0; p];
+    for row in x.chunks_exact(p) {
+        for j in 0..p {
+            deviations[j] = row[j] - col_means[j];
+        }
+        for j in 0..p {
+            let sums = &mut products[j * p..][..p];
+            if centered[j] {
+                for k in j + 1..p {
+                    sums[k] += if centered[k] {
+                        deviations[j] * deviations[k]
+                    } else {
+                        row[j] * row[k]
+                    };
+                }
+            } else {
+                for k in j + 1..p {
+                    sums[k] += row[j] * row[k];
+                }
+            }
+        }
+    }
+    for j in 0..p {
+        for k in j + 1..p {
+            let norms = if centered[j] && centered[k] {
+                &col_stds
+            } else {
+                &col_norms
+            };
+            max_abs_col_corr =
+                max_abs_col_corr.max((products[j * p + k] / (norms[j] * norms[k])).abs());
         }
     }
 

@@ -587,6 +587,7 @@ pub(crate) fn lower_post_constrained(
     }
     theta_and_jac.push(sum_exprs(fwd_jac_terms));
     let forward_map = fwd_ctx.builder.finish_vector_map(&theta_and_jac)?;
+    drop(fwd_ctx.vars);
 
     // 5. Lower all `deterministic_vars` in topological dependency order (using plate-free
     //    vectorized `nc.loc` / `nc.scale` for Pass 5 non-centered bindings).
@@ -637,6 +638,9 @@ pub(crate) fn lower_post_constrained(
                 SymTensor::from_vec(lv.dims.clone(), lv.shape.clone(), slots),
             );
         }
+        // The constrained reconstruction sees exactly the same data. Move
+        // the cached decompositions across builders without copying Q.
+        nc_ctx.thin_qr_cache = std::mem::take(&mut ctx.thin_qr_cache);
         let mut nc_jac_terms = Vec::new();
         for &idx in &det_topo_order {
             let dv = &density.deterministic_vars[idx];
@@ -646,6 +650,7 @@ pub(crate) fn lower_post_constrained(
                 nc_jac_terms.extend(jac_terms);
             }
         }
+        ctx.thin_qr_cache = nc_ctx.thin_qr_cache;
         let mut slices = Vec::with_capacity(
             plan.non_centerings.len() + plan.partial_centerings.len() + plan.thin_qr_rewrites.len(),
         );
@@ -887,6 +892,10 @@ pub(crate) fn lower_post_constrained(
     }
 
     let always_outside_support = ctx.always_outside_support;
+    // After lowering, only the builder owns live inputs. Release the
+    // symbolic design and decomposition before allocating optimizer scratch.
+    drop(ctx.vars);
+    drop(ctx.thin_qr_cache);
     let compiled = ctx.builder.finish()?;
     Ok(LoweredDensity {
         compiled,
@@ -1897,6 +1906,8 @@ struct LowerCtx<'a> {
     /// compute QR exactly once per design matrix and enforce the same rank & condition-number
     /// checks at bind time as at compile time.
     thin_qr_cache: BTreeMap<ExprId, (Vec<DimId>, Vec<usize>, ThinQrDesignReport)>,
+    /// Plate dimension and vector of predicted values by row-dot site.
+    row_products: BTreeMap<ExprId, (DimId, Vec<Expr>)>,
     always_outside_support: bool,
 }
 
@@ -1968,11 +1979,15 @@ impl<'a> LowerCtx<'a> {
                     vars.insert(dv.id, SymTensor::from_vec(dv.ty.dims.clone(), shape, exprs));
                 }
                 Dtype::Real => {
+                    let converted;
                     let raw = if let Some(rv) = data.reals.get(&dv.name) {
-                        rv.clone()
+                        rv
                     } else if let Some(iv) = data.ints.get(&dv.name) {
                         #[allow(clippy::cast_precision_loss)]
-                        iv.iter().map(|&v| v as f64).collect()
+                        {
+                            converted = iv.iter().map(|&v| v as f64).collect::<Vec<_>>();
+                            &converted
+                        }
                     } else {
                         return Err(format!("missing real data `{}`", dv.name));
                     };
@@ -1992,7 +2007,7 @@ impl<'a> LowerCtx<'a> {
                     if !raw.is_empty() && raw.iter().all(|v| v.is_finite() && *v > 0.0) {
                         positive_data_vars.insert(dv.id);
                     }
-                    let exprs: Vec<Expr> = raw.into_iter().map(Expr::c).collect();
+                    let exprs: Vec<Expr> = raw.iter().copied().map(Expr::c).collect();
                     vars.insert(dv.id, SymTensor::from_vec(dv.ty.dims.clone(), shape, exprs));
                 }
             }
@@ -2016,6 +2031,7 @@ impl<'a> LowerCtx<'a> {
             asserted_pos_finite: BTreeSet::new(),
             enable_batched_mv_normal: true,
             enable_check_elision: true,
+            row_products: BTreeMap::new(),
             thin_qr_cache: BTreeMap::new(),
             always_outside_support: false,
         })
@@ -2033,7 +2049,20 @@ impl<'a> LowerCtx<'a> {
         kernel: &str,
     ) -> Result<&(Vec<DimId>, Vec<usize>, ThinQrDesignReport), String> {
         if !self.thin_qr_cache.contains_key(&x_expr) {
-            let mat = self.lower_expr(x_expr)?;
+            let owned;
+            let mat = if self.slice_dims.is_empty()
+                && !self.expr_overrides.contains_key(&x_expr)
+                && let Some(ExprKind::Atom {
+                    atom: Atom::Ref(id),
+                    ..
+                }) = self.density.exprs.get(x_expr).map(|e| &e.kind)
+                && let Some(t) = self.vars.get(id)
+            {
+                t
+            } else {
+                owned = self.lower_expr(x_expr)?;
+                &owned
+            };
             if mat.dims.len() != 2 {
                 return Err(format!(
                     "`{kernel}` requires a 2D matrix, got shape {:?}",
@@ -2059,7 +2088,7 @@ impl<'a> LowerCtx<'a> {
             )
             .map_err(|reason| format!("`{kernel}`: {reason}"))?;
             self.thin_qr_cache
-                .insert(x_expr, (mat.dims, mat.shape, report));
+                .insert(x_expr, (mat.dims.clone(), mat.shape.clone(), report));
         }
         Ok(&self.thin_qr_cache[&x_expr])
     }
@@ -2175,28 +2204,19 @@ impl<'a> LowerCtx<'a> {
             let tensor = self.lower_expr(init)?;
             self.vars.insert(dv.id, tensor);
             // Constant Jacobian `-sum_i ln |R_ast[i, i]|` for `beta = R_ast^{-1} theta`.
-            let design_t =
-                self.vars.get(&qr.design_var).cloned().ok_or_else(|| {
-                    format!("missing design matrix `{}` for thin-QR", qr.design_name)
-                })?;
-            let raw: Vec<f64> = design_t
-                .data
-                .iter()
-                .map(|e| {
-                    e.as_const().ok_or_else(|| {
-                        format!("thin-QR design `{}` must be Stage::Data", qr.design_name)
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let n = design_t.shape[0];
-            let p = design_t.shape[1];
-            let (_, r) = qr_thin_row_major(n, p, &raw).map_err(|e| format!("thin-QR: {e}"))?;
-            #[allow(clippy::cast_precision_loss)]
-            let c = ((n - 1) as f64).sqrt();
-            let mut log_det_inv = 0.0_f64;
-            for i in 0..p {
-                log_det_inv -= (r[i * p + i] / c).abs().ln();
+            let Some(ExprKind::Call { kernel, args }) =
+                self.density.exprs.get(qr.r_ast_inv_expr).map(|e| &e.kind)
+            else {
+                return Err("missing thin-QR inverse expression".into());
+            };
+            if kernel.0 != THIN_QR_R_AST_INV_KERNEL
+                || args.len() != 1
+                || !matches!(self.density.exprs.get(args[0]).map(|e| &e.kind), Some(ExprKind::Atom { atom: Atom::Ref(id), .. }) if *id == qr.design_var)
+            {
+                return Err("inconsistent thin-QR inverse design".into());
             }
+            let (_, _, report) = self.get_or_compute_thin_qr(args[0], THIN_QR_R_AST_INV_KERNEL)?;
+            let log_det_inv = report.log_abs_det_inv;
             return Ok(Some(vec![Expr::c(log_det_inv)]));
         }
 
@@ -2783,6 +2803,18 @@ impl<'a> LowerCtx<'a> {
                 }
             }
             ExprKind::Contract { inputs, output } => {
+                if self.slice_dims.is_empty()
+                    && self.expr_overrides.is_empty()
+                    && output.is_empty()
+                    && let Some((dim, values)) = self.row_products.get(&id)
+                    && let Some(value) = self
+                        .plate_indices
+                        .get(dim)
+                        .and_then(|i| values.get(*i))
+                        .cloned()
+                {
+                    return Ok(SymTensor::scalar(value));
+                }
                 let saved = std::mem::take(&mut self.slice_dims);
                 let res = self.lower_contract(inputs, output);
                 self.slice_dims = saved;
@@ -3529,6 +3561,7 @@ impl<'a> LowerCtx<'a> {
             asserted_pos_finite: BTreeSet::new(),
             enable_batched_mv_normal: false,
             enable_check_elision: false,
+            row_products: BTreeMap::new(),
             thin_qr_cache: BTreeMap::new(),
             always_outside_support: false,
         };
@@ -3550,6 +3583,7 @@ impl<'a> LowerCtx<'a> {
             asserted_pos_finite: BTreeSet::new(),
             enable_batched_mv_normal: false,
             enable_check_elision: false,
+            row_products: BTreeMap::new(),
             thin_qr_cache: BTreeMap::new(),
             always_outside_support: false,
         };
@@ -5776,6 +5810,30 @@ impl<'a> LowerCtx<'a> {
                 .ok_or_else(|| format!("unresolved variable reference {vid:?}"))?;
             return gather_tensor(src, dim, axis_occ, &idx_t);
         }
+        // A scalar gather removes one axis. For a 2D transpose with
+        // distinct dimensions the remaining vector is already in order.
+        // In particular, centering K columns must not transpose X K times.
+        if axis_occ == 0
+            && !self.has_mi_nonfinite_data
+            && self.expr_overrides.is_empty()
+            && let Some(ExprKind::Contract { inputs, output }) =
+                self.density.exprs.get(source).map(|e| &e.kind)
+            && let [(base, labels)] = inputs.as_slice()
+            && labels == &[0, 1]
+            && output == &[1, 0]
+            && let Some(ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            }) = self.density.exprs.get(*base).map(|e| &e.kind)
+            && self
+                .vars
+                .get(vid)
+                .is_some_and(|t| t.dims.len() == 2 && t.dims[0] != t.dims[1])
+            && let Some(idx) = self.try_eval_static_index(index, &BTreeSet::new(), &BTreeSet::new())
+            && idx.is_scalar()
+        {
+            return gather_tensor(&self.vars[vid], dim, axis_occ, &idx);
+        }
         // Fast path for row-dot Thin-QR (`Q_ast[i]` inside `plate i in N`): compute and cache
         // `stan_scaled_thin_qr` once per design matrix and slice only the `P` entries of row `i`.
         if !self.expr_overrides.contains_key(&source)
@@ -5819,6 +5877,121 @@ impl<'a> LowerCtx<'a> {
         let src = self.lower_expr(source)?;
         let idx_t = self.lower_expr(index)?;
         gather_tensor(&src, dim, axis_occ, &idx_t)
+    }
+
+    /// Reuse one matrix-vector product across a full observation plate.
+    /// The design may be stored in either order (brms centers by column).
+    fn cache_row_product(&mut self, id: ExprId, plate: DimId) -> Result<(), String> {
+        let kind = |e| self.density.exprs.get(e).map(|node| &node.kind);
+        if let Some(ExprKind::Map {
+            op: MapOp::Add | MapOp::Sub | MapOp::Neg,
+            args,
+        }) = kind(id)
+        {
+            for &arg in args {
+                self.cache_row_product(arg, plate)?;
+            }
+            return Ok(());
+        }
+        let Some(ExprKind::Contract { inputs, output }) = kind(id) else {
+            return Ok(());
+        };
+        let [(a, la), (b, lb)] = inputs.as_slice() else {
+            return Ok(());
+        };
+        if !output.is_empty() || la.len() != 1 || la != lb || self.row_products.contains_key(&id) {
+            return Ok(());
+        }
+        let (row, coef) = if matches!(kind(*a), Some(ExprKind::Gather { .. })) {
+            (*a, *b)
+        } else {
+            (*b, *a)
+        };
+        let Some(ExprKind::Gather {
+            source,
+            dim,
+            axis: 0,
+            index,
+        }) = kind(row)
+        else {
+            return Ok(());
+        };
+        if *dim != plate
+            || !matches!(kind(*index), Some(ExprKind::Atom { atom: Atom::PlateIndex(p), .. }) if p==dim)
+        {
+            return Ok(());
+        }
+        let Some(ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            ..
+        }) = kind(coef)
+        else {
+            return Ok(());
+        };
+        let Some(beta) = self.vars.get(vid) else {
+            return Ok(());
+        };
+        let [feature] = beta.dims.as_slice() else {
+            return Ok(());
+        };
+        let (n, p) = (self.dim_sizes[dim], self.dim_sizes[feature]);
+        if dim == feature
+            || n.saturating_mul(p) < MIN_MATMUL_WORK
+            || !self.density.state_vars.iter().any(|v| v.id == *vid)
+            || !beta.data.iter().all(|e| matches!(e, Expr::Slot(_)))
+        {
+            return Ok(());
+        }
+        let Some(cols) = self.design_columns(*source, *dim, *feature) else {
+            return Ok(());
+        };
+        let values = self.builder.const_mat_mul(n, p, cols, 1, &beta.data)?;
+        self.row_products.insert(id, (*dim, values));
+        Ok(())
+    }
+
+    /// Return a finite, column-major design only for static operands.
+    fn design_columns(&self, source: ExprId, obs: DimId, feature: DimId) -> Option<Vec<f64>> {
+        let n = self.dim_sizes[&obs];
+        let p = self.dim_sizes[&feature];
+        let to_columns = |values: &[f64]| {
+            let mut columns = vec![0.0; values.len()];
+            for (row, entries) in values.chunks_exact(p).enumerate() {
+                for (col, &value) in entries.iter().enumerate() {
+                    columns[col * n + row] = value;
+                }
+            }
+            columns
+        };
+        match &self.density.exprs.get(source)?.kind {
+            ExprKind::Call { kernel, args }
+                if kernel.0 == THIN_QR_Q_AST_KERNEL && args.len() == 1 =>
+            {
+                let (dims, _, report) = self.thin_qr_cache.get(&args[0])?;
+                (dims == &[obs, feature]).then(|| to_columns(&report.q_ast))
+            }
+            ExprKind::Atom {
+                atom: Atom::Ref(var),
+                ..
+            } => {
+                let design = self.vars.get(var)?;
+                let by_column = design.dims == [feature, obs];
+                if !by_column && design.dims != [obs, feature] {
+                    return None;
+                }
+                let mut columns = vec![0.0; design.data.len()];
+                for (idx, elem) in design.data.iter().enumerate() {
+                    let offset = if by_column {
+                        idx
+                    } else {
+                        (idx % p) * n + idx / p
+                    };
+                    columns[offset] = elem.as_const().filter(|v| v.is_finite())?;
+                }
+                Some(columns)
+            }
+            _ => None,
+        }
     }
 
     #[allow(clippy::too_many_lines)]
@@ -8269,6 +8442,7 @@ impl<'a> LowerCtx<'a> {
             asserted_pos_finite: BTreeSet::new(),
             enable_batched_mv_normal: false,
             enable_check_elision: false,
+            row_products: BTreeMap::new(),
             thin_qr_cache: BTreeMap::new(),
             always_outside_support: false,
         };
@@ -8545,6 +8719,19 @@ impl<'a> LowerCtx<'a> {
             plate_lens.iter().product()
         };
 
+        if let [plate] = f.plates.as_slice()
+            && let FactorKind::Dist {
+                family: DistFamily::Normal,
+                args,
+                ..
+            } = &f.kind
+            && args.len() == 2
+            && !self.has_mi_nonfinite_data
+            && (f.modifier.is_none()
+                || matches!(f.modifier, Some(DistModifier::Mi{is_missing}) if !expr_uses_plate_index(&self.density.exprs, is_missing) && !self.eval_static_missing_indicator(is_missing)?))
+        {
+            self.cache_row_product(args[0], *plate)?;
+        }
         // Fast batched path for plated `MvNormalChol` / `MvNormal` sharing a plate-invariant
         // Cholesky factor `L` or covariance `Sigma`: hoists Cholesky, positive-diagonal check,
         // and `log_det(L)` once outside the plate and solves all `total` columns in a single
@@ -8657,6 +8844,7 @@ impl<'a> LowerCtx<'a> {
             }
             Ok(())
         })();
+        self.row_products.clear();
         self.unconditional_factor = prev_uncond;
         for (p, prev) in saved {
             if let Some(v) = prev {
