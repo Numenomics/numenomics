@@ -69,8 +69,14 @@ use crate::par::{par_for_each_mut, par_map};
 use crate::sampling::{self, StreamTag};
 use crate::target::Target;
 
-/// Largest dimension for which basins are explored: weighing one takes about `d² / 10` draws.
+/// Largest dimension for which basins are explored unconditionally: weighing one takes about
+/// `d² / 10` draws.
 pub(super) const MAX_EXPLORED_DIM: usize = 80;
+
+/// Extended dimension cap for basin exploration strictly when Phase-0 scout flags
+/// multimodality (so unimodal high-D targets in `(MAX_EXPLORED_DIM, 128]` pay zero
+/// basin-exploration overhead).
+pub(super) const MAX_MULTIMODAL_EXPLORED_DIM: usize = 128;
 
 /// Explorers that start tempered, to leave the traps closest to the origin.
 const N_TEMPERED: usize = 6;

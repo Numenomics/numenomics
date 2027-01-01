@@ -362,12 +362,41 @@ impl CascadeConfig {
         matches!(self.output_contract, OutputContract::IntegralEstimate)
     }
 
-    /// Shared production eligibility predicate for multi-basin exploration (`BasinEvidence`):
-    /// continuous, uneliminated targets within [`basin_explorers::MAX_EXPLORED_DIM`] (80).
+    /// Shared production eligibility predicate for unconditional multi-basin exploration
+    /// (`BasinEvidence`): continuous, uneliminated targets within
+    /// [`basin_explorers::MAX_EXPLORED_DIM`] (80).
     #[inline]
     #[must_use]
     pub const fn basin_exploration_eligible(dim: usize) -> bool {
         dim > 0 && dim <= basin_explorers::MAX_EXPLORED_DIM
+    }
+
+    /// Runtime multi-basin exploration eligibility incorporating Phase-0 scout findings:
+    /// - `1..=MAX_EXPLORED_DIM (80)`: always eligible.
+    /// - `(MAX_EXPLORED_DIM + 1)..=MAX_MULTIMODAL_EXPLORED_DIM (128)`: eligible strictly when
+    ///   Phase-0 flagged multimodality (`scout_multimodal` or `>= 2` distinct converged basins
+    ///   across surviving and pruned clusters), keeping unimodal `81..=128`-D targets at zero
+    ///   basin-exploration overhead.
+    #[inline]
+    #[must_use]
+    pub fn basin_exploration_eligible_with_scout(
+        dim: usize,
+        scout_multimodal: bool,
+        basins: &[DiscoveredBasin],
+        pruned_basins: &[DiscoveredBasin],
+    ) -> bool {
+        if dim == 0 {
+            return false;
+        }
+        if dim <= basin_explorers::MAX_EXPLORED_DIM {
+            return true;
+        }
+        if dim <= basin_explorers::MAX_MULTIMODAL_EXPLORED_DIM {
+            let n_converged = basins.iter().filter(|b| b.converged).count()
+                + pruned_basins.iter().filter(|b| b.converged).count();
+            return scout_multimodal || n_converged >= 2;
+        }
+        false
     }
 
     /// Returns `true` iff Cascade's multi-basin explorer runs `BasinEvidence` on this target.
@@ -1829,6 +1858,7 @@ fn run_cascade_core_mut_impl<T: Target + Sync>(
             cfg,
             &scout.basins,
             &scout.pruned,
+            scout.multimodal,
             budget,
             inner_counter,
             clock,

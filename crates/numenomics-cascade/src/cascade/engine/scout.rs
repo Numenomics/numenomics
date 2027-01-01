@@ -810,6 +810,112 @@ pub(super) fn reaches_a_mode<T: Target + ?Sized>(target: &T, basin: &DiscoveredB
     .converged
 }
 
+/// Target shifted to `origin` and scaled by per-coordinate positive `scale`:
+/// `x = origin + scale * z`.
+struct ScaledOrigin<'a, T: ?Sized> {
+    target: &'a T,
+    origin: &'a [f64],
+    scale: &'a [f64],
+}
+
+impl<T: Target + ?Sized> ScaledOrigin<'_, T> {
+    fn point(&self, z: &[f64]) -> Vec<f64> {
+        self.origin
+            .iter()
+            .zip(self.scale)
+            .zip(z)
+            .map(|((&o, &s), &zi)| o + s * zi)
+            .collect()
+    }
+}
+
+impl<T: Target + ?Sized> Target for ScaledOrigin<'_, T> {
+    fn dim(&self) -> usize {
+        self.origin.len()
+    }
+
+    fn log_density(&self, z: &[f64]) -> f64 {
+        self.target.log_density(&self.point(z))
+    }
+
+    fn log_density_grad(&self, z: &[f64], grad: &mut [f64]) -> f64 {
+        let lp = self.target.log_density_grad(&self.point(z), grad);
+        for (g, &s) in grad.iter_mut().zip(self.scale) {
+            *g *= s;
+        }
+        lp
+    }
+}
+
+/// Constructively verify whether `candidate` lies strictly in the basin of attraction of
+/// converged `anchor`: runs a capped monotone uphill L-BFGS ascent from `candidate.mode` in
+/// `max(candidate.diag_scale, anchor.diag_scale)` units (avoiding collapsed neck scales) and
+/// checks that the reached endpoint `end_x` has `lp(end_x) >= candidate.mode_lp` and connects
+/// to `anchor.mode` without dropping more than [`MERGE_BARRIER_NATS`] along the straight chord.
+///
+/// A genuinely separated mode (equal-mass, heavy-tailed, rotated ridge, or dead trap separated
+/// by a valley `> MERGE_BARRIER_NATS`) stays in its own superlevel component during monotone
+/// ascent and fails the chord barrier check, returning `false`.
+#[allow(clippy::cast_precision_loss)]
+pub(super) fn ascends_into_basin<T: Target + ?Sized>(
+    target: &T,
+    candidate: &DiscoveredBasin,
+    anchor: &DiscoveredBasin,
+) -> bool {
+    const LIMITS: AscentLimits = AscentLimits {
+        iters: 100,
+        evals: 120,
+    };
+    let d = anchor.mode.len();
+    if d == 0
+        || candidate.mode.len() != d
+        || candidate.diag_scale.len() != d
+        || anchor.diag_scale.len() != d
+        || !candidate.mode_lp.is_finite()
+        || !anchor.mode_lp.is_finite()
+    {
+        return false;
+    }
+    let scale: Vec<f64> = candidate
+        .diag_scale
+        .iter()
+        .zip(&anchor.diag_scale)
+        .map(|(&a, &b)| {
+            let s = a.max(b);
+            if s.is_finite() && s > 0.0 { s } else { 1.0 }
+        })
+        .collect();
+    let scaled = ScaledOrigin {
+        target,
+        origin: &candidate.mode,
+        scale: &scale,
+    };
+    let max_step = 4.0 * (d as f64).sqrt();
+    let end = ascend(&scaled, vec![0.0; d], LIMITS, max_step);
+    if !end.valid || !end.mode_lp.is_finite() || end.mode_lp < candidate.mode_lp - 1e-6 {
+        return false;
+    }
+    let end_x = scaled.point(&end.mode);
+    if !end_x.iter().all(|v| v.is_finite()) {
+        return false;
+    }
+    if scaled_l2(&end_x, &anchor.diag_scale, &anchor.mode, &anchor.diag_scale) < 1.5 {
+        return true;
+    }
+    let floor = end.mode_lp.min(anchor.mode_lp) - MERGE_BARRIER_NATS;
+    let mut mid = vec![0.0_f64; d];
+    for &t in &[0.5_f64, 0.25, 0.75] {
+        for j in 0..d {
+            mid[j] = anchor.mode[j] + t * (end_x[j] - anchor.mode[j]);
+        }
+        let lp = target.log_density(&mid);
+        if !lp.is_finite() || lp < floor {
+            return false;
+        }
+    }
+    true
+}
+
 /// Constant-Hessian probe around `anchor` (returns `(is_constant, evals)`).
 ///
 /// Combines three quadratic invariants in `diag_scale`-whitened gradient coordinates:
