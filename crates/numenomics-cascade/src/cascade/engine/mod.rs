@@ -9694,4 +9694,192 @@ mod tests {
             "pos_frac={pos_frac} far from 0.5"
         );
     }
+
+    #[test]
+    fn stage0_reduced_target_gwide_standardized_residual_parity_and_invalid_sigma() {
+        use numenomics_ir::graph::{Expr, FactorGraph, FactorKind};
+        use numenomics_ir::planner::{PlannerConfig, compile as plan_compile};
+        use numenomics_ir::schema::VarType;
+
+        // End-to-end Stage0ReducedTarget regression for Astra Medium Final Gate Shard 1 P1:
+        // verifies exact value and gradient parity against the reference FactorGraph across
+        // overflow (`1e154`, `1.4e154`, `1e200`) and underflow (`1e-200`) scales, plus
+        // fail-closed `-inf` rejection on invalid `sigma` (`<= 0`, `NaN`, `+inf`).
+        let cases: &[(f64, f64, &str)] = &[
+            (2e154, 1e154, "astra_1e154"),
+            (2.8e154, 1.4e154, "overflow_1_4e154"),
+            (2e200, 1e200, "overflow_1e200"),
+            (2e-200, 1e-200, "underflow_1e_200"),
+        ];
+
+        for &(y_wide, sigma0, label) in cases {
+            let mut fg = FactorGraph::new();
+            fg.add_block("b", VarType::Continuous, &[5], false).unwrap();
+            fg.add_block("log_sigma", VarType::Continuous, &[], false)
+                .unwrap();
+            fg.add_block("z", VarType::Continuous, &[], false).unwrap();
+            for i in 0..5 {
+                fg.add_factor(
+                    format!("b_prior_{i}"),
+                    FactorKind::StdNormal,
+                    &[Expr::slot(i)],
+                )
+                .unwrap();
+                fg.add_factor(
+                    format!("bern_{i}"),
+                    FactorKind::BernoulliLogit { y: true },
+                    &[Expr::slot(i)],
+                )
+                .unwrap();
+            }
+            fg.add_factor(
+                "log_sigma_prior",
+                FactorKind::Normal,
+                &[Expr::slot(5), Expr::c(sigma0.ln()), Expr::c(1.0)],
+            )
+            .unwrap();
+            fg.add_factor("z_prior", FactorKind::StdNormal, &[Expr::slot(6)])
+                .unwrap();
+            let sigma = Expr::slot(5).exp();
+            let sum_b =
+                Expr::slot(0) + Expr::slot(1) + Expr::slot(2) + Expr::slot(3) + Expr::slot(4);
+            fg.add_factor(
+                "obs_wide",
+                FactorKind::Normal,
+                &[Expr::c(y_wide), sum_b, sigma.clone()],
+            )
+            .unwrap();
+            fg.add_factor(
+                "obs_b0",
+                FactorKind::Normal,
+                &[Expr::c(0.0), Expr::slot(0), sigma.clone()],
+            )
+            .unwrap();
+            fg.add_factor(
+                "obs_z",
+                FactorKind::Normal,
+                &[Expr::c(0.0), Expr::slot(6), sigma],
+            )
+            .unwrap();
+
+            let plan = plan_compile(&fg, &PlannerConfig::default()).expect("stage0 plan");
+            let red = plan.reduced();
+            assert_eq!(red.dim(), 6, "{label}: expected 6 remaining coords");
+            let target = Stage0ReducedTarget::new(red);
+            assert!(
+                target.compiled_non_gm.is_some(),
+                "{label}: expected compiled Stage-0 non-GM fast path"
+            );
+
+            let theta = [0.0, 0.0, 0.0, 0.0, 0.0, sigma0.ln()];
+            let mut g_ref = [0.0; 6];
+            let lp_ref = red.eval_log_density_grad(&theta, &mut g_ref).expect("ref");
+
+            let lp_val = target.log_density(&theta);
+            let mut g_got = [f64::NAN; 6];
+            let lp_grad = target.log_density_grad(&theta, &mut g_got);
+
+            assert!(
+                lp_val.is_finite() && lp_grad.is_finite(),
+                "{label}: Stage0ReducedTarget returned non-finite ({lp_val}, {lp_grad})"
+            );
+            assert!(
+                (lp_val - lp_ref).abs() <= 1e-11 * lp_ref.abs().max(1.0),
+                "{label}: log_density mismatch got={lp_val} vs ref={lp_ref}"
+            );
+            assert!(
+                (lp_grad - lp_ref).abs() <= 1e-11 * lp_ref.abs().max(1.0),
+                "{label}: log_density_grad lp mismatch got={lp_grad} vs ref={lp_ref}"
+            );
+            for j in 0..6 {
+                let scale = g_ref[j].abs().max(1.0);
+                assert!(
+                    (g_got[j] - g_ref[j]).abs() <= 1e-10 * scale,
+                    "{label}: grad[{j}] mismatch got={:e} vs ref={:e}",
+                    g_got[j],
+                    g_ref[j]
+                );
+            }
+            if label == "astra_1e154" {
+                assert!(
+                    (lp_grad - (-1_077.530_495_664_890_9)).abs() < 1e-9,
+                    "astra_1e154 lp={lp_grad}"
+                );
+                for (j, &gj) in g_got[..5].iter().enumerate() {
+                    assert!((gj - 0.5).abs() < 1e-12, "astra_1e154 grad[{j}]={gj}");
+                }
+                assert!(
+                    (g_got[5] - 1.0).abs() < 1e-12,
+                    "astra_1e154 grad[5]={}",
+                    g_got[5]
+                );
+            }
+        }
+
+        // Invalid sigma (`<= 0`, `NaN`, `+inf`) fail-closed check through Stage0ReducedTarget.
+        let mut fg_bad = FactorGraph::new();
+        fg_bad
+            .add_block("b", VarType::Continuous, &[5], false)
+            .unwrap();
+        fg_bad
+            .add_block("sigma", VarType::Continuous, &[], false)
+            .unwrap();
+        fg_bad
+            .add_block("z", VarType::Continuous, &[], false)
+            .unwrap();
+        for i in 0..5 {
+            fg_bad
+                .add_factor(format!("bp_{i}"), FactorKind::StdNormal, &[Expr::slot(i)])
+                .unwrap();
+            fg_bad
+                .add_factor(
+                    format!("bern_{i}"),
+                    FactorKind::BernoulliLogit { y: true },
+                    &[Expr::slot(i)],
+                )
+                .unwrap();
+        }
+        fg_bad
+            .add_factor("zp", FactorKind::StdNormal, &[Expr::slot(6)])
+            .unwrap();
+        let sum_b = Expr::slot(0) + Expr::slot(1) + Expr::slot(2) + Expr::slot(3) + Expr::slot(4);
+        fg_bad
+            .add_factor(
+                "wide",
+                FactorKind::Normal,
+                &[Expr::c(1.0), sum_b, Expr::slot(5)],
+            )
+            .unwrap();
+        fg_bad
+            .add_factor(
+                "obs_b0",
+                FactorKind::Normal,
+                &[Expr::c(0.0), Expr::slot(0), Expr::slot(5)],
+            )
+            .unwrap();
+        fg_bad
+            .add_factor(
+                "obs_z",
+                FactorKind::Normal,
+                &[Expr::c(0.0), Expr::slot(6), Expr::slot(5)],
+            )
+            .unwrap();
+        let plan_bad = plan_compile(&fg_bad, &PlannerConfig::default()).expect("plan bad");
+        let target_bad = Stage0ReducedTarget::new(plan_bad.reduced());
+        for bad_sigma in [0.0_f64, -1.0, f64::NAN, f64::INFINITY] {
+            let theta = [0.0, 0.0, 0.0, 0.0, 0.0, bad_sigma];
+            assert_eq!(
+                target_bad.log_density(&theta),
+                f64::NEG_INFINITY,
+                "Stage0ReducedTarget must reject sigma={bad_sigma}"
+            );
+            let mut g = [42.0; 6];
+            assert_eq!(
+                target_bad.log_density_grad(&theta, &mut g),
+                f64::NEG_INFINITY,
+                "Stage0ReducedTarget grad must reject sigma={bad_sigma}"
+            );
+            assert_eq!(g, [0.0; 6]);
+        }
+    }
 }

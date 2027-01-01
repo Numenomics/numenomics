@@ -40,6 +40,12 @@ use numenomics_core::special::{self, HALF_LN_2PI};
 const MAX_QR_ATOMS: usize = 512;
 /// Largest number of atoms per row for which rows of equal width run side by side.
 const MAX_COLUMN_WIDTH: usize = 4;
+/// Scale bounds `[FAST_PATH_SIGMA_MIN, FAST_PATH_SIGMA_MAX]` within which `sigma^2` and
+/// `1 / sigma^2` are strictly normal (`[1e-200, 1e200]`) and unscaled residual squares `res^2`
+/// cannot suffer subnormal loss or underflow for any `|z| >= 1e-50`. Outside this range (or if
+/// unscaled `rss` overflows), Gaussian accumulation switches to standardized `z = res / sigma`.
+const FAST_PATH_SIGMA_MIN: f64 = 1e-100;
+const FAST_PATH_SIGMA_MAX: f64 = 1e100;
 
 /// Zero-allocation slice-backed [`SlotSource`] over constrained slots in [`ProgramScratch::vals`].
 struct SliceSlotSource<'a> {
@@ -248,6 +254,25 @@ enum HvpObjectiveErr {
     OutsideSupport,
     /// Primal log-density may be finite via scaled evaluation, but exact HVP overflowed/underflowed.
     Unavailable,
+}
+
+/// Classification of [`CompiledDensity::objective_checked`].
+enum ObjectiveResult {
+    /// Finite objective value.
+    Finite(f64),
+    /// Point lies genuinely outside support (e.g. Gaussian scale `sigma <= 0` or non-finite).
+    OutsideSupport,
+    /// All inputs and Gaussian scales were valid positive-finite, yet the compiled objective
+    /// produced a non-finite result (e.g. intermediate numerical overflow).
+    NonFinite,
+}
+
+/// Internal step outcome of [`CompiledDensity::objective_inner`].
+enum ObjectiveOutcome {
+    Done(ObjectiveResult),
+    /// Fast unscaled Gaussian path overflowed `rss` with a finite positive `sigma`; caller must
+    /// clear adjoints (when `GRAD`) and re-run with `FORCE_SCALED = true`.
+    RetryScaled,
 }
 
 /// Compiled log-density over unconstrained coordinates. See the [module docs](self).
@@ -466,7 +491,10 @@ impl CompiledDensity {
             return f64::NEG_INFINITY;
         }
         let lj = self.forward::<false>(theta, scratch);
-        finite_or_rejected(self.objective::<false>(lj, scratch))
+        match self.objective_checked::<false>(lj, scratch) {
+            ObjectiveResult::Finite(lp) => lp,
+            ObjectiveResult::OutsideSupport | ObjectiveResult::NonFinite => f64::NEG_INFINITY,
+        }
     }
 
     /// Log-density and gradient at `theta`. Where the value or the gradient is not finite the
@@ -488,11 +516,13 @@ impl CompiledDensity {
         }
         let lj = self.forward::<true>(theta, scratch);
         self.program.clear_adjoints(&mut scratch.program);
-        let value = finite_or_rejected(self.objective::<true>(lj, scratch));
-        if value == f64::NEG_INFINITY {
-            grad.fill(0.0);
-            return value;
-        }
+        let value = match self.objective_checked::<true>(lj, scratch) {
+            ObjectiveResult::Finite(lp) => lp,
+            ObjectiveResult::OutsideSupport | ObjectiveResult::NonFinite => {
+                grad.fill(0.0);
+                return f64::NEG_INFINITY;
+            }
+        };
         self.program.reverse(&mut scratch.program);
         grad.copy_from_slice(&scratch.program.adj[..self.dim]);
         for (&(c, _), &(dx, dlj)) in self.transforms.iter().zip(&scratch.transform_derivs) {
@@ -511,8 +541,9 @@ impl CompiledDensity {
     /// [`FactorKind::GaussianMarginal`] factors at `gm_indices` in `red`.
     ///
     /// Returns `None` if any marginal factor has no compiled fast path, requests a fail-closed
-    /// fallback (e.g., `#391` Schur SPD cancellation), or raises an evaluation error; the caller
-    /// must then fall back to [`FactorGraph::eval_log_density`].
+    /// fallback (e.g., `#391` Schur SPD cancellation), or raises an evaluation error, or if the
+    /// compiled non-marginal part overflows while all inputs and scales are valid positive-finite;
+    /// the caller must then fall back to [`FactorGraph::eval_log_density`].
     #[must_use]
     pub fn eval_log_density_with_gaussian_marginals(
         &self,
@@ -532,10 +563,11 @@ impl CompiledDensity {
             return Some(f64::NEG_INFINITY);
         }
         let lj = self.forward::<false>(theta, scratch);
-        let mut lp = finite_or_rejected(self.objective::<false>(lj, scratch));
-        if lp == f64::NEG_INFINITY {
-            return Some(f64::NEG_INFINITY);
-        }
+        let mut lp = match self.objective_checked::<false>(lj, scratch) {
+            ObjectiveResult::Finite(v) => v,
+            ObjectiveResult::OutsideSupport => return Some(f64::NEG_INFINITY),
+            ObjectiveResult::NonFinite => return None,
+        };
         let src = SliceSlotSource {
             slots: &scratch.program.vals[..self.dim],
         };
@@ -551,7 +583,7 @@ impl CompiledDensity {
                 FastEval::Fallback => return None,
             }
         }
-        Some(finite_or_rejected(lp))
+        lp.is_finite().then_some(lp)
     }
 
     /// Evaluate the combined log-density and exact gradient of this compiled non-marginal density
@@ -559,8 +591,9 @@ impl CompiledDensity {
     /// per-evaluation heap allocation.
     ///
     /// Returns `None` if any marginal factor has no compiled fast path, requests a fail-closed
-    /// fallback (e.g., `#391` Schur SPD cancellation), or raises an evaluation error; the caller
-    /// must then fall back to [`FactorGraph::eval_log_density_grad`].
+    /// fallback (e.g., `#391` Schur SPD cancellation), or raises an evaluation error, or if the
+    /// compiled non-marginal part overflows while all inputs and scales are valid positive-finite;
+    /// the caller must then fall back to [`FactorGraph::eval_log_density_grad`].
     pub fn eval_log_density_grad_with_gaussian_marginals(
         &self,
         red: &FactorGraph,
@@ -583,11 +616,17 @@ impl CompiledDensity {
         }
         let lj = self.forward::<true>(theta, scratch);
         self.program.clear_adjoints(&mut scratch.program);
-        let mut lp = finite_or_rejected(self.objective::<true>(lj, scratch));
-        if lp == f64::NEG_INFINITY {
-            grad.fill(0.0);
-            return Some(f64::NEG_INFINITY);
-        }
+        let mut lp = match self.objective_checked::<true>(lj, scratch) {
+            ObjectiveResult::Finite(v) => v,
+            ObjectiveResult::OutsideSupport => {
+                grad.fill(0.0);
+                return Some(f64::NEG_INFINITY);
+            }
+            ObjectiveResult::NonFinite => {
+                grad.fill(0.0);
+                return None;
+            }
+        };
         self.program.reverse(&mut scratch.program);
         {
             let ProgramScratch { vals, adj, .. } = &mut scratch.program;
@@ -605,7 +644,10 @@ impl CompiledDensity {
                         }
                         lp += v;
                     }
-                    FastEval::Fallback => return None,
+                    FastEval::Fallback => {
+                        grad.fill(0.0);
+                        return None;
+                    }
                 }
             }
         }
@@ -618,7 +660,7 @@ impl CompiledDensity {
             Some(lp)
         } else {
             grad.fill(0.0);
-            Some(f64::NEG_INFINITY)
+            None
         }
     }
 
@@ -735,11 +777,13 @@ impl CompiledDensity {
             if !(sigma > 0.0 && sigma.is_finite()) {
                 return Err(HvpObjectiveErr::OutsideSupport);
             }
-            let prec = 1.0 / (sigma * sigma);
-            let rss_0_ok = g.res_0 == 0.0 || (g.rss_0 > 0.0 && g.rss_0.is_finite());
-            if !(prec.is_finite() && prec > 0.0 && rss_0_ok) {
+            let sigma_in_fast_range =
+                g.sigma.is_none() || (FAST_PATH_SIGMA_MIN..=FAST_PATH_SIGMA_MAX).contains(&sigma);
+            let rss_0_ok = g.res_0 == 0.0 || (g.rss_0 >= f64::MIN_POSITIVE && g.rss_0.is_finite());
+            if !(sigma_in_fast_range && rss_0_ok) {
                 return Err(HvpObjectiveErr::Unavailable);
             }
+            let prec = 1.0 / (sigma * sigma);
             let d_prec = -2.0 * prec * d_sigma / sigma;
             if !d_prec.is_finite() {
                 return Err(HvpObjectiveErr::Unavailable);
@@ -774,6 +818,9 @@ impl CompiledDensity {
                 );
                 rss += r;
                 d_rss += dr;
+            }
+            if g.sigma.is_some() && (!rss.is_finite() || !d_rss.is_finite()) {
+                return Err(HvpObjectiveErr::Unavailable);
             }
             lp -= 0.5 * prec * rss;
             if let Some(s) = g.sigma {
@@ -820,7 +867,34 @@ impl CompiledDensity {
     }
 
     /// Sum the objective from the forward values; with `GRAD`, seed the adjoints.
-    fn objective<const GRAD: bool>(&self, lj: f64, scratch: &mut DensityScratch) -> f64 {
+    ///
+    /// Runs the zero-overhead unscaled Gaussian hot path when `sigma` lies in
+    /// `[FAST_PATH_SIGMA_MIN, FAST_PATH_SIGMA_MAX]` and `rss_0` is normal, automatically
+    /// retrying on the standardized `z = res / sigma` path if intermediate `rss` overflows.
+    fn objective_checked<const GRAD: bool>(
+        &self,
+        lj: f64,
+        scratch: &mut DensityScratch,
+    ) -> ObjectiveResult {
+        match self.objective_inner::<GRAD, false>(lj, scratch) {
+            ObjectiveOutcome::Done(res) => res,
+            ObjectiveOutcome::RetryScaled => {
+                if GRAD {
+                    self.program.clear_adjoints(&mut scratch.program);
+                }
+                match self.objective_inner::<GRAD, true>(lj, scratch) {
+                    ObjectiveOutcome::Done(res) => res,
+                    ObjectiveOutcome::RetryScaled => ObjectiveResult::NonFinite,
+                }
+            }
+        }
+    }
+
+    fn objective_inner<const GRAD: bool, const FORCE_SCALED: bool>(
+        &self,
+        lj: f64,
+        scratch: &mut DensityScratch,
+    ) -> ObjectiveOutcome {
         let ProgramScratch {
             vals, adj, ta, tb, ..
         } = &mut scratch.program;
@@ -837,11 +911,18 @@ impl CompiledDensity {
         for g in &self.gaussians {
             let sigma = g.sigma.map_or(1.0, |s| vals[s as usize]);
             if !(sigma > 0.0 && sigma.is_finite()) {
-                return f64::NEG_INFINITY;
+                return ObjectiveOutcome::Done(ObjectiveResult::OutsideSupport);
             }
-            let prec = 1.0 / (sigma * sigma);
-            let rss_0_ok = g.res_0 == 0.0 || (g.rss_0 > 0.0 && g.rss_0.is_finite());
-            if prec.is_finite() && prec > 0.0 && rss_0_ok {
+            let rss_0_ok = g.res_0 == 0.0 || (g.rss_0 >= f64::MIN_POSITIVE && g.rss_0.is_finite());
+            let use_fast = if g.sigma.is_some() {
+                !FORCE_SCALED
+                    && (FAST_PATH_SIGMA_MIN..=FAST_PATH_SIGMA_MAX).contains(&sigma)
+                    && rss_0_ok
+            } else {
+                rss_0_ok
+            };
+            if use_fast {
+                let prec = 1.0 / (sigma * sigma);
                 let mut rss = g.rss_0;
                 for rows in &g.narrow {
                     rss += rows.accumulate::<GRAD>(prec, vals, adj, ta, tb);
@@ -884,6 +965,9 @@ impl CompiledDensity {
                 for d in &g.dense {
                     rss += d.accumulate::<GRAD>(prec, vals, adj, ta, tb);
                 }
+                if g.sigma.is_some() && !rss.is_finite() {
+                    return ObjectiveOutcome::RetryScaled;
+                }
                 lp -= 0.5 * prec * rss;
                 if let Some(s) = g.sigma {
                     lp -= g.n * sigma.ln();
@@ -897,10 +981,10 @@ impl CompiledDensity {
                     }
                 }
             } else {
-                // `sigma^2` or `res_0^2` underflowed/overflowed while `sigma` itself is finite
-                // and positive: divide un-squared residuals directly by `sigma`, and accumulate
-                // `z_sq - n` directly onto `log_sigma` (`ln(exp(z)) -> z`) so subnormal `1/sigma`
-                // never overflows the adjoint.
+                // Standardized path (`z = res / sigma` before squaring): prevents intermediate
+                // `res^2` / `sigma^2` overflow and underflow while `sigma` is finite and positive,
+                // and accumulates `z_sq - n` directly onto `log_sigma` (`ln(exp(z)) -> z`) so
+                // subnormal `1/sigma` never overflows the adjoint.
                 let mut z_sq = if g.res_0 == 0.0 {
                     0.0
                 } else {
@@ -931,7 +1015,11 @@ impl CompiledDensity {
                 }
             }
         }
-        lp
+        ObjectiveOutcome::Done(if lp.is_finite() {
+            ObjectiveResult::Finite(lp)
+        } else {
+            ObjectiveResult::NonFinite
+        })
     }
 }
 
@@ -1103,8 +1191,10 @@ impl DenseRows {
     ) -> f64 {
         let p = self.q.len();
         let z = self.atoms.slice(vals, p, z);
-        back.clear();
-        back.resize(p, 0.0);
+        if GRAD {
+            back.clear();
+            back.resize(p, 0.0);
+        }
         let mut z_sq = 0.0;
         for (i, &q) in self.q.iter().enumerate() {
             let row = &self.r[i * p + i..(i + 1) * p];
@@ -1438,7 +1528,7 @@ impl DensityBuilder {
     fn gaussian(&mut self, mut row: Row, sigma: u32) -> Result<(), String> {
         self.offset -= HALF_LN_2PI;
         if let Some(s) = self.program.as_const(sigma) {
-            if !(s > 0.0) {
+            if !(s > 0.0 && s.is_finite()) {
                 return Err(format!("constant scale {s}"));
             }
             self.offset -= s.ln();
@@ -2698,15 +2788,12 @@ impl DensityBuilder {
             gaussian_rows += g.rows.len();
             if g.rows.len() == 1 {
                 // A scale used once (per-observation noise) is cheaper in batched form.
+                // Always divide by `sigma` before squaring so large/tiny residuals never
+                // overflow or underflow `r^2` while `z = r / sigma` is ordinary.
                 self.require(sigma, POSITIVE, "scale")?;
                 let r = self.program.materialize(&g.rows[0]);
-                let z2 = if let TNode::Un(UnOp::Sqrt, variance) = self.program.node(sigma) {
-                    let r2 = self.un(UnOp::Square, r);
-                    self.bin(BinOp::Div, r2, variance)
-                } else {
-                    let z = self.bin(BinOp::Div, r, sigma);
-                    self.un(UnOp::Square, z)
-                };
+                let z = self.bin(BinOp::Div, r, sigma);
+                let z2 = self.un(UnOp::Square, z);
                 *self.linear.entry(z2).or_default() -= 0.5;
                 let ls = self.un(UnOp::Ln, sigma);
                 self.term(ls, -1.0);
@@ -4649,5 +4736,454 @@ mod tests {
                 g_fg[j]
             );
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn stage0_gwide_standardized_residual_extreme_scales_parity() {
+        use crate::planner::{PlannerConfig, compile as plan_compile};
+
+        // Astra Medium Final Gate Shard 1 P1 reproduction:
+        // 5 StdNormal b[0..5], 5 positive BernoulliLogit obs on b[0..5],
+        // log_sigma ~ Normal(ln(sigma0), 1), z ~ Normal(0, 1), and 3 Normal obs sharing
+        // sigma = exp(log_sigma):
+        //   y_wide ~ Normal(sum(b), sigma)  (5 atoms -> `g.wide`)
+        //   0      ~ Normal(b[0], sigma)    (1 atom  -> `g.narrow`)
+        //   0      ~ Normal(z, sigma)       (eliminated with `z` into a `GaussianMarginal`)
+        let build_model = |y_wide: f64, sigma0: f64| {
+            let mut fg = FactorGraph::new();
+            fg.add_block("b", VarType::Continuous, &[5], false).unwrap();
+            fg.add_block("log_sigma", VarType::Continuous, &[], false)
+                .unwrap();
+            fg.add_block("z", VarType::Continuous, &[], false).unwrap();
+            for i in 0..5 {
+                fg.add_factor(
+                    format!("b_prior_{i}"),
+                    FactorKind::StdNormal,
+                    &[Expr::slot(i)],
+                )
+                .unwrap();
+                fg.add_factor(
+                    format!("bern_{i}"),
+                    FactorKind::BernoulliLogit { y: true },
+                    &[Expr::slot(i)],
+                )
+                .unwrap();
+            }
+            fg.add_factor(
+                "log_sigma_prior",
+                FactorKind::Normal,
+                &[Expr::slot(5), Expr::c(sigma0.ln()), Expr::c(1.0)],
+            )
+            .unwrap();
+            fg.add_factor("z_prior", FactorKind::StdNormal, &[Expr::slot(6)])
+                .unwrap();
+            let sigma = Expr::slot(5).exp();
+            let sum_b =
+                Expr::slot(0) + Expr::slot(1) + Expr::slot(2) + Expr::slot(3) + Expr::slot(4);
+            fg.add_factor(
+                "obs_wide",
+                FactorKind::Normal,
+                &[Expr::c(y_wide), sum_b, sigma.clone()],
+            )
+            .unwrap();
+            fg.add_factor(
+                "obs_b0",
+                FactorKind::Normal,
+                &[Expr::c(0.0), Expr::slot(0), sigma.clone()],
+            )
+            .unwrap();
+            fg.add_factor(
+                "obs_z",
+                FactorKind::Normal,
+                &[Expr::c(0.0), Expr::slot(6), sigma],
+            )
+            .unwrap();
+            fg
+        };
+
+        let mut sc = DensityScratch::default();
+
+        // Test Astra's exact counterexample (1e154), overflow boundaries (1.4e154, 1e200),
+        // deep underflow (1e-200 where unscaled r^2 = 0 but z = 2.0 must contribute -2.0),
+        // and moderate-scale `RetryScaled` overflow (sigma = 10.0 and 1e100 with y = 2e154).
+        let cases: &[(f64, f64, &str)] = &[
+            (2e154, 1e154, "astra_1e154"),
+            (2.8e154, 1.4e154, "overflow_1_4e154"),
+            (2e200, 1e200, "overflow_1e200"),
+            (2e-200, 1e-200, "underflow_1e_200"),
+            (2e-154, 1e-154, "subnormal_sq_1e_154"),
+            (2e154, 10.0, "retry_scaled_sigma_10"),
+            (2e154, 1e100, "retry_scaled_sigma_1e100"),
+        ];
+
+        for &(y_wide, sigma0, label) in cases {
+            let fg = build_model(y_wide, sigma0);
+            let theta_full = [0.0, 0.0, 0.0, 0.0, 0.0, sigma0.ln(), 0.0];
+
+            // 1. Direct `CompiledDensity` on full graph vs reference `FactorGraph`.
+            let cd_full = CompiledDensity::compile(&fg).expect("compile full graph");
+            assert!(
+                cd_full.gaussians.iter().any(|g| !g.wide.is_empty()),
+                "{label}: expected wide Gaussian row"
+            );
+            let mut g_ref_full = [0.0; 7];
+            let lp_ref_full = fg
+                .eval_log_density_grad(&theta_full, &mut g_ref_full)
+                .expect("ref full eval");
+            let lp_cd_val = cd_full.log_density(&theta_full, &mut sc);
+            let mut g_cd_full = [f64::NAN; 7];
+            let lp_cd_grad = cd_full.log_density_grad(&theta_full, &mut g_cd_full, &mut sc);
+            assert!(
+                lp_cd_val.is_finite() && lp_cd_grad.is_finite(),
+                "{label}: full compiled returned non-finite ({lp_cd_val}, {lp_cd_grad})"
+            );
+            assert!(
+                (lp_cd_val - lp_ref_full).abs() <= 1e-11 * lp_ref_full.abs().max(1.0),
+                "{label}: full val mismatch cd={lp_cd_val} vs ref={lp_ref_full}"
+            );
+            assert!(
+                (lp_cd_grad - lp_ref_full).abs() <= 1e-11 * lp_ref_full.abs().max(1.0),
+                "{label}: full grad-lp mismatch cd={lp_cd_grad} vs ref={lp_ref_full}"
+            );
+            for j in 0..7 {
+                let scale = g_ref_full[j].abs().max(1e-300);
+                let tol = if g_ref_full[j] == 0.0 {
+                    1e-12
+                } else {
+                    1e-11 * scale
+                };
+                assert!(
+                    (g_cd_full[j] - g_ref_full[j]).abs() <= tol,
+                    "{label}: full grad[{j}] mismatch cd={:e} vs ref={:e}",
+                    g_cd_full[j],
+                    g_ref_full[j]
+                );
+            }
+
+            // 2. Stage-0 default planner elimination (`z` eliminated -> 6 coords + 1 GM).
+            let plan = plan_compile(&fg, &PlannerConfig::default()).expect("stage0 plan");
+            let red = plan.reduced();
+            assert_eq!(red.dim(), 6, "{label}: expected 6 reduced coords");
+            let gm_indices: Vec<usize> = red
+                .factors()
+                .iter()
+                .enumerate()
+                .filter_map(|(fi, f)| {
+                    matches!(f.kind, FactorKind::GaussianMarginal(_)).then_some(fi)
+                })
+                .collect();
+            assert_eq!(gm_indices.len(), 1, "{label}: expected 1 GaussianMarginal");
+
+            let cd_non_gm = CompiledDensity::compile_non_gaussian_marginals(red)
+                .expect("compile_non_gaussian_marginals");
+            assert!(
+                cd_non_gm.gaussians.iter().any(|g| !g.wide.is_empty()),
+                "{label}: expected wide Gaussian row in reduced non-GM density"
+            );
+
+            let theta_red = [0.0, 0.0, 0.0, 0.0, 0.0, sigma0.ln()];
+            let mut g_ref_red = [0.0; 6];
+            let lp_ref_red = red
+                .eval_log_density_grad(&theta_red, &mut g_ref_red)
+                .expect("ref reduced eval");
+            assert!(lp_ref_red.is_finite(), "{label}: ref reduced lp non-finite");
+
+            if label == "astra_1e154" {
+                assert!(
+                    (lp_ref_red - (-1_077.530_495_664_890_9)).abs() < 1e-9,
+                    "astra_1e154 expected ref lp ~ -1077.5304956648909, got {lp_ref_red}"
+                );
+            }
+
+            // Non-marginal compiled density alone must always be finite and exact, including at
+            // `sigma = 1e-200` where `z = 2.0` contributes `-2.0` (not `0.0`).
+            let mut g_non_gm = [f64::NAN; 6];
+            let lp_non_gm = cd_non_gm.log_density_grad(&theta_red, &mut g_non_gm, &mut sc);
+            assert!(
+                lp_non_gm.is_finite() && g_non_gm.iter().all(|v| v.is_finite()),
+                "{label}: non-GM compiled density non-finite lp={lp_non_gm} grad={g_non_gm:?}"
+            );
+            if label == "underflow_1e_200" {
+                // `z = 2.0` contributes `-2.0` to `lp` and `z_sq - 2 = +2.0` to `d/d(log_sigma)`
+                // (vs `0.0` and `-2.0` if `r^2` had underflowed to `0`).
+                assert!(
+                    (g_non_gm[5] - 2.0).abs() < 1e-12,
+                    "underflow_1e_200: expected d/d(log_sigma) = +2.0 from non-GM, got {}",
+                    g_non_gm[5]
+                );
+            }
+
+            // Combined `eval_log_density[_grad]_with_gaussian_marginals`: must NEVER falsely
+            // return `Some(-inf)`; must either return exact `Some(lp)` matching `red` or `None`
+            // (clean fallback when the GM fast path defers to scale-invariant QR).
+            let fast_val = cd_non_gm.eval_log_density_with_gaussian_marginals(
+                red,
+                &gm_indices,
+                &theta_red,
+                &mut sc,
+            );
+            let mut g_fast = [f64::NAN; 6];
+            let fast_grad = cd_non_gm.eval_log_density_grad_with_gaussian_marginals(
+                red,
+                &gm_indices,
+                &theta_red,
+                &mut g_fast,
+                &mut sc,
+            );
+            assert_ne!(
+                fast_val,
+                Some(f64::NEG_INFINITY),
+                "{label}: eval_log_density_with_gaussian_marginals falsely returned Some(-inf)"
+            );
+            assert_ne!(
+                fast_grad,
+                Some(f64::NEG_INFINITY),
+                "{label}: eval_log_density_grad_with_gaussian_marginals falsely returned Some(-inf)"
+            );
+            if let Some(lp) = fast_val {
+                assert!(
+                    (lp - lp_ref_red).abs() <= 1e-11 * lp_ref_red.abs().max(1.0),
+                    "{label}: fast_val mismatch {lp} vs {lp_ref_red}"
+                );
+            }
+            if let Some(lp) = fast_grad {
+                assert!(
+                    (lp - lp_ref_red).abs() <= 1e-11 * lp_ref_red.abs().max(1.0),
+                    "{label}: fast_grad lp mismatch {lp} vs {lp_ref_red}"
+                );
+                for j in 0..6 {
+                    let scale = g_ref_red[j].abs().max(1.0);
+                    assert!(
+                        (g_fast[j] - g_ref_red[j]).abs() <= 1e-10 * scale,
+                        "{label}: fast_grad[{j}] mismatch {:e} vs {:e}",
+                        g_fast[j],
+                        g_ref_red[j]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gaussian_dense_narrow_retry_scaled_and_invalid_sigma_fail_closed() {
+        use crate::planner::{PlannerConfig, compile as plan_compile};
+
+        // 1. Dense QR-reduced rows under `RetryScaled` (`sigma = 10.0, y = 2e154`) and underflow
+        //    (`sigma = 1e-200, y = 2e-200`).
+        for (y0, sigma0, label) in [
+            (2e154_f64, 10.0_f64, "dense_retry_scaled"),
+            (2e-200_f64, 1e-200_f64, "dense_underflow"),
+        ] {
+            let mut fg = FactorGraph::new();
+            fg.add_block("x", VarType::Continuous, &[2], false).unwrap();
+            fg.add_block("log_sigma", VarType::Continuous, &[], false)
+                .unwrap();
+            let sigma = Expr::slot(2).exp();
+            // 5 rows over 2 atoms -> triggers QR dense reduction (`rows.len() > atoms.len() + 1`).
+            let design = [
+                (1.0, 0.5, y0),
+                (0.5, -1.0, 0.0),
+                (-0.5, 1.0, 0.0),
+                (1.0, 1.0, 0.0),
+                (0.25, -0.75, 0.0),
+            ];
+            for (i, &(a0, a1, y)) in design.iter().enumerate() {
+                let mu = Expr::c(a0) * Expr::slot(0) + Expr::c(a1) * Expr::slot(1);
+                fg.add_factor(
+                    format!("obs_{i}"),
+                    FactorKind::Normal,
+                    &[Expr::c(y), mu, sigma.clone()],
+                )
+                .unwrap();
+            }
+            let cd = CompiledDensity::compile(&fg).expect("compile dense");
+            assert!(
+                cd.gaussians.iter().any(|g| !g.dense.is_empty()),
+                "{label}: expected dense QR Gaussian group"
+            );
+            let theta = [0.0, 0.0, sigma0.ln()];
+            let mut g_ref = [0.0; 3];
+            let lp_ref = fg.eval_log_density_grad(&theta, &mut g_ref).expect("ref");
+            let mut sc = DensityScratch::default();
+            let mut g_cd = [f64::NAN; 3];
+            let lp_cd = cd.log_density_grad(&theta, &mut g_cd, &mut sc);
+            assert!(
+                (lp_cd - lp_ref).abs() <= 1e-11 * lp_ref.abs().max(1.0),
+                "{label}: lp mismatch cd={lp_cd} vs ref={lp_ref}"
+            );
+            for j in 0..3 {
+                let scale = g_ref[j].abs().max(1.0);
+                assert!(
+                    (g_cd[j] - g_ref[j]).abs() <= 1e-10 * scale,
+                    "{label}: grad[{j}] mismatch cd={:e} vs ref={:e}",
+                    g_cd[j],
+                    g_ref[j]
+                );
+            }
+        }
+
+        // 2. Invalid `sigma` (`<= 0`, `NaN`, `+inf`, `-inf`) MUST fail closed with
+        //    `Some(NEG_INFINITY)` and zero grad across all evaluation entry points.
+        let mut fg = FactorGraph::new();
+        fg.add_block("b", VarType::Continuous, &[5], false).unwrap();
+        fg.add_block("sigma", VarType::Continuous, &[], false)
+            .unwrap();
+        fg.add_block("z", VarType::Continuous, &[], false).unwrap();
+        for i in 0..5 {
+            fg.add_factor(format!("bp_{i}"), FactorKind::StdNormal, &[Expr::slot(i)])
+                .unwrap();
+            fg.add_factor(
+                format!("bern_{i}"),
+                FactorKind::BernoulliLogit { y: true },
+                &[Expr::slot(i)],
+            )
+            .unwrap();
+        }
+        fg.add_factor("zp", FactorKind::StdNormal, &[Expr::slot(6)])
+            .unwrap();
+        let sum_b = Expr::slot(0) + Expr::slot(1) + Expr::slot(2) + Expr::slot(3) + Expr::slot(4);
+        fg.add_factor(
+            "wide",
+            FactorKind::Normal,
+            &[Expr::c(1.0), sum_b, Expr::slot(5)],
+        )
+        .unwrap();
+        fg.add_factor(
+            "obs_b0",
+            FactorKind::Normal,
+            &[Expr::c(0.0), Expr::slot(0), Expr::slot(5)],
+        )
+        .unwrap();
+        fg.add_factor(
+            "obs_z",
+            FactorKind::Normal,
+            &[Expr::c(0.0), Expr::slot(6), Expr::slot(5)],
+        )
+        .unwrap();
+
+        let plan = plan_compile(&fg, &PlannerConfig::default()).expect("plan");
+        let red = plan.reduced();
+        let gm_indices: Vec<usize> = red
+            .factors()
+            .iter()
+            .enumerate()
+            .filter_map(|(fi, f)| matches!(f.kind, FactorKind::GaussianMarginal(_)).then_some(fi))
+            .collect();
+        let cd_non_gm = CompiledDensity::compile_non_gaussian_marginals(red).expect("compile");
+        let mut sc = DensityScratch::default();
+
+        for bad_sigma in [
+            0.0_f64,
+            -0.0,
+            -1.0,
+            -1e154,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let theta = [0.0, 0.0, 0.0, 0.0, 0.0, bad_sigma];
+            assert_eq!(
+                cd_non_gm.log_density(&theta, &mut sc),
+                f64::NEG_INFINITY,
+                "log_density must reject sigma={bad_sigma}"
+            );
+            let mut g = [99.0; 6];
+            assert_eq!(
+                cd_non_gm.log_density_grad(&theta, &mut g, &mut sc),
+                f64::NEG_INFINITY,
+                "log_density_grad must reject sigma={bad_sigma}"
+            );
+            assert_eq!(
+                g, [0.0; 6],
+                "log_density_grad grad must be zeroed for sigma={bad_sigma}"
+            );
+
+            let mut hvp = [99.0; 6];
+            assert_eq!(
+                cd_non_gm.log_density_hvp(&theta, &[1.0; 6], &mut hvp, &mut sc),
+                Some(f64::NEG_INFINITY),
+                "log_density_hvp must reject sigma={bad_sigma}"
+            );
+            assert_eq!(hvp, [0.0; 6]);
+
+            assert_eq!(
+                cd_non_gm.eval_log_density_with_gaussian_marginals(
+                    red,
+                    &gm_indices,
+                    &theta,
+                    &mut sc
+                ),
+                Some(f64::NEG_INFINITY),
+                "eval_log_density_with_gaussian_marginals must return Some(-inf) for sigma={bad_sigma}"
+            );
+            let mut g_gm = [99.0; 6];
+            assert_eq!(
+                cd_non_gm.eval_log_density_grad_with_gaussian_marginals(
+                    red,
+                    &gm_indices,
+                    &theta,
+                    &mut g_gm,
+                    &mut sc
+                ),
+                Some(f64::NEG_INFINITY),
+                "eval_log_density_grad_with_gaussian_marginals must return Some(-inf) for sigma={bad_sigma}"
+            );
+            assert_eq!(
+                g_gm, [0.0; 6],
+                "eval_log_density_grad_with_gaussian_marginals must zero grad for sigma={bad_sigma}"
+            );
+        }
+
+        // 3. Valid finite inputs and positive-finite Gaussian scale where a non-Gaussian term
+        //    overflows: `eval_log_density[_grad]_with_gaussian_marginals` must return `None`
+        //    (clean graph fallback), NOT `Some(-inf)`.
+        let mut fg_ov = FactorGraph::new();
+        fg_ov
+            .add_block("x", VarType::Continuous, &[], false)
+            .unwrap();
+        fg_ov
+            .add_block("z", VarType::Continuous, &[], false)
+            .unwrap();
+        fg_ov
+            .add_factor("xp", FactorKind::Expression, &[-Expr::slot(0).exp()])
+            .unwrap();
+        fg_ov
+            .add_factor("zp", FactorKind::StdNormal, &[Expr::slot(1)])
+            .unwrap();
+        fg_ov
+            .add_factor(
+                "obs_z",
+                FactorKind::Normal,
+                &[Expr::c(0.0), Expr::slot(1), Expr::c(1.0)],
+            )
+            .unwrap();
+        let plan_ov = plan_compile(&fg_ov, &PlannerConfig::default()).expect("plan ov");
+        let red_ov = plan_ov.reduced();
+        let gm_ov: Vec<usize> = red_ov
+            .factors()
+            .iter()
+            .enumerate()
+            .filter_map(|(fi, f)| matches!(f.kind, FactorKind::GaussianMarginal(_)).then_some(fi))
+            .collect();
+        let cd_ov = CompiledDensity::compile_non_gaussian_marginals(red_ov).expect("compile ov");
+        let mut g_ov = [7.0];
+        assert_eq!(
+            cd_ov.eval_log_density_with_gaussian_marginals(red_ov, &gm_ov, &[1000.0], &mut sc),
+            None,
+            "non-Gaussian overflow with valid finite inputs must return None for graph fallback"
+        );
+        assert_eq!(
+            cd_ov.eval_log_density_grad_with_gaussian_marginals(
+                red_ov,
+                &gm_ov,
+                &[1000.0],
+                &mut g_ov,
+                &mut sc
+            ),
+            None,
+            "non-Gaussian overflow grad with valid finite inputs must return None for graph fallback"
+        );
+        assert_eq!(g_ov, [0.0]);
     }
 }
