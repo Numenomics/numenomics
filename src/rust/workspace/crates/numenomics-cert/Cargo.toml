@@ -1,0 +1,27 @@
+[package]
+name = "numenomics-cert"
+description = "Minimal trusted certificate format and replay verifier for Numenomics ModelGraph v2 rewrites (Anneal/Aeneas verification target, portable to wasm32)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+
+[dependencies]
+numenomics-core = { version = "0.10.0", path = "../numenomics-core", default-features = false }
+numenomics-kernels = { version = "0.10.0", path = "../numenomics-kernels" }
+numenomics-model = { version = "0.10.0", path = "../numenomics-model" }
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

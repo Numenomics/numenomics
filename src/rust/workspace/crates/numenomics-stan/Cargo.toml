@@ -1,0 +1,27 @@
+[package]
+name = "numenomics-stan"
+description = "BridgeStan C ABI shared-library loader and process-isolated worker pool for Numenomics"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+
+[dependencies]
+numenomics-core = { version = "0.10.0", path = "../numenomics-core" }
+libloading.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,33 @@
+[package]
+name = "numenomics-gpu"
+description = "Vulkan (wgpu + SHADER_F64) GPU compute kernels and batched SoA samplers for Numenomics"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+
+[features]
+default = []
+vulkan = ["dep:wgpu"]
+
+[dependencies]
+numenomics-core = { version = "0.10.0", path = "../numenomics-core" }
+numenomics-diag = { version = "0.10.0", path = "../numenomics-diag" }
+numenomics-kernels = { version = "0.10.0", path = "../numenomics-kernels" }
+wgpu = { workspace = true, optional = true }
+rayon.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,102 @@
+[package]
+name = "numenomics-r"
+description = "R bindings for the Numenomics PPL and Cascade Bayesian inference engine"
+version = "0.10.0"
+edition = "2024"
+rust-version = "1.101"
+license = "Apache-2.0"
+homepage = "https://numenomics.com"
+repository = "https://github.com/Numenomics/numenomics"
+publish = false
+
+# Self-contained workspace staged by scripts/stage_r_package.py
+[workspace]
+resolver = "3"
+members = [
+    "workspace/crates/numenomics-algo",
+    "workspace/crates/numenomics-cascade",
+    "workspace/crates/numenomics-cert",
+    "workspace/crates/numenomics-core",
+    "workspace/crates/numenomics-diag",
+    "workspace/crates/numenomics-engine",
+    "workspace/crates/numenomics-gpu",
+    "workspace/crates/numenomics-ir",
+    "workspace/crates/numenomics-kernels",
+    "workspace/crates/numenomics-lower",
+    "workspace/crates/numenomics-model",
+    "workspace/crates/numenomics-passes",
+    "workspace/crates/numenomics-ref",
+    "workspace/crates/numenomics-sbi",
+    "workspace/crates/numenomics-stan",
+    "workspace/crates/numenomics-stan-import",
+    "workspace/crates/numenomics-syntax",
+]
+[lib]
+name = "numenomics_r"
+crate-type = ["staticlib", "rlib"]
+
+[features]
+default = []
+# Enable when linking against libR + `src/numenomics_interrupt_trampoline.c` via `R CMD INSTALL`.
+r-runtime = []
+
+[dependencies]
+numenomics-core = { path = "workspace/crates/numenomics-core" }
+numenomics-diag = { path = "workspace/crates/numenomics-diag" }
+numenomics-algo = { path = "workspace/crates/numenomics-algo" }
+numenomics-stan = { path = "workspace/crates/numenomics-stan" }
+numenomics-engine = { path = "workspace/crates/numenomics-engine" }
+numenomics-model = { path = "workspace/crates/numenomics-model" }
+numenomics-syntax = { path = "workspace/crates/numenomics-syntax" }
+numenomics-cert = { path = "workspace/crates/numenomics-cert" }
+numenomics-passes = { path = "workspace/crates/numenomics-passes" }
+numenomics-lower = { path = "workspace/crates/numenomics-lower" }
+numenomics-stan-import = { path = "workspace/crates/numenomics-stan-import" }
+extendr-api = { version = "0.9", features = ["result_condition"] }
+rayon = "1.12.0"
+serde_json = "1"
+
+[profile.dist]
+inherits = "release"
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+incremental = false
+strip = "symbols"
+panic = "unwind"
+
+[workspace.package]
+version = "0.10.0"
+edition = "2024"
+rust-version = "1.101"
+license = "Apache-2.0"
+homepage = "https://numenomics.com"
+documentation = "https://numenomics.com/docs/"
+repository = "https://github.com/Numenomics/numenomics"
+authors = ["Maximilian Scholz"]
+keywords = ["bayesian", "mcmc", "inference", "stan", "statistics"]
+categories = ["science", "mathematics", "algorithms"]
+
+[workspace.dependencies]
+faer = { version = "0.24.4", default-features = false, features = ["std", "linalg", "sparse-linalg"] }
+rayon = "1.12.0"
+
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "vulkan", "vulkan-portability", "wgsl", "spirv"] }
+
+libloading = "0.9"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+float_cmp = "warn"
+
+[lints]

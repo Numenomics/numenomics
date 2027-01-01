@@ -1,0 +1,31 @@
+[package]
+name = "numenomics-passes"
+description = "Fixed pass stack (Passes 0..6) for Numenomics ModelGraph v2: sufficient statistics, certificate-emitting LogQuad/BlockDiag elimination, conditional reconstruction, bijectors, and explain()"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+
+[features]
+default = ["faer"]
+faer = ["numenomics-ir/faer"]
+
+[dependencies]
+numenomics-cert = { version = "0.10.0", path = "../numenomics-cert" }
+numenomics-core = { version = "0.10.0", path = "../numenomics-core" }
+numenomics-ir = { version = "0.10.0", path = "../numenomics-ir", default-features = false }
+numenomics-model = { version = "0.10.0", path = "../numenomics-model" }
+thiserror.workspace = true
+
+[lints]
+workspace = true

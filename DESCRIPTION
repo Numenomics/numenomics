@@ -1,0 +1,34 @@
+Package: numenomics
+Title: Native Probabilistic Programming Language and Cascade Inference Engine
+Version: 0.10.0
+Authors@R: person(
+    "Maximilian", "Scholz",
+    role = c("aut", "cre"),
+    email = "max@numenomics.org"
+  )
+Description: Native Rust probabilistic programming language (Numenomics PPL) and
+    Cascade Bayesian inference engine for R. Provides declarative '.num' model
+    compilation, certificate-checked graph rewrites, posterior sampling, LOO
+    cross-validation, prior sensitivity analysis, simulation-based calibration,
+    BridgeStan and 'brms' integration, and interrupt-safe R callbacks.
+License: Apache License (>= 2)
+URL: https://numenomics.com, https://github.com/Numenomics/numenomics
+BugReports: https://github.com/Numenomics/numenomics/issues
+Encoding: UTF-8
+Roxygen: list(markdown = TRUE)
+SystemRequirements: Cargo (rustc >= 1.101)
+Imports:
+    methods,
+    posterior,
+    jsonlite,
+    tools,
+    utils
+Suggests:
+    bridgestan,
+    brms,
+    cmdstanr,
+    rstan,
+    testthat (>= 3.0.0)
+Additional_repositories: https://roualdes.github.io/bridgestan/R
+Config/testthat/edition: 3
+Config/roxygen2/version: 8.1.1

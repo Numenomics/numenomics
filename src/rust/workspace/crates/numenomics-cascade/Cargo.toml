@@ -1,0 +1,43 @@
+[package]
+name = "numenomics-cascade"
+description = "Numenomics Cascade posterior inference engine: two-layer Adaptive-WALNUTS, multi-driver CGTT, rotation-equivariant subspace discovery, and white-box ModelGraph structural passes (portable to wasm32)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+
+[features]
+benchmark = []
+# `parallel` runs particles, islands, chains, and plate blocks on Rayon workers. Every
+# random draw is keyed by a deterministic Philox-4x32-10 substream, so the serial build
+# (`--no-default-features`, WASM-clean: zero OS threads, filesystem, sockets, `std::time`)
+# is bit-identical to the parallel one.
+default = ["parallel"]
+parallel = ["dep:rayon", "numenomics-algo/parallel", "numenomics-sbi/parallel"]
+
+[dependencies]
+faer.workspace = true
+numenomics-cert = { version = "0.10.0", path = "../numenomics-cert" }
+numenomics-core = { version = "0.10.0", path = "../numenomics-core" }
+numenomics-diag = { version = "0.10.0", path = "../numenomics-diag" }
+numenomics-kernels = { version = "0.10.0", path = "../numenomics-kernels" }
+numenomics-ir = { version = "0.10.0", path = "../numenomics-ir", default-features = false, features = ["faer"] }
+numenomics-algo = { version = "0.10.0", path = "../numenomics-algo", default-features = false }
+numenomics-sbi = { version = "0.10.0", path = "../numenomics-sbi" }
+rayon = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

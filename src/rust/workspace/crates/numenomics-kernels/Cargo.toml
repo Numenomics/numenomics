@@ -1,0 +1,20 @@
+[package]
+name = "numenomics-kernels"
+description = "Zero-dependency no_std discrete and bit-level kernels with colocated Anneal MIR proofs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+
+[lints]
+workspace = true
