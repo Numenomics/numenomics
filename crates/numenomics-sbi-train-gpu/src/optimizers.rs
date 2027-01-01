@@ -14,7 +14,10 @@
 //! 2. **`f32` Polar Express / cubic Newton–Schulz orthogonalization:**
 //!    Single-matrix ([`polar_express_muon_update`]) and shape-grouped batched `bmm`
 //!    ([`batched_polar_express_muon_update`]) variants using pure `f32` matrix multiplications.
-//! 3. **Cautious update masking ([`cautious_update_mask`]), `SODA` anchor interpolation
+//! 3. **Kronecker-factored Lie-group whitening (`PSGD-Kron`, [`PsgdKronPreconditioner`]):**
+//!    Inverse-free `f32` `kron_whiten` updates (`update_freq = 5` default) over dense unmasked
+//!    `Matrix2dHidden` tensors, with scale balancing and finiteness/magnitude reset guards.
+//! 4. **Cautious update masking ([`cautious_update_mask`]), `SODA` anchor interpolation
 //!    ([`soda_anchor_step`]), and guarded `Val_inner` L-BFGS polish ([`guarded_val_inner_lbfgs_polish`]).**
 
 use burn::prelude::*;
@@ -165,6 +168,266 @@ pub fn batched_polar_express_muon_update(g: Tensor<3>, n_steps: usize) -> Tensor
     }
     let rms_scale = 0.2 * (m.max(n) as f32).sqrt();
     x.mul_scalar(rms_scale)
+}
+
+/// Configuration for [`PsgdKronPreconditioner`] (`PSGD-Kron` Lie-group whitening, `kron_whiten`).
+#[derive(Clone, Copy, Debug)]
+pub struct PsgdKronConfig {
+    /// Preconditioner Lie-group learning rate in `(0, 0.25]` (`0.05` default).
+    pub precond_lr: f32,
+    /// Preconditioner update cadence in optimizer steps (`5` default, amortizing `Q_L`/`Q_R` GEMMs).
+    pub update_freq: usize,
+    /// Optional additive Gaussian damping scale for whitening updates (`1e-4` default).
+    pub damping: f32,
+    /// Initial diagonal scale `c_0` for `Q_L = c_0 I_M`, `Q_R = c_0 I_N` (`1.0` default).
+    pub init_scale: f32,
+    /// Reset guard ceiling on `max(|Q_L|, |Q_R|)` (`1e4` default); resets factors to `init_scale * I`
+    /// if exceeded or if any factor entry becomes non-finite.
+    pub max_factor_abs: f32,
+}
+
+impl Default for PsgdKronConfig {
+    fn default() -> Self {
+        Self {
+            precond_lr: 0.05,
+            update_freq: 5,
+            damping: 1e-4,
+            init_scale: 1.0,
+            max_factor_abs: 1e4,
+        }
+    }
+}
+
+/// Inverse-free `f32` Kronecker-factored Lie-group whitening preconditioner (`PSGD-Kron` /
+/// `kron_whiten`) applying the strictly positive-definite operator
+/// `P(G) = Q_L^T (Q_L G Q_R^T) Q_R` to dense unmasked [`ParamGroupKind::Matrix2dHidden`] tensors.
+///
+/// Uses exact Lie-algebra whitening gradients `E_L = A A^T - N I_M` and `E_R = A^T A - M I_N`
+/// (`A = Q_L G_damped Q_R^T`), overflow-safe Frobenius normalization, factor-scale balancing,
+/// and a finiteness/magnitude reset guard.
+#[derive(Clone, Debug)]
+pub struct PsgdKronPreconditioner {
+    q_l: Tensor<2>,
+    q_r: Tensor<2>,
+    m: usize,
+    n: usize,
+    step_count: usize,
+    cfg: PsgdKronConfig,
+    reset_count: usize,
+}
+
+fn identity_scaled(dim: usize, scale: f32, device: &Device) -> Tensor<2> {
+    let mut data = vec![0.0_f32; dim * dim];
+    for i in 0..dim {
+        data[i * dim + i] = scale;
+    }
+    Tensor::<1>::from_floats(data.as_slice(), device).reshape([dim, dim])
+}
+
+/// Overflow-safe normalized direction `E / (||E||_F + 1e-6)` avoiding `E^2` overflow on large entries.
+fn safe_frob_normalize_2d(e: Tensor<2>) -> Tensor<2> {
+    let [r, c] = e.dims();
+    let dev = e.device();
+    let max_abs_val = e
+        .clone()
+        .abs()
+        .max()
+        .into_data()
+        .try_to_vec::<f32>()
+        .ok()
+        .and_then(|v| v.first().copied())
+        .unwrap_or(0.0);
+    if !max_abs_val.is_finite() || max_abs_val <= 0.0 {
+        return Tensor::<2>::zeros([r, c], &dev);
+    }
+    let e_scaled = e.div_scalar(max_abs_val);
+    let scaled_frob = (e_scaled.clone() * e_scaled.clone())
+        .sum()
+        .sqrt()
+        .into_data()
+        .try_to_vec::<f32>()
+        .ok()
+        .and_then(|v| v.first().copied())
+        .unwrap_or(1.0);
+    let denom = scaled_frob + (1e-6_f32 / max_abs_val);
+    if !denom.is_finite() || denom <= 0.0 {
+        return Tensor::<2>::zeros([r, c], &dev);
+    }
+    e_scaled.div_scalar(denom)
+}
+
+fn tensor_max_abs_checked(t: &Tensor<2>) -> Option<f32> {
+    let vals: Vec<f32> = t.clone().into_data().try_to_vec().ok()?;
+    let mut max_a = 0.0_f32;
+    for v in vals {
+        if !v.is_finite() {
+            return None;
+        }
+        let a = v.abs();
+        if a > max_a {
+            max_a = a;
+        }
+    }
+    Some(max_a)
+}
+
+impl PsgdKronPreconditioner {
+    /// Construct a new Kronecker whitening preconditioner for `[m, n]` matrices on `device`.
+    ///
+    /// # Panics
+    /// Panics if `m == 0`, `n == 0`, or any `cfg` field violates its valid domain.
+    #[must_use]
+    pub fn new(m: usize, n: usize, cfg: PsgdKronConfig, device: &Device) -> Self {
+        assert!(
+            m > 0 && n > 0,
+            "PsgdKronPreconditioner requires m > 0 and n > 0"
+        );
+        assert!(cfg.update_freq >= 1, "update_freq must be >= 1");
+        assert!(
+            cfg.precond_lr.is_finite() && cfg.precond_lr > 0.0 && cfg.precond_lr <= 0.25,
+            "precond_lr must lie in (0, 0.25]"
+        );
+        assert!(
+            cfg.damping.is_finite() && cfg.damping >= 0.0,
+            "damping must be finite >= 0"
+        );
+        assert!(
+            cfg.init_scale.is_finite() && cfg.init_scale > 0.0,
+            "init_scale must be finite > 0"
+        );
+        assert!(
+            cfg.max_factor_abs.is_finite() && cfg.max_factor_abs >= cfg.init_scale,
+            "max_factor_abs must be finite >= init_scale"
+        );
+        Self {
+            q_l: identity_scaled(m, cfg.init_scale, device),
+            q_r: identity_scaled(n, cfg.init_scale, device),
+            m,
+            n,
+            step_count: 0,
+            cfg,
+            reset_count: 0,
+        }
+    }
+
+    /// Number of preconditioner steps executed so far.
+    #[must_use]
+    pub const fn step_count(&self) -> usize {
+        self.step_count
+    }
+
+    /// Number of times the finiteness/magnitude reset guard reset `(Q_L, Q_R)`.
+    #[must_use]
+    pub const fn reset_count(&self) -> usize {
+        self.reset_count
+    }
+
+    /// Current left factor `Q_L: [M, M]`.
+    #[must_use]
+    pub fn q_left(&self) -> &Tensor<2> {
+        &self.q_l
+    }
+
+    /// Current right factor `Q_R: [N, N]`.
+    #[must_use]
+    pub fn q_right(&self) -> &Tensor<2> {
+        &self.q_r
+    }
+
+    /// Reset both factors cleanly to `init_scale * I`.
+    pub fn reset(&mut self) {
+        let dev = self.q_l.device();
+        self.q_l = identity_scaled(self.m, self.cfg.init_scale, &dev);
+        self.q_r = identity_scaled(self.n, self.cfg.init_scale, &dev);
+        self.reset_count += 1;
+    }
+
+    /// Checked step: updates `(Q_L, Q_R)` when `step_count % update_freq == 0` and returns the
+    /// SPD-preconditioned gradient `Q_L^T (Q_L G Q_R^T) Q_R` strictly for
+    /// [`ParamGroupKind::Matrix2dHidden`]. Returns `None` for [`ParamGroupKind::ScalarOrHead`].
+    #[must_use]
+    pub fn step_and_precondition(
+        &mut self,
+        group: ParamGroupKind,
+        grad: Tensor<2>,
+        noise: Option<Tensor<2>>,
+    ) -> Option<Tensor<2>> {
+        if group != ParamGroupKind::Matrix2dHidden {
+            return None;
+        }
+        assert_eq!(
+            grad.dims(),
+            [self.m, self.n],
+            "gradient shape mismatch for PsgdKronPreconditioner"
+        );
+        if self.step_count.is_multiple_of(self.cfg.update_freq) {
+            let g_damped = match noise {
+                Some(z) if self.cfg.damping > 0.0 => {
+                    assert_eq!(z.dims(), [self.m, self.n], "noise shape mismatch");
+                    grad.clone() + z.mul_scalar(self.cfg.damping)
+                }
+                _ => grad.clone(),
+            };
+            self.update_factors(&g_damped);
+        }
+        self.step_count += 1;
+        let a = self
+            .q_l
+            .clone()
+            .matmul(grad)
+            .matmul(self.q_r.clone().transpose());
+        Some(
+            self.q_l
+                .clone()
+                .transpose()
+                .matmul(a)
+                .matmul(self.q_r.clone()),
+        )
+    }
+
+    fn update_factors(&mut self, g_damped: &Tensor<2>) {
+        let dev = self.q_l.device();
+        let a = self
+            .q_l
+            .clone()
+            .matmul(g_damped.clone())
+            .matmul(self.q_r.clone().transpose()); // [M, N]
+
+        let id_m = identity_scaled(self.m, self.n as f32, &dev);
+        let id_n = identity_scaled(self.n, self.m as f32, &dev);
+        let e_l = a.clone().matmul(a.clone().transpose()) - id_m;
+        let e_r = a.clone().transpose().matmul(a) - id_n;
+        if tensor_max_abs_checked(&e_l).is_none() || tensor_max_abs_checked(&e_r).is_none() {
+            self.reset();
+            return;
+        }
+
+        let step_l = safe_frob_normalize_2d(e_l).mul_scalar(self.cfg.precond_lr);
+        let step_r = safe_frob_normalize_2d(e_r).mul_scalar(self.cfg.precond_lr);
+
+        let mut next_l = self.q_l.clone() - step_l.matmul(self.q_l.clone());
+        let mut next_r = self.q_r.clone() - step_r.matmul(self.q_r.clone());
+
+        let (Some(ml), Some(mr)) = (
+            tensor_max_abs_checked(&next_l),
+            tensor_max_abs_checked(&next_r),
+        ) else {
+            self.reset();
+            return;
+        };
+        if ml > self.cfg.max_factor_abs || mr > self.cfg.max_factor_abs || ml <= 0.0 || mr <= 0.0 {
+            self.reset();
+            return;
+        }
+        // Balance scalar freedom `(c Q_L, c^{-1} Q_R)` preserving exact `Q_L ⊗ Q_R`
+        let ratio = (mr / ml).sqrt();
+        if ratio.is_finite() && ratio > 0.0 {
+            next_l = next_l.mul_scalar(ratio);
+            next_r = next_r.div_scalar(ratio);
+        }
+        self.q_l = next_l;
+        self.q_r = next_r;
+    }
 }
 
 /// Cautious update mask (`u * g > 0`) with rescale clamped strictly to `<= 2.5` (preventing
@@ -642,5 +905,84 @@ mod tests {
         );
         assert!(out_small.best_val_score > out_small.initial_val_score);
         assert!(out_small.best_params[0].abs() < 1e-4);
+    }
+
+    #[test]
+    fn psgd_kron_whitens_anisotropic_gradients_enforces_routing_and_resets_on_nan() {
+        let dev = Device::default();
+        let mut rng = Substream::new(2026_1231, PhaseDomain::Pilot, 0x5053_4744, 0);
+        let m = 4_usize;
+        let n = 3_usize;
+        let cfg = PsgdKronConfig {
+            precond_lr: 0.15,
+            update_freq: 5,
+            damping: 1e-4,
+            init_scale: 1.0,
+            max_factor_abs: 1e3,
+        };
+        let mut pre = PsgdKronPreconditioner::new(m, n, cfg, &dev);
+
+        // Protected ScalarOrHead must be rejected cleanly
+        let ones = Tensor::<2>::ones([m, n], &dev);
+        assert!(
+            pre.step_and_precondition(ParamGroupKind::ScalarOrHead, ones, None)
+                .is_none()
+        );
+        assert_eq!(pre.step_count(), 0);
+
+        // Anisotropic Kronecker covariance: row scales [10, 1, 0.2, 0.1], col scales [5, 1, 0.2]
+        let row_s = [10.0_f64, 1.0, 0.2, 0.1];
+        let col_s = [5.0_f64, 1.0, 0.2];
+        let mut prev_ql: Vec<f32> = Vec::new();
+        for step in 0..45_usize {
+            let mut g_v = Vec::with_capacity(m * n);
+            let mut z_v = Vec::with_capacity(m * n);
+            for &rs in &row_s {
+                for &cs in &col_s {
+                    g_v.push((rs * cs * rng.normal_f64()) as f32);
+                    z_v.push(rng.normal_f64() as f32);
+                }
+            }
+            let g = Tensor::<1>::from_floats(g_v.as_slice(), &dev).reshape([m, n]);
+            let z = Tensor::<1>::from_floats(z_v.as_slice(), &dev).reshape([m, n]);
+            let pg = pre
+                .step_and_precondition(ParamGroupKind::Matrix2dHidden, g.clone(), Some(z))
+                .expect("Matrix2dHidden must succeed");
+
+            // Strict SPD descent check: `<G, P(G)> >= 0` on every single step
+            let inner: f32 = (g * pg).sum().into_data().try_to_vec::<f32>().unwrap()[0];
+            assert!(
+                inner.is_finite() && inner >= 0.0,
+                "PSGD-Kron violated SPD descent at step {step}: inner={inner}"
+            );
+
+            // Verify update_freq = 5 cadence: Q_L stays unchanged on steps 1..4 mod 5
+            let cur_ql: Vec<f32> = pre.q_left().clone().into_data().try_to_vec().unwrap();
+            if step % 5 != 0 {
+                assert_eq!(cur_ql, prev_ql, "Q_L updated off-cadence at step {step}");
+            }
+            prev_ql = cur_ql;
+        }
+
+        // After whitening, high-variance row 0 must receive strictly smaller Q_L weight than row 3
+        let ql_vals: Vec<f32> = pre.q_left().clone().into_data().try_to_vec().unwrap();
+        let norm_row0 = (0..m).map(|c| ql_vals[c] * ql_vals[c]).sum::<f32>().sqrt();
+        let norm_row3 = (0..m)
+            .map(|c| ql_vals[3 * m + c] * ql_vals[3 * m + c])
+            .sum::<f32>()
+            .sqrt();
+        assert!(
+            norm_row0 < norm_row3,
+            "PSGD-Kron did not attenuate high-variance row 0 relative to row 3: {norm_row0} vs {norm_row3}"
+        );
+
+        // NaN gradient on an update step triggers reset guard cleanly without poisoning Q_L/Q_R
+        let mut bad_g = vec![0.0_f32; m * n];
+        bad_g[0] = f32::NAN;
+        let bad_t = Tensor::<1>::from_floats(bad_g.as_slice(), &dev).reshape([m, n]);
+        let _ = pre.step_and_precondition(ParamGroupKind::Matrix2dHidden, bad_t, None);
+        assert!(pre.reset_count() >= 1);
+        let ql_after: Vec<f32> = pre.q_left().clone().into_data().try_to_vec().unwrap();
+        assert!(ql_after.iter().all(|v| v.is_finite()));
     }
 }
