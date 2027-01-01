@@ -3564,3 +3564,184 @@ fn r3_p1_2_hoisted_multigroup_negative_and_nonfinite_sigma_fails_closed() {
         }
     }
 }
+
+#[test]
+fn r4_p1_1_spectral_two_group_invalid_data_sigma_fails_closed_without_rng() {
+    // Regression for Astra PR #406 R4 P1 #1 (`gaussian.rs:2939`):
+    // In `SpectralTwoGroup`, invalid data scale `sigma_y <= 0` or non-finite WITH a positive
+    // prior precision `sigma_w = 1.0` MUST fail closed across density, gradient, `conditional`,
+    // and `sample_conditional` without consuming any RNG (and vice versa for invalid `sigma_w`).
+    let g = build_spectral_2group_graph(12, 4, 4, false, false, false, 0x0401);
+    let plan = compile(&g, &PlannerConfig::default()).unwrap();
+    let spec = find_gaussian_spec(plan.reduced());
+    assert_eq!(
+        fast_path_kind(spec),
+        Some("spectral_2group"),
+        "must exercise SpectralTwoGroup directly"
+    );
+
+    // Sanity check: positive scales succeed.
+    let ok_src = SliceSrc {
+        slots: &[1.0_f64, 1.0_f64],
+    };
+    assert!(marginal_log_density(spec, &ok_src).unwrap().is_finite());
+
+    for bad_sig in [
+        -1.0_f64,
+        0.0_f64,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        f64::NAN,
+    ] {
+        // Test BOTH invalid data sigma with valid prior sigma AND invalid prior sigma with valid data sigma.
+        for (label, slots) in [
+            ("bad_data_sigma", [bad_sig, 1.0_f64]),
+            ("bad_prior_sigma", [1.0_f64, bad_sig]),
+        ] {
+            let src = SliceSrc { slots: &slots };
+            let lp = marginal_log_density(spec, &src).unwrap();
+            assert_eq!(
+                lp,
+                f64::NEG_INFINITY,
+                "{label} ({bad_sig}): marginal_log_density must be -inf, got {lp}"
+            );
+            let mut grad_buf = [0.0_f64; 2];
+            let lp_g = marginal_log_density_grad(spec, &src, &mut grad_buf).unwrap();
+            assert_eq!(
+                lp_g,
+                f64::NEG_INFINITY,
+                "{label} ({bad_sig}): marginal_log_density_grad must be -inf, got {lp_g}"
+            );
+            assert!(
+                grad_buf.iter().all(|&v| v == 0.0),
+                "{label} ({bad_sig}): grad must be zero, got {grad_buf:?}"
+            );
+            assert!(
+                conditional(spec, &src).is_err(),
+                "{label} ({bad_sig}): conditional must fail closed"
+            );
+            assert!(
+                conditional_covariance(spec, &src).is_err(),
+                "{label} ({bad_sig}): conditional_covariance must fail closed"
+            );
+            let mut rng_after = Substream::new(0x0401, PhaseDomain::Production, 0, 0);
+            assert!(
+                sample_conditional(spec, &src, &mut rng_after).is_err(),
+                "{label} ({bad_sig}): sample_conditional must fail closed"
+            );
+            let mut rng_fresh = Substream::new(0x0401, PhaseDomain::Production, 0, 0);
+            assert_eq!(
+                rng_after.normal_f64().to_bits(),
+                rng_fresh.normal_f64().to_bits(),
+                "{label} ({bad_sig}): SpectralTwoGroup::sample_conditional must not consume RNG"
+            );
+        }
+    }
+}
+
+#[test]
+fn r4_p1_2_block_arrowhead_generic_eval_and_sampling_invalid_sigma_fails_closed() {
+    // Regression for Astra PR #406 R4 P1 #2 (`gaussian.rs:3532`):
+    // `BlockArrowhead::eval_generic`, `eval_val_grad`, `conditional`, and `sample_conditional`
+    // MUST fail closed with `-inf` (never `NaN`) / `Err(NotPositiveDefinite)` and zero RNG
+    // consumption whenever any group scale `sigma <= 0` or non-finite.
+    let mut g = FactorGraph::new();
+    let sy = g.add_block("sy", POS, &[], false).unwrap();
+    let sa = g.add_block("sa", POS, &[], false).unwrap();
+    let sh = g.add_block("sh", POS, &[], false).unwrap();
+    let h = g.add_block("h", VarType::Continuous, &[], false).unwrap();
+    let a = g.add_block("a", VarType::Continuous, &[9], false).unwrap();
+    for blk in [sy, sa, sh] {
+        g.add_factor(
+            "hp",
+            FactorKind::Cauchy,
+            &[g.var(blk, 0), Expr::c(0.0), Expr::c(1.0)],
+        )
+        .unwrap();
+    }
+    g.add_factor(
+        "h_p",
+        FactorKind::Normal,
+        &[g.var(h, 0), Expr::c(0.0), g.var(sh, 0)],
+    )
+    .unwrap();
+    for j in 0..9 {
+        g.add_factor(
+            format!("a_p[{j}]"),
+            FactorKind::Normal,
+            &[g.var(a, j), g.var(h, 0), g.var(sa, 0)],
+        )
+        .unwrap();
+        g.add_factor(
+            format!("y[{j}]"),
+            FactorKind::Normal,
+            &[Expr::c(0.2 * (j as f64)), g.var(a, j), g.var(sy, 0)],
+        )
+        .unwrap();
+    }
+
+    let plan = compile(&g, &PlannerConfig::default()).unwrap();
+    let spec = find_gaussian_spec(plan.reduced());
+    assert_eq!(
+        fast_path_kind(spec),
+        Some("block_arrowhead"),
+        "must exercise BlockArrowhead directly"
+    );
+
+    // Sanity check: positive scales succeed.
+    let ok_src = SliceSrc {
+        slots: &[1.0_f64, 1.0_f64, 1.0_f64],
+    };
+    assert!(marginal_log_density(spec, &ok_src).unwrap().is_finite());
+
+    for bad_sig in [
+        -1.0_f64,
+        0.0_f64,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        f64::NAN,
+    ] {
+        for slot_idx in 0..3 {
+            let mut slots = [1.0_f64; 3];
+            slots[slot_idx] = bad_sig;
+            let src = SliceSrc { slots: &slots };
+
+            let lp = marginal_log_density(spec, &src).unwrap();
+            assert_eq!(
+                lp,
+                f64::NEG_INFINITY,
+                "slot={slot_idx} bad_sig={bad_sig}: BlockArrowhead::eval_generic must return -inf, got {lp}"
+            );
+            let mut grad_buf = [0.0_f64; 3];
+            let lp_g = marginal_log_density_grad(spec, &src, &mut grad_buf).unwrap();
+            assert_eq!(
+                lp_g,
+                f64::NEG_INFINITY,
+                "slot={slot_idx} bad_sig={bad_sig}: BlockArrowhead::eval_val_grad must return -inf, got {lp_g}"
+            );
+            assert!(
+                grad_buf.iter().all(|&v| v == 0.0),
+                "slot={slot_idx} bad_sig={bad_sig}: grad must be zero, got {grad_buf:?}"
+            );
+            assert!(
+                conditional(spec, &src).is_err(),
+                "slot={slot_idx} bad_sig={bad_sig}: conditional must fail closed"
+            );
+            assert!(
+                conditional_covariance(spec, &src).is_err(),
+                "slot={slot_idx} bad_sig={bad_sig}: conditional_covariance must fail closed"
+            );
+            let mut rng_after = Substream::new(0x0402, PhaseDomain::Production, 0, 0);
+            assert!(
+                sample_conditional(spec, &src, &mut rng_after).is_err(),
+                "slot={slot_idx} bad_sig={bad_sig}: BlockArrowhead::sample_conditional must fail closed"
+            );
+            let mut rng_fresh = Substream::new(0x0402, PhaseDomain::Production, 0, 0);
+            assert_eq!(
+                rng_after.normal_f64().to_bits(),
+                rng_fresh.normal_f64().to_bits(),
+                "slot={slot_idx} bad_sig={bad_sig}: BlockArrowhead::sample_conditional must not consume RNG"
+            );
+        }
+    }
+}

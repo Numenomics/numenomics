@@ -413,12 +413,22 @@ pub(crate) fn assemble_into<T: Real, S: QuadSink<T>>(
                     PrecisionKind::Diagonal => {
                         for i in 0..dm {
                             let qi = arg(2 * dm + i);
+                            let qv = qi.value();
+                            if !T::is_enclosure() && (!qv.is_finite() || qv <= 0.0) {
+                                q.mark_invalid();
+                                return Ok(());
+                            }
                             let alpha = qi.ln().scale(0.5) - T::cst(HALF_LN_2PI);
                             q.add_scalar(&terms[i], &r0[i], alpha, &T::cst(0.0), &qi);
                         }
                     }
                     PrecisionKind::DenseScaled { q0, log_det_q0 } => {
                         let s = arg(2 * dm);
+                        let sv = s.value();
+                        if !T::is_enclosure() && (!sv.is_finite() || sv <= 0.0) {
+                            q.mark_invalid();
+                            return Ok(());
+                        }
                         let quad0 = add_dense_scaled(q, q0, dm, &s, &r0, &terms);
                         q.add_c(
                             (s.ln().scale(dmf) + T::cst(*log_det_q0)).scale(0.5)
@@ -432,6 +442,11 @@ pub(crate) fn assemble_into<T: Real, S: QuadSink<T>>(
                         log_pdet_q0,
                     } => {
                         let s = arg(2 * dm);
+                        let sv = s.value();
+                        if !T::is_enclosure() && (!sv.is_finite() || sv <= 0.0) {
+                            q.mark_invalid();
+                            return Ok(());
+                        }
                         #[allow(clippy::cast_precision_loss)]
                         let rf = *rank as f64;
                         let quad0 = add_dense_scaled(q, q0, dm, &s, &r0, &terms);
@@ -498,6 +513,13 @@ fn assemble_linear_gaussian<T: Real, S: QuadSink<T>>(
         .map(|(j, c)| c.is_none().then(|| arg(j)))
         .collect();
     let noise0 = p + n_off;
+    if !T::is_enclosure() && matches!(lg.noise, NoiseKind::SharedSigma) {
+        let sv = arg(noise0).value();
+        if !sv.is_finite() || sv <= 0.0 {
+            q.mark_invalid();
+            return;
+        }
+    }
     if !T::is_enclosure()
         && let (Some(h), true, NoiseKind::SharedSigma) = (&lg.hoisted, lg.hoistable(), lg.noise)
     {
@@ -596,6 +618,10 @@ fn assemble_linear_gaussian<T: Real, S: QuadSink<T>>(
             }
             NoiseKind::PerRowLogVariance => {
                 let lv = arg(noise0 + r);
+                if !T::is_enclosure() && !lv.value().is_finite() {
+                    q.mark_invalid();
+                    return;
+                }
                 (-lv.scale(0.5) - T::cst(HALF_LN_2PI), (-lv).exp())
             }
         };
@@ -857,76 +883,103 @@ enum GroupPrec {
     DirectPrec { expr: ScalarExpr, rank: f64 },
 }
 
-impl GroupPrec {
-    /// Evaluate `(tau, log_norm)` for generic `T: Real`.
-    #[inline]
-    fn eval<T: Real>(&self, src: &dyn SlotSource<T>) -> IrResult<(T, T)> {
-        match self {
-            Self::Const { tau } => Ok((T::cst(*tau), T::cst(0.0))),
-            Self::InvSqSigma { expr, rank } => {
-                let sigma = expr.eval(src)?;
-                let tau = sigma.sq().recip();
-                let ln_norm = -sigma.ln().scale(*rank);
-                Ok((tau, ln_norm))
-            }
-            Self::DirectPrec { expr, rank } => {
-                let s = expr.eval(src)?;
-                let ln_norm = s.ln().scale(0.5 * *rank);
-                Ok((s, ln_norm))
-            }
-        }
-    }
+/// Outcome of evaluating a [`GroupPrec`] in generic `T: Real`.
+enum GroupPrecEval<T> {
+    /// Positive finite raw parameter and positive finite precision `tau`.
+    Valid { tau: T, ln_norm: T },
+    /// Positive finite raw parameter whose precision `tau` overflowed or underflowed (caller
+    /// must route to `FastEval::Fallback`, e.g. scale-invariant QR).
+    OverflowOrUnderflow,
+    /// Out-of-support (`<= 0`) or non-finite raw parameter (caller must fail closed with `-inf`).
+    Invalid,
+}
 
-    /// Evaluate `(tau, log_norm, raw_val)` for generic `T: Real`, failing closed on non-positive
-    /// or non-finite raw scales for non-enclosure types.
+/// Outcome of evaluating a [`GroupPrec`] in `f64`.
+#[derive(Clone, Copy, Debug)]
+enum GroupPrecF64 {
+    /// Positive finite raw parameter and positive finite precision `tau`.
+    Valid { tau: f64, ln_norm: f64, raw: f64 },
+    /// Positive finite raw parameter whose precision `tau` overflowed or underflowed (caller
+    /// must route to `FastEval::Fallback` before consuming RNG).
+    OverflowOrUnderflow,
+    /// Out-of-support (`<= 0`) or non-finite raw parameter (caller must fail closed with `-inf`
+    /// or `Err(NotPositiveDefinite)` before consuming RNG).
+    Invalid,
+}
+
+impl GroupPrec {
+    /// Evaluate `GroupPrec` for generic `T: Real`, enforcing raw-scale positivity and finiteness
+    /// for all non-enclosure types at the type level.
     #[inline]
-    fn eval_with_raw<T: Real>(&self, src: &dyn SlotSource<T>) -> IrResult<(T, T, f64)> {
+    fn eval<T: Real>(&self, src: &dyn SlotSource<T>) -> IrResult<GroupPrecEval<T>> {
         match self {
-            Self::Const { tau } => Ok((T::cst(*tau), T::cst(0.0), *tau)),
+            Self::Const { tau } => Ok(GroupPrecEval::Valid {
+                tau: T::cst(*tau),
+                ln_norm: T::cst(0.0),
+            }),
             Self::InvSqSigma { expr, rank } => {
                 let sigma = expr.eval(src)?;
                 let raw = sigma.value();
                 if !T::is_enclosure() && (!raw.is_finite() || raw <= 0.0) {
-                    return Ok((T::cst(0.0), T::cst(f64::NEG_INFINITY), raw));
+                    return Ok(GroupPrecEval::Invalid);
                 }
                 let tau = sigma.sq().recip();
+                let tv = tau.value();
+                if !T::is_enclosure() && (!tv.is_finite() || tv <= 0.0) {
+                    return Ok(GroupPrecEval::OverflowOrUnderflow);
+                }
                 let ln_norm = -sigma.ln().scale(*rank);
-                Ok((tau, ln_norm, raw))
+                Ok(GroupPrecEval::Valid { tau, ln_norm })
             }
             Self::DirectPrec { expr, rank } => {
                 let s = expr.eval(src)?;
                 let raw = s.value();
                 if !T::is_enclosure() && (!raw.is_finite() || raw <= 0.0) {
-                    return Ok((T::cst(0.0), T::cst(f64::NEG_INFINITY), raw));
+                    return Ok(GroupPrecEval::Invalid);
                 }
                 let ln_norm = s.ln().scale(0.5 * *rank);
-                Ok((s, ln_norm, raw))
+                Ok(GroupPrecEval::Valid { tau: s, ln_norm })
             }
         }
     }
 
-    /// Evaluate `(tau, log_norm, raw_val)` in `f64`, rejecting non-positive or non-finite raw
-    /// scales before squaring so negative `sigma` never becomes positive precision.
+    /// Evaluate `GroupPrec` in `f64`, enforcing raw-scale positivity/finiteness and precision
+    /// overflow/underflow handling at the type level.
     #[inline]
-    fn eval_f64(&self, src: &dyn SlotSource<f64>) -> IrResult<(f64, f64, f64)> {
+    fn eval_f64(&self, src: &dyn SlotSource<f64>) -> IrResult<GroupPrecF64> {
         match self {
-            Self::Const { tau } => Ok((*tau, 0.0, *tau)),
+            Self::Const { tau } => Ok(GroupPrecF64::Valid {
+                tau: *tau,
+                ln_norm: 0.0,
+                raw: *tau,
+            }),
             Self::InvSqSigma { expr, rank } => {
                 let sigma = expr.eval(src)?;
                 if !sigma.is_finite() || sigma <= 0.0 {
-                    return Ok((0.0, f64::NEG_INFINITY, sigma));
+                    return Ok(GroupPrecF64::Invalid);
                 }
                 let tau = (sigma * sigma).recip();
+                if !tau.is_finite() || tau <= 0.0 {
+                    return Ok(GroupPrecF64::OverflowOrUnderflow);
+                }
                 let ln_norm = -sigma.ln() * *rank;
-                Ok((tau, ln_norm, sigma))
+                Ok(GroupPrecF64::Valid {
+                    tau,
+                    ln_norm,
+                    raw: sigma,
+                })
             }
             Self::DirectPrec { expr, rank } => {
                 let s = expr.eval(src)?;
                 if !s.is_finite() || s <= 0.0 {
-                    return Ok((0.0, f64::NEG_INFINITY, s));
+                    return Ok(GroupPrecF64::Invalid);
                 }
                 let ln_norm = s.ln() * (0.5 * *rank);
-                Ok((s, ln_norm, s))
+                Ok(GroupPrecF64::Valid {
+                    tau: s,
+                    ln_norm,
+                    raw: s,
+                })
             }
         }
     }
@@ -2671,8 +2724,16 @@ fn try_build_spectral_ordered(
 impl SpectralTwoGroup {
     fn eval_generic<T: Real>(&self, src: &dyn SlotSource<T>) -> IrResult<FastEval<T>> {
         let d = self.dim;
-        let (tau_y, ln_y) = self.data_hdr.prec.eval(src)?;
-        let (tau_w, ln_w) = self.prior_hdr.prec.eval(src)?;
+        let (tau_y, ln_y) = match self.data_hdr.prec.eval(src)? {
+            GroupPrecEval::Valid { tau, ln_norm } => (tau, ln_norm),
+            GroupPrecEval::OverflowOrUnderflow => return Ok(FastEval::Fallback),
+            GroupPrecEval::Invalid => return Ok(FastEval::Ok(T::cst(f64::NEG_INFINITY))),
+        };
+        let (tau_w, ln_w) = match self.prior_hdr.prec.eval(src)? {
+            GroupPrecEval::Valid { tau, ln_norm } => (tau, ln_norm),
+            GroupPrecEval::OverflowOrUnderflow => return Ok(FastEval::Fallback),
+            GroupPrecEval::Invalid => return Ok(FastEval::Ok(T::cst(f64::NEG_INFINITY))),
+        };
         let u_y = self.data_hdr.eval_u(src)?;
         let u_w = self.prior_hdr.eval_u(src)?;
         let Some(rest_y) = self.data_hdr.eval_rest_checked(&tau_y, &u_y) else {
@@ -2754,8 +2815,20 @@ impl SpectralTwoGroup {
 
     fn eval_val_grad(&self, src: &dyn SlotSource<f64>) -> IrResult<FastEval<(f64, FastSlotGrads)>> {
         let d = self.dim;
-        let (tau_y, ln_y, raw_y) = self.data_hdr.prec.eval_f64(src)?;
-        let (tau_w, ln_w, raw_w) = self.prior_hdr.prec.eval_f64(src)?;
+        let (tau_y, ln_y, raw_y) = match self.data_hdr.prec.eval_f64(src)? {
+            GroupPrecF64::Valid { tau, ln_norm, raw } => (tau, ln_norm, raw),
+            GroupPrecF64::OverflowOrUnderflow => return Ok(FastEval::Fallback),
+            GroupPrecF64::Invalid => {
+                return Ok(FastEval::Ok((f64::NEG_INFINITY, FastSlotGrads::new())));
+            }
+        };
+        let (tau_w, ln_w, raw_w) = match self.prior_hdr.prec.eval_f64(src)? {
+            GroupPrecF64::Valid { tau, ln_norm, raw } => (tau, ln_norm, raw),
+            GroupPrecF64::OverflowOrUnderflow => return Ok(FastEval::Fallback),
+            GroupPrecF64::Invalid => {
+                return Ok(FastEval::Ok((f64::NEG_INFINITY, FastSlotGrads::new())));
+            }
+        };
         let mut u_y_buf = [0.0_f64; MAX_GROUP_OFFSETS + 1];
         let mut u_w_buf = [0.0_f64; MAX_GROUP_OFFSETS + 1];
         let ny = self.data_hdr.eval_u_f64_buf(src, &mut u_y_buf)?;
@@ -2934,10 +3007,33 @@ impl SpectralTwoGroup {
         &self,
         src: &dyn SlotSource<f64>,
         rng: &mut Substream,
-    ) -> IrResult<Vec<f64>> {
+    ) -> IrResult<FastEval<Vec<f64>>> {
         let d = self.dim;
-        let (tau_y, _, _) = self.data_hdr.prec.eval_f64(src)?;
-        let (tau_w, _, _) = self.prior_hdr.prec.eval_f64(src)?;
+        let tau_y = match self.data_hdr.prec.eval_f64(src)? {
+            GroupPrecF64::Valid { tau, .. } => tau,
+            GroupPrecF64::OverflowOrUnderflow => return Ok(FastEval::Fallback),
+            GroupPrecF64::Invalid => {
+                return Err(IrError::NotPositiveDefinite(
+                    "invalid or non-finite data scale in spectral conditional sample".into(),
+                ));
+            }
+        };
+        let tau_w = match self.prior_hdr.prec.eval_f64(src)? {
+            GroupPrecF64::Valid { tau, .. } => tau,
+            GroupPrecF64::OverflowOrUnderflow => return Ok(FastEval::Fallback),
+            GroupPrecF64::Invalid => {
+                return Err(IrError::NotPositiveDefinite(
+                    "invalid or non-finite prior scale in spectral conditional sample".into(),
+                ));
+            }
+        };
+        // Pre-validate every spectral eigenvalue BEFORE consuming any RNG.
+        for &lam_k in &self.lam {
+            let dk = tau_y * lam_k + tau_w;
+            if !(dk > 0.0) || !dk.is_finite() {
+                return Ok(FastEval::Fallback);
+            }
+        }
         let mut u_y_buf = [0.0_f64; MAX_GROUP_OFFSETS + 1];
         let mut u_w_buf = [0.0_f64; MAX_GROUP_OFFSETS + 1];
         let ny = self.data_hdr.eval_u_f64_buf(src, &mut u_y_buf)?;
@@ -2947,11 +3043,6 @@ impl SpectralTwoGroup {
         if self.pure_scaled_data_rhs {
             for k in 0..d {
                 let dk = tau_y * self.lam[k] + tau_w;
-                if !(dk > 0.0) || !dk.is_finite() {
-                    return Err(IrError::NotPositiveDefinite(format!(
-                        "spectral eigenvalue {k} = {dk}"
-                    )));
-                }
                 let bk = tau_y * self.bt_data[k];
                 let z = rng.normal_f64();
                 y_spec[k] = bk / dk + z / dk.sqrt();
@@ -2967,11 +3058,6 @@ impl SpectralTwoGroup {
             }
             for k in 0..d {
                 let dk = tau_y * self.lam[k] + tau_w;
-                if !(dk > 0.0) || !dk.is_finite() {
-                    return Err(IrError::NotPositiveDefinite(format!(
-                        "spectral eigenvalue {k} = {dk}"
-                    )));
-                }
                 let mut bk = 0.0;
                 for t in 0..ny {
                     bk += coef_y[t] * self.bt_data[t * d + k];
@@ -2993,7 +3079,7 @@ impl SpectralTwoGroup {
             }
             w[i] = s;
         }
-        Ok(w)
+        Ok(FastEval::Ok(w))
     }
 }
 
@@ -3529,7 +3615,11 @@ impl BlockArrowhead {
         let mut coefs: Vec<Vec<T>> = Vec::with_capacity(k_groups);
         let mut c = T::cst(0.0);
         for hdr in &self.headers {
-            let (tau, ln_norm) = hdr.prec.eval(src)?;
+            let (tau, ln_norm) = match hdr.prec.eval(src)? {
+                GroupPrecEval::Valid { tau, ln_norm } => (tau, ln_norm),
+                GroupPrecEval::OverflowOrUnderflow => return Ok(FastEval::Fallback),
+                GroupPrecEval::Invalid => return Ok(FastEval::Ok(T::cst(f64::NEG_INFINITY))),
+            };
             let u = hdr.eval_u(src)?;
             let Some(rest) = hdr.eval_rest_checked(&tau, &u) else {
                 return Ok(FastEval::Fallback);
@@ -3687,7 +3777,13 @@ impl BlockArrowhead {
         let mut c = 0.0_f64;
 
         for (gi, hdr) in self.headers.iter().enumerate() {
-            let (tau, ln_norm, raw) = hdr.prec.eval_f64(src)?;
+            let (tau, ln_norm, raw) = match hdr.prec.eval_f64(src)? {
+                GroupPrecF64::Valid { tau, ln_norm, raw } => (tau, ln_norm, raw),
+                GroupPrecF64::OverflowOrUnderflow => return Ok(FastEval::Fallback),
+                GroupPrecF64::Invalid => {
+                    return Ok(FastEval::Ok((f64::NEG_INFINITY, FastSlotGrads::new())));
+                }
+            };
             let mut u_buf = [0.0_f64; MAX_GROUP_OFFSETS + 1];
             let nu = hdr.eval_u_f64_buf(src, &mut u_buf)?;
             let mut qu = [0.0_f64; MAX_GROUP_OFFSETS + 1];
@@ -4294,12 +4390,16 @@ impl BlockArrowhead {
             scratch.us.clear();
             scratch.coefs.clear();
             for hdr in &self.headers {
-                let (tau, _, raw) = hdr.prec.eval_f64(src)?;
-                if !raw.is_finite() || raw <= 0.0 {
-                    return Err(IrError::NotPositiveDefinite(
-                        "invalid or non-finite scale in block arrowhead conditional sample".into(),
-                    ));
-                }
+                let tau = match hdr.prec.eval_f64(src)? {
+                    GroupPrecF64::Valid { tau, .. } => tau,
+                    GroupPrecF64::OverflowOrUnderflow => return Ok(FastEval::Fallback),
+                    GroupPrecF64::Invalid => {
+                        return Err(IrError::NotPositiveDefinite(
+                            "invalid or non-finite scale in block arrowhead conditional sample"
+                                .into(),
+                        ));
+                    }
+                };
                 let mut u_buf = [0.0_f64; MAX_GROUP_OFFSETS + 1];
                 let nu = hdr.eval_u_f64_buf(src, &mut u_buf)?;
                 let mut cu = [0.0_f64; MAX_GROUP_OFFSETS + 1];
@@ -4774,15 +4874,15 @@ impl HoistedMultiGroup {
             Vec::new()
         };
         for g in &self.groups {
-            let (tau, _, raw) = g.header.prec.eval_f64(src)?;
-            if !raw.is_finite() || raw <= 0.0 {
-                return Err(IrError::NotPositiveDefinite(
-                    "invalid or non-finite scale in hoisted multi-group".into(),
-                ));
-            }
-            if !tau.is_finite() || tau <= 0.0 {
-                return Ok(false);
-            }
+            let tau = match g.header.prec.eval_f64(src)? {
+                GroupPrecF64::Valid { tau, .. } => tau,
+                GroupPrecF64::OverflowOrUnderflow => return Ok(false),
+                GroupPrecF64::Invalid => {
+                    return Err(IrError::NotPositiveDefinite(
+                        "invalid or non-finite scale in hoisted multi-group".into(),
+                    ));
+                }
+            };
             let nu = g.header.eval_u_f64_buf(src, &mut u_buf)?;
             if g.coord_scales.is_empty() {
                 match &g.mat {
@@ -4884,13 +4984,11 @@ impl HoistedMultiGroup {
         let mut c = T::cst(0.0);
 
         for g in &self.groups {
-            let (tau, ln_norm, raw) = g.header.prec.eval_with_raw(src)?;
-            if !T::is_enclosure() && (!raw.is_finite() || raw <= 0.0) {
-                return Ok(FastEval::Ok(T::cst(f64::NEG_INFINITY)));
-            }
-            if !T::is_enclosure() && (!tau.value().is_finite() || tau.value() <= 0.0) {
-                return Ok(FastEval::Fallback);
-            }
+            let (tau, ln_norm) = match g.header.prec.eval(src)? {
+                GroupPrecEval::Valid { tau, ln_norm } => (tau, ln_norm),
+                GroupPrecEval::OverflowOrUnderflow => return Ok(FastEval::Fallback),
+                GroupPrecEval::Invalid => return Ok(FastEval::Ok(T::cst(f64::NEG_INFINITY))),
+            };
             let u = g.header.eval_u(src)?;
             let Some(rest) = g.header.eval_rest_checked(&tau, &u) else {
                 return Ok(FastEval::Fallback);
@@ -5055,13 +5153,11 @@ impl HoistedMultiGroup {
         let mut scales = [[1.0_f64; 2]; 4];
 
         for (gi, g) in self.groups.iter().enumerate() {
-            let (tau, ln_norm, raw) = g.header.prec.eval_f64(src)?;
-            if !raw.is_finite() || raw <= 0.0 {
-                return Ok(FastEval::Ok(f64::NEG_INFINITY));
-            }
-            if !tau.is_finite() || tau <= 0.0 {
-                return Ok(FastEval::Fallback);
-            }
+            let (tau, ln_norm, raw) = match g.header.prec.eval_f64(src)? {
+                GroupPrecF64::Valid { tau, ln_norm, raw } => (tau, ln_norm, raw),
+                GroupPrecF64::OverflowOrUnderflow => return Ok(FastEval::Fallback),
+                GroupPrecF64::Invalid => return Ok(FastEval::Ok(f64::NEG_INFINITY)),
+            };
             let mut u_buf = [0.0_f64; MAX_GROUP_OFFSETS + 1];
             let nu = g.header.eval_u_f64_buf(src, &mut u_buf)?;
             let mut qu = [0.0_f64; MAX_GROUP_OFFSETS + 1];
@@ -5312,13 +5408,11 @@ impl HoistedMultiGroup {
         }
 
         for (gi, g) in self.groups.iter().enumerate() {
-            let (tau, ln_norm, raw) = g.header.prec.eval_f64(src)?;
-            if !raw.is_finite() || raw <= 0.0 {
-                return Ok(FastEval::Ok(f64::NEG_INFINITY));
-            }
-            if !tau.is_finite() || tau <= 0.0 {
-                return Ok(FastEval::Fallback);
-            }
+            let (tau, ln_norm, raw) = match g.header.prec.eval_f64(src)? {
+                GroupPrecF64::Valid { tau, ln_norm, raw } => (tau, ln_norm, raw),
+                GroupPrecF64::OverflowOrUnderflow => return Ok(FastEval::Fallback),
+                GroupPrecF64::Invalid => return Ok(FastEval::Ok(f64::NEG_INFINITY)),
+            };
             let mut u_buf = [0.0_f64; MAX_GROUP_OFFSETS + 1];
             let nu = g.header.eval_u_f64_buf(src, &mut u_buf)?;
             let mut qu = [0.0_f64; MAX_GROUP_OFFSETS + 1];
@@ -7441,9 +7535,7 @@ impl CompiledFastPath {
         rng: &mut Substream,
     ) -> IrResult<FastEval<Vec<f64>>> {
         match &self.0 {
-            CompiledFastPathInner::SpectralTwoGroup(sp) => {
-                sp.sample_conditional(src, rng).map(FastEval::Ok)
-            }
+            CompiledFastPathInner::SpectralTwoGroup(sp) => sp.sample_conditional(src, rng),
             CompiledFastPathInner::BlockArrowhead(ba) => ba.sample_conditional(src, rng),
             CompiledFastPathInner::MultiGroup(mg) => mg.sample_conditional(src, rng),
             CompiledFastPathInner::DynamicBlockArrowhead(dba) => dba.sample_conditional(src, rng),
