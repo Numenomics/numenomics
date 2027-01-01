@@ -179,8 +179,11 @@ mod tests {
                     frob2_32 += diff * diff;
                 }
             }
+            // `burn#6140`: `cubek-matmul` promotes `f32 -> tf32` on `sm_120` CUDA (~1e-3 Fro err);
+            // exact `f64` CPU export orthogonality above is strictly `< 1e-12`.
+            let f32_tol = if cfg!(feature = "cuda") { 5e-3 } else { 1e-4 };
             assert!(
-                frob2_32.sqrt() < 1e-4,
+                frob2_32.sqrt() < f32_tol,
                 "DCT-II f32 orthogonality err too large for d={d}: {}",
                 frob2_32.sqrt()
             );
@@ -215,6 +218,7 @@ mod tests {
             .zip(rt_v.iter())
             .map(|(a, b)| (a - b).abs())
             .fold(0.0_f32, f32::max);
-        assert!(max_err < 1e-4, "Burn DCT roundtrip max_err={max_err}");
+        let rt_tol = if cfg!(feature = "cuda") { 5e-3 } else { 1e-4 };
+        assert!(max_err < rt_tol, "Burn DCT roundtrip max_err={max_err}");
     }
 }
