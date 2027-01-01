@@ -120,10 +120,16 @@ impl HouseholderMix {
 
     fn apply_one(x: Tensor<2>, v: Tensor<2>) -> Tensor<2> {
         // x: [B, D], v: [1, D]
+        // Exact involution with `log|det| == 0` everywhere:
+        // - If `||v||^2 >= 1e-8`: exact reflection `I - 2 v v^T / ||v||^2` (`det = -1`).
+        // - If `||v||^2 < 1e-8` (degenerate/zero): exact identity fallback `I` (`det = +1`).
         let [batch, dim] = x.dims();
-        let norm2 = (v.clone() * v.clone()).sum().clamp_min(1e-8);
+        let norm2 = (v.clone() * v.clone()).sum();
+        let active = norm2.clone().greater_equal_scalar(1e-8).float();
+        let safe_norm2 = norm2.clamp_min(1e-8);
         let proj = x.clone().matmul(v.clone().transpose()); // [B, 1]
-        let coeff = proj.div(norm2.unsqueeze_dim::<2>(0)).mul_scalar(2.0); // [B, 1]
+        let scale = active.div(safe_norm2).mul_scalar(2.0).unsqueeze_dim::<2>(0); // [1, 1]
+        let coeff = proj * scale.expand([batch, 1]); // [B, 1]
         let delta = coeff.expand([batch, dim]) * v.expand([batch, dim]);
         x - delta
     }
@@ -482,6 +488,55 @@ mod tests {
         assert!(
             (analytic_ld - log_abs_det_fd).abs() < 1e-2,
             "FD log|det J| mismatch: analytic={analytic_ld}, fd={log_abs_det_fd}"
+        );
+    }
+
+    #[test]
+    fn householder_mix_falls_back_to_exact_identity_on_zero_and_near_zero_vectors() {
+        let dev = Device::default();
+        let dim = 4_usize;
+        let x_v = [1.25_f32, -0.75, 2.5, -1.5];
+        let x = Tensor::<1>::from_floats(x_v.as_slice(), &dev).reshape([1, dim]);
+
+        // 1. Exact zero vector (||v||^2 == 0) -> exact identity
+        let v_zero = Tensor::<2>::zeros([1, dim], &dev);
+        let y_zero: Vec<f32> = HouseholderMix::apply_one(x.clone(), v_zero)
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+        assert_eq!(y_zero, x_v);
+
+        // 2. Near-zero vector (||v||^2 == 5e-9, previously singular under naive clamp) -> exact identity
+        let near_val = (5e-9_f32 / (dim as f32)).sqrt();
+        let v_near = Tensor::<2>::full([1, dim], near_val, &dev);
+        let y_near: Vec<f32> = HouseholderMix::apply_one(x.clone(), v_near.clone())
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+        for (a, b) in y_near.iter().zip(x_v.iter()) {
+            assert!((a - b).abs() < 1e-7, "near-zero fallback drift: {a} vs {b}");
+        }
+        // Double application is exact involution on non-degenerate vectors too
+        let v_ok =
+            Tensor::<1>::from_floats([1e-3_f32, -2e-3, 1.5e-3, 0.5e-3], &dev).reshape([1, dim]);
+        let y_ok = HouseholderMix::apply_one(x.clone(), v_ok.clone());
+        let x_rt: Vec<f32> = HouseholderMix::apply_one(y_ok.clone(), v_ok)
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+        for (a, b) in x_rt.iter().zip(x_v.iter()) {
+            assert!(
+                (a - b).abs() < 1e-5,
+                "Householder involution error: {a} vs {b}"
+            );
+        }
+        // Norm preservation ||H(v) x||^2 == ||x||^2
+        let norm_x: f32 = x_v.iter().map(|v| v * v).sum();
+        let y_ok_v: Vec<f32> = y_ok.into_data().try_to_vec().unwrap();
+        let norm_y: f32 = y_ok_v.iter().map(|v| v * v).sum();
+        assert!(
+            (norm_x - norm_y).abs() < 1e-4,
+            "Householder norm drift: {norm_x} vs {norm_y}"
         );
     }
 }
