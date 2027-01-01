@@ -18,15 +18,16 @@
 //! included. Graphs with parts the compiler does not cover are refused as a whole, never
 //! approximated.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use numenomics_core::simd;
 use numenomics_core::vmath::{self, Operand};
 
-use crate::array_map::{ArrayMap, CmpOp, ConstMatrix};
+use crate::array_map::{ArrayMap, CmpOp, CondBranch, ConstMatrix};
 use crate::fused_mlp::{DenseHead, FusedDenseMlp};
 use crate::graph::{
-    BinOp, Expr, FactorGraph, FactorKind, LinearGaussianSpec, NoiseKind, OffsetKind, TNode, UnOp,
+    BinOp, CondBranchFactorSpec, Expr, FactorGraph, FactorKind, LinearGaussianSpec, LocalTape,
+    NoiseKind, OffsetKind, TNode, UnOp,
 };
 use crate::program::{
     HvpScratch, Index, Program, ProgramBuilder, ProgramScratch, Row, arrange, node_id,
@@ -979,6 +980,120 @@ fn elementwise_transforms(graph: &FactorGraph) -> Result<Vec<(u32, Transform)>, 
     Ok(out)
 }
 
+/// Flip comparison direction under negating both operands (`-x <cmp> c` <=> `x <flip(cmp)> -c`).
+const fn flip_branch_cmp_neg(
+    cmp: crate::density_builder::BranchCmp,
+) -> crate::density_builder::BranchCmp {
+    use crate::density_builder::BranchCmp;
+    match cmp {
+        BranchCmp::Lt => BranchCmp::Gt,
+        BranchCmp::Le => BranchCmp::Ge,
+        BranchCmp::Gt => BranchCmp::Lt,
+        BranchCmp::Ge => BranchCmp::Le,
+        BranchCmp::Eq => BranchCmp::Eq,
+        BranchCmp::Ne => BranchCmp::Ne,
+    }
+}
+
+/// Rewrite a [`LocalTape`] replacing each `TNode::Slot(s)` where `neg_slots[s]` is `true`
+/// with `UnOp::Neg(Slot(s))`.
+fn negate_local_tape_slots(tape: &LocalTape, root: u32, neg_slots: &[bool]) -> (LocalTape, u32) {
+    let mut out = LocalTape::new();
+    let mut push = |node: TNode| -> u32 {
+        let id = node_id(out.nodes.len());
+        out.nodes.push(node);
+        id
+    };
+    let mut remap: Vec<u32> = Vec::with_capacity(tape.nodes.len());
+    for node in &tape.nodes {
+        let id = match *node {
+            TNode::Const(c) => push(TNode::Const(c)),
+            TNode::Slot(s) => {
+                let raw = push(TNode::Slot(s));
+                if neg_slots.get(s).copied().unwrap_or(false) {
+                    push(TNode::Un(UnOp::Neg, raw))
+                } else {
+                    raw
+                }
+            }
+            TNode::Hole => push(TNode::Hole),
+            TNode::Un(op, a) => push(TNode::Un(op, remap[a as usize])),
+            TNode::Bin(op, a, b) => push(TNode::Bin(op, remap[a as usize], remap[b as usize])),
+        };
+        remap.push(id);
+    }
+    (out, remap[root as usize])
+}
+
+/// Content-only template hash for grouping identical [`CondBranchFactorSpec`] sub-tapes
+/// (ignoring `scale`, which is applied outside the branch).
+fn cond_branch_spec_template_hash(spec: &CondBranchFactorSpec) -> u64 {
+    use crate::program::{fnv_mix_hash, fnv_mix_u64};
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    fnv_mix_u64(&mut h, spec.cmp as u64);
+    fnv_mix_u64(&mut h, spec.n_captured as u64);
+    fnv_mix_u64(&mut h, u64::from(spec.then_root));
+    fnv_mix_u64(&mut h, u64::from(spec.else_root));
+    for tape in [&spec.then_tape, &spec.else_tape] {
+        fnv_mix_u64(&mut h, tape.nodes.len() as u64);
+        for node in &tape.nodes {
+            match *node {
+                TNode::Const(c) => {
+                    fnv_mix_u64(&mut h, 1);
+                    fnv_mix_u64(&mut h, c.to_bits());
+                }
+                TNode::Slot(s) => {
+                    fnv_mix_u64(&mut h, 2);
+                    fnv_mix_u64(&mut h, s as u64);
+                }
+                TNode::Hole => fnv_mix_u64(&mut h, 3),
+                TNode::Un(op, a) => {
+                    fnv_mix_u64(&mut h, 4);
+                    fnv_mix_hash(&mut h, &op);
+                    fnv_mix_u64(&mut h, u64::from(a));
+                }
+                TNode::Bin(op, a, b) => {
+                    fnv_mix_u64(&mut h, 5);
+                    fnv_mix_hash(&mut h, &op);
+                    fnv_mix_u64(&mut h, u64::from(a));
+                    fnv_mix_u64(&mut h, u64::from(b));
+                }
+            }
+        }
+    }
+    h
+}
+
+fn tnode_bit_eq(a: &TNode, b: &TNode) -> bool {
+    match (*a, *b) {
+        (TNode::Const(x), TNode::Const(y)) => x.to_bits() == y.to_bits(),
+        (TNode::Slot(x), TNode::Slot(y)) => x == y,
+        (TNode::Hole, TNode::Hole) => true,
+        (TNode::Un(op1, a1), TNode::Un(op2, a2)) => op1 == op2 && a1 == a2,
+        (TNode::Bin(op1, a1, b1), TNode::Bin(op2, a2, b2)) => op1 == op2 && a1 == a2 && b1 == b2,
+        _ => false,
+    }
+}
+
+fn cond_branch_spec_template_eq(a: &CondBranchFactorSpec, b: &CondBranchFactorSpec) -> bool {
+    a.cmp == b.cmp
+        && a.n_captured == b.n_captured
+        && a.then_root == b.then_root
+        && a.else_root == b.else_root
+        && a.then_tape.nodes.len() == b.then_tape.nodes.len()
+        && a.else_tape.nodes.len() == b.else_tape.nodes.len()
+        && a.then_tape
+            .nodes
+            .iter()
+            .zip(&b.then_tape.nodes)
+            .all(|(x, y)| tnode_bit_eq(x, y))
+        && a.else_tape
+            .nodes
+            .iter()
+            .zip(&b.else_tape.nodes)
+            .all(|(x, y)| tnode_bit_eq(x, y))
+}
+
 /// Rows sharing one scale.
 #[derive(Clone, Debug, Default)]
 struct RowGroup {
@@ -1007,6 +1122,10 @@ pub(crate) struct DensityBuilder {
     /// Deferred `select_expression` rows grouped by comparison operator so plated dynamic
     /// selects lower into one [`ArrayMap::SelectBatch`] per operator.
     select_rows: BTreeMap<CmpOp, Vec<(u32, u32, u32, u32)>>,
+    /// Deferred `cond_branch_expression` rows `(spec, args)` so shared-design linear predictors
+    /// fuse into one [`ArrayMap::ConstMatMul`] and identical branch templates compile once into
+    /// a single [`ArrayMap::CondBranchBatch`].
+    cond_branch_rows: Vec<(CondBranchFactorSpec, Vec<u32>)>,
     offset: f64,
     factors: usize,
 }
@@ -1040,6 +1159,7 @@ impl DensityBuilder {
             unit_rows: Vec::new(),
             logit_rows: Vec::new(),
             select_rows: BTreeMap::new(),
+            cond_branch_rows: Vec::new(),
             offset: 0.0,
             factors: 0,
         }
@@ -1224,6 +1344,18 @@ impl DensityBuilder {
                     .entry((*cmp).into())
                     .or_default()
                     .push((a[0], a[1], a[2], a[3]));
+            }
+            FactorKind::CondBranchExpression(spec) => {
+                spec.validate("cond_branch_expression")
+                    .map_err(|e| e.to_string())?;
+                if 2usize.checked_add(spec.n_captured) != Some(a.len()) {
+                    return Err(format!(
+                        "cond_branch_expression arity mismatch: n_captured={} vs args={}",
+                        spec.n_captured,
+                        a.len()
+                    ));
+                }
+                self.cond_branch_rows.push(((**spec).clone(), a.to_vec()));
             }
             FactorKind::Normal => {
                 let row = self.program.linearize(&[(a[0], 1.0), (a[1], -1.0)]);
@@ -1470,6 +1602,298 @@ impl DensityBuilder {
                 self.term(out, 1.0);
             }
         }
+    }
+
+    /// Recognize `AssertPosFinite(|x| + 1.0) + x` (or `x + AssertPosFinite(|x| + 1.0)`),
+    /// returning `Some(x)` so shared-design linear predictors behind finite-guarded comparison
+    /// operands still fuse into a single [`ArrayMap::ConstMatMul`].
+    fn unwrap_assert_finite_guard(&self, id: u32) -> Option<u32> {
+        let TNode::Bin(BinOp::Add, a, b) = self.program.node(id) else {
+            return None;
+        };
+        let is_guard_for = |guard: u32, inner: u32| -> bool {
+            let TNode::Un(UnOp::AssertPosFinite, mag) = self.program.node(guard) else {
+                return false;
+            };
+            let TNode::Bin(BinOp::Add, p, q) = self.program.node(mag) else {
+                return false;
+            };
+            let is_abs_inner =
+                |x: u32| matches!(self.program.node(x), TNode::Un(UnOp::Abs, y) if y == inner);
+            let is_one = |x: u32| {
+                self.program
+                    .as_const(x)
+                    .is_some_and(|c| c.to_bits() == 1.0_f64.to_bits())
+            };
+            (is_abs_inner(p) && is_one(q)) || (is_abs_inner(q) && is_one(p))
+        };
+        if is_guard_for(a, b) {
+            Some(b)
+        } else if is_guard_for(b, a) {
+            Some(a)
+        } else {
+            None
+        }
+    }
+
+    /// Lower deferred [`FactorKind::CondBranchExpression`] rows:
+    /// 1. Fuse shared-support affine predictors (e.g. `eta = X @ weights` and `-eta`) across
+    ///    branch arguments into [`ArrayMap::ConstMatMul`].
+    /// 2. Deduplicate identical branch templates `(cmp, n_captured, then_tape, else_tape)` so
+    ///    each unique sub-program compiles once and lowers directly to one
+    ///    [`ArrayMap::CondBranchBatch`] (or [`ArrayMap::CondBranch`] for a single lane).
+    /// 3. Apply `spec.scale` cleanly, preserving IEEE `0.0 * (non-finite) = NaN` rejection for
+    ///    zero-weighted rows via `AssertPosFinite(|out| + 1.0)`.
+    fn lower_cond_branch_rows(&mut self) -> Result<(), String> {
+        let mut rows = core::mem::take(&mut self.cond_branch_rows);
+        if rows.is_empty() {
+            return Ok(());
+        }
+
+        // 1. Fuse shared-support affine linear predictors used by branch arguments into
+        //    `ArrayMap::ConstMatMul`, visiting non-zero-scaled rows first and keeping their
+        //    preferred sign so active `CondBranchBatch` lanes read contiguous `Index::Run` slices.
+        let mut seen_bases: HashMap<u32, usize> = HashMap::new();
+        let mut ordered_cores: Vec<(u32, bool, Row)> = Vec::new();
+        for pass_nonzero in [true, false] {
+            for (spec, args) in &rows {
+                if (spec.scale != 0.0) != pass_nonzero {
+                    continue;
+                }
+                for &arg in args {
+                    let unguarded = self.unwrap_assert_finite_guard(arg).unwrap_or(arg);
+                    let (negated, base_id) = match self.program.node(unguarded) {
+                        TNode::Un(UnOp::Neg, inner) => (true, inner),
+                        _ => (false, unguarded),
+                    };
+                    if seen_bases.contains_key(&base_id) {
+                        continue;
+                    }
+                    let lin = self
+                        .program
+                        .linearize(&[(base_id, if negated { -1.0 } else { 1.0 })]);
+                    let pure_affine = lin.terms.len() >= 2
+                        && !lin.terms.iter().any(|&(id, _)| {
+                            matches!(self.program.node(id), TNode::Un(UnOp::AssertPosFinite, _))
+                        });
+                    if pure_affine {
+                        seen_bases.insert(base_id, ordered_cores.len());
+                        ordered_cores.push((base_id, negated, lin));
+                    }
+                }
+            }
+        }
+        let mut by_support: BTreeMap<Vec<u32>, Vec<(u32, bool, Row)>> = BTreeMap::new();
+        for (base_id, negated, lin) in ordered_cores {
+            let support: Vec<u32> = lin.terms.iter().map(|&(a, _)| a).collect();
+            by_support
+                .entry(support)
+                .or_default()
+                .push((base_id, negated, lin));
+        }
+        let mut core_replacements: HashMap<u32, (u32, bool)> = HashMap::new();
+        for (atoms, group) in by_support {
+            let k = atoms.len();
+            let nr = group.len();
+            if k >= 2 && nr * k >= 64 {
+                let mut x_col_major = vec![0.0; nr * k];
+                for (r, (_, _, lin)) in group.iter().enumerate() {
+                    for (j, &(_, coef)) in lin.terms.iter().enumerate() {
+                        x_col_major[r + nr * j] = coef;
+                    }
+                }
+                let m = ConstMatrix::new(nr, k, x_col_major);
+                let out = self.program.call(ArrayMap::ConstMatMul { m, c: 1 }, atoms);
+                for ((base_id, negated, lin), node) in group.into_iter().zip(out) {
+                    let repl = if lin.c == 0.0 {
+                        node
+                    } else {
+                        let c = self.program.constant(lin.c);
+                        self.bin(BinOp::Add, node, c)
+                    };
+                    core_replacements.insert(base_id, (repl, negated));
+                }
+            }
+        }
+        if !core_replacements.is_empty() {
+            let one = self.program.constant(1.0);
+            let mut guarded_repls: HashSet<u32> = HashSet::new();
+            for (_, args) in &mut rows {
+                for arg in args.iter_mut() {
+                    let guarded = self.unwrap_assert_finite_guard(*arg);
+                    let unguarded = guarded.unwrap_or(*arg);
+                    let (negated, base_id) = match self.program.node(unguarded) {
+                        TNode::Un(UnOp::Neg, inner) => (true, inner),
+                        _ => (false, unguarded),
+                    };
+                    if let Some(&(repl_node, repl_negated)) = core_replacements.get(&base_id) {
+                        let val = if negated == repl_negated {
+                            repl_node
+                        } else {
+                            self.un(UnOp::Neg, repl_node)
+                        };
+                        if guarded.is_some() && guarded_repls.insert(repl_node) {
+                            // `|-x| == |x|` and `is_finite(-x) == is_finite(x)`: emit one
+                            // zero-derivative finiteness witness per unique `repl_node` into
+                            // the density sum instead of wrapping every branch argument in
+                            // `Add(chk, val)`, preserving contiguous `Index::Run` branch inputs.
+                            let abs_v = self.un(UnOp::Abs, repl_node);
+                            let mag = self.bin(BinOp::Add, abs_v, one);
+                            let chk = self.un(UnOp::AssertPosFinite, mag);
+                            self.term(chk, 1.0);
+                        }
+                        *arg = val;
+                    }
+                }
+            }
+        }
+
+        // 1b. For zero-scaled rows whose `then` arm is a pure constant (e.g. inactive
+        //     `y == 0` / `y == 1` probit complement lanes `-z >= -20 ? 0 : tail(-z)`), flip
+        //     `-x <cmp> c` to `x <flip(cmp)> -c` and push any `Neg(x)` capture into `else_tape`
+        //     so the hot all-`then` path executes zero `Neg` ops and reads `x` contiguously.
+        for (spec, args) in &mut rows {
+            if spec.scale != 0.0 {
+                continue;
+            }
+            if !matches!(
+                spec.then_tape.nodes.get(spec.then_root as usize),
+                Some(TNode::Const(_))
+            ) {
+                continue;
+            }
+            let TNode::Un(UnOp::Neg, lhs_inner) = self.program.node(args[0]) else {
+                continue;
+            };
+            let Some(rhs_c) = self.program.as_const(args[1]) else {
+                continue;
+            };
+            if !rhs_c.is_finite() {
+                continue;
+            }
+            spec.cmp = flip_branch_cmp_neg(spec.cmp);
+            args[0] = lhs_inner;
+            args[1] = self.program.constant(-rhs_c);
+            let mut neg_slots: Vec<bool> = vec![false; spec.n_captured];
+            let mut any_neg = false;
+            for (j, cap_arg) in args[2..].iter_mut().enumerate() {
+                if let TNode::Un(UnOp::Neg, cap_inner) = self.program.node(*cap_arg) {
+                    *cap_arg = cap_inner;
+                    neg_slots[j] = true;
+                    any_neg = true;
+                }
+            }
+            if any_neg {
+                let (rewritten, new_root) =
+                    negate_local_tape_slots(&spec.else_tape, spec.else_root, &neg_slots);
+                spec.else_tape = rewritten;
+                spec.else_root = new_root;
+            }
+        }
+
+        // 2. Group structurally identical `(cmp, n_captured, then_tape, then_root, else_tape, else_root, zero_scale)`
+        //    templates (exact float bit equality) so each unique branch compiles once.
+        //    Zero-scaled rows push `AssertPosFinite(|arm| + 1.0)` inside non-constant arms so
+        //    the output is already `0.0` (finite) or `NaN` (non-finite) with zero post-branch ops.
+        let mut buckets: HashMap<(u64, bool), Vec<usize>> = HashMap::new();
+        let mut groups: Vec<(CondBranchFactorSpec, bool, Vec<(f64, Vec<u32>)>)> = Vec::new();
+        for (spec, args) in rows {
+            let zero_scale = spec.scale == 0.0;
+            let h = cond_branch_spec_template_hash(&spec);
+            let scale = spec.scale;
+            let entry = buckets.entry((h, zero_scale)).or_default();
+            if let Some(&g_idx) = entry
+                .iter()
+                .find(|&&gi| cond_branch_spec_template_eq(&groups[gi].0, &spec))
+            {
+                groups[g_idx].2.push((scale, args));
+            } else {
+                let g_idx = groups.len();
+                entry.push(g_idx);
+                groups.push((spec, zero_scale, vec![(scale, args)]));
+            }
+        }
+
+        // 3. Compile each unique template once and emit one `CondBranchBatch` (or `CondBranch`).
+        let opt_flags = self.program.opt_flags();
+        let compile_sub_tape = |n_captured: usize,
+                                tape: &LocalTape,
+                                root: u32,
+                                wrap_zero_scale_finite: bool|
+         -> Result<(Program, Vec<u32>), String> {
+            let mut pb = ProgramBuilder::new(n_captured, Vec::new());
+            pb.set_opt_flags(opt_flags);
+            let map = pb.import(tape)?;
+            let mut root_id = *map
+                .get(root as usize)
+                .ok_or_else(|| format!("cond_branch root {root} out of bounds"))?;
+            if wrap_zero_scale_finite {
+                if let Some(c) = pb.as_const(root_id) {
+                    root_id = pb.constant(if c.is_finite() { 0.0 } else { f64::NAN });
+                } else {
+                    let abs_r = pb.un(UnOp::Abs, root_id);
+                    let one = pb.constant(1.0);
+                    let mag = pb.bin(BinOp::Add, abs_r, one);
+                    root_id = pb.un(UnOp::AssertPosFinite, mag);
+                }
+            }
+            let (prog, pos) = pb.finish(&[root_id]);
+            Ok((prog, vec![pos[root_id as usize]]))
+        };
+
+        for (template, zero_scale, lanes) in groups {
+            let cmp = CmpOp::from(template.cmp);
+            let n_captured = template.n_captured;
+            let (then_prog, then_out) = compile_sub_tape(
+                n_captured,
+                &template.then_tape,
+                template.then_root,
+                zero_scale,
+            )?;
+            let (else_prog, else_out) = compile_sub_tape(
+                n_captured,
+                &template.else_tape,
+                template.else_root,
+                zero_scale,
+            )?;
+            let branch = CondBranch {
+                cmp,
+                n_captured,
+                n_out: 1,
+                then_prog,
+                then_out,
+                else_prog,
+                else_out,
+            };
+            let n_lanes = lanes.len();
+            let outs = if n_lanes == 1 {
+                self.program
+                    .call(ArrayMap::CondBranch(Box::new(branch)), lanes[0].1.clone())
+            } else {
+                let n_cols = 2 + n_captured;
+                let mut packed_args = Vec::with_capacity(n_cols * n_lanes);
+                for col in 0..n_cols {
+                    for (_, row_args) in &lanes {
+                        packed_args.push(row_args[col]);
+                    }
+                }
+                self.program.call(
+                    ArrayMap::CondBranchBatch {
+                        branch: Box::new(branch),
+                        n_lanes,
+                    },
+                    packed_args,
+                )
+            };
+            for ((scale, _), out) in lanes.into_iter().zip(outs) {
+                if zero_scale {
+                    self.term(out, 1.0);
+                } else {
+                    self.term(out, scale);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// `y eta - n softplus(eta)`. Deferred to [`Self::lower_logit_rows`] so shared-predictor
@@ -2037,6 +2461,14 @@ impl DensityBuilder {
                 stack.push(eta);
             }
         }
+        for rows in self.select_rows.values() {
+            for &(a, b, c, d) in rows {
+                stack.extend([a, b, c, d]);
+            }
+        }
+        for (_, args) in &self.cond_branch_rows {
+            stack.extend_from_slice(args);
+        }
         for (&sigma, g) in &self.groups {
             stack.push(sigma);
             for r in &g.rows {
@@ -2077,6 +2509,7 @@ impl DensityBuilder {
         self.fuse_dense_mlp_layers();
         self.lower_logit_rows();
         self.lower_select_rows();
+        self.lower_cond_branch_rows()?;
         let mut gaussian_rows = self.unit_rows.len();
         let mut reduced: Vec<(Option<u32>, Option<u32>, f64, ReducedRows)> = Vec::new();
         for (sigma, g) in core::mem::take(&mut self.groups) {
@@ -3672,6 +4105,367 @@ mod tests {
                     adj_hvp[j]
                 );
             }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn cond_branch_expression_spec_validation_fingerprint_and_parity() {
+        use crate::density_builder::BranchCmp;
+        use crate::interval::Interval;
+        use crate::model_graph::ModelGraph;
+
+        let make_probit_spec = |cmp: BranchCmp, scale: f64, then_zero: bool| {
+            let mut then_tape = LocalTape::new();
+            let then_root = if then_zero {
+                then_tape.push_expr(&Expr::c(0.0))
+            } else {
+                then_tape.push_expr(&Expr::slot(0).apply(UnOp::NormalLcdf))
+            };
+            let z = Expr::slot(0);
+            let iz2 = Expr::c(1.0) / (z.clone() * z.clone());
+            let tail = Expr::c(-0.5) * z.clone() * z.clone()
+                - (-z).ln()
+                - Expr::c(0.918_938_533_204_672_7)
+                + (Expr::c(-1.0) * iz2.clone() + Expr::c(2.5) * iz2.clone() * iz2.clone())
+                    .apply(UnOp::Ln1p);
+            let mut else_tape = LocalTape::new();
+            let else_root = else_tape.push_expr(&tail);
+            CondBranchFactorSpec {
+                cmp,
+                scale,
+                n_captured: 1,
+                then_tape,
+                then_root,
+                else_tape,
+                else_root,
+            }
+        };
+
+        // 1. Validation accepts well-formed spec and rejects malformed specs.
+        let valid = make_probit_spec(BranchCmp::Ge, 1.0, false);
+        assert!(valid.validate("valid").is_ok());
+
+        let mut bad_scale = valid.clone();
+        bad_scale.scale = f64::NAN;
+        assert!(bad_scale.validate("bad_scale").is_err());
+
+        let mut bad_root = valid.clone();
+        bad_root.then_root = 999;
+        assert!(bad_root.validate("bad_root").is_err());
+
+        let mut bad_slot = valid.clone();
+        bad_slot.then_tape.nodes.push(TNode::Slot(1));
+        bad_slot.then_root = node_id(bad_slot.then_tape.nodes.len() - 1);
+        assert!(bad_slot.validate("bad_slot").is_err());
+
+        let mut bad_hole = valid.clone();
+        bad_hole.then_tape.nodes.push(TNode::Hole);
+        bad_hole.then_root = node_id(bad_hole.then_tape.nodes.len() - 1);
+        assert!(bad_hole.validate("bad_hole").is_err());
+
+        let mut bad_cycle = valid.clone();
+        let next_idx = node_id(bad_cycle.then_tape.nodes.len());
+        bad_cycle
+            .then_tape
+            .nodes
+            .push(TNode::Un(UnOp::Neg, next_idx));
+        bad_cycle.then_root = next_idx;
+        assert!(bad_cycle.validate("bad_cycle").is_err());
+
+        // P2 #5: capture-count overflow (`usize::MAX`, `usize::MAX - 1`) must fail cleanly
+        // without panicking in `validate()`, `expected_args()`, `FactorNode::new()`, or
+        // `CompiledDensity::compile()`.
+        for bad_n in [usize::MAX, usize::MAX - 1] {
+            let mut ovf = valid.clone();
+            ovf.n_captured = bad_n;
+            assert!(ovf.validate("ovf").is_err());
+            let kind = FactorKind::CondBranchExpression(Box::new(ovf.clone()));
+            assert_eq!(kind.expected_args(), None);
+            assert!(crate::graph::FactorNode::new("ovf", kind, &[]).is_err());
+
+            // Simulate a malformed deserialized graph bypassing `FactorNode::new`.
+            let mut raw_fg = FactorGraph::new();
+            raw_fg
+                .add_block("x", VarType::Continuous, &[1], false)
+                .unwrap();
+            raw_fg
+                .add_factor(
+                    "ok_cb",
+                    FactorKind::CondBranchExpression(Box::new(valid.clone())),
+                    &[Expr::slot(0), Expr::c(0.0), Expr::slot(0)],
+                )
+                .unwrap();
+            let raw_json = serde_json::to_string(&raw_fg).unwrap();
+            let mut deser_fg: FactorGraph = serde_json::from_str(&raw_json).unwrap();
+            if let FactorKind::CondBranchExpression(spec) = &mut deser_fg.factors_mut()[0].kind {
+                spec.n_captured = bad_n;
+            }
+            assert!(CompiledDensity::compile(&deser_fg).is_err());
+            assert!(deser_fg.eval_log_density(&[0.5]).is_err());
+        }
+
+        // 2. Build a 4-param, 20-row graph with both active (`scale=1`) and zero-scaled
+        //    complement lanes to exercise `ConstMatMul`, `CondBranchBatch`, all-`then` AVX2
+        //    fast paths, mixed `then`/`else` lanes, and `Neg` rewrite in `else_tape`.
+        let build_graph = |spec_mod: Option<(BranchCmp, f64)>| {
+            let mut fg = FactorGraph::new();
+            let bid = fg
+                .add_block("beta", VarType::Continuous, &[4], false)
+                .unwrap();
+            let con_off = fg.blocks()[bid.0].con_offset;
+            let slots: Vec<Expr> = (0..4).map(|j| Expr::slot(con_off + j)).collect();
+            for (j, s) in slots.iter().enumerate() {
+                fg.add_factor(
+                    format!("prior_{j}"),
+                    FactorKind::Normal,
+                    &[s.clone(), Expr::c(0.0), Expr::c(2.0)],
+                )
+                .unwrap();
+            }
+            let (cmp, active_scale) = spec_mod.unwrap_or((BranchCmp::Ge, 1.0));
+            for i in 0..20usize {
+                let mut eta = Expr::c(0.0);
+                for (j, s) in slots.iter().enumerate() {
+                    let xij = ((i as f64) * 0.31 + (j as f64) * 0.73).sin();
+                    eta = eta + Expr::c(xij) * s.clone();
+                }
+                let y_one = i % 2 == 0;
+                let (s_pos, s_neg) = if y_one {
+                    (active_scale, 0.0)
+                } else {
+                    (0.0, active_scale)
+                };
+                let guard =
+                    |e: Expr| (e.clone().abs() + Expr::c(1.0)).apply(UnOp::AssertPosFinite) + e;
+                fg.add_factor(
+                    format!("cb_pos_{i}"),
+                    FactorKind::CondBranchExpression(Box::new(make_probit_spec(
+                        cmp,
+                        s_pos,
+                        s_pos == 0.0,
+                    ))),
+                    &[guard(eta.clone()), Expr::c(-20.0), eta.clone()],
+                )
+                .unwrap();
+                let neg_eta = -eta;
+                fg.add_factor(
+                    format!("cb_neg_{i}"),
+                    FactorKind::CondBranchExpression(Box::new(make_probit_spec(
+                        cmp,
+                        s_neg,
+                        s_neg == 0.0,
+                    ))),
+                    &[guard(neg_eta.clone()), Expr::c(-20.0), neg_eta],
+                )
+                .unwrap();
+            }
+            fg
+        };
+
+        let fg1 = build_graph(None);
+        let fg2 = build_graph(None);
+        let fg_diff_cmp = build_graph(Some((BranchCmp::Gt, 1.0)));
+        let fg_diff_scale = build_graph(Some((BranchCmp::Ge, 1.5)));
+        let mg1 = ModelGraph::from_factor_graph("test", fg1);
+        let mg2 = ModelGraph::from_factor_graph("test", fg2);
+        let mg_cmp = ModelGraph::from_factor_graph("test", fg_diff_cmp);
+        let mg_scale = ModelGraph::from_factor_graph("test", fg_diff_scale);
+
+        assert!(!mg1.graph.has_opaque());
+        assert_eq!(mg1.structural_fingerprint(), mg2.structural_fingerprint());
+        assert_ne!(
+            mg1.structural_fingerprint(),
+            mg_cmp.structural_fingerprint()
+        );
+        assert_ne!(
+            mg1.structural_fingerprint(),
+            mg_scale.structural_fingerprint()
+        );
+
+        let cd = mg1.compile_density().expect("compile_density");
+        let cb = cd.cond_branch_summary();
+        assert_eq!(cb.batch_count, 2);
+        assert_eq!(cb.max_batch_lanes, 20);
+        assert_eq!(cb.select_batch_count, 0);
+
+        let mut sc = DensityScratch::default();
+        for (label, u) in [
+            ("all_then", [0.3, -0.4, 0.2, -0.1]),
+            ("mixed_then_else", [18.0, -16.0, 12.0, -14.0]),
+            ("extreme_mixed", [40.0, -35.0, 30.0, -25.0]),
+        ] {
+            let mut g_cd = [0.0; 4];
+            let lp_cd = cd.log_density_grad(&u, &mut g_cd, &mut sc);
+            let mut g_fg = [0.0; 4];
+            let lp_fg = mg1
+                .graph
+                .eval_log_density_grad(&u, &mut g_fg)
+                .expect("fg eval_log_density_grad");
+            assert!(lp_cd.is_finite(), "{label}: non-finite lp_cd");
+            assert!(
+                (lp_cd - lp_fg).abs() < 1e-11,
+                "{label}: lp_cd={lp_cd} vs lp_fg={lp_fg}"
+            );
+            for j in 0..4 {
+                assert!(
+                    (g_cd[j] - g_fg[j]).abs() < 1e-11,
+                    "{label}[{j}]: g_cd={} vs g_fg={}",
+                    g_cd[j],
+                    g_fg[j]
+                );
+            }
+            // HVP parity vs central finite differences.
+            let v = [0.5, -0.3, 0.7, -0.2];
+            let mut hvp = [0.0; 4];
+            cd.log_density_hvp(&u, &v, &mut hvp, &mut sc).expect("hvp");
+            let eps = 1e-6;
+            let u_p: Vec<f64> = u.iter().zip(&v).map(|(x, d)| x + eps * d).collect();
+            let u_m: Vec<f64> = u.iter().zip(&v).map(|(x, d)| x - eps * d).collect();
+            let (mut gp, mut gm) = ([0.0; 4], [0.0; 4]);
+            cd.log_density_grad(&u_p, &mut gp, &mut sc);
+            cd.log_density_grad(&u_m, &mut gm, &mut sc);
+            for j in 0..4 {
+                let fd = (gp[j] - gm[j]) / (2.0 * eps);
+                let scale = fd.abs().max(1.0);
+                assert!(
+                    (hvp[j] - fd).abs() < 1e-5 * scale,
+                    "{label} HVP[{j}]: got={} fd={fd}",
+                    hvp[j]
+                );
+            }
+        }
+
+        // 3. Interval enclosure soundness over a box straddling the threshold.
+        let boxes = [
+            Interval::new(12.0, 14.0).unwrap(),
+            Interval::new(-14.0, -12.0).unwrap(),
+            Interval::new(8.0, 10.0).unwrap(),
+            Interval::new(-10.0, -8.0).unwrap(),
+        ];
+        let enc = mg1
+            .graph
+            .eval_interval_enclosure(&boxes)
+            .expect("interval enclosure");
+        let mid = [13.0, -13.0, 9.0, -9.0];
+        let lp_mid = mg1.graph.eval_log_density(&mid).expect("mid eval");
+        assert!(
+            enc.lo <= lp_mid + 1e-9 && lp_mid <= enc.hi + 1e-9,
+            "interval [{}, {}] must enclose {lp_mid}",
+            enc.lo,
+            enc.hi
+        );
+
+        // 4. Non-finite & extreme-overflow (`0.0 * non-finite`) rejection.
+        let mut g_bad = [0.0; 4];
+        let lp_nan = cd.log_density_grad(&[f64::NAN, 0.0, 0.0, 0.0], &mut g_bad, &mut sc);
+        assert!(!lp_nan.is_finite());
+        let lp_ovf = cd.log_density_grad(&[1e200, 1e200, 1e200, 1e200], &mut g_bad, &mut sc);
+        assert!(!lp_ovf.is_finite());
+    }
+
+    #[test]
+    fn cond_branch_unused_capture_overflow_does_not_poison_reverse_grad() {
+        use crate::density_builder::BranchCmp;
+
+        // Astra R1 P1 #3: an unused capture (`exp(x)` at `x = 800`, so `exp(800) = +inf`) must
+        // NOT poison reverse-mode gradients with `0.0 * inf = NaN`, for both 1-lane `CondBranch`
+        // and 8-lane `CondBranchBatch`.
+        let make_spec = || {
+            let mut then_tape = LocalTape::new();
+            let then_root = then_tape.push_expr(&Expr::c(3.0));
+            let mut else_tape = LocalTape::new();
+            let else_root = else_tape.push_expr(&Expr::slot(0));
+            CondBranchFactorSpec {
+                cmp: BranchCmp::Ge,
+                scale: 1.0,
+                n_captured: 1,
+                then_tape,
+                then_root,
+                else_tape,
+                else_root,
+            }
+        };
+
+        for n_lanes in [1usize, 8usize] {
+            let mut fg = FactorGraph::new();
+            fg.add_block("x", VarType::Continuous, &[n_lanes], false)
+                .unwrap();
+            for i in 0..n_lanes {
+                let cap = Expr::slot(i).exp();
+                fg.add_factor(
+                    format!("cb_{i}"),
+                    FactorKind::CondBranchExpression(Box::new(make_spec())),
+                    &[Expr::slot(i), Expr::c(0.0), cap],
+                )
+                .unwrap();
+            }
+            let cd = CompiledDensity::compile(&fg).expect("compile_density");
+            let mut sc = DensityScratch::default();
+            let u = vec![800.0_f64; n_lanes];
+            #[allow(clippy::cast_precision_loss)]
+            let want_lp = 3.0 * n_lanes as f64;
+            let lp_val = cd.log_density(&u, &mut sc);
+            assert!(
+                (lp_val - want_lp).abs() < 1e-12,
+                "n_lanes={n_lanes}: log_density={lp_val} vs {want_lp}"
+            );
+            let mut g = vec![f64::NAN; n_lanes];
+            let lp_grad = cd.log_density_grad(&u, &mut g, &mut sc);
+            assert!(
+                (lp_grad - want_lp).abs() < 1e-12,
+                "n_lanes={n_lanes}: log_density_grad={lp_grad} vs {want_lp}"
+            );
+            for (i, &gi) in g.iter().enumerate() {
+                assert!(
+                    gi.is_finite() && gi == 0.0,
+                    "n_lanes={n_lanes} grad[{i}]={gi} expected 0.0"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn recurrence_parent_not_reconstructed_via_catastrophic_cancellation() {
+        // Astra R1 P1 #4: 30 iterations of `h[t] = a + b * d[t-1]`, `d[t] = h[t] - s`, `d[0] = 0`,
+        // objective `1e-32 * s^2 + h[30]^2 + d[30] * b` at `(s, b, a) = (1e16, 0, 1)`.
+        // Reconstructing `h[30]` as `d[30] + s = (-1e16) + 1e16 = 0` would drop `h[30] = 1`.
+        let mut fg = FactorGraph::new();
+        fg.add_block("p", VarType::Continuous, &[3], false).unwrap();
+        let s = Expr::slot(0);
+        let b = Expr::slot(1);
+        let a = Expr::slot(2);
+        let mut d = Expr::c(0.0);
+        let mut h = Expr::c(0.0);
+        for _ in 0..30 {
+            h = a.clone() + b.clone() * d;
+            d = h.clone() - s.clone();
+        }
+        let obj = Expr::c(1e-32) * s.square() + h.square() + d * b;
+        fg.add_factor("obj", FactorKind::Expression, &[obj])
+            .unwrap();
+
+        let cd = CompiledDensity::compile(&fg).expect("compile_density");
+        let u = [1e16_f64, 0.0, 1.0];
+        let mut g_fg = [0.0; 3];
+        let lp_fg = fg.eval_log_density_grad(&u, &mut g_fg).expect("fg eval");
+        let mut g_cd = [0.0; 3];
+        let mut sc = DensityScratch::default();
+        let lp_cd = cd.log_density_grad(&u, &mut g_cd, &mut sc);
+
+        assert!((lp_fg - 2.0).abs() < 1e-12, "lp_fg={lp_fg}");
+        assert!(
+            (lp_cd - lp_fg).abs() < 1e-12,
+            "lp_cd={lp_cd} vs lp_fg={lp_fg}"
+        );
+        for j in 0..3 {
+            let scale = g_fg[j].abs().max(1.0);
+            assert!(
+                (g_cd[j] - g_fg[j]).abs() <= 1e-12 * scale,
+                "grad[{j}]: cd={} vs fg={}",
+                g_cd[j],
+                g_fg[j]
+            );
         }
     }
 }

@@ -2174,6 +2174,54 @@ impl ModelGraph {
                     mix_u64(&mut h, 10);
                     mix_u64(&mut h, *cmp as u64);
                 }
+                FactorKind::CondBranchExpression(spec) => {
+                    let crate::graph::CondBranchFactorSpec {
+                        cmp,
+                        scale,
+                        n_captured,
+                        then_tape,
+                        then_root,
+                        else_tape,
+                        else_root,
+                    } = spec.as_ref();
+                    mix_u64(&mut h, 14);
+                    mix_u64(&mut h, *cmp as u64);
+                    mix_u64(&mut h, scale.to_bits());
+                    mix_u64(&mut h, *n_captured as u64);
+                    mix_u64(&mut h, u64::from(*then_root));
+                    mix_u64(&mut h, u64::from(*else_root));
+                    for sub_tape in [then_tape, else_tape] {
+                        mix_u64(&mut h, sub_tape.nodes.len() as u64);
+                        for node in &sub_tape.nodes {
+                            match *node {
+                                TNode::Const(c) => {
+                                    mix_u64(&mut h, 1);
+                                    mix_u64(&mut h, c.to_bits());
+                                }
+                                TNode::Slot(s) => {
+                                    mix_u64(&mut h, 2);
+                                    mix_u64(&mut h, s as u64);
+                                }
+                                TNode::Hole => mix_u64(&mut h, 3),
+                                TNode::Un(op, a) => {
+                                    mix_u64(&mut h, 4);
+                                    let mut oh = FastHasher::default();
+                                    std::hash::Hash::hash(&op, &mut oh);
+                                    mix_u64(&mut h, oh.finish());
+                                    mix_u64(&mut h, u64::from(a));
+                                }
+                                TNode::Bin(op, a, b) => {
+                                    mix_u64(&mut h, 5);
+                                    let mut oh = FastHasher::default();
+                                    std::hash::Hash::hash(&op, &mut oh);
+                                    mix_u64(&mut h, oh.finish());
+                                    mix_u64(&mut h, u64::from(a));
+                                    mix_u64(&mut h, u64::from(b));
+                                }
+                            }
+                        }
+                    }
+                }
                 FactorKind::AggregatedCell(_)
                 | FactorKind::LinearGaussian(_)
                 | FactorKind::MultiNormalPrec(_)
@@ -3837,26 +3885,47 @@ struct AddTerm {
 }
 
 fn collect_additive(e: &Expr, mult: Expr, out: &mut Vec<AddTerm>) -> bool {
-    if out.len() > MAX_ADDITIVE_TERMS {
+    collect_additive_inner(e, mult, 0, out)
+}
+
+const MAX_ADDITIVE_DIST_DEPTH: usize = 12;
+
+fn collect_additive_inner(e: &Expr, mult: Expr, dist_depth: usize, out: &mut Vec<AddTerm>) -> bool {
+    if out.len() > MAX_ADDITIVE_TERMS || dist_depth > MAX_ADDITIVE_DIST_DEPTH {
         return false;
     }
     match e {
         Expr::Bin(BinOp::Add, a, b) => {
-            collect_additive(a, mult.clone(), out) && collect_additive(b, mult, out)
+            collect_additive_inner(a, mult.clone(), dist_depth, out)
+                && collect_additive_inner(b, mult, dist_depth, out)
         }
         Expr::Bin(BinOp::Sub, a, b) => {
-            collect_additive(a, mult.clone(), out) && collect_additive(b, -mult, out)
+            collect_additive_inner(a, mult.clone(), dist_depth, out)
+                && collect_additive_inner(b, -mult, dist_depth, out)
         }
-        Expr::Un(UnOp::Neg, a) => collect_additive(a, -mult, out),
+        Expr::Un(UnOp::Neg, a) => collect_additive_inner(a, -mult, dist_depth, out),
         Expr::Bin(BinOp::Mul, a, b) if !is_mul_square(a, b) && is_sum_node(b) => {
-            collect_additive(b, simplify_expr(&(mult * (**a).clone())), out)
+            collect_additive_inner(
+                b,
+                simplify_expr(&(mult * (**a).clone())),
+                dist_depth + 1,
+                out,
+            )
         }
         Expr::Bin(BinOp::Mul, a, b) if !is_mul_square(a, b) && is_sum_node(a) => {
-            collect_additive(a, simplify_expr(&(mult * (**b).clone())), out)
+            collect_additive_inner(
+                a,
+                simplify_expr(&(mult * (**b).clone())),
+                dist_depth + 1,
+                out,
+            )
         }
-        Expr::Bin(BinOp::Div, a, b) if is_sum_node(a) => {
-            collect_additive(a, simplify_expr(&(mult / (**b).clone())), out)
-        }
+        Expr::Bin(BinOp::Div, a, b) if is_sum_node(a) => collect_additive_inner(
+            a,
+            simplify_expr(&(mult / (**b).clone())),
+            dist_depth + 1,
+            out,
+        ),
         _ => {
             if let Some((w_inner, sq_inner)) = extract_product_square(e) {
                 out.push(AddTerm {
@@ -6506,19 +6575,17 @@ fn scan_woodbury_normal_rows(
         if !matches!(f.kind, FactorKind::Normal) || f.args.len() != 3 || f.scope.len() < 2 {
             continue;
         }
-        let (Some(x_u), Some(mu_u), Some(sig_u)) = (
+        // Check `x - mu` BEFORE lowering/simplifying `sigma` so heteroscedastic/scan
+        // observations with constant `x` and `mu` (e.g. `y[t] ~ normal(0, exp(0.5 * h[t]))`)
+        // skip immediately instead of expanding deep `sigma` tapes.
+        let (Some(x_u), Some(mu_u)) = (
             tape_root_to_unc_expr(graph, &f.tape, f.args[0]),
             tape_root_to_unc_expr(graph, &f.tape, f.args[1]),
-            tape_root_to_unc_expr(graph, &f.tape, f.args[2]).map(|e| simplify_expr(&e)),
         ) else {
             continue;
         };
-        if !prove_strictly_positive(&sig_u) {
-            continue;
-        }
-        let obs_var_unc = simplify_expr(&sig_u.square());
-        let mut forbidden: BTreeSet<usize> = expr_slots(&obs_var_unc).into_iter().collect();
         let payload = x_u - mu_u;
+        let mut forbidden: BTreeSet<usize> = BTreeSet::new();
         let mut coeffs = BTreeMap::new();
         extract_const_linear_terms(&payload, 1.0, &mut coeffs, &mut forbidden);
         coeffs.retain(|&c, v| {
@@ -6531,6 +6598,20 @@ fn scan_woodbury_normal_rows(
                 && v.is_finite()
                 && *v != 0.0
         });
+        if coeffs.len() < 2 {
+            continue;
+        }
+        let Some(sig_u) =
+            tape_root_to_unc_expr(graph, &f.tape, f.args[2]).map(|e| simplify_expr(&e))
+        else {
+            continue;
+        };
+        if !prove_strictly_positive(&sig_u) {
+            continue;
+        }
+        let obs_var_unc = simplify_expr(&sig_u.square());
+        forbidden.extend(expr_slots(&obs_var_unc));
+        coeffs.retain(|&c, _| !forbidden.contains(&c));
         if coeffs.len() >= 2 {
             normal_rows.push(ExtractedExprRow {
                 factor_idx: fi,
@@ -6651,7 +6732,11 @@ fn extract_woodbury_blocks(graph: &FactorGraph) -> Vec<WoodburyLinearBlock> {
     // multi-factor (`for (i in 1:N) target += -0.5 * square(...)`).
     let mut single_row_pool: Vec<ExtractedExprRow> = Vec::new();
     for (fi, f) in graph.factors().iter().enumerate() {
-        if !matches!(f.kind, FactorKind::Expression) || f.args.len() != 1 || f.scope.len() < 2 {
+        if !matches!(f.kind, FactorKind::Expression)
+            || f.args.len() != 1
+            || f.scope.len() < 2
+            || !tape_may_contain_square(&f.tape)
+        {
             continue;
         }
         let Some(e_u) = tape_root_to_unc_expr(graph, &f.tape, f.args[0]) else {
