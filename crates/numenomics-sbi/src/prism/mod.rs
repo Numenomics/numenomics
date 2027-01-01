@@ -25,6 +25,7 @@ pub mod maf_rqs;
 pub mod model_comparison;
 pub mod portfolio;
 pub mod support;
+pub mod symmetry_chart;
 
 pub use artifact_v1::{
     ArtifactCapability, ArtifactPayloadV1, CouplingVisitSpec, GpuArchTier, GradParityReceipt,
@@ -50,6 +51,7 @@ pub use portfolio::{
     PrismMember, PrismPortfolioSummary, prior_shift_resample_from_log_ratios,
 };
 pub use support::{ParamSupport, SupportTransform};
+pub use symmetry_chart::{BoundedOrderedStickChart, sort_exchangeable_tuples};
 
 #[cfg(test)]
 mod tests {
