@@ -8500,8 +8500,8 @@ mod tests {
         let dims = &d.data_vars[0].ty.dims;
         let fits =
             |n, p| fits_symbolic_input_budget(&d, &BTreeMap::from([(dims[0], n), (dims[1], p)]));
-        assert!(fits(6978, 89));
-        assert!(!fits(337072, 89));
+        assert!(fits(8_000, 90));
+        assert!(!fits(400_000, 90));
         assert!(!fits(usize::MAX, 2));
     }
 

@@ -2905,6 +2905,37 @@ impl<'a> LowerCtx<'a> {
             .iter()
             .product::<usize>()
             .max(usize::from(out_shape.is_empty()));
+        // A data-only vector shifted by a scalar is common in centered
+        // designs. Reuse its buffer without allocating a broadcast tuple or
+        // interning a temporary tape node per observation. Non-finite inputs
+        // still go through the ordinary missing-data and domain checks.
+        if let [values, shift] = evaluated.as_mut_slice()
+            && matches!(op, MapOp::Sub | MapOp::Add | MapOp::Mul)
+            && total >= MIN_MATMUL_WORK
+            && values.dims == out_dims
+            && shift.is_scalar()
+            && let Expr::Const(c) = shift.data[0]
+            && c.is_finite()
+            && values
+                .data
+                .iter()
+                .all(|e| matches!(e, Expr::Const(v) if v.is_finite()))
+        {
+            for e in &mut values.data {
+                if let Expr::Const(v) = e {
+                    *v = match op {
+                        MapOp::Sub => *v - c,
+                        MapOp::Add => *v + c,
+                        _ => *v * c,
+                    };
+                }
+            }
+            return Ok(SymTensor::from_vec(
+                out_dims,
+                out_shape,
+                std::mem::take(&mut values.data),
+            ));
+        }
         let mut out_data = Vec::with_capacity(total);
 
         for flat in 0..total {
@@ -6456,6 +6487,10 @@ impl<'a> LowerCtx<'a> {
             match self.lower_expr(body) {
                 Ok(mut next_carry) => {
                     for e in &mut next_carry.data {
+                        // A constant handle is its own bound value.
+                        if matches!(e, Expr::Const(_)) {
+                            continue;
+                        }
                         match self.builder.bind(e) {
                             Ok(bound) => *e = bound,
                             Err(err) => {
