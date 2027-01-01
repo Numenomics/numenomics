@@ -661,15 +661,42 @@ fn analyze_compiled_plan(
         }
     }
 
+    let mut helmert_zero_mean_vars: BTreeSet<VarId> = BTreeSet::new();
+    let mut helmert_zero_mean_dropped = 0usize;
+    if !compiled.helmert_zero_means.is_empty()
+        && compiled.coordinates == CoordinateSpace::Unconstrained
+    {
+        for hz in &compiled.helmert_zero_means {
+            let group_var = compiled
+                .model
+                .vars
+                .iter()
+                .find(|v| v.id == hz.group_var)
+                .ok_or_else(|| {
+                    format!(
+                        "missing Helmert zero-mean group variable {:?} on `{}`",
+                        hz.group_var, compiled.model.name
+                    )
+                })?;
+            if resolve_var_constrained_len(&compiled.model, group_var, dim_sizes)? > 0 {
+                helmert_zero_mean_vars.insert(hz.group_var);
+                helmert_zero_mean_dropped += 1;
+            }
+        }
+    }
+
     // Pre-order `active_vars` ONCE in canonical suffix-elimination order:
-    // `[final_surviving..., stage_k_elim..., ..., stage_1_elim..., stage_0_elim...]`
+    // `[final_surviving_non_hzm..., final_surviving_hzm..., stage_k_elim..., ..., stage_0_elim...]`
     // so every chained `Eliminate` stage drops a contiguous suffix without permuting any
     // surviving coordinate's index or support.
     let mut stage_elim_vars: Vec<Vec<&VarDecl>> = vec![Vec::new(); stage_specs.len()];
     let mut final_surviving: Vec<&VarDecl> = Vec::new();
+    let mut final_surviving_hzm: Vec<&VarDecl> = Vec::new();
     for v in &compiled.pre_density.state_vars {
         if let Some(stage_idx) = stage_specs.iter().position(|(_, ids)| ids.contains(&v.id)) {
             stage_elim_vars[stage_idx].push(v);
+        } else if helmert_zero_mean_vars.contains(&v.id) {
+            final_surviving_hzm.push(v);
         } else {
             final_surviving.push(v);
         }
@@ -677,6 +704,7 @@ fn analyze_compiled_plan(
 
     let mut active_vars: Vec<&VarDecl> = Vec::with_capacity(compiled.pre_density.state_vars.len());
     active_vars.extend(final_surviving);
+    active_vars.extend(final_surviving_hzm);
     for elim_group in stage_elim_vars.iter().rev() {
         active_vars.extend(elim_group.iter().copied());
     }
@@ -700,6 +728,53 @@ fn analyze_compiled_plan(
             elim_stages.push(stage);
         }
         active_vars.truncate(kept_count);
+    }
+
+    if helmert_zero_mean_dropped > 0 {
+        // Standalone Helmert `u - mean(u)` dead-mean elimination drops 1 real coordinate (the
+        // orthogonal sample mean) per `u` in `final_surviving_hzm`, leaving `K - 1` real contrast
+        // coordinates per vector and zero support-bound dependencies on the dropped means.
+        let mut coord_ranges: BTreeMap<VarId, (usize, usize)> = BTreeMap::new();
+        let mut var_supports: Vec<PlanVarSupport> = Vec::new();
+        for v in &active_vars {
+            let len =
+                resolve_var_sampling_len(&compiled.model, v, dim_sizes, compiled.coordinates)?;
+            let start = var_supports.len();
+            let sup = map_support_kind_for_plan(v, &conjugate_ids);
+            for _ in 0..len {
+                var_supports.push(sup);
+            }
+            coord_ranges.insert(v.id, (start, len));
+        }
+        let total_dim = var_supports.len();
+        let kept_dim = total_dim.saturating_sub(helmert_zero_mean_dropped);
+        if kept_dim > 0 && kept_dim < total_dim {
+            let mut support_deps: Vec<Vec<usize>> = Vec::with_capacity(total_dim);
+            for v in &active_vars {
+                let (_, len) = coord_ranges[&v.id];
+                let mut ref_vars = BTreeSet::new();
+                for bound_expr in v.ty.support.bound_exprs() {
+                    collect_expr_var_refs(&compiled.model, bound_expr, &mut ref_vars);
+                }
+                let mut dep_coords = Vec::new();
+                for rv in ref_vars {
+                    if let Some(&(r_start, r_len)) = coord_ranges.get(&rv) {
+                        for c in r_start..r_start + r_len {
+                            dep_coords.push(c);
+                        }
+                    }
+                }
+                for _ in 0..len {
+                    support_deps.push(dep_coords.clone());
+                }
+            }
+            elim_stages.push(ElimStage {
+                pass: PlanElimPass::LogQuad,
+                kept_dim,
+                var_supports,
+                support_deps,
+            });
+        }
     }
 
     let staged_reduced_dim = elim_stages.last().map_or(orig_dim, |s| s.kept_dim);
@@ -1308,5 +1383,50 @@ model all_pv[G, N](g: index[G][N], y: int[N], k_obs: int) {
                 .expect("s1 var_supports");
             assert_eq!(s1_sup.as_slice(), &s0_sup[..s0_kept]);
         }
+    }
+
+    #[test]
+    fn multi_stage_conjugate_plus_helmert_zero_mean_preserves_coordinate_supports() {
+        let src = r"
+model conj_hzm[T = 6, N](home_idx: index[T][N], y: int[N], k_obs: int) {
+    intercept ~ normal(2.0, 1.0)
+    rate: positive ~ gamma(2.0, 1.0)
+    observe k_obs ~ poisson(rate)
+    sd_att: positive ~ half_normal(2.0)
+    atts_star: real[T] ~ normal(0.0, sd_att)
+    atts = atts_star - mean(atts_star)
+    plate i in N {
+        observe y[i] ~ poisson_log(intercept + atts[home_idx[i]])
+    }
+}
+";
+        let reg = ModuleRegistry::new();
+        let model = compile_source(src, &reg, Some("conj_hzm")).expect("compile conj_hzm");
+        let bound = BoundData::new()
+            .with_dim("T", 6)
+            .with_dim("N", 6)
+            .with_indices("home_idx", &[0, 1, 2, 3, 4, 5])
+            .with_ints("y", vec![8, 5, 11, 7, 9, 6])
+            .with_ints("k_obs", vec![4]);
+        let opts = PlanEmitOptions::default();
+
+        let analyzed = analyze_plan(&model, Some(&bound), opts).expect("analyze_plan");
+        assert_eq!(analyzed.compiled.conjugate_eliminations.len(), 1);
+        assert_eq!(analyzed.compiled.helmert_zero_means.len(), 1);
+        assert_eq!(analyzed.elim_stages.len(), 2);
+        let stage0 = &analyzed.elim_stages[0];
+        let stage1 = &analyzed.elim_stages[1];
+        assert_eq!(stage0.var_supports.len(), 9); // intercept(1) + rate(1) + sd_att(1) + atts_star(6)
+        assert_eq!(stage0.kept_dim, 8);
+        assert_eq!(stage1.var_supports.len(), 8);
+        assert_eq!(stage1.kept_dim, 7);
+        assert_eq!(
+            stage1.var_supports.as_slice(),
+            &stage0.var_supports[..stage0.kept_dim],
+            "chained Conjugate + HelmertZeroMean MUST NOT permute surviving coordinate supports"
+        );
+        let _plan =
+            emit_declarative_plan(&model, Some(&bound), opts).expect("emit_declarative_plan");
+        let _pair = emit_rewrite_pair(&model, Some(&bound), opts).expect("emit_rewrite_pair");
     }
 }

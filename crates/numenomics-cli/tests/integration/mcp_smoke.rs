@@ -233,7 +233,7 @@ fn mcp_tool_search_and_deferred_dispatch() {
     assert_eq!(caps["protocolVersion"], MCP_PROTOCOL_VERSION);
     assert_eq!(
         caps["compiler"]["passes"].as_array().expect("passes").len(),
-        15
+        16
     );
     assert_eq!(caps["distributions"].as_array().expect("dists").len(), 62);
     assert_eq!(caps["importers"], json!(["stan", "brms"]));

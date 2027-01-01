@@ -106,6 +106,16 @@ pub enum KernelKind {
         /// Zero-sum Helmert state variable `u_zs = H * v`.
         u_zs_var: VarId,
     },
+    /// Exact independent Gaussian mean redraw `m ~ N(0, sigma^2 / K)` for standalone Helmert
+    /// `u - mean(u)` dead-mean elimination (`NumenomicsPPL.helmert_isoGaussian_factorization`).
+    HelmertZeroMeanPriorDraw {
+        /// Original group effect vector `u[plate_dim]`.
+        group_var: VarId,
+        /// Group plate dimension (`K = G + 1 >= 2`).
+        plate_dim: DimId,
+        /// Zero-sum Helmert state variable `u_zs = H * v`.
+        u_zs_var: VarId,
+    },
     /// Exact spectral Gaussian conditional reconstruction for a separable Kronecker 2D GP block
     /// (`NumenomicsPPL.KroneckerGpV010`).
     KroneckerGpConditional {

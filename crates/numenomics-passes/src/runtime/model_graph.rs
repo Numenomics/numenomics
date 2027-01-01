@@ -28,11 +28,12 @@ use numenomics_ir::{
 };
 use numenomics_model::{
     Atom, BijectorKind, Density, DensityKernel, DimId, DistFamily, DistModifier, Dtype, ExprId,
-    ExprKind, Factor, FactorId, FactorKind, FactorRole, GpKernel, LinOp, Literal,
-    MATRIX_INVERSE_KERNEL, MapOp, Model, PARTIAL_CENTER_FWD_KERNEL, PARTIAL_CENTER_PRIOR_KERNEL,
-    QR_THIN_Q_KERNEL, QR_THIN_R_KERNEL, ReduceOp, SCATTER_KERNEL, ScanOutput, Support,
-    THIN_QR_LOG_ABS_DET_INV_KERNEL, THIN_QR_Q_AST_KERNEL, THIN_QR_R_AST_INV_KERNEL,
-    VEC_LIKE_KERNEL, VarDecl, VarId, expr_uses_plate_index, project_broadcast_flat_index,
+    ExprKind, Factor, FactorId, FactorKind, FactorRole, GpKernel, HELMERT_ZERO_MEAN_PRIOR_KERNEL,
+    LinOp, Literal, MATRIX_INVERSE_KERNEL, MapOp, Model, PARTIAL_CENTER_FWD_KERNEL,
+    PARTIAL_CENTER_PRIOR_KERNEL, QR_THIN_Q_KERNEL, QR_THIN_R_KERNEL, ReduceOp, SCATTER_KERNEL,
+    ScanOutput, Support, THIN_QR_LOG_ABS_DET_INV_KERNEL, THIN_QR_Q_AST_KERNEL,
+    THIN_QR_R_AST_INV_KERNEL, VEC_LIKE_KERNEL, VarDecl, VarId, expr_uses_plate_index,
+    project_broadcast_flat_index,
 };
 
 use crate::lower_density::{
@@ -159,6 +160,13 @@ pub(crate) fn build_native_model_graph(
     }
 
     let dim_sizes = resolve_all_dims(&plan.model, data).ok()?;
+    if plan
+        .helmert_zero_means
+        .iter()
+        .any(|hz| dim_sizes.get(&hz.plate_dim).copied().unwrap_or(0) < 2)
+    {
+        return None;
+    }
     let data_vars = load_data_tensors(density, &dim_sizes, data).ok()?;
     let bijector_map: BTreeMap<VarId, &BijectorKind> = plan
         .bijectors
@@ -188,6 +196,7 @@ pub(crate) fn build_native_model_graph(
         vars: data_vars,
         plate_indices: BTreeMap::new(),
         unit_u_tensors: BTreeMap::new(),
+        zero_sum_unconstrained_slots: BTreeMap::new(),
         thin_qr_cache: BTreeMap::new(),
         non_normal_slots: BTreeSet::new(),
         has_log_sum_exp: false,
@@ -744,6 +753,7 @@ struct FgLowerCtx<'a> {
     vars: BTreeMap<VarId, FgTensor>,
     plate_indices: BTreeMap<DimId, usize>,
     unit_u_tensors: BTreeMap<VarId, FgTensor>,
+    zero_sum_unconstrained_slots: BTreeMap<VarId, (usize, usize)>,
     thin_qr_cache: BTreeMap<ExprId, (Vec<DimId>, Vec<usize>, ThinQrDesignReport)>,
     non_normal_slots: BTreeSet<usize>,
     has_log_sum_exp: bool,
@@ -968,26 +978,52 @@ impl FgLowerCtx<'_> {
             }
             Some(BijectorKind::ZeroSum { dim }) => {
                 let k_dim = self.dim_sizes[dim];
-                let rows = c_len / k_dim;
-                let z_u_len = k_dim.saturating_sub(1);
-                let mut out = Vec::with_capacity(c_len);
-                for r in 0..rows {
-                    let u_base = u_offset + r * z_u_len;
-                    let mut row_out = vec![Expr::c(0.0); k_dim];
-                    for j in 0..z_u_len {
-                        #[allow(clippy::cast_precision_loss)]
-                        let jf = (j + 1) as f64;
-                        let u = Expr::slot(u_base + j);
-                        let pos = 1.0 / (jf * (jf + 1.0)).sqrt();
-                        let neg = -jf * pos;
-                        for slot in row_out.iter_mut().take(j + 1) {
-                            *slot = slot.clone() + Expr::c(pos) * u.clone();
-                        }
-                        row_out[j + 1] = row_out[j + 1].clone() + Expr::c(neg) * u;
+                if k_dim == 0 {
+                    if c_len == 0 {
+                        Vec::new()
+                    } else {
+                        return Err(format!(
+                            "ZeroSum `{}` has dim len 0 with c_len {c_len}",
+                            v.name
+                        ));
                     }
-                    out.extend(row_out.into_iter().map(FgVal::Pure));
+                } else if !c_len.is_multiple_of(k_dim) {
+                    return Err(format!("ZeroSum `{}` shape mismatch", v.name));
+                } else if k_dim < 2
+                    && self
+                        .plan
+                        .is_some_and(|p| p.helmert_zero_means.iter().any(|hz| hz.u_zs_var == v.id))
+                {
+                    return Err(format!(
+                        "HelmertZeroMean `{}` requires dim len >= 2, got {k_dim}",
+                        v.name
+                    ));
+                } else {
+                    let rows = c_len / k_dim;
+                    let z_u_len = k_dim.saturating_sub(1);
+                    if rows == 1 && v.ty.dims.len() == 1 {
+                        self.zero_sum_unconstrained_slots
+                            .insert(v.id, (u_offset, z_u_len));
+                    }
+                    let mut out = Vec::with_capacity(c_len);
+                    for r in 0..rows {
+                        let u_base = u_offset + r * z_u_len;
+                        let mut row_out = vec![Expr::c(0.0); k_dim];
+                        for j in 0..z_u_len {
+                            #[allow(clippy::cast_precision_loss)]
+                            let jf = (j + 1) as f64;
+                            let u = Expr::slot(u_base + j);
+                            let pos = 1.0 / (jf * (jf + 1.0)).sqrt();
+                            let neg = -jf * pos;
+                            for slot in row_out.iter_mut().take(j + 1) {
+                                *slot = slot.clone() + Expr::c(pos) * u.clone();
+                            }
+                            row_out[j + 1] = row_out[j + 1].clone() + Expr::c(neg) * u;
+                        }
+                        out.extend(row_out.into_iter().map(FgVal::Pure));
+                    }
+                    out
                 }
-                out
             }
             Some(BijectorKind::CholCorr { dim }) => {
                 let n = self.dim_sizes[dim];
@@ -2234,6 +2270,88 @@ impl FgLowerCtx<'_> {
             }
             return Ok(FgTensor::from_vec(z_t.dims, z_t.shape, out));
         }
+        if kernel == HELMERT_ZERO_MEAN_PRIOR_KERNEL {
+            if args.len() != 2 && args.len() != 3 {
+                return Err(format!(
+                    "`{HELMERT_ZERO_MEAN_PRIOR_KERNEL}` expects 2 or 3 args, got {}",
+                    args.len()
+                ));
+            }
+            let u_zs = self.lower_expr(args[0])?;
+            let sigma_t = self.lower_expr(args[1])?;
+            let sigma_val = sigma_t.as_scalar()?;
+            let non_centered_zs = if args.len() == 3 {
+                let flag = self
+                    .lower_expr(args[2])?
+                    .as_scalar()?
+                    .as_const()
+                    .ok_or_else(|| {
+                        format!("`{HELMERT_ZERO_MEAN_PRIOR_KERNEL}` 3rd arg must be const")
+                    })?;
+                flag != 0.0
+            } else {
+                false
+            };
+            let k = u_zs.data.len();
+            if k <= 1 {
+                let val = match sigma_val {
+                    FgVal::Pure(se) => {
+                        if let Some(c) = se.as_const() {
+                            if !(c > 0.0 && c.is_finite()) {
+                                return Err(format!(
+                                    "`{HELMERT_ZERO_MEAN_PRIOR_KERNEL}` requires sigma > 0"
+                                ));
+                            }
+                            FgVal::Pure(Expr::c(0.0))
+                        } else {
+                            FgVal::Pure(se.clone().apply(UnOp::AssertPosFinite))
+                        }
+                    }
+                    FgVal::Opaque(deps) => FgVal::Opaque(deps.clone()),
+                };
+                return Ok(FgTensor::scalar(val));
+            }
+            let half_ln_2pi = 0.5 * (2.0 * std::f64::consts::PI).ln();
+            #[allow(clippy::cast_precision_loss)]
+            let g_f = (k - 1) as f64;
+            let mut pure_sq = Vec::with_capacity(k);
+            let mut all_pure = true;
+            for item in &u_zs.data {
+                if let FgVal::Pure(e) = item {
+                    pure_sq.push(e.clone().square());
+                } else {
+                    all_pure = false;
+                    break;
+                }
+            }
+            if all_pure && let FgVal::Pure(se) = sigma_val {
+                let sum_sq = sum_pure_exprs(pure_sq);
+                let expr = if non_centered_zs {
+                    let guard = if let Some(c) = se.as_const() {
+                        if !(c > 0.0 && c.is_finite()) {
+                            return Err(format!(
+                                "`{HELMERT_ZERO_MEAN_PRIOR_KERNEL}` requires sigma > 0"
+                            ));
+                        }
+                        Expr::c(0.0)
+                    } else {
+                        se.clone().apply(UnOp::AssertPosFinite)
+                    };
+                    guard + Expr::c(-g_f * half_ln_2pi) - Expr::c(0.5) * sum_sq
+                } else {
+                    Expr::c(-g_f * half_ln_2pi)
+                        - Expr::c(g_f) * se.clone().ln()
+                        - Expr::c(0.5) * sum_sq / se.clone().square()
+                };
+                return Ok(FgTensor::scalar(FgVal::Pure(expr)));
+            }
+            let mut deps = BTreeSet::new();
+            for item in &u_zs.data {
+                item.collect_slots(&mut deps);
+            }
+            sigma_val.collect_slots(&mut deps);
+            return Ok(FgTensor::scalar(FgVal::Opaque(deps)));
+        }
         if kernel == PARTIAL_CENTER_PRIOR_KERNEL {
             if args.len() < 3 {
                 return Err(format!(
@@ -3034,6 +3152,103 @@ impl FgLowerCtx<'_> {
                     }
                 }
                 return Ok(());
+            }
+            ExprKind::Call { kernel, args }
+                if is_unit_scale
+                    && kernel.0 == HELMERT_ZERO_MEAN_PRIOR_KERNEL
+                    && (args.len() == 2 || args.len() == 3) =>
+            {
+                let sigma_t = self.lower_expr(args[1])?;
+                let sigma_val = sigma_t.as_scalar()?;
+                let non_centered_zs = if args.len() == 3 {
+                    let flag = self
+                        .lower_expr(args[2])?
+                        .as_scalar()?
+                        .as_const()
+                        .ok_or_else(|| {
+                            format!("`{HELMERT_ZERO_MEAN_PRIOR_KERNEL}` 3rd arg must be const")
+                        })?;
+                    flag != 0.0
+                } else {
+                    false
+                };
+                if let Some(ExprKind::Atom {
+                    atom: Atom::Ref(u_zs_var),
+                    dims,
+                }) = self.density.exprs.get(args[0]).map(|n| &n.kind)
+                    && dims.is_empty()
+                    && let Some(&(u_base, z_u_len)) =
+                        self.zero_sum_unconstrained_slots.get(u_zs_var)
+                {
+                    if let FgVal::Pure(se) = sigma_val {
+                        if non_centered_zs {
+                            if let Some(c) = se.as_const() {
+                                if !(c > 0.0 && c.is_finite()) {
+                                    return Err(format!(
+                                        "`{HELMERT_ZERO_MEAN_PRIOR_KERNEL}` requires sigma > 0"
+                                    ));
+                                }
+                            } else {
+                                let guard_label = self.next_label("helmert_zero_mean_sigma_pos");
+                                self.fg
+                                    .add_factor(
+                                        guard_label,
+                                        IrFactorKind::Expression,
+                                        &[se.clone().apply(UnOp::AssertPosFinite)],
+                                    )
+                                    .map_err(|e| {
+                                        format!("add helmert_zero_mean sigma guard: {e}")
+                                    })?;
+                            }
+                            for j in 0..z_u_len {
+                                let label = self.next_label("helmert_zero_mean_prior");
+                                self.fg
+                                    .add_factor(
+                                        label,
+                                        IrFactorKind::StdNormal,
+                                        &[Expr::slot(u_base + j)],
+                                    )
+                                    .map_err(|e| {
+                                        format!("add helmert_zero_mean StdNormal factor: {e}")
+                                    })?;
+                            }
+                            return Ok(());
+                        }
+                        if z_u_len == 0 {
+                            if se.as_const().is_none() {
+                                let guard_label = self.next_label("helmert_zero_mean_sigma_pos");
+                                self.fg
+                                    .add_factor(
+                                        guard_label,
+                                        IrFactorKind::Expression,
+                                        &[se.clone().apply(UnOp::AssertPosFinite)],
+                                    )
+                                    .map_err(|e| {
+                                        format!("add helmert_zero_mean sigma guard: {e}")
+                                    })?;
+                            }
+                            return Ok(());
+                        }
+                        for j in 0..z_u_len {
+                            let label = self.next_label("helmert_zero_mean_prior");
+                            self.fg
+                                .add_factor(
+                                    label,
+                                    IrFactorKind::Normal,
+                                    &[Expr::slot(u_base + j), Expr::c(0.0), se.clone()],
+                                )
+                                .map_err(|e| format!("add helmert_zero_mean Normal factor: {e}"))?;
+                        }
+                        return Ok(());
+                    }
+                    let mut deps = BTreeSet::new();
+                    for j in 0..z_u_len {
+                        deps.insert(u_base + j);
+                    }
+                    sigma_val.collect_slots(&mut deps);
+                    self.emit_opaque_deps(HELMERT_ZERO_MEAN_PRIOR_KERNEL, &deps)?;
+                    return Ok(());
+                }
             }
             ExprKind::Call { kernel, args }
                 if is_unit_scale
@@ -8614,6 +8829,7 @@ mod tests {
             vars,
             plate_indices: BTreeMap::from([(d_obs, 2)]),
             unit_u_tensors: BTreeMap::new(),
+            zero_sum_unconstrained_slots: BTreeMap::new(),
             thin_qr_cache: BTreeMap::new(),
             non_normal_slots: BTreeSet::new(),
             has_log_sum_exp: false,
@@ -9970,5 +10186,53 @@ model batched_subnormal_cdf[N](y: real[N]) {
                 "11-node DAG must fit max_nodes=11"
             );
         }
+    }
+
+    #[test]
+    fn build_native_model_graph_guards_dynamic_k_lt_2_without_div_by_zero() {
+        // Astra R1 P1 #3: data-independent `HelmertZeroMean` compiled with dynamic `K` alongside
+        // a surviving scalar parameter MUST return `None` cleanly (no division-by-zero panic) when
+        // lifted against `K = 0` or `K = 1`.
+        let src = r"
+model hzm_dyn_mg[K](y: real[K]) {
+    mu ~ normal(0, 2)
+    u: real[K] ~ normal(0, 1)
+    u_c = u - mean(u)
+    plate k in K {
+        observe y[k] ~ normal(mu + u_c[k], 1)
+    }
+}
+";
+        let reg = numenomics_syntax::ModuleRegistry::new();
+        let model = numenomics_syntax::compile_source(src, &reg, None).expect("compile");
+        let plan =
+            crate::compile_plan(&model, crate::CompileOptions::default()).expect("compile_plan");
+        assert_eq!(plan.helmert_zero_means.len(), 1);
+
+        let bound_k0 = BoundData::new().with_dim("K", 0).with_reals("y", vec![]);
+        assert!(
+            build_native_model_graph(&plan, &bound_k0, "num", 1).is_none(),
+            "build_native_model_graph MUST bail out cleanly for HelmertZeroMean at K=0"
+        );
+        let bound_k1 = BoundData::new().with_dim("K", 1).with_reals("y", vec![0.2]);
+        assert!(
+            build_native_model_graph(&plan, &bound_k1, "num", 1).is_none(),
+            "build_native_model_graph MUST bail out cleanly for HelmertZeroMean at K=1"
+        );
+
+        // Also guard a direct `zero_sum[K]` parameter with `K = 0` alongside a surviving scalar
+        // parameter so `BijectorKind::ZeroSum` never panics on `c_len / k_dim`.
+        let zs_src = r"
+model zs_empty_mg[K](y: real) {
+    mu ~ normal(0, 2)
+    z: zero_sum[K] ~ normal(0, 1)
+    observe y ~ normal(mu, 1)
+}
+";
+        let zs_model = numenomics_syntax::compile_source(zs_src, &reg, None).expect("compile zs");
+        let zs_plan = crate::compile_plan(&zs_model, crate::CompileOptions::default())
+            .expect("compile zs plan");
+        let zs_bound = BoundData::new().with_dim("K", 0).with_reals("y", vec![0.5]);
+        let _ = build_native_model_graph(&zs_plan, &zs_bound, "num", 1);
     }
 }

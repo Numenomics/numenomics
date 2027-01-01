@@ -1445,6 +1445,7 @@ fn apply_non_centerings(
         && plan.partial_centerings.is_empty()
         && plan.thin_qr_rewrites.is_empty()
         && plan.helmert_collapses.is_empty()
+        && plan.helmert_zero_means.is_empty()
     {
         return Ok(0.0);
     }
@@ -1522,6 +1523,44 @@ fn apply_non_centerings(
             let vals = RefInterpreter::new(&sig_model)
                 .eval_emits(data, &scratch)
                 .map_err(|o| format!("Helmert sigma eval for `{}` failed: {o:?}", hc.group_name))?;
+            let sigma = vals["sigma"][0];
+            #[allow(clippy::cast_precision_loss)]
+            {
+                log_jacobian += ((k - 1) as f64) * sigma.ln();
+            }
+        }
+    }
+
+    for hz in &plan.helmert_zero_means {
+        let u_zs = probe
+            .value(plan, hz.u_zs_var)
+            .ok_or_else(|| format!("no state for `{}`", hz.u_zs_name))?;
+        let k = u_zs.len();
+        if k == 0 {
+            continue;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        {
+            log_jacobian += 0.5 * (k as f64).ln();
+        }
+        if hz.non_centered_zs && k > 1 {
+            let sig_model = build_post_eval_model(
+                plan,
+                vec![EmitDecl {
+                    name: "sigma".to_owned(),
+                    expr: hz.sigma,
+                    ty: Ty::scalar_real(Stage::Param),
+                    span: plan.model.span,
+                }],
+            );
+            let vals = RefInterpreter::new(&sig_model)
+                .eval_emits(data, &scratch)
+                .map_err(|o| {
+                    format!(
+                        "Helmert zero-mean sigma eval for `{}` failed: {o:?}",
+                        hz.group_name
+                    )
+                })?;
             let sigma = vals["sigma"][0];
             #[allow(clippy::cast_precision_loss)]
             {
@@ -1782,6 +1821,19 @@ fn place_gaussian_latents(
             .insert(hc.intercept_name.clone(), vec![mu_eff - m]);
         let u_vals: Vec<f64> = u_zs.into_iter().map(|v| m + v).collect();
         params.reals.insert(hc.group_name.clone(), u_vals);
+    }
+
+    for (block, hz) in plan.helmert_zero_means.iter().enumerate() {
+        let (sd_m, u_zs) = posterior.conditional_helmert_zero_mean_moments(q, block)?;
+        if u_zs.is_empty() {
+            params.reals.insert(hz.group_name.clone(), Vec::new());
+            continue;
+        }
+        let r = standardized(plan.helmert_collapses.len() + block);
+        let m = sd_m * r;
+        log_cond += -half_ln_two_pi - sd_m.ln() - 0.5 * r * r;
+        let u_vals: Vec<f64> = u_zs.into_iter().map(|v| m + v).collect();
+        params.reals.insert(hz.group_name.clone(), u_vals);
     }
 
     for (block, _db) in plan.dynamic_block_eliminations.iter().enumerate() {

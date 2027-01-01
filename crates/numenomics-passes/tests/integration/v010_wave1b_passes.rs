@@ -2857,3 +2857,657 @@ model gate_kron_period[N1 = 3, N2 = 3](x1: real[N1], x2: real[N2], y: real[N1, N
             .is_empty()
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn helmert_zero_mean_six_nations_rugby_and_model_graph_zero_opaque_leaves() {
+    let rugby_src = r#"
+model v09_six_nations_rugby[N, seq T = 6](
+    home_idx: index[T][N],
+    away_idx: index[T][N],
+    home_score: int[N],
+    away_score: int[N]
+) {
+    home ~ normal(0.0, 1.0)
+    sd_att: positive ~ half_normal(2.0)
+    sd_def: positive ~ half_normal(2.0)
+    intercept ~ normal(3.0, 1.0)
+
+    atts_star: real[T] ~ normal(0.0, sd_att)
+    defs_star: real[T] ~ normal(0.0, sd_def)
+
+    atts = atts_star - mean(atts_star)
+    defs = defs_star - mean(defs_star)
+
+    plate g in N {
+        observe home_score[g] ~ poisson_log(intercept + home + atts[home_idx[g]] + defs[away_idx[g]])
+        observe away_score[g] ~ poisson_log(intercept + atts[away_idx[g]] + defs[home_idx[g]])
+    }
+}
+"#;
+    let model = parse_model(rugby_src, "v09_six_nations_rugby");
+    let bound = BoundData::new()
+        .with_dim("N", 12)
+        .with_dim("T", 6)
+        .with_indices("home_idx", &[0, 1, 2, 3, 4, 5, 0, 2, 4, 1, 3, 5])
+        .with_indices("away_idx", &[1, 2, 3, 4, 5, 0, 2, 4, 0, 3, 5, 1])
+        .with_ints(
+            "home_score",
+            vec![24, 18, 29, 12, 21, 15, 31, 19, 22, 16, 20, 27],
+        )
+        .with_ints(
+            "away_score",
+            vec![15, 22, 14, 25, 17, 28, 12, 16, 20, 23, 18, 11],
+        );
+
+    // Data-informed compile eliminates both dead means (16 -> 14) with centered u_zs.
+    let plan = compile_plan_with_data(&model, CompileOptions::default(), &bound)
+        .expect("compile rugby with data");
+    assert_eq!(plan.helmert_zero_means.len(), 2);
+    assert!(plan.helmert_collapses.is_empty());
+    assert!(plan.partial_centerings.is_empty());
+    assert!(plan.non_centerings.is_empty());
+    for hz in &plan.helmert_zero_means {
+        assert_eq!(
+            hz.certificate.rule_id,
+            numenomics_passes::RULE_HELMERT_ZERO_MEAN
+        );
+        assert_eq!(
+            hz.certificate.theorem,
+            numenomics_passes::THEOREM_HELMERT_ZERO_MEAN
+        );
+        assert!(
+            !hz.non_centered_zs,
+            "strong-data rugby should keep centered u_zs"
+        );
+    }
+    plan.replay_certificates()
+        .expect("replay rugby certificates");
+
+    let post = ReducedPosterior::bind(plan.clone(), &bound).expect("bind rugby");
+    assert_eq!(post.layout().total_dim, 14, "expected 16 -> 14 reduced dim");
+
+    // Verify L2 ModelGraph lowers cleanly with 0 opaque leaves and exact val/grad parity!
+    let mg = post
+        .build_model_graph(&bound, "num")
+        .expect("v09_six_nations_rugby must build native ModelGraph");
+    assert_eq!(mg.dim, 14);
+    let opaque_count = mg
+        .graph
+        .factors()
+        .iter()
+        .filter(|f| {
+            matches!(
+                f.kind,
+                numenomics_ir::graph::FactorKind::OpaqueLeaf(_)
+                    | numenomics_ir::graph::FactorKind::CompiledOpaque(_)
+            )
+        })
+        .count();
+    assert_eq!(
+        opaque_count, 0,
+        "v09_six_nations_rugby must lower with 0 opaque leaves"
+    );
+    let cd = mg
+        .compile_density()
+        .expect("v09_six_nations_rugby ModelGraph must compile cleanly to L2 CompiledDensity");
+    let q: Vec<f64> = (0..14).map(|i| 0.13 * (f64::from(i) - 6.5) * 0.1).collect();
+    let (lp_post, g_post) = eval_val_grad(&post, &q);
+    let mut g_cd = vec![0.0; 14];
+    let mut cd_scratch = numenomics_ir::DensityScratch::default();
+    let lp_cd = cd.log_density_grad(&q, &mut g_cd, &mut cd_scratch);
+    assert!(
+        (lp_post - lp_cd).abs() < 1e-11 * (1.0 + lp_post.abs()),
+        "L2 CompiledDensity lp mismatch: post={lp_post} cd={lp_cd}"
+    );
+    for (i, (&gp, &gc)) in g_post.iter().zip(&g_cd).enumerate() {
+        assert!(
+            (gp - gc).abs() < 1e-10 * (1.0 + gp.abs()),
+            "L2 CompiledDensity grad[{i}] mismatch: post={gp} cd={gc}"
+        );
+    }
+
+    // Data-less compile also eliminates both dead means (16 -> 14, non-centered u_zs for safety)
+    // and still lowers cleanly to L2 ModelGraph with 0 opaque leaves!
+    let plan_nodata = compile_plan(&model, CompileOptions::default()).expect("compile nodata");
+    assert_eq!(plan_nodata.helmert_zero_means.len(), 2);
+    assert!(
+        plan_nodata
+            .helmert_zero_means
+            .iter()
+            .all(|h| h.non_centered_zs)
+    );
+    plan_nodata
+        .replay_certificates()
+        .expect("replay nodata certs");
+    let post_nodata = ReducedPosterior::bind(plan_nodata, &bound).expect("bind nodata");
+    assert_eq!(post_nodata.layout().total_dim, 14);
+    let mg_nodata = post_nodata
+        .build_model_graph(&bound, "num")
+        .expect("nodata rugby must build native ModelGraph");
+    let opaque_nodata = mg_nodata
+        .graph
+        .factors()
+        .iter()
+        .filter(|f| {
+            matches!(
+                f.kind,
+                numenomics_ir::graph::FactorKind::OpaqueLeaf(_)
+                    | numenomics_ir::graph::FactorKind::CompiledOpaque(_)
+            )
+        })
+        .count();
+    assert_eq!(opaque_nodata, 0);
+    let _ = mg_nodata
+        .compile_density()
+        .expect("nodata rugby ModelGraph must compile cleanly");
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn helmert_zero_mean_variants_cross_pass_and_tamper_hygiene() {
+    // 1. Inline `u[i] - mean(u)` and `u - sum(u) / K` and negated `mean(u) - u[i]` + surviving Potential.
+    let variants_src = r#"
+model hzm_variants[K = 4](y1: real[K], y2: real[K], y3: real[K]) {
+    u1: real[K] ~ normal(0.0, 1.5)
+    u2: real[K] ~ normal(0.0, 2.0)
+    sigma3: positive ~ half_normal(1.0)
+    u3: real[K] ~ normal(0.0, sigma3)
+    plate k in K {
+        observe y1[k] ~ normal(u1[k] - mean(u1), 0.5)
+        observe y2[k] ~ normal(u2[k] - sum(u2) / 4.0, 0.5)
+        potential(u3) += normal_lpdf(y3[k], mean(u3) - u3[k], 0.5)
+    }
+}
+"#;
+    let m = parse_model(variants_src, "hzm_variants");
+    let b = BoundData::new()
+        .with_reals("y1", vec![0.4, -0.2, 0.7, -0.9])
+        .with_reals("y2", vec![-0.3, 0.5, 0.1, -0.3])
+        .with_reals("y3", vec![0.2, 0.1, -0.4, 0.1]);
+    let plan = compile_plan(&m, CompileOptions::default()).expect("compile variants");
+    assert_eq!(plan.helmert_zero_means.len(), 3);
+    plan.replay_certificates().expect("replay variants certs");
+    let post = ReducedPosterior::bind(plan.clone(), &b).expect("bind variants");
+    assert_eq!(post.layout().total_dim, 1 + 3 * 3); // sigma3 + 3*(4-1) = 10
+
+    // Wrapper tamper checks: mutating `reconstruct` or `non_centered_zs` MUST fail both
+    // `replay_certificates()` and `ReducedPosterior::bind`.
+    let mut forged_recon = plan.clone();
+    forged_recon.helmert_zero_means[0].rewrite.reconstruct = numenomics_model::Kernel::identity();
+    assert!(forged_recon.replay_certificates().is_err());
+    assert!(ReducedPosterior::bind(forged_recon, &b).is_err());
+
+    let mut forged_nc = plan.clone();
+    forged_nc.helmert_zero_means[0].non_centered_zs =
+        !forged_nc.helmert_zero_means[0].non_centered_zs;
+    assert!(forged_nc.replay_certificates().is_err());
+    assert!(ReducedPosterior::bind(forged_nc, &b).is_err());
+
+    // Ablation flag cleanly disables standalone dead-mean elimination.
+    let ablated = compile_plan(
+        &m,
+        CompileOptions::default()
+            .with_ablated_pass(numenomics_passes::AblatablePass::HelmertZeroMean),
+    )
+    .expect("compile ablated");
+    assert!(ablated.helmert_zero_means.is_empty());
+
+    // 2. Co-occurrence: HelmertCollapse + HelmertZeroMean + NonCenter/PartialCenter in one model.
+    let cooccur_src = r#"
+model hzm_cooccur[G = 4, N](g: index[G][N], y: int[N]) {
+    mu ~ normal(0.0, 3.0)
+    sd_w: positive ~ half_normal(1.5)
+    sd_u: positive ~ half_normal(1.5)
+    sd_v: positive ~ half_normal(1.5)
+    w: real[G] ~ normal(0.0, sd_w)
+    u: real[G] ~ normal(0.0, sd_u)
+    u_c = u - mean(u)
+    plate k in G {
+        v[k] ~ normal(u_c[k], sd_v)
+    }
+    plate i in N {
+        observe y[i] ~ poisson_log(mu + w[g[i]] + v[g[i]])
+    }
+}
+"#;
+    let cm = parse_model(cooccur_src, "hzm_cooccur");
+    let cb = BoundData::new()
+        .with_dim("G", 4)
+        .with_dim("N", 8)
+        .with_indices("g", &[0, 0, 1, 1, 2, 2, 3, 3])
+        .with_ints("y", vec![2, 3, 1, 0, 4, 3, 2, 1]);
+    let cplan =
+        compile_plan_with_data(&cm, CompileOptions::default(), &cb).expect("compile cooccur");
+    assert_eq!(cplan.helmert_collapses.len(), 1);
+    assert_eq!(cplan.helmert_zero_means.len(), 1);
+    assert_eq!(cplan.partial_centerings.len(), 1);
+    cplan.replay_certificates().expect("replay cooccur");
+    let cpost = ReducedPosterior::bind(cplan, &cb).expect("bind cooccur");
+    // Original: mu(1) + sd_w(1) + sd_u(1) + sd_v(1) + w(4) + u(4) + v(4) = 16 -> 14
+    assert_eq!(cpost.layout().total_dim, 14);
+}
+
+#[test]
+fn helmert_zero_mean_fail_closed_negatives_and_dedicated_gate() {
+    use numenomics_passes::{
+        HelmertZeroMeanInput, check_helmert_collapse_production_gate,
+        check_helmert_zero_mean_production_gate,
+    };
+
+    // Dedicated production gate truth table (independent of DiffRef.checkHelmertCollapse).
+    let base = HelmertZeroMeanInput {
+        n_groups: 6,
+        isotropic_zero_mean_gaussian_prior: true,
+        has_centered_diff_use: true,
+        all_uses_centered_diff: true,
+        support_bounds_ref_group: false,
+        positive_scalar_scale: true,
+    };
+    let ok = check_helmert_zero_mean_production_gate(&base);
+    assert!(ok.admitted && ok.reduced_dim == 5);
+    for bad in [
+        HelmertZeroMeanInput {
+            n_groups: 1,
+            ..base
+        },
+        HelmertZeroMeanInput {
+            isotropic_zero_mean_gaussian_prior: false,
+            ..base
+        },
+        HelmertZeroMeanInput {
+            has_centered_diff_use: false,
+            ..base
+        },
+        HelmertZeroMeanInput {
+            all_uses_centered_diff: false,
+            ..base
+        },
+        HelmertZeroMeanInput {
+            support_bounds_ref_group: true,
+            ..base
+        },
+        HelmertZeroMeanInput {
+            positive_scalar_scale: false,
+            ..base
+        },
+    ] {
+        let v = check_helmert_zero_mean_production_gate(&bad);
+        assert!(!v.admitted && v.reduced_dim == bad.n_groups);
+    }
+    // Sanity check that intercept-collapse DiffRef gate remains unchanged (`pudding@8c71b251`).
+    assert!(
+        !check_helmert_collapse_production_gate(&numenomics_cert::HelmertCollapseInput {
+            n_groups: 6,
+            gaussian_intercept_prior: false,
+            gaussian_group_prior: true,
+            additive_with_intercept: false,
+            isolated_from_other_factors: true,
+            support_bounds_ref_group: false,
+        })
+        .admitted
+    );
+
+    let cases: &[(&str, &str)] = &[
+        (
+            "neg_k1",
+            r#"
+model neg_k1[K = 1](y: real[K]) {
+    u: real[K] ~ normal(0.0, 1.0)
+    u_c = u - mean(u)
+    plate k in K { observe y[k] ~ normal(u_c[k], 1.0) }
+}
+"#,
+        ),
+        (
+            "neg_nz",
+            r#"
+model neg_nz[K = 4](y: real[K]) {
+    u: real[K] ~ normal(1.0, 1.0)
+    u_c = u - mean(u)
+    plate k in K { observe y[k] ~ normal(u_c[k], 1.0) }
+}
+"#,
+        ),
+        (
+            "neg_direct",
+            r#"
+model neg_direct[K = 4](y: real[K]) {
+    u: real[K] ~ normal(0.0, 1.0)
+    u_c = u - mean(u)
+    plate k in K { observe y[k] ~ normal(u_c[k] + 0.1 * u[k], 1.0) }
+}
+"#,
+        ),
+        (
+            "neg_mean_det",
+            r#"
+model neg_mean_det[K = 4](y: real[K]) {
+    u: real[K] ~ normal(0.0, 1.0)
+    u_bar = mean(u)
+    u_c = u - mean(u)
+    plate k in K { observe y[k] ~ normal(u_c[k] + 0.0 * u_bar, 1.0) }
+}
+"#,
+        ),
+        (
+            "neg_pot",
+            r#"
+model neg_pot[K = 4](y: real[K]) {
+    u: real[K] ~ normal(0.0, 1.0)
+    u_c = u - mean(u)
+    potential(u) += -0.01 * sum(u) * sum(u)
+    plate k in K { observe y[k] ~ normal(u_c[k], 1.0) }
+}
+"#,
+        ),
+        (
+            "neg_bound",
+            r#"
+model neg_bound[seq K = 4](y: real[K]) {
+    u: real[K] ~ normal(0.0, 1.0)
+    u_c = u - mean(u)
+    z: lower(u[0]) ~ normal(0.0, 1.0)
+    plate k in K { observe y[k] ~ normal(u_c[k] + z, 1.0) }
+}
+"#,
+        ),
+        (
+            "neg_vec_sigma",
+            r#"
+model neg_vec_sigma[K = 4](y: real[K]) {
+    sigma: positive[K] ~ half_normal(1.0)
+    plate k in K {
+        u[k]: real ~ normal(0.0, sigma[k])
+    }
+    u_c = u - mean(u)
+    plate k in K { observe y[k] ~ normal(u_c[k], 1.0) }
+}
+"#,
+        ),
+        (
+            "neg_ode",
+            r#"
+model neg_ode[seq K = 4, seq Time = 2, seq State = 1](y: real[K], y0: real[State], ts: real[Time]) {
+    u: real[K] ~ normal(0.0, 1.0)
+    u_c = u - mean(u)
+    sol = ode_rk45(y0, 0.0, ts) with |t, z| {
+        vec_like(z, -exp(u[0]) * z[0])
+    }
+    plate k in K { observe y[k] ~ normal(u_c[k] + sol[0, 0], 1.0) }
+}
+"#,
+        ),
+    ];
+
+    for (label, src) in cases {
+        let model = parse_model(src, label);
+        let plan = compile_plan(&model, CompileOptions::default())
+            .unwrap_or_else(|e| panic!("compile {label} failed: {e}"));
+        assert!(
+            plan.helmert_zero_means.is_empty(),
+            "negative case `{label}` MUST decline helmert_zero_mean"
+        );
+    }
+
+    // Dynamic `K = 1` with bound data declines via `n_groups >= 2` gate.
+    let dyn_src = r#"
+model neg_dyn_k1[K](y: real[K]) {
+    u: real[K] ~ normal(0.0, 1.0)
+    u_c = u - mean(u)
+    plate k in K { observe y[k] ~ normal(u_c[k], 1.0) }
+}
+"#;
+    let dyn_model = parse_model(dyn_src, "neg_dyn_k1");
+    let dyn_bound = BoundData::new().with_dim("K", 1).with_reals("y", vec![0.5]);
+    let dyn_plan = compile_plan_with_data(&dyn_model, CompileOptions::default(), &dyn_bound)
+        .expect("compile dyn k1");
+    assert!(
+        dyn_plan.helmert_zero_means.is_empty(),
+        "dynamic K=1 must decline helmert_zero_mean"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn helmert_zero_mean_astra_r1_bijectors_dims_dynamic_k_and_scale_validation() {
+    use numenomics_model::{
+        Atom, BijectorKind, BijectorTerm, DecisionStatus, Dtype, ExprKind, Posterior, SourceSpan,
+        Stage, Support, Ty, VarDecl, VarId, VarKind,
+    };
+    use numenomics_passes::{
+        CoordinateSpace, derive_bijectors, helmert_zero_mean_one_with_reserved,
+    };
+
+    let src = r#"
+model hzm_r1[K](y: real[K]) {
+    mu ~ normal(0.0, 2.0)
+    sigma: positive ~ half_normal(1.5)
+    u: real[K] ~ normal(0.0, sigma)
+    u_c = u - mean(u)
+    plate k in K {
+        observe y[k] ~ normal(mu + u_c[k], 1.0)
+    }
+}
+"#;
+    let model = parse_model(src, "hzm_r1");
+    let bound_k4 = BoundData::new()
+        .with_dim("K", 4)
+        .with_reals("y", vec![0.3, -0.5, 0.8, -0.2]);
+
+    // 1. P1 #1: Tampered `plan.bijectors` (removed, replaced, duplicate `u_zs` bijectors)
+    //    MUST be rejected by BOTH `plan.replay_certificates()` and `ReducedPosterior::bind`.
+    let plan = compile_plan(&model, CompileOptions::default()).expect("compile opt=6");
+    assert_eq!(plan.helmert_zero_means.len(), 1);
+    let u_zs_var = plan.helmert_zero_means[0].u_zs_var;
+    let plate_dim = plan.helmert_zero_means[0].plate_dim;
+
+    // 1a. Removed `u_zs` bijector.
+    let mut removed = plan.clone();
+    removed.bijectors.retain(|bt| bt.var != u_zs_var);
+    removed
+        .unconstrained
+        .jacobians
+        .retain(|bt| bt.var != u_zs_var);
+    assert!(
+        removed.replay_certificates().is_err(),
+        "removed u_zs bijector MUST fail replay_certificates"
+    );
+    assert!(
+        ReducedPosterior::bind(removed, &bound_k4).is_err(),
+        "removed u_zs bijector MUST fail bind"
+    );
+
+    // 1b. Replaced `u_zs` bijector (`ZeroSum` -> `Identity` and `Simplex`).
+    for replacement in [
+        BijectorKind::Identity,
+        BijectorKind::Simplex { dim: plate_dim },
+    ] {
+        let mut replaced = plan.clone();
+        for bt in &mut replaced.bijectors {
+            if bt.var == u_zs_var {
+                bt.bijector = replacement.clone();
+            }
+        }
+        for bt in &mut replaced.unconstrained.jacobians {
+            if bt.var == u_zs_var {
+                bt.bijector = replacement.clone();
+            }
+        }
+        assert!(
+            replaced.replay_certificates().is_err(),
+            "replaced u_zs bijector ({replacement:?}) MUST fail replay_certificates"
+        );
+        assert!(
+            ReducedPosterior::bind(replaced, &bound_k4).is_err(),
+            "replaced u_zs bijector ({replacement:?}) MUST fail bind"
+        );
+    }
+
+    // 1c. Duplicate `u_zs` bijector entry (appending an extra `Identity` or `ZeroSum` term).
+    for dup_kind in [
+        BijectorKind::Identity,
+        BijectorKind::ZeroSum { dim: plate_dim },
+    ] {
+        let mut dup = plan.clone();
+        dup.bijectors.push(BijectorTerm {
+            var: u_zs_var,
+            bijector: dup_kind.clone(),
+            span: SourceSpan::SYNTHETIC,
+        });
+        assert!(
+            dup.replay_certificates().is_err(),
+            "duplicate u_zs bijector ({dup_kind:?}) MUST fail replay_certificates"
+        );
+        assert!(
+            ReducedPosterior::bind(dup, &bound_k4).is_err(),
+            "duplicate u_zs bijector ({dup_kind:?}) MUST fail bind"
+        );
+    }
+
+    // 1d. Direct `optimize = 5` compilation/binding: Pass 5 fires `helmert_zero_mean` without
+    //     Pass 6 bijectors (`coordinates == Constrained`); both `replay_certificates()` and
+    //     direct `ReducedPosterior::bind` MUST fail closed until Pass 6 charts are attached.
+    let plan_opt5 = compile_plan(
+        &model,
+        CompileOptions {
+            optimize: 5,
+            ..CompileOptions::default()
+        },
+    )
+    .expect("compile opt=5");
+    assert_eq!(plan_opt5.helmert_zero_means.len(), 1);
+    assert_eq!(plan_opt5.coordinates, CoordinateSpace::Constrained);
+    assert_eq!(plan_opt5.bijectors.len(), 0);
+    assert!(
+        plan_opt5.replay_certificates().is_err(),
+        "direct optimize=5 plan with HelmertZeroMean MUST fail replay_certificates without Pass 6 charts"
+    );
+    assert!(
+        ReducedPosterior::bind(plan_opt5.clone(), &bound_k4).is_err(),
+        "direct optimize=5 plan with HelmertZeroMean MUST fail bind without Pass 6 charts"
+    );
+    // Applying Pass 6 charts restores the exact ZeroSum bijector and succeeds cleanly.
+    let mut plan_charted = plan_opt5;
+    let bijectors = derive_bijectors(&plan_charted.post_constrained);
+    plan_charted.unconstrained = plan_charted
+        .post_constrained
+        .clone()
+        .into_unconstrained(bijectors.clone());
+    plan_charted.bijectors = bijectors;
+    plan_charted.coordinates = CoordinateSpace::Unconstrained;
+    plan_charted
+        .replay_certificates()
+        .expect("charted opt=5 plan must pass replay_certificates");
+    let post_charted =
+        ReducedPosterior::bind(plan_charted, &bound_k4).expect("charted opt=5 plan must bind");
+    assert_eq!(post_charted.layout().total_dim, 5); // mu(1) + sigma(1) + u_zs(3)
+
+    // 2. P1 #2: Production pass MUST reject an adversarial `Density<Constrained>` containing
+    //    an uncentered `Atom::Ref(u)` with nonempty `dims` metadata.
+    let mut adv_pre = model.to_constrained_density();
+    let u_var = adv_pre
+        .state_vars
+        .iter()
+        .find(|v| v.name == "u")
+        .expect("u decl")
+        .id;
+    let k_dim = adv_pre
+        .dims
+        .iter()
+        .find(|d| d.name == "K")
+        .expect("K dim")
+        .id;
+    let bad_u_ref = adv_pre.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(u_var),
+            dims: vec![k_dim],
+        },
+        SourceSpan::SYNTHETIC,
+    );
+    let next_vid = VarId(
+        adv_pre
+            .state_vars
+            .iter()
+            .chain(&adv_pre.data_vars)
+            .chain(&adv_pre.deterministic_vars)
+            .map(|v| v.id.0)
+            .max()
+            .unwrap_or(0)
+            + 1,
+    );
+    adv_pre.deterministic_vars.push(VarDecl {
+        id: next_vid,
+        name: "u_nonempty_dims_leak".into(),
+        kind: VarKind::Deterministic,
+        ty: Ty {
+            dtype: Dtype::Real,
+            dims: vec![k_dim],
+            support: Support::Real,
+            stage: Stage::Param,
+        },
+        init: Some(bad_u_ref),
+        span: SourceSpan::SYNTHETIC,
+    });
+    let mut adv_decisions = Vec::new();
+    let adv_res = helmert_zero_mean_one_with_reserved(&adv_pre, &[], &[], &mut adv_decisions)
+        .expect("pass should decline cleanly");
+    assert!(
+        adv_res.is_none(),
+        "helmert_zero_mean pass MUST decline when uncentered Atom::Ref(u) has nonempty dims"
+    );
+    assert!(
+        adv_decisions
+            .iter()
+            .any(|d| d.status == DecisionStatus::Refused),
+        "expected Refused decision for adversarial nonempty-dims uncentered Atom::Ref(u)"
+    );
+
+    // 3. P1 #3: Dynamic `K = 0` and `K = 1` bound to a data-independent `HelmertZeroMean` plan
+    //    alongside surviving scalar parameters (`mu`, `sigma`) MUST fail closed at bind time.
+    let bound_k0 = BoundData::new().with_dim("K", 0).with_reals("y", vec![]);
+    let bound_k1 = BoundData::new().with_dim("K", 1).with_reals("y", vec![0.4]);
+    let err_k0 = ReducedPosterior::bind(plan.clone(), &bound_k0)
+        .expect_err("binding dynamic K=0 to HelmertZeroMean plan MUST fail closed");
+    assert!(
+        err_k0.contains(">= 2"),
+        "expected clear K >= 2 error for K=0, got: {err_k0}"
+    );
+    let err_k1 = ReducedPosterior::bind(plan.clone(), &bound_k1)
+        .expect_err("binding dynamic K=1 to HelmertZeroMean plan MUST fail closed");
+    assert!(
+        err_k1.contains(">= 2"),
+        "expected clear K >= 2 error for K=1, got: {err_k1}"
+    );
+
+    // 4. P2 #4: Underflowed `sigma = exp(-1000.0) == 0.0` MUST be rejected across ALL
+    //    reconstruction paths (`conditional_helmert_zero_mean_moments`, `reconstruct`, and
+    //    `reconstruct_flat_into`).
+    let post = ReducedPosterior::bind(plan, &bound_k4).expect("bind k4");
+    let q_underflow = [0.0_f64, -1000.0, 0.1, -0.2, 0.15];
+    assert!(
+        post.conditional_helmert_zero_mean_moments(&q_underflow, 0)
+            .is_err(),
+        "conditional_helmert_zero_mean_moments MUST reject underflowed sigma == 0.0"
+    );
+    assert!(
+        post.reconstruct(&q_underflow, 123).is_err(),
+        "Posterior::reconstruct MUST reject underflowed sigma == 0.0"
+    );
+    let flat_plan = post
+        .compile_flat_reconstruct_plan(&[("mu", 0), ("sigma", 0), ("u", 0), ("u_c", 0)], &[])
+        .expect("compile flat plan");
+    let mut flat_scratch = numenomics_passes::runtime::ReconstructScratch::default();
+    let mut out_row = vec![0.0_f64; flat_plan.out_dim()];
+    assert!(
+        post.reconstruct_flat_into(
+            &q_underflow,
+            123,
+            &flat_plan,
+            &mut flat_scratch,
+            &mut out_row,
+        )
+        .is_err(),
+        "reconstruct_flat_into MUST reject underflowed sigma == 0.0"
+    );
+}

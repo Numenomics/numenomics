@@ -202,6 +202,14 @@ pub const RULE_HELMERT_COLLAPSE: &str = "pass5.helmert_intercept_collapse";
 /// Canonical Lean 4 theorem proved in `pudding/lean/src/NumenomicsPPL/V010StructuralPasses.lean`.
 pub const THEOREM_HELMERT_COLLAPSE: &str = "NumenomicsPPL.helmert_interceptMean_collapse_fiberwise";
 
+/// Canonical rule identifier for Pass 5 standalone Helmert `u - mean(u)` dead-mean elimination
+/// (`u = m * 1 + H v`, `m ~ N(0, sigma^2 / K)` independent redraw, `pudding@8c71b251`).
+pub const RULE_HELMERT_ZERO_MEAN: &str = "pass5.helmert_zero_mean";
+
+/// Canonical Lean 4 theorem proved in `pudding/lean/src/NumenomicsPPL/V010StructuralPasses.lean`
+/// (`V010StructuralPasses.lean:1358` in `pudding@8c71b251`).
+pub const THEOREM_HELMERT_ZERO_MEAN: &str = "NumenomicsPPL.helmert_isoGaussian_factorization";
+
 /// Canonical rule identifier for Pass 5 data-informed partial centering (`alpha_g in [0, 1]`,
 /// `theta[g] = mu + sigma^(alpha_g) z[g]`, `pudding@8c71b251`).
 pub const RULE_PARTIAL_CENTER: &str = "pass5.partial_center";
@@ -1227,6 +1235,38 @@ impl HelmertCollapseWitness {
     }
 }
 
+/// Witness payload for [`THEOREM_HELMERT_ZERO_MEAN`]
+/// (`NumenomicsPPL.helmert_isoGaussian_factorization`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelmertZeroMeanWitness {
+    /// Original group vector variable `u: real[plate_dim] ~ normal(0, sigma)`.
+    pub group_var: VarId,
+    /// Group plate dimension (`K = G + 1 >= 2`).
+    pub plate_dim: DimId,
+    /// Fresh zero-sum Helmert variable `u_zs: zero_sum[plate_dim] = H v`.
+    pub u_zs_var: VarId,
+    /// Original zero-mean Gaussian prior factor on `u`.
+    pub group_prior_factor: FactorId,
+    /// Group prior standard deviation `sigma` of `u`.
+    pub sigma: ExprId,
+    /// Fresh replacement zero-mean Helmert prior factor in `post.factors`.
+    pub collapsed_prior_factor: FactorId,
+    /// If `true`, `u_zs` is non-centered (`u - mean(u) -> sigma * u_zs`, `u_zs ~ N_G(0, I)`).
+    pub non_centered_zs: bool,
+}
+
+impl HelmertZeroMeanWitness {
+    pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        enc.write_u32(self.group_var.0);
+        enc.write_u32(self.plate_dim.0);
+        enc.write_u32(self.u_zs_var.0);
+        enc.write_u32(self.group_prior_factor.0);
+        enc.write_u32(self.sigma.0);
+        enc.write_u32(self.collapsed_prior_factor.0);
+        enc.write_tag(u8::from(self.non_centered_zs));
+    }
+}
+
 /// Witness payload for [`THEOREM_PARTIAL_CENTER`]
 /// (`NumenomicsPPL.partialCenter_hierarchical_sound`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1720,6 +1760,9 @@ pub enum CertWitness {
     PartialCenter(PartialCenterWitness),
     /// Separable Kronecker 2D GP spectral marginalization (`NumenomicsPPL.kron_add_noise_quadForm`).
     KroneckerGp(KroneckerGpWitness),
+    /// Standalone Helmert `u - mean(u)` dead-mean elimination
+    /// (`NumenomicsPPL.helmert_isoGaussian_factorization`).
+    HelmertZeroMean(HelmertZeroMeanWitness),
 }
 
 impl CertWitness {
@@ -1783,6 +1826,10 @@ impl CertWitness {
             }
             Self::KroneckerGp(w) => {
                 enc.write_tag(14);
+                w.encode_canonical(enc);
+            }
+            Self::HelmertZeroMean(w) => {
+                enc.write_tag(15);
                 w.encode_canonical(enc);
             }
         }

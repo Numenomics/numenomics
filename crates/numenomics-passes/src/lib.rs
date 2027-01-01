@@ -11,6 +11,7 @@ pub mod dense_gp;
 pub mod dynamic_block;
 pub mod fp_stabilize;
 pub mod helmert_collapse;
+pub mod helmert_zero_mean;
 pub mod hmm_marginal;
 pub mod kronecker_gp;
 pub mod logquad;
@@ -50,6 +51,11 @@ pub use helmert_collapse::{
     HelmertCollapseDeclineReason, HelmertCollapseRewrite, check_helmert_collapse_production_gate,
     helmert_collapse_one_with_reserved, helmert_conditional_redraw_moments,
 };
+pub use helmert_zero_mean::{
+    HelmertZeroMeanDeclineReason, HelmertZeroMeanInput, HelmertZeroMeanRewrite,
+    HelmertZeroMeanVerdict, check_helmert_zero_mean_production_gate,
+    helmert_zero_mean_one_with_reserved, helmert_zero_mean_prior_sd,
+};
 pub use hmm_marginal::{HmmEmissionArgSpec, HmmMarginalElimination, eliminate_hmm_marginal};
 pub use kronecker_gp::{
     KroneckerGpDecline, KroneckerGpDeclineReason, KroneckerGpElimination,
@@ -72,9 +78,10 @@ pub use non_center::{
 pub use numenomics_cert::{
     CertError, CertWitness, DenseGpWitness, DynamicBlockLinearTermWitness, DynamicBlockMarkovPrior,
     DynamicBlockObsWitness, DynamicBlockTermAccess, DynamicBlockVarWitness, DynamicBlockWitness,
-    FpRewriteRule, FpRewriteSite, FpStabilizeWitness, HelmertCollapseWitness, HmmEmissionArg,
-    HmmMarginalWitness, KERNEL_CONJUGATE_BETA_BINOMIAL_MARGINAL,
-    KERNEL_CONJUGATE_BETA_BINOMIAL_RECONSTRUCT, KERNEL_CONJUGATE_DIRICHLET_MULTINOMIAL_MARGINAL,
+    FpRewriteRule, FpRewriteSite, FpStabilizeWitness, HelmertCollapseWitness,
+    HelmertZeroMeanWitness, HmmEmissionArg, HmmMarginalWitness,
+    KERNEL_CONJUGATE_BETA_BINOMIAL_MARGINAL, KERNEL_CONJUGATE_BETA_BINOMIAL_RECONSTRUCT,
+    KERNEL_CONJUGATE_DIRICHLET_MULTINOMIAL_MARGINAL,
     KERNEL_CONJUGATE_DIRICHLET_MULTINOMIAL_RECONSTRUCT, KERNEL_CONJUGATE_GAMMA_POISSON_MARGINAL,
     KERNEL_CONJUGATE_GAMMA_POISSON_RECONSTRUCT, KERNEL_DENSE_GP_MARGINAL, KERNEL_DENSE_GP_MATHERON,
     KERNEL_DYNAMIC_BLOCK_MARGINAL, KERNEL_DYNAMIC_BLOCK_RECONSTRUCT, KERNEL_KRONECKER_GP_MARGINAL,
@@ -83,17 +90,17 @@ pub use numenomics_cert::{
     LogQuadBlockDiagMvWitness, LogQuadBlockDiagWitness, LogQuadMultiObsBlockDiagWitness,
     LogQuadNonCenteredBlockDiagMvWitness, LogQuadNonCenteredBlockDiagWitness,
     MultiObsFactorWitness, NonCenterWitness, NonCenteredMvTermWitness, ObsIndexSpec,
-    PartialCenterWitness, RULE_FP_STABILIZE, RULE_HELMERT_COLLAPSE, RULE_HMM_MARGINAL,
-    RULE_KRONECKER_GP_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV,
-    RULE_LOGQUAD_MULTI_OBS_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG_MV,
-    RULE_NON_CENTER, RULE_PARTIAL_CENTER, RULE_THIN_QR, RewriteCertificate,
-    THEOREM_DENSE_GP_MARGINAL, THEOREM_DYNAMIC_BLOCK_MARGINAL, THEOREM_FP_STABILIZE,
-    THEOREM_HELMERT_COLLAPSE, THEOREM_HMM_MARGINAL, THEOREM_KRONECKER_GP_MARGINAL,
-    THEOREM_LOGQUAD_BLOCK_DIAG, THEOREM_LOGQUAD_BLOCK_DIAG_MV,
-    THEOREM_LOGQUAD_MULTI_OBS_BLOCK_DIAG, THEOREM_LOGQUAD_NC_BLOCK_DIAG,
-    THEOREM_LOGQUAD_NC_BLOCK_DIAG_MV, THEOREM_NON_CENTER, THEOREM_PARTIAL_CENTER, THEOREM_THIN_QR,
-    ThinQrWitness, dense_gp_positivity_obligation, emit_dense_gp_positivity_cert,
-    verify_certificate,
+    PartialCenterWitness, RULE_FP_STABILIZE, RULE_HELMERT_COLLAPSE, RULE_HELMERT_ZERO_MEAN,
+    RULE_HMM_MARGINAL, RULE_KRONECKER_GP_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG,
+    RULE_LOGQUAD_BLOCK_DIAG_MV, RULE_LOGQUAD_MULTI_OBS_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG,
+    RULE_LOGQUAD_NC_BLOCK_DIAG_MV, RULE_NON_CENTER, RULE_PARTIAL_CENTER, RULE_THIN_QR,
+    RewriteCertificate, THEOREM_DENSE_GP_MARGINAL, THEOREM_DYNAMIC_BLOCK_MARGINAL,
+    THEOREM_FP_STABILIZE, THEOREM_HELMERT_COLLAPSE, THEOREM_HELMERT_ZERO_MEAN,
+    THEOREM_HMM_MARGINAL, THEOREM_KRONECKER_GP_MARGINAL, THEOREM_LOGQUAD_BLOCK_DIAG,
+    THEOREM_LOGQUAD_BLOCK_DIAG_MV, THEOREM_LOGQUAD_MULTI_OBS_BLOCK_DIAG,
+    THEOREM_LOGQUAD_NC_BLOCK_DIAG, THEOREM_LOGQUAD_NC_BLOCK_DIAG_MV, THEOREM_NON_CENTER,
+    THEOREM_PARTIAL_CENTER, THEOREM_THIN_QR, ThinQrWitness, dense_gp_positivity_obligation,
+    emit_dense_gp_positivity_cert, verify_certificate,
 };
 pub use numenomics_ir::ModelGraph;
 pub use plan::{

@@ -1045,3 +1045,219 @@ model helmert_ode[G, seq Time, seq State = 1](
         "helmert_ode audit_plan failed: {ode_audit:#?}"
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+fn helmert_zero_mean_quadrature_exact_marginal_and_reconstruction_parity() {
+    use numenomics_model::Posterior;
+    use numenomics_passes::compile_plan_with_data;
+    use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
+
+    // 1. Exact marginal density parity against numerical quadrature over `m = mean(u)`!
+    // Under `u = m * 1 + H v`, `|det d(u)/d(m, v)| = sqrt(K)`, so the exact marginal density
+    // of `v` is:
+    //   p(v, sigma) = sqrt(K) * \int_{-\infty}^{\infty} p_pre(m * 1 + H v, sigma) dm
+    // (or times `sigma^(K-1)` when `v` is non-centered).
+    let quad_src = r#"
+model hzm_quad[K = 4](y: int[K]) {
+    sigma: positive ~ half_normal(1.5)
+    u: real[K] ~ normal(0.0, sigma)
+    u_c = u - mean(u)
+    plate k in K {
+        observe y[k] ~ poisson_log(1.5 + u_c[k])
+    }
+}
+"#;
+    let model = parse_model(quad_src, "hzm_quad");
+    let bound = BoundData::new()
+        .with_dim("K", 4)
+        .with_ints("y", vec![6, 3, 9, 4]);
+    let mut ref_data = DataEnv::default();
+    ref_data.dim_sizes.insert("K".into(), 4);
+    ref_data.ints.insert("y".into(), vec![6, 3, 9, 4]);
+    let interp = RefInterpreter::new(&model);
+
+    // Check BOTH centered (`compile_plan_with_data`) AND non-centered (`compile_plan`)!
+    let plan_centered =
+        compile_plan_with_data(&model, CompileOptions::default(), &bound).expect("centered plan");
+    assert_eq!(plan_centered.helmert_zero_means.len(), 1);
+    assert!(!plan_centered.helmert_zero_means[0].non_centered_zs);
+
+    let plan_nc = compile_plan(&model, CompileOptions::default()).expect("nc plan");
+    assert_eq!(plan_nc.helmert_zero_means.len(), 1);
+    assert!(plan_nc.helmert_zero_means[0].non_centered_zs);
+
+    for (label, plan) in [("centered", plan_centered), ("non_centered", plan_nc)] {
+        let audit = audit_plan(&plan, &bound).expect("audit_plan");
+        assert!(
+            audit.passed && audit.grad_passed && audit.max_diff < 1e-11,
+            "{label} audit_plan failed: {audit:#?}"
+        );
+        let non_centered = plan.helmert_zero_means[0].non_centered_zs;
+        let post = ReducedPosterior::bind(plan, &bound).expect("bind");
+        assert_eq!(post.layout().total_dim, 4); // sigma(1) + u_zs(3)
+
+        let q = [0.25_f64, 0.3, -0.45, 0.2];
+        let (theta, log_jac_bij) = post.forward_transform(&q).expect("unconstrain");
+        let sigma = theta[0];
+        let (_, u_zs_scaled) = post
+            .conditional_helmert_zero_mean_moments(&q, 0)
+            .expect("moments");
+        let mut grad = vec![0.0; 4];
+        let lp_reduced = match post.evaluator().value_grad(&q, &mut grad) {
+            numenomics_model::Outcome::Finite(v) => v,
+            other => panic!("expected Finite, got {other:?}"),
+        };
+        // Subtract Pass 6 bijector Jacobian to get constrained `log p(v, sigma)`.
+        let lp_reduced_constrained = lp_reduced - log_jac_bij;
+
+        // Fine midpoint quadrature over `m in [-12 * sd_m, +12 * sd_m]` (4001 points).
+        let k = 4usize;
+        let sd_m = sigma / (k as f64).sqrt();
+        let n_pts = 4001usize;
+        let m_max = 12.0 * sd_m;
+        let dm = (2.0 * m_max) / ((n_pts - 1) as f64);
+        let mut log_terms = Vec::with_capacity(n_pts);
+        for i in 0..n_pts {
+            let m = -m_max + (i as f64) * dm;
+            let u_vals: Vec<f64> = u_zs_scaled.iter().map(|&c| m + c).collect();
+            let mut penv = ParamEnv::default();
+            penv.reals.insert("sigma".into(), vec![sigma]);
+            penv.reals.insert("u".into(), u_vals);
+            let lp_pre = match interp.eval_log_density(&ref_data, &penv) {
+                numenomics_model::Outcome::Finite(v) => v,
+                other => panic!("ref eval failed: {other:?}"),
+            };
+            log_terms.push(lp_pre);
+        }
+        let max_lt = log_terms.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let integral_sum: f64 = log_terms.iter().map(|&x| (x - max_lt).exp()).sum();
+        let log_quad_int = max_lt + (integral_sum * dm).ln();
+        let log_det_change = 0.5 * (k as f64).ln()
+            + if non_centered {
+                ((k - 1) as f64) * sigma.ln()
+            } else {
+                0.0
+            };
+        let lp_expected = log_quad_int + log_det_change;
+        assert!(
+            (lp_reduced_constrained - lp_expected).abs() < 1e-10,
+            "{label} numerical quadrature marginal parity failed: reduced={lp_reduced_constrained:.12} quad={lp_expected:.12} diff={:.3e}",
+            (lp_reduced_constrained - lp_expected).abs()
+        );
+
+        // 2. Verify exact posterior draw reconstruction invariants across 2000 independent draws:
+        //    - `u - mean(u) == H v` identically on every draw (< 1e-13)
+        //    - `mean(u)` matches exact marginal prior `N(0, sigma^2 / K)` (zero bias, exact variance)
+        let n_recon = 2000usize;
+        let mut means = Vec::with_capacity(n_recon);
+        for d in 0..n_recon {
+            let draw = post
+                .reconstruct(&q, 0xA5A5_0000 + d as u64)
+                .expect("reconstruct");
+            let u = &draw.values["u"];
+            let u_c = &draw.values["u_c"];
+            assert_eq!(u.len(), k);
+            assert_eq!(u_c.len(), k);
+            let m = u.iter().sum::<f64>() / (k as f64);
+            means.push(m);
+            for j in 0..k {
+                let centered_from_u = u[j] - m;
+                assert!(
+                    (centered_from_u - u_zs_scaled[j]).abs() < 1e-13,
+                    "draw {d} u[{j}] - mean(u) != H v"
+                );
+                assert!(
+                    (u_c[j] - u_zs_scaled[j]).abs() < 1e-13,
+                    "draw {d} det u_c[{j}] != H v"
+                );
+            }
+        }
+        let emp_mean = means.iter().sum::<f64>() / (n_recon as f64);
+        let emp_var = means
+            .iter()
+            .map(|&x| (x - emp_mean) * (x - emp_mean))
+            .sum::<f64>()
+            / ((n_recon - 1) as f64);
+        let expected_var = (sigma * sigma) / (k as f64);
+        assert!(
+            emp_mean.abs() < 4.0 * sd_m / (n_recon as f64).sqrt(),
+            "{label} mean(u) biased: emp_mean={emp_mean} (sd_m={sd_m})"
+        );
+        assert!(
+            (emp_var - expected_var).abs() / expected_var < 0.12,
+            "{label} Var(mean(u)) mismatch: emp={emp_var:.5} expected={expected_var:.5}"
+        );
+    }
+
+    // 3. `audit_plan` on `HelmertZeroMean` + `PartialCenter` / `NonCenter` co-occurrence.
+    let cooccur_src = r#"
+model hzm_pc_audit[G = 4, N](g: index[G][N], y: int[N]) {
+    sd_u: positive ~ half_normal(1.5)
+    sd_v: positive ~ half_normal(1.5)
+    u: real[G] ~ normal(0.0, sd_u)
+    u_c = u - mean(u)
+    plate k in G {
+        v[k] ~ normal(u_c[k], sd_v)
+    }
+    plate i in N {
+        observe y[i] ~ poisson_log(1.0 + v[g[i]])
+    }
+}
+"#;
+    let cm = parse_model(cooccur_src, "hzm_pc_audit");
+    let cb = BoundData::new()
+        .with_dim("G", 4)
+        .with_dim("N", 8)
+        .with_indices("g", &[0, 0, 1, 1, 2, 2, 3, 3])
+        .with_ints("y", vec![2, 3, 1, 0, 4, 3, 2, 1]);
+    let cplan = compile_plan_with_data(&cm, CompileOptions::default(), &cb).expect("cooccur");
+    assert_eq!(cplan.helmert_zero_means.len(), 1);
+    assert_eq!(cplan.partial_centerings.len(), 1);
+    let crep = audit_plan(&cplan, &cb).expect("audit cooccur");
+    assert!(crep.passed && crep.grad_passed && crep.max_diff < 1e-11);
+}
+
+#[test]
+fn helmert_zero_mean_sbc_calibration() {
+    use numenomics_lower::{SbcConfig, run_sbc};
+
+    let src = r#"
+model hzm_sbc[K = 4, N = 16](g: index[K][N], y: int[N]) {
+    intercept ~ normal(1.5, 0.5)
+    sd_u: positive ~ half_normal(0.8)
+    u: real[K] ~ normal(0.0, sd_u)
+    u_c = u - mean(u)
+    plate i in N {
+        observe y[i] ~ poisson_log(intercept + u_c[g[i]])
+    }
+}
+"#;
+    let model = parse_model(src, "hzm_sbc");
+    let bound = BoundData::new()
+        .with_dim("K", 4)
+        .with_dim("N", 16)
+        .with_indices("g", &[0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3])
+        .with_ints("y", vec![4; 16]);
+    let plan =
+        compile_plan_with_data(&model, CompileOptions::default(), &bound).expect("compile sbc");
+    assert_eq!(plan.helmert_zero_means.len(), 1);
+
+    let cfg = SbcConfig {
+        n_sims: 16,
+        sample: SampleConfig {
+            n_chains: 2,
+            n_warmup: 250,
+            n_draws: 250,
+            seed: 2027,
+        },
+        ..SbcConfig::default()
+    };
+    let report = run_sbc(&model, &bound, &cfg).expect("run_sbc on helmert_zero_mean");
+    assert_eq!(report.n_sims, 16);
+    assert!(
+        report.passed,
+        "SBC calibration failed on helmert_zero_mean: quantities={:?}",
+        report.quantities
+    );
+}

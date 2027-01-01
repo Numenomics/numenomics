@@ -4,8 +4,8 @@
 use crate::cert::{
     CertWitness, ConjugateFamily, ConjugateObsAccess, DenseGpWitness,
     DynamicBlockLinearTermWitness, DynamicBlockMarkovPrior, DynamicBlockTermAccess,
-    DynamicBlockWitness, FpStabilizeWitness, HelmertCollapseWitness, HmmEmissionArg,
-    HmmMarginalWitness, KERNEL_DENSE_GP_MARGINAL, KERNEL_DENSE_GP_MATHERON,
+    DynamicBlockWitness, FpStabilizeWitness, HelmertCollapseWitness, HelmertZeroMeanWitness,
+    HmmEmissionArg, HmmMarginalWitness, KERNEL_DENSE_GP_MARGINAL, KERNEL_DENSE_GP_MATHERON,
     KERNEL_DYNAMIC_BLOCK_MARGINAL, KERNEL_DYNAMIC_BLOCK_RECONSTRUCT, KERNEL_KRONECKER_GP_MARGINAL,
     KERNEL_KRONECKER_GP_RECONSTRUCT, KERNEL_LOGQUAD_COND_LINEAR, KERNEL_LOGQUAD_COND_PREC,
     KERNEL_LOGQUAD_MULTI_OBS_COND_LINEAR, KERNEL_LOGQUAD_MULTI_OBS_COND_PREC,
@@ -15,16 +15,16 @@ use crate::cert::{
     LogQuadBlockDiagWitness, LogQuadMultiObsBlockDiagWitness, LogQuadNonCenteredBlockDiagMvWitness,
     LogQuadNonCenteredBlockDiagWitness, MultiObsFactorWitness, NonCenterWitness,
     NonGaussianConjugateWitness, ObsIndexSpec, PartialCenterWitness, RULE_DENSE_GP_MARGINAL,
-    RULE_DYNAMIC_BLOCK_MARGINAL, RULE_FP_STABILIZE, RULE_HELMERT_COLLAPSE, RULE_HMM_MARGINAL,
-    RULE_KRONECKER_GP_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV,
-    RULE_LOGQUAD_MULTI_OBS_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG_MV,
-    RULE_NON_CENTER, RULE_PARTIAL_CENTER, RULE_THIN_QR, RewriteCertificate,
-    THEOREM_DENSE_GP_MARGINAL, THEOREM_DYNAMIC_BLOCK_MARGINAL, THEOREM_FP_STABILIZE,
-    THEOREM_HELMERT_COLLAPSE, THEOREM_HMM_MARGINAL, THEOREM_KRONECKER_GP_MARGINAL,
-    THEOREM_LOGQUAD_BLOCK_DIAG, THEOREM_LOGQUAD_BLOCK_DIAG_MV,
-    THEOREM_LOGQUAD_MULTI_OBS_BLOCK_DIAG, THEOREM_LOGQUAD_NC_BLOCK_DIAG,
-    THEOREM_LOGQUAD_NC_BLOCK_DIAG_MV, THEOREM_NON_CENTER, THEOREM_PARTIAL_CENTER, THEOREM_THIN_QR,
-    ThinQrWitness,
+    RULE_DYNAMIC_BLOCK_MARGINAL, RULE_FP_STABILIZE, RULE_HELMERT_COLLAPSE, RULE_HELMERT_ZERO_MEAN,
+    RULE_HMM_MARGINAL, RULE_KRONECKER_GP_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG,
+    RULE_LOGQUAD_BLOCK_DIAG_MV, RULE_LOGQUAD_MULTI_OBS_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG,
+    RULE_LOGQUAD_NC_BLOCK_DIAG_MV, RULE_NON_CENTER, RULE_PARTIAL_CENTER, RULE_THIN_QR,
+    RewriteCertificate, THEOREM_DENSE_GP_MARGINAL, THEOREM_DYNAMIC_BLOCK_MARGINAL,
+    THEOREM_FP_STABILIZE, THEOREM_HELMERT_COLLAPSE, THEOREM_HELMERT_ZERO_MEAN,
+    THEOREM_HMM_MARGINAL, THEOREM_KRONECKER_GP_MARGINAL, THEOREM_LOGQUAD_BLOCK_DIAG,
+    THEOREM_LOGQUAD_BLOCK_DIAG_MV, THEOREM_LOGQUAD_MULTI_OBS_BLOCK_DIAG,
+    THEOREM_LOGQUAD_NC_BLOCK_DIAG, THEOREM_LOGQUAD_NC_BLOCK_DIAG_MV, THEOREM_NON_CENTER,
+    THEOREM_PARTIAL_CENTER, THEOREM_THIN_QR, ThinQrWitness,
 };
 use crate::fp::{
     bitwise_eq_tainted_exprs, expr_kind_bits_eq, map_expr_children, map_factor_exprs, zip_children,
@@ -36,9 +36,10 @@ use crate::tono::{
 use numenomics_model::{
     Atom, Constrained, Density, DensityKernel, DimId, DimKind, DistFamily, DistModifier, Dtype,
     ExprId, ExprKind, Factor, FactorId, FactorKind, FactorRole, GpKernel,
-    HELMERT_COLLAPSED_PRIOR_KERNEL, LinOp, Literal, MapOp, PARTIAL_CENTER_FWD_KERNEL,
-    PARTIAL_CENTER_PRIOR_KERNEL, PotentialRole, ReduceOp, Stage, Support,
-    THIN_QR_LOG_ABS_DET_INV_KERNEL, THIN_QR_Q_AST_KERNEL, THIN_QR_R_AST_INV_KERNEL, VarId, VarKind,
+    HELMERT_COLLAPSED_PRIOR_KERNEL, HELMERT_ZERO_MEAN_PRIOR_KERNEL, LinOp, Literal, MapOp,
+    PARTIAL_CENTER_FWD_KERNEL, PARTIAL_CENTER_PRIOR_KERNEL, PotentialRole, ReduceOp, Stage,
+    Support, THIN_QR_LOG_ABS_DET_INV_KERNEL, THIN_QR_Q_AST_KERNEL, THIN_QR_R_AST_INV_KERNEL, VarId,
+    VarKind,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
@@ -134,6 +135,9 @@ pub enum CertError {
     /// Pass 5 Helmert intercept-mean collapse witness failed verification.
     #[error("invalid Helmert intercept-mean collapse rewrite: {0}")]
     InvalidHelmertCollapse(String),
+    /// Pass 5 standalone Helmert `u - mean(u)` dead-mean elimination witness failed verification.
+    #[error("invalid Helmert zero-mean elimination rewrite: {0}")]
+    InvalidHelmertZeroMean(String),
     /// Pass 5 partial centering witness failed verification.
     #[error("invalid partial centering rewrite: {0}")]
     InvalidPartialCenter(String),
@@ -347,6 +351,15 @@ pub fn verify_certificate(
                 });
             }
             verify_kronecker_gp(pre, post, w)
+        }
+        CertWitness::HelmertZeroMean(w) => {
+            if cert.rule_id != RULE_HELMERT_ZERO_MEAN || cert.theorem != THEOREM_HELMERT_ZERO_MEAN {
+                return Err(CertError::UnknownTheorem {
+                    rule: cert.rule_id.clone(),
+                    theorem: cert.theorem.clone(),
+                });
+            }
+            verify_helmert_zero_mean(pre, post, w)
         }
     }
 }
@@ -9448,6 +9461,798 @@ fn verify_helmert_collapse(
     Ok(())
 }
 
+fn is_scalar_expr_in_density(d: &Density<Constrained>, expr: ExprId) -> bool {
+    let Some(node) = d.exprs.get(expr) else {
+        return false;
+    };
+    match &node.kind {
+        ExprKind::Atom { atom, dims } => {
+            if !dims.is_empty() {
+                return false;
+            }
+            match atom {
+                Atom::Const(_) | Atom::PlateIndex(_) => true,
+                Atom::Ref(vid) => d
+                    .state_vars
+                    .iter()
+                    .chain(&d.data_vars)
+                    .chain(&d.deterministic_vars)
+                    .find(|v| v.id == *vid)
+                    .is_some_and(|v| v.ty.dims.is_empty()),
+                Atom::Fill { .. } => false,
+            }
+        }
+        ExprKind::Map { args, .. } => args.iter().all(|&a| is_scalar_expr_in_density(d, a)),
+        _ => false,
+    }
+}
+
+fn is_sum_of_var_over_dim(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    u: VarId,
+    plate_dim: DimId,
+) -> bool {
+    matches!(
+        d.exprs.get(expr).map(|n| &n.kind),
+        Some(ExprKind::Reduce {
+            op: ReduceOp::Sum,
+            arg,
+            dims,
+        }) if dims.as_slice() == [plate_dim] && is_direct_var_ref(d, *arg, u)
+    )
+}
+
+fn is_plate_dim_len_expr(d: &Density<Constrained>, expr: ExprId, plate_dim: DimId) -> bool {
+    let Some(dim_decl) = d.dims.iter().find(|dim| dim.id == plate_dim) else {
+        return false;
+    };
+    if let numenomics_model::Size::Static(k) = dim_decl.size
+        && k >= 2
+    {
+        #[allow(clippy::cast_precision_loss)]
+        let kf = k as f64;
+        if is_const_real_val(d, expr, kf) {
+            return true;
+        }
+    }
+    if let Some(ExprKind::Reduce {
+        op: ReduceOp::Sum,
+        arg,
+        dims,
+    }) = d.exprs.get(expr).map(|n| &n.kind)
+        && dims.as_slice() == [plate_dim]
+        && matches!(
+            d.exprs.get(*arg).map(|n| &n.kind),
+            Some(ExprKind::Atom {
+                atom: Atom::Fill {
+                    value: Literal::Real(v),
+                },
+                dims: fdims,
+            }) if fdims.as_slice() == [plate_dim] && v.to_bits() == 1.0_f64.to_bits()
+        )
+    {
+        return true;
+    }
+    if let Some(ExprKind::Reduce {
+        op: ReduceOp::Sum,
+        arg,
+        dims,
+    }) = d.exprs.get(expr).map(|n| &n.kind)
+        && dims.as_slice() == [plate_dim]
+        && matches!(
+            d.exprs.get(*arg).map(|n| &n.kind),
+            Some(ExprKind::Atom {
+                atom: Atom::Fill {
+                    value: Literal::Int(1),
+                },
+                dims: fdims,
+            }) if fdims.as_slice() == [plate_dim]
+        )
+    {
+        return true;
+    }
+    false
+}
+
+fn is_mean_of_var_over_dim(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    u: VarId,
+    plate_dim: DimId,
+) -> bool {
+    let Some(node) = d.exprs.get(expr) else {
+        return false;
+    };
+    match &node.kind {
+        ExprKind::Reduce {
+            op: ReduceOp::Mean,
+            arg,
+            dims,
+        } => dims.as_slice() == [plate_dim] && is_direct_var_ref(d, *arg, u),
+        ExprKind::Map {
+            op: MapOp::Div,
+            args,
+        } if args.len() == 2 => {
+            is_sum_of_var_over_dim(d, args[0], u, plate_dim)
+                && is_plate_dim_len_expr(d, args[1], plate_dim)
+        }
+        ExprKind::Map {
+            op: MapOp::Mul,
+            args,
+        } if args.len() == 2 => {
+            let is_inv_k = |e: ExprId| -> bool {
+                matches!(
+                    d.exprs.get(e).map(|n| &n.kind),
+                    Some(ExprKind::Map {
+                        op: MapOp::Div,
+                        args: da,
+                    }) if da.len() == 2
+                        && is_const_real_val(d, da[0], 1.0)
+                        && is_plate_dim_len_expr(d, da[1], plate_dim)
+                )
+            };
+            (is_sum_of_var_over_dim(d, args[0], u, plate_dim) && is_inv_k(args[1]))
+                || (is_sum_of_var_over_dim(d, args[1], u, plate_dim) && is_inv_k(args[0]))
+        }
+        _ => false,
+    }
+}
+
+/// Extracts `(opt_gather_index, is_negated)` if `expr` is `u - mean(u)`, `u[idx] - mean(u)`,
+/// `u + (-mean(u))`, `(-mean(u)) + u`, or negated `mean(u) - u[idx]`.
+#[allow(clippy::option_option)]
+fn extract_centered_diff_node(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    u: VarId,
+    plate_dim: DimId,
+) -> Option<(Option<ExprId>, bool)> {
+    let is_u_or_gather = |e: ExprId| -> Option<Option<ExprId>> {
+        if is_direct_var_ref(d, e, u) {
+            return Some(None);
+        }
+        if let Some(ExprKind::Gather {
+            source,
+            dim,
+            axis: 0,
+            index,
+        }) = d.exprs.get(e).map(|n| &n.kind)
+            && *dim == plate_dim
+            && is_direct_var_ref(d, *source, u)
+        {
+            return Some(Some(*index));
+        }
+        None
+    };
+    let is_neg_mean = |e: ExprId| -> bool {
+        matches!(
+            d.exprs.get(e).map(|n| &n.kind),
+            Some(ExprKind::Map {
+                op: MapOp::Neg,
+                args,
+            }) if args.len() == 1 && is_mean_of_var_over_dim(d, args[0], u, plate_dim)
+        )
+    };
+    match &d.exprs.get(expr)?.kind {
+        ExprKind::Map {
+            op: MapOp::Sub,
+            args,
+        } if args.len() == 2 => {
+            if let Some(idx_opt) = is_u_or_gather(args[0])
+                && is_mean_of_var_over_dim(d, args[1], u, plate_dim)
+            {
+                return Some((idx_opt, false));
+            }
+            if is_mean_of_var_over_dim(d, args[0], u, plate_dim)
+                && let Some(idx_opt) = is_u_or_gather(args[1])
+            {
+                return Some((idx_opt, true));
+            }
+            None
+        }
+        ExprKind::Map {
+            op: MapOp::Add,
+            args,
+        } if args.len() == 2 => {
+            if let Some(idx_opt) = is_u_or_gather(args[0])
+                && is_neg_mean(args[1])
+            {
+                return Some((idx_opt, false));
+            }
+            if is_neg_mean(args[0])
+                && let Some(idx_opt) = is_u_or_gather(args[1])
+            {
+                return Some((idx_opt, false));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exprs_match_helmert_zero_mean(
+    pre: &Density<Constrained>,
+    post: &Density<Constrained>,
+    pre_e: ExprId,
+    post_e: ExprId,
+    u: VarId,
+    plate_dim: DimId,
+    u_zs: VarId,
+    scale_opt: Option<ExprId>,
+    saw_centered: &mut bool,
+) -> bool {
+    let mut visited_odes = Vec::new();
+    exprs_match_helmert_zero_mean_inner(
+        pre,
+        post,
+        pre_e,
+        post_e,
+        u,
+        plate_dim,
+        u_zs,
+        scale_opt,
+        saw_centered,
+        &mut visited_odes,
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn exprs_match_helmert_zero_mean_inner(
+    pre: &Density<Constrained>,
+    post: &Density<Constrained>,
+    pre_e: ExprId,
+    post_e: ExprId,
+    u: VarId,
+    plate_dim: DimId,
+    u_zs: VarId,
+    scale_opt: Option<ExprId>,
+    saw_centered: &mut bool,
+    visited_odes: &mut Vec<u32>,
+) -> bool {
+    let unwrap_scaled_u_zs = |e: ExprId| -> Option<ExprId> {
+        match scale_opt {
+            None => Some(e),
+            Some(sig) => {
+                let ExprKind::Map {
+                    op: MapOp::Mul,
+                    args,
+                } = &post.exprs.get(e)?.kind
+                else {
+                    return None;
+                };
+                if args.len() != 2 {
+                    return None;
+                }
+                if args[0] == sig {
+                    Some(args[1])
+                } else if args[1] == sig {
+                    Some(args[0])
+                } else {
+                    None
+                }
+            }
+        }
+    };
+
+    if let Some((idx_opt, is_negated)) = extract_centered_diff_node(pre, pre_e, u, plate_dim) {
+        let target_post = if is_negated {
+            let Some(ExprKind::Map {
+                op: MapOp::Neg,
+                args,
+            }) = post.exprs.get(post_e).map(|n| &n.kind)
+            else {
+                return false;
+            };
+            if args.len() != 1 {
+                return false;
+            }
+            args[0]
+        } else {
+            post_e
+        };
+        let Some(u2_inner) = unwrap_scaled_u_zs(target_post) else {
+            return false;
+        };
+        let matched = match idx_opt {
+            None => is_direct_var_ref(post, u2_inner, u_zs),
+            Some(i1) => match post.exprs.get(u2_inner).map(|n| &n.kind) {
+                Some(ExprKind::Gather {
+                    source,
+                    dim,
+                    axis: 0,
+                    index: i2,
+                }) if *dim == plate_dim && is_direct_var_ref(post, *source, u_zs) => {
+                    exprs_match_helmert_zero_mean_inner(
+                        pre,
+                        post,
+                        i1,
+                        *i2,
+                        u,
+                        plate_dim,
+                        u_zs,
+                        scale_opt,
+                        saw_centered,
+                        visited_odes,
+                    )
+                }
+                _ => false,
+            },
+        };
+        if matched {
+            *saw_centered = true;
+        }
+        return matched;
+    }
+
+    // Standalone reference to `u` (or stray `u_zs`) outside `u - mean(u)` is FORBIDDEN,
+    // strictly by `VarId` regardless of `dims` metadata!
+    let is_any_var_ref = |d: &Density<Constrained>, e: ExprId, target: VarId| -> bool {
+        matches!(
+            d.exprs.get(e).map(|n| &n.kind),
+            Some(ExprKind::Atom {
+                atom: Atom::Ref(v),
+                ..
+            }) if *v == target
+        )
+    };
+    if is_any_var_ref(pre, pre_e, u)
+        || is_any_var_ref(post, post_e, u)
+        || is_any_var_ref(post, post_e, u_zs)
+    {
+        return false;
+    }
+    let (Some(pre_n), Some(post_n)) = (pre.exprs.get(pre_e), post.exprs.get(post_e)) else {
+        return false;
+    };
+    let Some(pairs) = zip_expr_children(&pre_n.kind, &post_n.kind) else {
+        return false;
+    };
+    if let ExprKind::Call { kernel, .. } = &pre_n.kind
+        && let Some((_, ode_id)) = numenomics_model::parse_user_ode_kernel(&kernel.0)
+    {
+        let (Some(pre_ode), Some(post_ode)) = (pre.user_ode(ode_id), post.user_ode(ode_id)) else {
+            return false;
+        };
+        if !visited_odes.contains(&ode_id) {
+            visited_odes.push(ode_id);
+            let rhs_ok = exprs_match_helmert_zero_mean_inner(
+                pre,
+                post,
+                pre_ode.rhs,
+                post_ode.rhs,
+                u,
+                plate_dim,
+                u_zs,
+                scale_opt,
+                saw_centered,
+                visited_odes,
+            );
+            visited_odes.pop();
+            if !rhs_ok {
+                return false;
+            }
+        }
+    }
+    pairs.into_iter().all(|(a, b)| {
+        exprs_match_helmert_zero_mean_inner(
+            pre,
+            post,
+            a,
+            b,
+            u,
+            plate_dim,
+            u_zs,
+            scale_opt,
+            saw_centered,
+            visited_odes,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn factors_match_helmert_zero_mean(
+    pre: &Density<Constrained>,
+    post: &Density<Constrained>,
+    pre_f: &Factor,
+    post_f: &Factor,
+    u: VarId,
+    plate_dim: DimId,
+    u_zs: VarId,
+    scale_opt: Option<ExprId>,
+    saw_centered: &mut bool,
+) -> bool {
+    if pre_f.id != post_f.id || pre_f.plates != post_f.plates {
+        return false;
+    }
+    let mut check_mod = |a, b| {
+        exprs_match_helmert_zero_mean(pre, post, a, b, u, plate_dim, u_zs, scale_opt, saw_centered)
+    };
+    if !modifiers_match_with_fn_mut(
+        pre_f.modifier.as_ref(),
+        post_f.modifier.as_ref(),
+        &mut check_mod,
+    ) {
+        return false;
+    }
+    match (&pre_f.kind, &post_f.kind) {
+        (
+            FactorKind::Dist {
+                family: f1,
+                value: v1,
+                args: a1,
+                role: r1,
+            },
+            FactorKind::Dist {
+                family: f2,
+                value: v2,
+                args: a2,
+                role: r2,
+            },
+        ) => {
+            f1 == f2
+                && r1 == r2
+                && a1.len() == a2.len()
+                && exprs_match_helmert_zero_mean(
+                    pre,
+                    post,
+                    *v1,
+                    *v2,
+                    u,
+                    plate_dim,
+                    u_zs,
+                    scale_opt,
+                    saw_centered,
+                )
+                && a1.iter().zip(a2).all(|(&x, &y)| {
+                    exprs_match_helmert_zero_mean(
+                        pre,
+                        post,
+                        x,
+                        y,
+                        u,
+                        plate_dim,
+                        u_zs,
+                        scale_opt,
+                        saw_centered,
+                    )
+                })
+        }
+        (
+            FactorKind::Potential {
+                expr: e1,
+                scope: s1,
+                role: r1,
+            },
+            FactorKind::Potential {
+                expr: e2,
+                scope: s2,
+                role: r2,
+            },
+        ) => {
+            let role_leaks = matches!(
+                r1,
+                PotentialRole::FlatPrior { target } | PotentialRole::Prior { target, .. }
+                    if *target == u
+            ) || matches!(
+                r1,
+                PotentialRole::Observed { is_missing, value }
+                    if is_missing.is_some_and(|m| expr_refs_var(pre, m, u))
+                        || value.is_some_and(|v| expr_refs_var(pre, v, u))
+            );
+            if role_leaks
+                || r1 != r2
+                || !exprs_match_helmert_zero_mean(
+                    pre,
+                    post,
+                    *e1,
+                    *e2,
+                    u,
+                    plate_dim,
+                    u_zs,
+                    scale_opt,
+                    saw_centered,
+                )
+            {
+                return false;
+            }
+            let touches_collapsed = expr_refs_var(pre, *e1, u) || s1.contains(&u);
+            if touches_collapsed {
+                let mut expected_scope = Vec::new();
+                collect_expr_vars(post, *e2, &mut expected_scope);
+                expected_scope.sort_unstable();
+                expected_scope.dedup();
+                *s2 == expected_scope
+            } else {
+                s1 == s2
+            }
+        }
+        _ => pre_f == post_f && !factor_refs_var(pre, pre_f, u),
+    }
+}
+
+fn modifiers_match_with_fn_mut(
+    pre_m: Option<&DistModifier>,
+    post_m: Option<&DistModifier>,
+    check: &mut impl FnMut(ExprId, ExprId) -> bool,
+) -> bool {
+    match (pre_m, post_m) {
+        (None, None) => true,
+        (Some(DistModifier::Trunc(a)), Some(DistModifier::Trunc(b)))
+        | (Some(DistModifier::Cens(a)), Some(DistModifier::Cens(b))) => {
+            let lo_ok = match (a.lo, b.lo) {
+                (None, None) => true,
+                (Some(x), Some(y)) => check(x, y),
+                _ => false,
+            };
+            let hi_ok = match (a.hi, b.hi) {
+                (None, None) => true,
+                (Some(x), Some(y)) => check(x, y),
+                _ => false,
+            };
+            lo_ok && hi_ok
+        }
+        (Some(DistModifier::Weight(a)), Some(DistModifier::Weight(b)))
+        | (Some(DistModifier::Mi { is_missing: a }), Some(DistModifier::Mi { is_missing: b })) => {
+            check(*a, *b)
+        }
+        (Some(DistModifier::Chain(a)), Some(DistModifier::Chain(b))) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|(x, y)| modifiers_match_with_fn_mut(Some(x), Some(y), check))
+        }
+        _ => false,
+    }
+}
+
+/// Verifies [`THEOREM_HELMERT_ZERO_MEAN`] (`NumenomicsPPL.helmert_isoGaussian_factorization`).
+#[allow(clippy::too_many_lines)]
+fn verify_helmert_zero_mean(
+    pre: &Density<Constrained>,
+    post: &Density<Constrained>,
+    w: &HelmertZeroMeanWitness,
+) -> Result<(), CertError> {
+    let invalid = |msg: String| CertError::InvalidHelmertZeroMean(msg);
+
+    // 1. Validate `u: real[plate_dim]` in `pre.state_vars` and `plate_dim` cardinality.
+    let u_decl = pre
+        .state_vars
+        .iter()
+        .find(|v| v.id == w.group_var)
+        .ok_or_else(|| invalid("group_var not found in pre.state_vars".into()))?;
+    if u_decl.kind != VarKind::Param
+        || u_decl.ty.dtype != Dtype::Real
+        || u_decl.ty.support != Support::Real
+        || u_decl.ty.dims.as_slice() != [w.plate_dim]
+    {
+        return Err(invalid(
+            "group_var must be unconstrained Param Real[plate_dim]".into(),
+        ));
+    }
+    let plate_decl = pre
+        .dims
+        .iter()
+        .find(|d| d.id == w.plate_dim)
+        .ok_or_else(|| invalid("plate_dim not found in pre.dims".into()))?;
+    if let numenomics_model::Size::Static(k) = plate_decl.size
+        && k < 2
+    {
+        return Err(invalid(format!(
+            "plate_dim `{}` static size {k} < 2 (Helmert zero-mean elimination requires K >= 2)",
+            plate_decl.name
+        )));
+    }
+    if support_bounds_ref_var(pre, w.group_var) {
+        return Err(invalid("group_var is referenced in support bounds".into()));
+    }
+
+    // 2. Verify fresh ID for `u_zs_var`.
+    if pre
+        .state_vars
+        .iter()
+        .chain(&pre.data_vars)
+        .chain(&pre.deterministic_vars)
+        .any(|v| v.id == w.u_zs_var)
+    {
+        return Err(invalid("u_zs_var ID collides with pre variable".into()));
+    }
+
+    // 3. Verify isotropic zero-mean Gaussian prior `u[g] ~ normal(0, sigma)`.
+    let u_prior = find_factor(&pre.factors, w.group_prior_factor)
+        .ok_or_else(|| CertError::InvalidPriorFactor("group prior factor not found".into()))?;
+    match &u_prior.kind {
+        FactorKind::Dist {
+            family: DistFamily::Normal,
+            value,
+            args,
+            role: FactorRole::Latent,
+        } if u_prior.modifier.is_none()
+            && u_prior.plates.as_slice() == [w.plate_dim]
+            && args.len() == 2
+            && is_const_real_val(pre, args[0], 0.0)
+            && args[1] == w.sigma
+            && is_plate_gather(pre, *value, w.group_var, w.plate_dim) => {}
+        _ => {
+            return Err(CertError::InvalidPriorFactor(
+                "group prior must be unmodified plated Latent Normal(0, sigma) on group_var".into(),
+            ));
+        }
+    }
+
+    // 4. Scalar, plate-free, acyclic, and algebraically positive `sigma`.
+    if expr_refs_var(pre, w.sigma, w.group_var)
+        || expr_has_free_plate_index(pre, w.sigma)
+        || !is_scalar_expr_in_density(pre, w.sigma)
+    {
+        return Err(invalid(
+            "prior scale sigma must be scalar, plate-free, and independent of group_var".into(),
+        ));
+    }
+    if !is_algebraically_positive(pre, w.sigma) {
+        return Err(CertError::UnprovedPositiveDefiniteness(w.sigma));
+    }
+
+    // 5. Frame preservation & `post.state_vars` replacement.
+    ensure_frame_preserved(pre, post, FrameDetVars::VerifiedByPass, invalid)?;
+    if post.state_vars.len() != pre.state_vars.len() {
+        return Err(CertError::SurvivingStateMismatch);
+    }
+    let pre_names: BTreeSet<&str> = pre
+        .state_vars
+        .iter()
+        .chain(&pre.data_vars)
+        .chain(&pre.deterministic_vars)
+        .map(|v| v.name.as_str())
+        .collect();
+    let mut found_u_zs = false;
+    for (pre_v, post_v) in pre.state_vars.iter().zip(&post.state_vars) {
+        if pre_v.id == w.group_var {
+            if post_v.id != w.u_zs_var
+                || post_v.kind != VarKind::Param
+                || post_v.ty.dtype != Dtype::Real
+                || post_v.ty.support != Support::ZeroSum(w.plate_dim)
+                || post_v.ty.stage != Stage::Param
+                || post_v.ty.dims.as_slice() != [w.plate_dim]
+                || post_v.init.is_some()
+                || post_v.name.trim().is_empty()
+                || pre_names.contains(post_v.name.as_str())
+            {
+                return Err(invalid(
+                    "invalid u_zs replacement state variable (must have Support::ZeroSum(plate_dim))"
+                        .into(),
+                ));
+            }
+            found_u_zs = true;
+        } else if pre_v != post_v {
+            return Err(CertError::SurvivingStateMismatch);
+        }
+    }
+    if !found_u_zs {
+        return Err(CertError::SurvivingStateMismatch);
+    }
+
+    // 6. Verify user ODEs, deterministic variables, and surviving factors never leak deleted `u`
+    //    and only reference `u` strictly through centered `u - mean(u)`.
+    for ode in &pre.user_odes {
+        if expr_refs_var(pre, ode.rhs, w.group_var) {
+            return Err(invalid(
+                "user ODE RHS references collapsed zero-mean group variable".into(),
+            ));
+        }
+    }
+    for ode in &post.user_odes {
+        if expr_refs_var(post, ode.rhs, w.group_var) {
+            return Err(invalid(
+                "post user ODE RHS references deleted zero-mean group variable".into(),
+            ));
+        }
+    }
+    if post.deterministic_vars.len() != pre.deterministic_vars.len() {
+        return Err(invalid(
+            "deterministic_vars count must be preserved by Helmert zero-mean elimination".into(),
+        ));
+    }
+    let scale_opt = w.non_centered_zs.then_some(w.sigma);
+    let mut saw_centered = false;
+    for (pre_d, post_d) in pre.deterministic_vars.iter().zip(&post.deterministic_vars) {
+        if pre_d.id != post_d.id
+            || pre_d.name != post_d.name
+            || pre_d.kind != post_d.kind
+            || pre_d.ty != post_d.ty
+        {
+            return Err(invalid(
+                "deterministic variable metadata altered during Helmert zero-mean elimination"
+                    .into(),
+            ));
+        }
+        match (pre_d.init, post_d.init) {
+            (None, None) => {}
+            (Some(a), Some(b))
+                if exprs_match_helmert_zero_mean(
+                    pre,
+                    post,
+                    a,
+                    b,
+                    w.group_var,
+                    w.plate_dim,
+                    w.u_zs_var,
+                    scale_opt,
+                    &mut saw_centered,
+                ) => {}
+            _ => {
+                return Err(invalid(
+                    "deterministic variable uses group_var outside centered `u - mean(u)`".into(),
+                ));
+            }
+        }
+    }
+
+    ensure_fresh_factor_id(pre, w.collapsed_prior_factor, "collapsed_prior_factor")?;
+    if post.factors.len() != pre.factors.len() {
+        return Err(CertError::InvalidPostFactors(
+            "post.factors count mismatch for Helmert zero-mean elimination".into(),
+        ));
+    }
+    for pre_f in &pre.factors {
+        if pre_f.id == w.group_prior_factor {
+            continue;
+        }
+        let Some(post_f) = find_factor(&post.factors, pre_f.id) else {
+            return Err(CertError::InvalidPostFactors(format!(
+                "surviving factor {:?} missing in post",
+                pre_f.id
+            )));
+        };
+        if !factors_match_helmert_zero_mean(
+            pre,
+            post,
+            pre_f,
+            post_f,
+            w.group_var,
+            w.plate_dim,
+            w.u_zs_var,
+            scale_opt,
+            &mut saw_centered,
+        ) {
+            return Err(invalid(format!(
+                "factor {:?} uses group_var outside centered `u - mean(u)`",
+                pre_f.id
+            )));
+        }
+    }
+    if !saw_centered {
+        return Err(invalid(
+            "group_var has no centered `u - mean(u)` uses in deterministics or factors".into(),
+        ));
+    }
+
+    let collapsed_f = find_factor(&post.factors, w.collapsed_prior_factor).ok_or_else(|| {
+        CertError::InvalidPostFactors("collapsed_prior_factor not found in post.factors".into())
+    })?;
+    let mut expected_scope = vec![w.u_zs_var];
+    collect_expr_vars(pre, w.sigma, &mut expected_scope);
+    let expr =
+        extract_raw_marginal_potential(collapsed_f, expected_scope, "Helmert zero-mean prior")?;
+    let valid_call = matches!(
+        post.exprs.get(expr).map(|n| &n.kind),
+        Some(ExprKind::Call { kernel, args })
+            if kernel.0 == HELMERT_ZERO_MEAN_PRIOR_KERNEL
+                && ((w.non_centered_zs && args.len() == 3 && is_const_real_val(post, args[2], 1.0))
+                    || (!w.non_centered_zs && args.len() == 2))
+                && is_direct_var_ref(post, args[0], w.u_zs_var)
+                && args[1] == w.sigma
+    );
+    if !valid_call {
+        return Err(invalid(
+            "collapsed_prior_factor must call helmert.zero_mean_prior(u_zs, sigma[, 1.0])".into(),
+        ));
+    }
+
+    Ok(())
+}
+
 fn check_alpha_const_args(d: &Density<Constrained>, args: &[ExprId], alpha_bits: &[u64]) -> bool {
     if args.len() != alpha_bits.len() {
         return false;
@@ -15129,6 +15934,462 @@ mod tests {
         assert!(
             verify_certificate(&pre, &bad_init, &seal(&bad_init)).is_err(),
             "verify_thin_qr MUST reject theta with non-None init"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn helmert_zero_mean_certificate_tamper_and_soundness_checks() {
+        use numenomics_model::{KernelId, Model, Size, Ty, VarDecl};
+
+        let sp = SourceSpan::SYNTHETIC;
+        let mut model = Model::new("hzm_tamper", None, sp);
+        let g_dim = model.add_dim("G", Size::Static(4), DimKind::Seq, sp);
+        let zero = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(0.0)),
+                dims: vec![],
+            },
+            sp,
+        );
+        let one = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(1.0)),
+                dims: vec![],
+            },
+            sp,
+        );
+        let two = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(2.0)),
+                dims: vec![],
+            },
+            sp,
+        );
+        let sigma_var = model.add_var(
+            "sigma",
+            VarKind::Param,
+            Ty {
+                dtype: Dtype::Real,
+                dims: vec![],
+                support: Support::Lower(zero),
+                stage: Stage::Param,
+            },
+            None,
+            sp,
+        );
+        let u_var = model.add_var(
+            "u",
+            VarKind::Param,
+            Ty {
+                dtype: Dtype::Real,
+                dims: vec![g_dim],
+                support: Support::Real,
+                stage: Stage::Param,
+            },
+            None,
+            sp,
+        );
+        let y_var = model.add_var(
+            "y",
+            VarKind::Data,
+            Ty {
+                dtype: Dtype::Real,
+                dims: vec![g_dim],
+                support: Support::Real,
+                stage: Stage::Data,
+            },
+            None,
+            sp,
+        );
+        let u_zs_var = VarId(y_var.0 + 1);
+
+        let sigma_ref = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(sigma_var),
+                dims: vec![],
+            },
+            sp,
+        );
+        let u_ref = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(u_var),
+                dims: vec![],
+            },
+            sp,
+        );
+        let y_ref = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(y_var),
+                dims: vec![],
+            },
+            sp,
+        );
+        let g_idx = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::PlateIndex(g_dim),
+                dims: vec![],
+            },
+            sp,
+        );
+        let u_g = model.exprs.push(
+            ExprKind::Gather {
+                source: u_ref,
+                dim: g_dim,
+                axis: 0,
+                index: g_idx,
+            },
+            sp,
+        );
+        let y_g = model.exprs.push(
+            ExprKind::Gather {
+                source: y_ref,
+                dim: g_dim,
+                axis: 0,
+                index: g_idx,
+            },
+            sp,
+        );
+        let u_mean = model.exprs.push(
+            ExprKind::Reduce {
+                op: ReduceOp::Mean,
+                arg: u_ref,
+                dims: vec![g_dim],
+            },
+            sp,
+        );
+        let u_centered = model.exprs.push(
+            ExprKind::Map {
+                op: MapOp::Sub,
+                args: vec![u_g, u_mean],
+            },
+            sp,
+        );
+
+        model.add_factor(
+            vec![],
+            FactorKind::Dist {
+                family: DistFamily::HalfNormal,
+                value: sigma_ref,
+                args: vec![two],
+                role: FactorRole::Latent,
+            },
+            sp,
+        );
+        let u_prior_fid = model.add_factor(
+            vec![g_dim],
+            FactorKind::Dist {
+                family: DistFamily::Normal,
+                value: u_g,
+                args: vec![zero, sigma_ref],
+                role: FactorRole::Latent,
+            },
+            sp,
+        );
+        let obs_fid = model.add_factor(
+            vec![g_dim],
+            FactorKind::Dist {
+                family: DistFamily::Normal,
+                value: y_g,
+                args: vec![u_centered, one],
+                role: FactorRole::Observed,
+            },
+            sp,
+        );
+        let pre = model.to_constrained_density();
+
+        let mut post = pre.clone();
+        post.state_vars[1] = VarDecl {
+            id: u_zs_var,
+            name: "u_zs".into(),
+            kind: VarKind::Param,
+            ty: Ty {
+                dtype: Dtype::Real,
+                dims: vec![g_dim],
+                support: Support::ZeroSum(g_dim),
+                stage: Stage::Param,
+            },
+            init: None,
+            span: sp,
+        };
+        let u_zs_ref = post.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(u_zs_var),
+                dims: vec![],
+            },
+            sp,
+        );
+        let u_zs_g = post.exprs.push(
+            ExprKind::Gather {
+                source: u_zs_ref,
+                dim: g_dim,
+                axis: 0,
+                index: g_idx,
+            },
+            sp,
+        );
+        let collapsed_expr = post.exprs.push(
+            ExprKind::Call {
+                kernel: KernelId::new(HELMERT_ZERO_MEAN_PRIOR_KERNEL),
+                args: vec![u_zs_ref, sigma_ref],
+            },
+            sp,
+        );
+        let collapsed_fid = FactorId(obs_fid.0 + 1);
+        post.factors = vec![
+            pre.factors[0].clone(),
+            Factor {
+                id: obs_fid,
+                plates: vec![g_dim],
+                kind: FactorKind::Dist {
+                    family: DistFamily::Normal,
+                    value: y_g,
+                    args: vec![u_zs_g, one],
+                    role: FactorRole::Observed,
+                },
+                modifier: None,
+                span: sp,
+            },
+            Factor {
+                id: collapsed_fid,
+                plates: vec![],
+                kind: FactorKind::Potential {
+                    expr: collapsed_expr,
+                    scope: vec![sigma_var, u_zs_var],
+                    role: PotentialRole::Raw,
+                },
+                modifier: None,
+                span: sp,
+            },
+        ];
+
+        let w = HelmertZeroMeanWitness {
+            group_var: u_var,
+            plate_dim: g_dim,
+            u_zs_var,
+            group_prior_factor: u_prior_fid,
+            sigma: sigma_ref,
+            collapsed_prior_factor: collapsed_fid,
+            non_centered_zs: false,
+        };
+        let seal =
+            |pr: &Density<Constrained>, po: &Density<Constrained>, wit: &HelmertZeroMeanWitness| {
+                RewriteCertificate::seal(
+                    RULE_HELMERT_ZERO_MEAN,
+                    THEOREM_HELMERT_ZERO_MEAN,
+                    pr.model_hash,
+                    pr.content_hash(),
+                    po.content_hash(),
+                    CertWitness::HelmertZeroMean(wit.clone()),
+                )
+            };
+        verify_certificate(&pre, &post, &seal(&pre, &post, &w))
+            .expect("valid helmert_zero_mean cert must verify");
+
+        // Tamper 1: wrong theorem name (trying to cite intercept-collapse theorem).
+        let wrong_thm = RewriteCertificate::seal(
+            RULE_HELMERT_ZERO_MEAN,
+            THEOREM_HELMERT_COLLAPSE,
+            pre.model_hash,
+            pre.content_hash(),
+            post.content_hash(),
+            CertWitness::HelmertZeroMean(w.clone()),
+        );
+        assert!(verify_certificate(&pre, &post, &wrong_thm).is_err());
+
+        // Tamper 2: `u_zs` has `Support::Real` instead of `Support::ZeroSum(g_dim)`.
+        let mut bad_sup = post.clone();
+        bad_sup.state_vars[1].ty.support = Support::Real;
+        assert!(verify_certificate(&pre, &bad_sup, &seal(&pre, &bad_sup, &w)).is_err());
+
+        // Tamper 3: `u_zs` has `Stage::Data` or non-None `init`.
+        let mut bad_stage = post.clone();
+        bad_stage.state_vars[1].ty.stage = Stage::Data;
+        assert!(verify_certificate(&pre, &bad_stage, &seal(&pre, &bad_stage, &w)).is_err());
+        let mut bad_init = post.clone();
+        bad_init.state_vars[1].init = Some(zero);
+        assert!(verify_certificate(&pre, &bad_init, &seal(&pre, &bad_init, &w)).is_err());
+
+        // Tamper 4: non-canonical `collapsed_prior_factor` scope (missing `sigma_var`).
+        let mut bad_scope = post.clone();
+        if let FactorKind::Potential { scope, .. } = &mut bad_scope.factors[2].kind {
+            *scope = vec![u_zs_var];
+        }
+        assert!(verify_certificate(&pre, &bad_scope, &seal(&pre, &bad_scope, &w)).is_err());
+
+        // Tamper 5: `non_centered_zs` mismatch between witness and kernel args.
+        let mut bad_w = w.clone();
+        bad_w.non_centered_zs = true;
+        assert!(verify_certificate(&pre, &post, &seal(&pre, &post, &bad_w)).is_err());
+
+        // Tamper 6: static `K = 1 < 2`.
+        let mut small_pre = pre.clone();
+        small_pre.dims[0].size = Size::Static(1);
+        let mut small_post = post.clone();
+        small_post.dims[0].size = Size::Static(1);
+        assert!(
+            verify_certificate(&small_pre, &small_post, &seal(&small_pre, &small_post, &w))
+                .is_err()
+        );
+
+        // Tamper 7: non-zero prior mean (`Normal(1.0, sigma)`).
+        let mut nz_pre = pre.clone();
+        if let FactorKind::Dist { args, .. } = &mut nz_pre.factors[1].kind {
+            args[0] = one;
+        }
+        assert!(verify_certificate(&nz_pre, &post, &seal(&nz_pre, &post, &w)).is_err());
+
+        // Tamper 8: uncentered reference to `u` in surviving factor (`y[g] ~ normal(u[g], 1)`).
+        let mut uncentered_pre = pre.clone();
+        if let FactorKind::Dist { args, .. } = &mut uncentered_pre.factors[2].kind {
+            args[0] = u_g;
+        }
+        assert!(
+            verify_certificate(&uncentered_pre, &post, &seal(&uncentered_pre, &post, &w)).is_err()
+        );
+
+        // Tamper 9: non-isotropic vector scale `sigma: real[G]` (`sigma_var` given dim `[g_dim]`).
+        let mut vec_sig_pre = pre.clone();
+        vec_sig_pre.state_vars[0].ty.dims = vec![g_dim];
+        let mut vec_sig_post = post.clone();
+        vec_sig_post.state_vars[0].ty.dims = vec![g_dim];
+        assert!(
+            verify_certificate(
+                &vec_sig_pre,
+                &vec_sig_post,
+                &seal(&vec_sig_pre, &vec_sig_post, &w)
+            )
+            .is_err()
+        );
+
+        // Tamper 10: zero `u - mean(u)` uses in deterministics/factors (vacuous rewrite).
+        let mut no_use_pre = pre.clone();
+        if let FactorKind::Dist { args, .. } = &mut no_use_pre.factors[2].kind {
+            args[0] = zero;
+        }
+        let mut no_use_post = post.clone();
+        if let FactorKind::Dist { args, .. } = &mut no_use_post.factors[1].kind {
+            args[0] = zero;
+        }
+        assert!(
+            verify_certificate(
+                &no_use_pre,
+                &no_use_post,
+                &seal(&no_use_pre, &no_use_post, &w)
+            )
+            .is_err()
+        );
+
+        // Tamper 11 (Astra R1 P1 #2): uncentered `Atom::Ref(u)` carrying nonempty `dims`
+        // metadata in a surviving deterministic or likelihood MUST be rejected even with
+        // freshly sealed certificate hashes.
+        let mut dims_det_pre = pre.clone();
+        let bad_ref_pre = dims_det_pre.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(u_var),
+                dims: vec![g_dim],
+            },
+            sp,
+        );
+        let leak_det_var = VarId(u_zs_var.0 + 1);
+        let leak_det_decl = VarDecl {
+            id: leak_det_var,
+            name: "u_leak".into(),
+            kind: VarKind::Deterministic,
+            ty: Ty {
+                dtype: Dtype::Real,
+                dims: vec![g_dim],
+                support: Support::Real,
+                stage: Stage::Param,
+            },
+            init: Some(bad_ref_pre),
+            span: sp,
+        };
+        dims_det_pre.deterministic_vars.push(leak_det_decl.clone());
+        let mut dims_det_post = post.clone();
+        let bad_ref_post = dims_det_post.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(u_var),
+                dims: vec![g_dim],
+            },
+            sp,
+        );
+        dims_det_post.deterministic_vars.push(VarDecl {
+            init: Some(bad_ref_post),
+            ..leak_det_decl
+        });
+        assert!(
+            verify_certificate(
+                &dims_det_pre,
+                &dims_det_post,
+                &seal(&dims_det_pre, &dims_det_post, &w)
+            )
+            .is_err(),
+            "verify_helmert_zero_mean MUST reject uncentered Atom::Ref(u) with nonempty dims in deterministic"
+        );
+
+        let mut dims_lik_pre = pre.clone();
+        let bad_ref_lik_pre = dims_lik_pre.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(u_var),
+                dims: vec![g_dim],
+            },
+            sp,
+        );
+        let bad_g_pre = dims_lik_pre.exprs.push(
+            ExprKind::Gather {
+                source: bad_ref_lik_pre,
+                dim: g_dim,
+                axis: 0,
+                index: g_idx,
+            },
+            sp,
+        );
+        let bad_sum_pre = dims_lik_pre.exprs.push(
+            ExprKind::Map {
+                op: MapOp::Add,
+                args: vec![u_centered, bad_g_pre],
+            },
+            sp,
+        );
+        if let FactorKind::Dist { args, .. } = &mut dims_lik_pre.factors[2].kind {
+            args[0] = bad_sum_pre;
+        }
+        let mut dims_lik_post = post.clone();
+        let bad_ref_lik_post = dims_lik_post.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(u_var),
+                dims: vec![g_dim],
+            },
+            sp,
+        );
+        let bad_g_post = dims_lik_post.exprs.push(
+            ExprKind::Gather {
+                source: bad_ref_lik_post,
+                dim: g_dim,
+                axis: 0,
+                index: g_idx,
+            },
+            sp,
+        );
+        let bad_sum_post = dims_lik_post.exprs.push(
+            ExprKind::Map {
+                op: MapOp::Add,
+                args: vec![u_zs_g, bad_g_post],
+            },
+            sp,
+        );
+        if let FactorKind::Dist { args, .. } = &mut dims_lik_post.factors[1].kind {
+            args[0] = bad_sum_post;
+        }
+        assert!(
+            verify_certificate(
+                &dims_lik_pre,
+                &dims_lik_post,
+                &seal(&dims_lik_pre, &dims_lik_post, &w)
+            )
+            .is_err(),
+            "verify_helmert_zero_mean MUST reject uncentered Atom::Ref(u) with nonempty dims in likelihood"
         );
     }
 }
