@@ -46,8 +46,8 @@ use crate::cascade::engine::cond_gaussian::CondGaussianTransport;
 #[doc(hidden)]
 pub use crate::cascade::engine::coordinate_symmetry::{CoordinateSymmetry, SignedPermutation};
 use crate::cascade::engine::fisher_damping::{
-    FisherDampingConfig, fit_whitened_fisher_damped_metric, measure_warmup_disagreement,
-    warmup_disagrees,
+    FisherDampingConfig, WarmupDisagreementMetrics, fit_whitened_fisher_damped_metric,
+    measure_warmup_disagreement, warmup_disagrees,
 };
 use crate::cascade::engine::frozen_transport::{
     AdaptingTransport, FrozenDiffeomorphism, FrozenTransport, FrozenTransportCoords,
@@ -1443,6 +1443,178 @@ fn align_states(
             state.map_coordinates(|x| g.apply(x));
         }
     }
+}
+
+/// Whether Phase-0 scouting certified a strictly single surviving basin with zero converged pruned
+/// modes (`basins.len() == 1 && !pruned_basins.iter().any(|b| b.converged)`). Unconverged tail
+/// stalls in `pruned_basins` match [`basins_to_weigh`]'s convention and do not indicate a second
+/// stationary mode.
+#[inline]
+fn is_strictly_unimodal_scout(
+    basins: &[DiscoveredBasin],
+    pruned_basins: &[DiscoveredBasin],
+) -> bool {
+    basins.len() == 1 && !pruned_basins.iter().any(|b| b.converged)
+}
+
+/// Whether any chain currently has a collapsed step size (`min_eps < 0.25 * median_eps`) using
+/// `min(final_step_size(), eps)` (must be evaluated BEFORE `refresh_steps_across_chains` clamps
+/// step sizes upward).
+fn has_collapsed_warmup_step(states: &[PooledChainState]) -> bool {
+    let mut es: Vec<f64> = states
+        .iter()
+        .filter_map(|s| {
+            let e = if s.eps.is_finite() && s.eps > 0.0 {
+                s.final_step_size().min(s.eps)
+            } else {
+                s.final_step_size()
+            };
+            (e.is_finite() && e > 0.0).then_some(e)
+        })
+        .collect();
+    if es.len() < 2 {
+        return false;
+    }
+    es.sort_by(f64::total_cmp);
+    let med = es[es.len() / 2];
+    es[0] < 0.25 * med
+}
+
+/// Outcome of a pooled extra-window metric refit shared by the opt-in warmup disagreement guard
+/// and the pure-MCMC collapsed-neck warmup continuation loop.
+struct ExtraWindowMetricOutcome {
+    metric: LowRankDiagMetric,
+    best_metric_samples: usize,
+    fisher_alpha: Option<f64>,
+    dis_metrics: Option<WarmupDisagreementMetrics>,
+    /// `Some((scale, struct_changed))` when `metric` was updated and step sizes should refresh;
+    /// `None` when the incumbent metric was preserved to prevent a dense/plate/sample downgrade.
+    refresh: Option<(f64, bool)>,
+}
+
+/// Pool newly collected draws from `states` into `(pooled_pos, pooled_grad)` and refit a metric
+/// without ever downgrading an incumbent dense/plate metric or replacing a metric fitted on
+/// strictly more draws (e.g. under a budget/deadline-truncated extra window).
+#[allow(clippy::too_many_arguments)]
+fn refit_extra_window_pooled_metric(
+    states: &[PooledChainState],
+    incumbent: &LowRankDiagMetric,
+    pooled_pos: &mut Vec<Vec<f64>>,
+    pooled_grad: &mut Vec<Vec<f64>>,
+    hist_cap: usize,
+    best_metric_samples: usize,
+    allow_dense_metric: bool,
+    max_dense_dim: usize,
+    corr_override: Option<f64>,
+    max_rank_override: Option<usize>,
+    plate_blocks: Option<&[Vec<usize>]>,
+    fisher_damping: &FisherDampingConfig,
+    symmetry_connected: bool,
+    sym: Option<&CoordinateSymmetry>,
+) -> ExtraWindowMetricOutcome {
+    let d = incumbent.dim();
+    let (ex_pos, ex_grad) = collect_pooled_histories(states, hist_cap);
+    merge_pooled_histories(pooled_pos, pooled_grad, ex_pos, ex_grad, hist_cap);
+
+    let old_ld = incumbent.log_det_inv_mass();
+    let old_dense = incumbent.has_dense();
+    let old_plate = incumbent.has_plate();
+    let old_rank = incumbent.rank();
+    let pooled_diag = if pooled_pos.len() >= 8 {
+        fit_fisher_diagonal_from_history(pooled_pos, pooled_grad, incumbent.inv_mass_diag())
+    } else {
+        pooled_fisher_diag_with_incumbent(states, d, Some(incumbent.inv_mass_diag()))
+    };
+    let (mut next_metric, next_alpha) = fit_metric_from_pooled_histories(
+        pooled_pos,
+        pooled_grad,
+        &pooled_diag,
+        allow_dense_metric,
+        max_dense_dim,
+        corr_override,
+        max_rank_override,
+        plate_blocks,
+        fisher_damping,
+    );
+    if symmetry_connected && let Some(s) = sym {
+        next_metric = symmetrize_metric(next_metric, s, allow_dense_metric, plate_blocks);
+    }
+
+    let would_downgrade = (old_dense && !next_metric.has_dense())
+        || (old_plate && !next_metric.has_plate() && !next_metric.has_dense())
+        || pooled_pos.len() < best_metric_samples;
+    if would_downgrade {
+        ExtraWindowMetricOutcome {
+            metric: incumbent.clone(),
+            best_metric_samples,
+            fisher_alpha: None,
+            dis_metrics: measure_warmup_disagreement(states, sym, 1.0),
+            refresh: None,
+        }
+    } else {
+        let ex_scale = metric_scale_ratio(old_ld, next_metric.log_det_inv_mass(), d);
+        let ex_shift = ex_scale.max(ex_scale.recip());
+        let ex_struct_changed = old_dense != next_metric.has_dense()
+            || old_plate != next_metric.has_plate()
+            || (old_rank == 0) != (next_metric.rank() == 0)
+            || !(0.35..=3.0).contains(&ex_scale);
+        ExtraWindowMetricOutcome {
+            metric: next_metric,
+            best_metric_samples: pooled_pos.len(),
+            fisher_alpha: next_alpha,
+            dis_metrics: measure_warmup_disagreement(states, sym, ex_shift),
+            refresh: Some((ex_scale, ex_struct_changed)),
+        }
+    }
+}
+
+/// Post-Stage-3 step-size safety clamp: cap excessively large outlier `final_step_size()` values
+/// down to `3.0 * median_eps`, while NEVER forcing a converged Stage-3 chain's step size UP past
+/// its own adapted stability limit right before production (which would otherwise cause 100%
+/// immediate divergences and freeze the chain across all production draws).
+///
+/// Returns `(chain_idx, eps_i, median_eps)` for every chain whose converged `final_step_size()`
+/// collapsed severely (`eps_i < 0.05 * median_eps` or `eps_i < 1e-4`) so the caller can run
+/// targeted warmup-only re-adaptation or record an explicit diagnostic warning / abstention rather
+/// than silently sending a frozen `1e-6` chain into production.
+fn clamp_post_stage3_step_sizes_upper(states: &mut [PooledChainState]) -> Vec<(usize, f64, f64)> {
+    let mut collapsed = Vec::new();
+    if states.len() < 2 {
+        return collapsed;
+    }
+    let mut log_eps: Vec<f64> = states
+        .iter()
+        .filter_map(|s| {
+            let e = s.final_step_size();
+            (e.is_finite() && e > 0.0).then(|| e.ln())
+        })
+        .collect();
+    if log_eps.len() < 2 {
+        return collapsed;
+    }
+    log_eps.sort_by(f64::total_cmp);
+    let mid = log_eps.len() / 2;
+    let median_eps = if log_eps.len().is_multiple_of(2) {
+        (0.5 * (log_eps[mid - 1] + log_eps[mid])).exp()
+    } else {
+        log_eps[mid].exp()
+    };
+    if !median_eps.is_finite() || median_eps <= 0.0 {
+        return collapsed;
+    }
+    let hi = (3.0 * median_eps).clamp(1e-7, 10.0);
+    let collapsed_lo = (0.05 * median_eps).max(1e-4);
+    for (idx, st) in states.iter_mut().enumerate() {
+        let eps_i = st.final_step_size();
+        if !eps_i.is_finite() || eps_i <= 0.0 {
+            st.soft_recenter_step_size(median_eps.clamp(1e-7, 10.0));
+        } else if eps_i > hi {
+            st.soft_recenter_step_size(hi);
+        } else if eps_i < collapsed_lo {
+            collapsed.push((idx, eps_i, median_eps));
+        }
+    }
+    collapsed
 }
 
 fn execute_rescue_plan<T: Target + Sync>(
@@ -4296,13 +4468,21 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             } else {
                 None
             };
+            let mut stage2_collapsed_step = has_collapsed_warmup_step(&states);
             let mut dis_metrics =
                 measure_warmup_disagreement(&states, s2_dis_sym, scale.max(scale.recip()));
             let guard_cfg = &cfg.warmup_disagreement_guard;
-            // Snapshot Stage-2 histories ONLY when the opt-in disagreement guard is enabled,
-            // so extra windows pool Stage-2 + extra draws rather than discarding Stage-2 data.
+            let opt_in_guard_active =
+                guard_cfg.enabled && guard_cfg.max_extra_windows > 0 && c >= 2;
+            let neck_continuation_eligible = is_strictly_unimodal_scout(basins, pruned_basins)
+                && c >= 2
+                && dis_metrics.is_some_and(|dm| dm.max_rhat > 1.20)
+                && stage2_collapsed_step;
+            // Snapshot Stage-2 histories whenever either the opt-in disagreement guard or the
+            // collapsed-neck continuation loop can run, so extra windows pool Stage-2 + extra
+            // draws rather than discarding Stage-2 data.
             let (mut guard_pooled_pos, mut guard_pooled_grad) =
-                if guard_cfg.enabled && guard_cfg.max_extra_windows > 0 && c >= 2 {
+                if opt_in_guard_active || neck_continuation_eligible {
                     if let Some((ref r_pos, ref r_grad)) = np_refined_histories
                         && r_pos.len() >= 8
                     {
@@ -4372,7 +4552,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             // when `rhat > rhat_max || scale_ratio > scale_ratio_max`, run at most
             // `max_extra_windows` bounded adaptation windows, pooling Stage 2 + extra draws
             // and never downgrading an incumbent dense/plate metric before permanent freeze.
-            if guard_cfg.enabled && guard_cfg.max_extra_windows > 0 && c >= 2 {
+            if opt_in_guard_active {
                 let extra_steps = guard_cfg.extra_window_steps.max(32);
                 let min_extra_evals = (c as u64) * 32;
                 while warmup_extra_windows < guard_cfg.max_extra_windows
@@ -4422,6 +4602,9 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                     if budget.is_aborted() {
                         return aborted_output(diag);
                     }
+                    // Refresh `stage2_collapsed_step` before any step-size clamp so the
+                    // downstream neck continuation loop never sees stale Stage-2 step sizes.
+                    stage2_collapsed_step = has_collapsed_warmup_step(&states);
                     let extra_divs: u64 = ws_extra.iter().map(|w| w.stats.divergences).sum();
                     let extra_elig: u64 =
                         ws_extra.iter().map(|w| w.stats.eligible_transitions).sum();
@@ -4440,85 +4623,36 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                         })
                     });
 
-                    // Pool Stage-2 and extra-window draws so refitting never loses sample count.
-                    let (ex_pos, ex_grad) = collect_pooled_histories(&states, hist_cap);
-                    merge_pooled_histories(
+                    let outcome = refit_extra_window_pooled_metric(
+                        &states,
+                        &metric,
                         &mut guard_pooled_pos,
                         &mut guard_pooled_grad,
-                        ex_pos,
-                        ex_grad,
                         hist_cap,
-                    );
-
-                    let ex_old_ld = metric.log_det_inv_mass();
-                    let ex_old_dense = metric.has_dense();
-                    let ex_old_plate = metric.has_plate();
-                    let ex_old_rank = metric.rank();
-                    let pooled_diag = if guard_pooled_pos.len() >= 8 {
-                        fit_fisher_diagonal_from_history(
-                            &guard_pooled_pos,
-                            &guard_pooled_grad,
-                            metric.inv_mass_diag(),
-                        )
-                    } else {
-                        pooled_fisher_diag_with_incumbent(&states, d, Some(metric.inv_mass_diag()))
-                    };
-                    let (mut next_metric, next_alpha) = fit_metric_from_pooled_histories(
-                        &guard_pooled_pos,
-                        &guard_pooled_grad,
-                        &pooled_diag,
+                        best_metric_samples,
                         cfg.allow_dense_metric,
                         cfg.max_dense_dim,
                         corr_override,
                         max_rank_override,
                         plate_blocks,
                         &cfg.fisher_damping,
+                        symmetry_connected,
+                        s2_dis_sym,
                     );
-                    if symmetry_connected
-                        && cond_gaussian.is_none()
-                        && funnels.is_empty()
-                        && let Some(sym) = symmetry
-                    {
-                        next_metric = symmetrize_metric(
-                            next_metric,
-                            sym,
-                            cfg.allow_dense_metric,
-                            plate_blocks,
-                        );
+                    dis_metrics = outcome.dis_metrics;
+                    for st in &mut states {
+                        st.reset_adapter_after_reparam();
+                        st.clear_late_divergences();
                     }
-
-                    // Never downgrade an incumbent dense/plate metric or replace a metric
-                    // fitted on strictly more draws (e.g. under a short capped extra window).
-                    let would_downgrade = (ex_old_dense && !next_metric.has_dense())
-                        || (ex_old_plate && !next_metric.has_plate() && !next_metric.has_dense())
-                        || guard_pooled_pos.len() < best_metric_samples;
-                    if would_downgrade {
-                        dis_metrics = measure_warmup_disagreement(&states, s2_dis_sym, 1.0);
-                        for st in &mut states {
-                            st.reset_adapter_after_reparam();
-                            st.clear_late_divergences();
-                        }
-                    } else {
-                        let ex_scale =
-                            metric_scale_ratio(ex_old_ld, next_metric.log_det_inv_mass(), d);
-                        let ex_shift = ex_scale.max(ex_scale.recip());
-                        dis_metrics = measure_warmup_disagreement(&states, s2_dis_sym, ex_shift);
-                        let ex_struct_changed = ex_old_dense != next_metric.has_dense()
-                            || ex_old_plate != next_metric.has_plate()
-                            || (ex_old_rank == 0) != (next_metric.rank() == 0)
-                            || !(0.35..=3.0).contains(&ex_scale);
-                        metric = next_metric;
-                        best_metric_samples = guard_pooled_pos.len();
-                        if let Some(alpha) = next_alpha {
+                    if let Some((ex_scale, ex_struct_changed)) = outcome.refresh {
+                        metric = outcome.metric;
+                        best_metric_samples = outcome.best_metric_samples;
+                        if let Some(alpha) = outcome.fisher_alpha {
                             fisher_damping_active = true;
                             fisher_shrinkage_alpha = alpha;
                         } else {
                             fisher_damping_active = false;
                             fisher_shrinkage_alpha = 0.0;
-                        }
-                        for st in &mut states {
-                            st.reset_adapter_after_reparam();
-                            st.clear_late_divergences();
                         }
                         refresh_steps_across_chains(
                             &*target,
@@ -4530,6 +4664,137 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                             ex_struct_changed,
                             warm_seed,
                             40 + warmup_extra_windows as u64,
+                            &base_cfg,
+                            budget,
+                            warm_stop,
+                            warm_deadline,
+                            parallel,
+                        );
+                    }
+                }
+            }
+            // Pure-MCMC collapsed-neck warmup continuation (zero teleports, strictly warmup-only
+            // before metric freeze): when a strictly unimodal scout has both strong chain
+            // disagreement (`rhat > 1.20`) AND a collapsed-step chain (`min_eps < 0.25 * med_eps`),
+            // run up to 3 bounded WALNUTS adaptation windows (128 steps each) so a chain slowly
+            // climbing out of a high-curvature neck (e.g. Heywood `sigma -> 0` in hierarchical
+            // SEM) can escape naturally while dual averaging grows its step size, then pool
+            // histories and refit without downgrading any dense/plate incumbent metric before
+            // permanent freeze.
+            if is_strictly_unimodal_scout(basins, pruned_basins)
+                && c >= 2
+                && !warm_deadline.is_some_and(|dl| dl.passed())
+                && !budget.is_aborted()
+            {
+                const MAX_NECK_WINDOWS: usize = 3;
+                const NECK_WINDOW_STEPS: usize = 128;
+                let mut neck_wins = 0_usize;
+                let mut cfg_neck = cfg2.clone();
+                cfg_neck.enable_walnuts_microstep = true;
+                cfg_neck.walnuts_always_in_production = true;
+                cfg_neck.walnuts_max_halvings = if d > 200 { 2 } else { 3 };
+                cfg_neck.walnuts_delta_h = if d > 200 { 1.60 } else { 1.25 };
+                while neck_wins < MAX_NECK_WINDOWS
+                    && !warm_deadline.is_some_and(|dl| dl.passed())
+                    && !budget.is_aborted()
+                    && (uncapped || warm_stop.saturating_sub(budget.used()) >= (c as u64) * 64)
+                    && dis_metrics.is_some_and(|dm| dm.max_rhat > 1.20)
+                    && stage2_collapsed_step
+                {
+                    let prev_rhat = dis_metrics.map_or(f64::NAN, |dm| dm.max_rhat);
+                    let n_start = step_cursor;
+                    let n_end = n_start + NECK_WINDOW_STEPS;
+                    let allow_neck = if uncapped {
+                        u64::MAX
+                    } else {
+                        warm_stop.saturating_sub(budget.used()) / (c as u64).max(1)
+                    };
+                    let neck_seed = mix(warm_seed, 250, neck_wins as u64);
+                    let ws_neck = run_window_across_chains(
+                        &*target,
+                        cond_gaussian.as_ref(),
+                        &funnels,
+                        &mut states,
+                        &metric,
+                        n_start,
+                        n_end,
+                        n_start,
+                        n_end,
+                        n_start,
+                        neck_seed,
+                        &cfg_neck,
+                        budget,
+                        warm_stop,
+                        allow_neck,
+                        warm_deadline,
+                        parallel,
+                    );
+                    step_cursor = n_end;
+                    total_warmup_chain_transitions += window_completed_transitions(&ws_neck);
+                    neck_wins += 1;
+                    warmup_extra_windows += 1;
+                    if budget.is_aborted() {
+                        return aborted_output(diag);
+                    }
+                    stage2_collapsed_step = has_collapsed_warmup_step(&states);
+                    let neck_divs: u64 = ws_neck.iter().map(|w| w.stats.divergences).sum();
+                    let neck_elig: u64 = ws_neck.iter().map(|w| w.stats.eligible_transitions).sum();
+                    stage2_post_divs = stage2_post_divs.saturating_add(neck_divs);
+                    if divergences_escalate_exact(neck_divs, neck_elig) {
+                        stage2_rough = true;
+                    }
+                    trace::event(cfg.trace.as_ref(), "stage2_neck_continuation", || {
+                        serde_json::json!({
+                            "neck_window": neck_wins,
+                            "extra_window": warmup_extra_windows,
+                            "prev_rhat": prev_rhat,
+                            "transitions": ws_neck.iter().map(|w| w.stats.completed).collect::<Vec<_>>(),
+                            "divergences": neck_divs,
+                            "evals": ws_neck.iter().map(|w| w.evals).sum::<u64>(),
+                        })
+                    });
+
+                    let outcome = refit_extra_window_pooled_metric(
+                        &states,
+                        &metric,
+                        &mut guard_pooled_pos,
+                        &mut guard_pooled_grad,
+                        hist_cap,
+                        best_metric_samples,
+                        cfg.allow_dense_metric,
+                        cfg.max_dense_dim,
+                        corr_override,
+                        max_rank_override,
+                        plate_blocks,
+                        &cfg.fisher_damping,
+                        symmetry_connected,
+                        s2_dis_sym,
+                    );
+                    dis_metrics = outcome.dis_metrics;
+                    for st in &mut states {
+                        st.reset_adapter_after_reparam();
+                        st.clear_late_divergences();
+                    }
+                    if let Some((neck_scale, neck_struct_changed)) = outcome.refresh {
+                        metric = outcome.metric;
+                        best_metric_samples = outcome.best_metric_samples;
+                        if let Some(alpha) = outcome.fisher_alpha {
+                            fisher_damping_active = true;
+                            fisher_shrinkage_alpha = alpha;
+                        } else {
+                            fisher_damping_active = false;
+                            fisher_shrinkage_alpha = 0.0;
+                        }
+                        refresh_steps_across_chains(
+                            &*target,
+                            cond_gaussian.as_ref(),
+                            &funnels,
+                            &mut states,
+                            &metric,
+                            neck_scale,
+                            neck_struct_changed,
+                            warm_seed,
+                            60 + neck_wins as u64,
                             &base_cfg,
                             budget,
                             warm_stop,
@@ -4691,6 +4956,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             warm_deadline,
             parallel,
         );
+        step_cursor = stage3_end;
 
         if budget.is_aborted() {
             return aborted_output(diag);
@@ -4731,7 +4997,77 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         }
     }
 
-    clamp_pooled_step_sizes_after_refresh(&mut states);
+    let collapsed_s3 = clamp_post_stage3_step_sizes_upper(&mut states);
+    if !collapsed_s3.is_empty() {
+        for &(idx, eps_i, med_eps) in &collapsed_s3 {
+            diag.notes.push(format!(
+                "post-Stage-3 collapsed step size on chain {idx}: eps={eps_i:.3e} vs median={med_eps:.3e}"
+            ));
+        }
+        // If any chain collapsed below `1e-4` in Stage 3 without triggering Barrier 1/2 rescue,
+        // run a short warmup-only re-adaptation on just those collapsed chain(s) under
+        // `frozen_metric` (at their own current positions, never forcing eps up to `0.35 * median`),
+        // and explicitly warn/abstain if a chain still remains numerically frozen (`eps < 1e-6`).
+        let tiny_indices: Vec<usize> = collapsed_s3
+            .iter()
+            .filter_map(|&(idx, eps_i, _)| (eps_i < 1e-4).then_some(idx))
+            .collect();
+        if !tiny_indices.is_empty()
+            && !budget.is_aborted()
+            && !warm_deadline.is_some_and(|dl| dl.passed())
+        {
+            let re_start = step_cursor;
+            let re_end = re_start + 40;
+            let re_cfg = base_cfg.clone();
+            let allow_re = if uncapped {
+                u64::MAX
+            } else {
+                warm_stop.saturating_sub(budget.used()) / (tiny_indices.len() as u64).max(1)
+            };
+            for &idx in &tiny_indices {
+                let guard =
+                    LocalBudgetGuard::new(&*target, budget, warm_stop, allow_re, warm_deadline);
+                let mut eval =
+                    CascadeTargetEval::with_guard(&guard, cond_gaussian.as_ref(), &funnels);
+                let _ = adjust_step_size_after_metric_update_until(
+                    &mut states[idx],
+                    &mut eval,
+                    &frozen_metric,
+                    1.0,
+                    true,
+                    warm_seed,
+                    31,
+                    &re_cfg,
+                    || guard.exhausted(),
+                );
+                if let Ok(stats) = run_pooled_warmup_window_stats_until(
+                    &mut states[idx],
+                    &mut eval,
+                    &frozen_metric,
+                    re_start,
+                    re_end,
+                    re_start,
+                    re_start,
+                    re_start,
+                    warm_seed,
+                    &re_cfg,
+                    |_, _| {},
+                    || guard.exhausted(),
+                ) {
+                    total_warmup_chain_transitions += stats.completed;
+                }
+            }
+            let _ = clamp_post_stage3_step_sizes_upper(&mut states);
+            for &idx in &tiny_indices {
+                let post_eps = states[idx].final_step_size();
+                if !post_eps.is_finite() || post_eps < 1e-6 {
+                    diag.notes.push(format!(
+                        "chain {idx} remained numerically frozen after Stage-3 step-size re-adaptation (eps={post_eps:.3e})"
+                    ));
+                }
+            }
+        }
+    }
 
     // Bounded WALNUTS production policy (formally verified caps via `v06_effective_halving_cap`
     // and smooth disable via `v06_walnuts_smooth_disable`!).
@@ -4836,7 +5172,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             }
         }
         if any_rescaled {
-            clamp_pooled_step_sizes_after_refresh(&mut states);
+            let _ = clamp_post_stage3_step_sizes_upper(&mut states);
         }
     }
 
@@ -6390,5 +6726,344 @@ mod tests {
             "expected finite positive rescaled step_size, got {}",
             out.diagnostics.step_size
         );
+    }
+
+    #[test]
+    fn post_stage3_step_size_clamp_caps_upper_outliers_without_forcing_collapsed_chain_upward() {
+        struct IsoTarget4;
+        impl Target for IsoTarget4 {
+            fn dim(&self) -> usize {
+                4
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                -0.5 * x.iter().map(|v| v * v).sum::<f64>()
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                for (g, &v) in grad.iter_mut().zip(x) {
+                    *g = -v;
+                }
+                self.log_density(x)
+            }
+        }
+
+        let target = IsoTarget4;
+        let metric = LowRankDiagMetric::diagonal(&[1.0; 4]);
+        let cfg = NutsConfig::default();
+        let init = [0.0_f64; 4];
+        let starts: [&[f64]; 1] = [&init];
+        // Chain 0: healthy (0.26)
+        // Chain 1: healthy (0.28)
+        // Chain 2: tiny collapsed step (1e-6) — must NOT be forced upward and MUST be reported
+        // Chain 3: Opus P1 #2 adversarial case: `final_step_size() = 5.0` while `st.eps = 0.5`!
+        let eps_specs = [(0.26, 0.26), (0.28, 0.28), (1e-6, 1e-6), (5.0, 0.5)];
+        let mut states: Vec<PooledChainState> = eps_specs
+            .iter()
+            .enumerate()
+            .map(|(i, &(final_eps, cur_eps))| {
+                let mut eval = CascadeTargetEval::new(&target, None, &[]);
+                let mut st = init_pooled_chain_with_metric(
+                    &mut eval, 4, i as u32, 99, &cfg, &starts, &metric,
+                )
+                .expect("init");
+                // Advance 1 warmup step so `final_step_size()` reads `da.final_step_size()`
+                // independently of `st.eps`.
+                let _ = run_pooled_warmup_window_stats_until(
+                    &mut st,
+                    &mut eval,
+                    &metric,
+                    0,
+                    1,
+                    0,
+                    0,
+                    0,
+                    99,
+                    &cfg,
+                    |_, _| {},
+                    || false,
+                )
+                .expect("1 warmup step");
+                st.soft_recenter_step_size(final_eps);
+                st.eps = cur_eps;
+                st
+            })
+            .collect();
+        assert!(
+            (states[3].final_step_size() - 5.0).abs() < 1e-12
+                && (states[3].eps - 0.5).abs() < 1e-12,
+            "setup precondition: chain 3 must have final_step_size=5.0 and eps=0.5"
+        );
+
+        let collapsed = clamp_post_stage3_step_sizes_upper(&mut states);
+        let expected_med = (0.26_f64 * 0.28_f64).sqrt();
+        // Collapsed chain 2 (`eps = 1e-6`) MUST NOT be forced upward into 100% divergence, and
+        // MUST be returned in `collapsed` so Stage 3 triggers warmup re-adaptation / warning.
+        assert!(
+            (states[2].final_step_size() - 1e-6).abs() < 1e-12,
+            "post-Stage-3 clamp must never force a tiny collapsed step size upward: got {}",
+            states[2].final_step_size()
+        );
+        assert_eq!(
+            collapsed.len(),
+            1,
+            "expected exactly 1 collapsed chain reported, got {collapsed:?}"
+        );
+        assert_eq!(collapsed[0].0, 2);
+        assert!((collapsed[0].1 - 1e-6).abs() < 1e-12);
+        // Upper outlier chain 3 (`final_step_size = 5.0, st.eps = 0.5`) MUST be capped down to
+        // `3.0 * median_eps`, NOT bypassed by `min(final_step_size, st.eps) = 0.5`!
+        assert!(
+            (states[3].final_step_size() - 3.0 * expected_med).abs() < 1e-9,
+            "upper outlier (final=5.0, eps=0.5) must be capped to 3*median ({:.4}): got {}",
+            3.0 * expected_med,
+            states[3].final_step_size()
+        );
+        // Healthy chains 0 and 1 remain untouched.
+        assert!((states[0].final_step_size() - 0.26).abs() < 1e-12);
+        assert!((states[1].final_step_size() - 0.28).abs() < 1e-12);
+    }
+
+    #[test]
+    fn is_strictly_unimodal_scout_guards_empty_multimodal_and_converged_pruned() {
+        let mk_basin = |converged: bool| DiscoveredBasin {
+            mode: vec![0.0; 4],
+            diag_scale: vec![1.0; 4],
+            mode_lp: 0.0,
+            elbo: 0.0,
+            weight: 1.0,
+            hit_count: 1,
+            converged,
+            local_chol: None,
+        };
+        assert!(
+            !is_strictly_unimodal_scout(&[], &[]),
+            "empty surviving basins must fail closed"
+        );
+        assert!(
+            !is_strictly_unimodal_scout(&[mk_basin(true), mk_basin(true)], &[]),
+            "multiple surviving basins must fail closed"
+        );
+        assert!(
+            !is_strictly_unimodal_scout(&[mk_basin(true)], &[mk_basin(true)]),
+            "converged pruned basin must fail closed"
+        );
+        assert!(
+            is_strictly_unimodal_scout(&[mk_basin(true)], &[]),
+            "strictly single basin with no pruned basins passes"
+        );
+        assert!(
+            is_strictly_unimodal_scout(&[mk_basin(false)], &[mk_basin(false), mk_basin(false)]),
+            "single surviving basin with only unconverged tail stalls passes"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn neck_continuation_pooled_metric_refit_preserves_dense_incumbent_across_full_and_truncated_windows()
+     {
+        // Regression for Opus R5 Blocking #2: neck-continuation metric refit must pool Stage-2
+        // + neck-window histories AND preserve any dense incumbent metric (`!would_downgrade`) on
+        // both full 128-step windows (`d = 64, 90`, where `4 * 128 = 512` alone can be below the
+        // `6 * d` dense threshold at `d = 90`!) and budget/deadline-truncated windows (`0, 2, 8`
+        // steps).
+        struct IsoGauss(usize);
+        impl Target for IsoGauss {
+            fn dim(&self) -> usize {
+                self.0
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                -0.5 * x.iter().map(|v| v * v).sum::<f64>()
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                for (g, &v) in grad.iter_mut().zip(x) {
+                    *g = -v;
+                }
+                self.log_density(x)
+            }
+        }
+
+        let cfg = NutsConfig::default();
+        let damping = FisherDampingConfig::disabled();
+
+        for d in [64_usize, 90] {
+            let target = IsoGauss(d);
+            let hist_cap = cascade_hist_cap(d);
+            // Build a valid dense incumbent metric (correlated SPD factor L_inc = I + 0.05 subdiag).
+            let mut l_dense = vec![0.0_f64; d * d];
+            for i in 0..d {
+                l_dense[i * d + i] = 1.0;
+                if i > 0 {
+                    l_dense[i * d + (i - 1)] = 0.05;
+                }
+            }
+            let dense_incumbent = LowRankDiagMetric::from_dense_cholesky(&vec![1.0; d], &l_dense);
+            assert!(
+                dense_incumbent.has_dense(),
+                "setup precondition: incumbent must be dense at d={d}"
+            );
+
+            // Seed Stage-2 pooled history with `6 * d` synthetic draws (the dense threshold).
+            let mut rng = numenomics_core::rng::Substream::new(2026_0399, PhaseDomain::Pilot, 1, 0);
+            let stage2_n = (6 * d).min(hist_cap);
+            let mut stage2_pos = Vec::with_capacity(stage2_n);
+            let mut stage2_grad = Vec::with_capacity(stage2_n);
+            for _ in 0..stage2_n {
+                let mut x = vec![0.0_f64; d];
+                rng.fill_normal_f64(&mut x);
+                let g: Vec<f64> = x.iter().map(|&v| -v).collect();
+                stage2_pos.push(x);
+                stage2_grad.push(g);
+            }
+
+            // Test truncated windows (`0, 2, 8` steps) AND full 128-step windows (`128` steps).
+            for extra_steps in [0_usize, 2, 8, 128] {
+                let init = vec![0.0_f64; d];
+                let starts: [&[f64]; 1] = [&init];
+                let mut states: Vec<PooledChainState> = (0..4_u32)
+                    .map(|cid| {
+                        let mut eval = CascadeTargetEval::new(&target, None, &[]);
+                        let mut st = init_pooled_chain_with_metric(
+                            &mut eval,
+                            d,
+                            cid,
+                            77,
+                            &cfg,
+                            &starts,
+                            &dense_incumbent,
+                        )
+                        .expect("init");
+                        if extra_steps > 0 {
+                            let _ = run_pooled_warmup_window_stats_until(
+                                &mut st,
+                                &mut eval,
+                                &dense_incumbent,
+                                0,
+                                extra_steps,
+                                0,
+                                extra_steps,
+                                0,
+                                77,
+                                &cfg,
+                                |_, _| {},
+                                || false,
+                            )
+                            .expect("extra window");
+                        }
+                        st
+                    })
+                    .collect();
+
+                let mut pooled_pos = stage2_pos.clone();
+                let mut pooled_grad = stage2_grad.clone();
+                let outcome = refit_extra_window_pooled_metric(
+                    &states,
+                    &dense_incumbent,
+                    &mut pooled_pos,
+                    &mut pooled_grad,
+                    hist_cap,
+                    stage2_n,
+                    true,
+                    100,
+                    None,
+                    None,
+                    None,
+                    &damping,
+                    false,
+                    None,
+                );
+                assert!(
+                    outcome.metric.has_dense(),
+                    "dense incumbent at d={d} must NEVER be downgraded on extra_steps={extra_steps}"
+                );
+                assert!(
+                    outcome.best_metric_samples >= stage2_n,
+                    "pooled sample count at d={d}, extra_steps={extra_steps} must not shrink below Stage-2 ({stage2_n}): got {}",
+                    outcome.best_metric_samples
+                );
+
+                // Also test truncated window when pooled history is BELOW the dense threshold
+                // (`pooled_pos` empty, e.g. if `extra_steps` alone ran with `0, 2, 8` steps):
+                // `would_downgrade` must still protect the dense incumbent!
+                if extra_steps < 128 {
+                    let mut empty_pos = Vec::new();
+                    let mut empty_grad = Vec::new();
+                    let trunc_out = refit_extra_window_pooled_metric(
+                        &states,
+                        &dense_incumbent,
+                        &mut empty_pos,
+                        &mut empty_grad,
+                        hist_cap,
+                        stage2_n,
+                        true,
+                        100,
+                        None,
+                        None,
+                        None,
+                        &damping,
+                        false,
+                        None,
+                    );
+                    assert!(
+                        trunc_out.metric.has_dense() && trunc_out.refresh.is_none(),
+                        "truncated window (d={d}, extra_steps={extra_steps}) must preserve dense incumbent without refresh"
+                    );
+                }
+                for st in &mut states {
+                    st.reset_adapter_after_reparam();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn neck_continuation_step_collapse_recomputation_and_divergence_escalation() {
+        struct IsoTarget4;
+        impl Target for IsoTarget4 {
+            fn dim(&self) -> usize {
+                4
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                -0.5 * x.iter().map(|v| v * v).sum::<f64>()
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                for (g, &v) in grad.iter_mut().zip(x) {
+                    *g = -v;
+                }
+                self.log_density(x)
+            }
+        }
+
+        let target = IsoTarget4;
+        let metric = LowRankDiagMetric::diagonal(&[1.0; 4]);
+        let cfg = NutsConfig::default();
+        let init = [0.0_f64; 4];
+        let starts: [&[f64]; 1] = [&init];
+        let mut states: Vec<PooledChainState> = [0.28, 0.30, 0.02, 0.29]
+            .iter()
+            .enumerate()
+            .map(|(i, &eps)| {
+                let mut eval = CascadeTargetEval::new(&target, None, &[]);
+                let mut st = init_pooled_chain_with_metric(
+                    &mut eval, 4, i as u32, 99, &cfg, &starts, &metric,
+                )
+                .expect("init");
+                st.soft_recenter_step_size(eps);
+                st.eps = eps;
+                st
+            })
+            .collect();
+
+        // Initially chain 2 (`eps = 0.02 < 0.25 * 0.29`) triggers `has_collapsed_warmup_step`.
+        assert!(has_collapsed_warmup_step(&states));
+
+        // After an opt-in guard window resolves chain 2 (`eps = 0.27`), recomputing
+        // `has_collapsed_warmup_step` flips to `false` so the neck continuation loop is skipped.
+        states[2].soft_recenter_step_size(0.27);
+        states[2].eps = 0.27;
+        assert!(!has_collapsed_warmup_step(&states));
+
+        // Neck-window divergence accounting escalates `stage2_rough` when divergences occur
+        // (so smooth-disable and `OmelyanMn2` gates never treat a rough neck run as clean).
+        assert!(!divergences_escalate_exact(0, 512));
+        assert!(divergences_escalate_exact(12, 512));
     }
 }

@@ -976,9 +976,17 @@ fn probe_constant_hessian<T: Target + ?Sized>(
         }
 
         // Far-shell quadratic agreement & 3-point skew symmetry at dimension-scaled shells
-        // (`>= sqrt(d)` and `>= 2 * sqrt(d)` so probes always reach outside the typical set).
+        // spanning both the typical set (`>= sqrt(d)`, `>= 2 * sqrt(d)`) and far-outer shells
+        // (`>= 4.5 * sqrt(d)`, `>= 8 * sqrt(d)`), catching narrow-central-mode + broad-background
+        // Gaussian scale mixtures whose crossover radius `sqrt(2 d ln(sigma_broad / sigma_narrow))`
+        // exceeds `6.0` local SDs at `d = 4..8`.
         let r_typ = (d as f64).sqrt();
-        for shell in [3.0_f64.max(r_typ), 6.0_f64.max(2.0 * r_typ)] {
+        for shell in [
+            3.0_f64.max(r_typ),
+            6.0_f64.max(2.0 * r_typ),
+            12.0_f64.max(4.5 * r_typ),
+            24.0_f64.max(8.0 * r_typ),
+        ] {
             for j in 0..d {
                 x_p[j] = anchor[j] + shell * v[j];
                 x_m[j] = anchor[j] - shell * v[j];

@@ -3008,7 +3008,15 @@ fn fit_row(
     };
     let mut model = FrozenDplrHarmonic::isotropic(vec![0.0; d], 1.0).expect("unit model");
     let mut inits = chain_inits(ctx, if exact_whitened { 1.0 } else { 0.5 });
-    let cost = (config.window_len - 1) as u64;
+    let expected_cost = RowMhmcSampler::expected_evals_per_transition(&config, d, true);
+    let variable_cost = RowMhmcSampler::radial_window_active(&config, d, true);
+    // Add headroom when radial-scaling moves create variable per-transition evaluation cost so
+    // capped warmup budgets do not exhaust mid-window.
+    let cost = if variable_cost {
+        (expected_cost * 1.15).ceil().max(1.0) as u64
+    } else {
+        (config.window_len - 1).max(1) as u64
+    };
     let per_chain = ctx.warm_left() / ctx.chains() as u64;
     let n_warm = if exact_whitened {
         if per_chain >= 30 { 12 } else { 0 }
@@ -3036,7 +3044,9 @@ fn fit_row(
                 return (Vec::new(), 0.0, inits[c].clone());
             };
             let mut out = Vec::with_capacity(n_warm);
-            let mut moved = 0usize;
+            let mut moved_hmc = 0usize;
+            let mut done_hmc = 0usize;
+            let mut moved_all = 0usize;
             for t in 0..n_warm {
                 let mut rng = sampling::stream(
                     ctx.cfg.seed,
@@ -3051,10 +3061,21 @@ fn fit_row(
                     st = prev;
                     break;
                 }
-                moved += usize::from(tr.selected != tr.origin);
+                let did_move = usize::from(tr.selected != tr.origin);
+                moved_all += did_move;
+                if tr.is_full_hmc {
+                    moved_hmc += did_move;
+                    done_hmc += 1;
+                }
                 out.push(st.q.clone());
             }
-            let rate = moved as f64 / out.len().max(1) as f64;
+            // Tune HMC step size using only full-step HMC move rates (uncontaminated by radial
+            // scaling or fine `0.2 * h` moves), falling back to overall rate if none occurred.
+            let rate = if done_hmc > 0 {
+                moved_hmc as f64 / done_hmc as f64
+            } else {
+                moved_all as f64 / out.len().max(1) as f64
+            };
             (out, rate, st.q)
         });
         let rate = runs.iter().map(|r| r.1).sum::<f64>() / runs.len() as f64;
@@ -3080,7 +3101,8 @@ fn fit_row(
             let pre_dplr_rate = rate;
             let per_chain2 = ctx.warm_left() / ctx.chains() as u64;
             let n_probe = 16usize;
-            if per_chain2 >= 36 {
+            let min_retune_evals = ((n_probe as f64 * expected_cost * 1.25).ceil() as u64).max(36);
+            if per_chain2 >= min_retune_evals {
                 let runs2: Vec<(f64, Vec<f64>)> = ctx.map_chains(|c| {
                     let guard = BudgetedTarget::new(
                         ctx.target,
@@ -3100,7 +3122,9 @@ fn fit_row(
                     let Some(mut st) = RowState::new(&lt, inits[c].clone()) else {
                         return (0.0, inits[c].clone());
                     };
-                    let mut moved = 0usize;
+                    let mut moved_hmc = 0usize;
+                    let mut done_hmc = 0usize;
+                    let mut moved_all = 0usize;
                     let mut done = 0usize;
                     for t in 0..n_probe {
                         let mut rng = sampling::stream(
@@ -3116,10 +3140,19 @@ fn fit_row(
                             st = prev;
                             break;
                         }
-                        moved += usize::from(tr.selected != tr.origin);
+                        let did_move = usize::from(tr.selected != tr.origin);
+                        moved_all += did_move;
+                        if tr.is_full_hmc {
+                            moved_hmc += did_move;
+                            done_hmc += 1;
+                        }
                         done += 1;
                     }
-                    let rate = moved as f64 / done.max(1) as f64;
+                    let rate = if done_hmc > 0 {
+                        moved_hmc as f64 / done_hmc as f64
+                    } else {
+                        moved_all as f64 / done.max(1) as f64
+                    };
                     (rate, st.q)
                 });
                 let rate = runs2.iter().map(|r| r.0).sum::<f64>() / runs2.len() as f64;
@@ -4006,11 +4039,23 @@ fn sample_plan(
     let geo = &plan.geometry;
     match &plan.kernel {
         PlanKernel::Row { config, model } => {
-            let cost = (config.window_len - 1) as f64;
+            let cost = RowMhmcSampler::expected_evals_per_transition(config, geo.dim(), true);
+            let eval_headroom = if RowMhmcSampler::radial_window_active(config, geo.dim(), true) {
+                0.80
+            } else {
+                0.90
+            };
             let thin = if ctx.uncapped() {
                 1
             } else {
-                thin_for(allowance, n, cost, time_per_chain, secs_per_eval, 0.90)
+                thin_for(
+                    allowance,
+                    n,
+                    cost,
+                    time_per_chain,
+                    secs_per_eval,
+                    eval_headroom,
+                )
             };
             diag.thin = thin;
             ctx.map_chains(|k| {
