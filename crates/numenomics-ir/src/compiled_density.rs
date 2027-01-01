@@ -908,6 +908,9 @@ impl CompiledDensity {
                 t.atoms.scatter_add(adj, ta, k);
             }
         }
+        if !lp.is_finite() && self.program.has_failed_pos_finite_guard(vals) {
+            return ObjectiveOutcome::Done(ObjectiveResult::OutsideSupport);
+        }
         for g in &self.gaussians {
             let sigma = g.sigma.map_or(1.0, |s| vals[s as usize]);
             if !(sigma > 0.0 && sigma.is_finite()) {
@@ -1017,6 +1020,8 @@ impl CompiledDensity {
         }
         ObjectiveOutcome::Done(if lp.is_finite() {
             ObjectiveResult::Finite(lp)
+        } else if self.program.has_failed_pos_finite_guard(vals) {
+            ObjectiveResult::OutsideSupport
         } else {
             ObjectiveResult::NonFinite
         })
@@ -5185,5 +5190,145 @@ mod tests {
             "non-Gaussian overflow grad with valid finite inputs must return None for graph fallback"
         );
         assert_eq!(g_ov, [0.0]);
+    }
+
+    #[test]
+    fn single_row_gaussian_sigma_underflow_assert_pos_finite_returns_some_neginf() {
+        use crate::planner::{PlannerConfig, compile as plan_compile};
+
+        // Astra R2: a single-row Gaussian scale (`g.rows.len() == 1`) lowers its domain guard
+        // via `UnOp::AssertPosFinite` in `self.linear`. When `sigma = exp(-1000)` underflows to
+        // `0.0` (or `exp(1000)` overflows to `+inf`), `eval_log_density[_grad]_with_gaussian_marginals`
+        // must classify it as `OutsideSupport` and return `Some(-inf)` (with zero grad), NOT `None`;
+        // while genuine arithmetic overflow on a valid positive-finite `sigma` still returns `None`.
+        let mut fg = FactorGraph::new();
+        fg.add_block("b", VarType::Continuous, &[], false).unwrap();
+        fg.add_block("log_sigma", VarType::Continuous, &[], false)
+            .unwrap();
+        fg.add_block("z", VarType::Continuous, &[], false).unwrap();
+        fg.add_factor("b_prior", FactorKind::StdNormal, &[Expr::slot(0)])
+            .unwrap();
+        fg.add_factor(
+            "b_bern",
+            FactorKind::BernoulliLogit { y: true },
+            &[Expr::slot(0)],
+        )
+        .unwrap();
+        fg.add_factor("ls_prior", FactorKind::StdNormal, &[Expr::slot(1)])
+            .unwrap();
+        fg.add_factor("z_prior", FactorKind::StdNormal, &[Expr::slot(2)])
+            .unwrap();
+        let sigma = Expr::slot(1).exp();
+        // Single non-marginal Gaussian row sharing `sigma` (exercises `g.rows.len() == 1`
+        // `AssertPosFinite` lowering), plus one eliminated `z` row (`GaussianMarginal`).
+        fg.add_factor(
+            "obs_single",
+            FactorKind::Normal,
+            &[Expr::c(1.0), Expr::slot(0), sigma.clone()],
+        )
+        .unwrap();
+        fg.add_factor(
+            "obs_z",
+            FactorKind::Normal,
+            &[Expr::c(0.0), Expr::slot(2), sigma],
+        )
+        .unwrap();
+
+        let plan = plan_compile(&fg, &PlannerConfig::default()).expect("plan");
+        let red = plan.reduced();
+        assert_eq!(red.dim(), 2);
+        let gm_indices: Vec<usize> = red
+            .factors()
+            .iter()
+            .enumerate()
+            .filter_map(|(fi, f)| matches!(f.kind, FactorKind::GaussianMarginal(_)).then_some(fi))
+            .collect();
+        assert_eq!(gm_indices.len(), 1);
+
+        let cd_non_gm = CompiledDensity::compile_non_gaussian_marginals(red).expect("compile");
+        assert!(
+            cd_non_gm.gaussians.iter().all(|g| g.sigma.is_none()),
+            "single-row Gaussian should lower via self.linear + AssertPosFinite, not self.gaussians"
+        );
+
+        let mut sc = DensityScratch::default();
+
+        // Interior point: exact parity with reference reduced graph.
+        let interior = [0.25, 0.0];
+        let mut g_ref = [0.0; 2];
+        let lp_ref = red
+            .eval_log_density_grad(&interior, &mut g_ref)
+            .expect("ref interior");
+        let mut g_int = [f64::NAN; 2];
+        let lp_int = cd_non_gm
+            .eval_log_density_grad_with_gaussian_marginals(
+                red,
+                &gm_indices,
+                &interior,
+                &mut g_int,
+                &mut sc,
+            )
+            .expect("interior Some");
+        assert!((lp_int - lp_ref).abs() <= 1e-12 * lp_ref.abs().max(1.0));
+        for j in 0..2 {
+            assert!((g_int[j] - g_ref[j]).abs() <= 1e-12 * g_ref[j].abs().max(1.0));
+        }
+
+        // Underflowed `sigma = exp(-1000) == 0.0` and overflowed `sigma = exp(1000) == +inf`:
+        // MUST return `Some(-inf)` with zero grad (NOT `None`).
+        for bad_log_sigma in [-1_000.0_f64, 1_000.0_f64] {
+            let theta = [0.0, bad_log_sigma];
+            assert_eq!(
+                cd_non_gm.eval_log_density_with_gaussian_marginals(
+                    red,
+                    &gm_indices,
+                    &theta,
+                    &mut sc
+                ),
+                Some(f64::NEG_INFINITY),
+                "single-row sigma=exp({bad_log_sigma}) must return Some(-inf)"
+            );
+            let mut g_bad = [99.0; 2];
+            assert_eq!(
+                cd_non_gm.eval_log_density_grad_with_gaussian_marginals(
+                    red,
+                    &gm_indices,
+                    &theta,
+                    &mut g_bad,
+                    &mut sc
+                ),
+                Some(f64::NEG_INFINITY),
+                "single-row grad sigma=exp({bad_log_sigma}) must return Some(-inf)"
+            );
+            assert_eq!(g_bad, [0.0; 2]);
+        }
+
+        // Genuine arithmetic overflow on a valid positive-finite scale (`sigma = 1e-200`,
+        // `y - b = 1.0` -> `z = 1e200`, `z^2 = +inf`, `AssertPosFinite(1e-200) == 0.0`):
+        // MUST still return `None` for clean fallback, NOT `Some(-inf)`.
+        let valid_overflow = [0.0, 1e-200_f64.ln()];
+        assert_eq!(
+            cd_non_gm.eval_log_density_with_gaussian_marginals(
+                red,
+                &gm_indices,
+                &valid_overflow,
+                &mut sc
+            ),
+            None,
+            "arithmetic overflow with valid positive-finite sigma must return None"
+        );
+        let mut g_ov_sig = [7.0; 2];
+        assert_eq!(
+            cd_non_gm.eval_log_density_grad_with_gaussian_marginals(
+                red,
+                &gm_indices,
+                &valid_overflow,
+                &mut g_ov_sig,
+                &mut sc
+            ),
+            None,
+            "arithmetic overflow grad with valid positive-finite sigma must return None"
+        );
+        assert_eq!(g_ov_sig, [0.0; 2]);
     }
 }
