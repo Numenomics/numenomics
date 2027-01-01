@@ -101,12 +101,34 @@ impl TrainRobustScaler {
     pub fn transform_to_f32(&self, y: &[f64], n_rows: usize) -> Vec<f32> {
         let d = self.dim();
         assert_eq!(y.len(), n_rows * d, "y length must equal n_rows * dim");
+        let max_asinh = f64::MAX.asinh();
         let mut out = Vec::with_capacity(y.len());
         for i in 0..n_rows {
             for j in 0..d {
                 let raw = y[i * d + j];
                 let z = if raw.is_finite() {
-                    ((raw - self.medians[j]) / self.scales[j]).asinh()
+                    let med = self.medians[j];
+                    let sc = self.scales[j];
+                    let diff = raw - med;
+                    let ratio = if diff.is_finite() {
+                        diff / sc
+                    } else {
+                        // Overflow-safe half-scaled fallback (e.g. `f64::MAX - (-f64::MAX)`)
+                        let half_diff = 0.5 * raw - 0.5 * med;
+                        if sc >= 2.0 {
+                            half_diff / (0.5 * sc)
+                        } else {
+                            let sgn = if half_diff >= 0.0 { 1.0 } else { -1.0 };
+                            sgn * f64::INFINITY
+                        }
+                    };
+                    if ratio.is_finite() {
+                        ratio.asinh()
+                    } else if ratio.is_sign_positive() {
+                        max_asinh
+                    } else {
+                        -max_asinh
+                    }
                 } else {
                     0.0
                 };
@@ -131,12 +153,23 @@ pub fn proximal_group_soft_threshold(w: Tensor<2>, threshold: f32) -> Tensor<2> 
         return w;
     }
     let [rows, cols] = w.dims();
-    // Column L2 norms: `[1, D_in]`
-    let col_norm_sq = (w.clone() * w.clone()).sum_dim(0);
-    let col_norm = col_norm_sq.sqrt();
-    let safe_norm = col_norm.clone().clamp_min(1e-12);
-    // `shrink = max(0, (||w_j|| - threshold) / ||w_j||)` — exact 0 whenever `||w_j|| <= threshold`
-    let shrink = (col_norm.sub_scalar(threshold)).clamp_min(0.0) / safe_norm;
+    let device = w.device();
+    // Scale-normalized column L2 norm prevents `x^2` overflow on large weights (e.g. `1e20_f32`)
+    // and avoids denominator-floor distortion on tiny nonzero columns (`1e-15_f32`).
+    let col_max = w.clone().abs().max_dim(0); // [1, D_in]
+    let is_zero = col_max.clone().lower_equal_scalar(0.0);
+    let ones_row = Tensor::<2>::ones([1, cols], &device);
+    let zeros_row = Tensor::<2>::zeros([1, cols], &device);
+    let safe_max = col_max.mask_where(is_zero.clone(), ones_row);
+    let w_scaled = w.clone() / safe_max.clone().expand([rows, cols]);
+    let scaled_norm = (w_scaled.clone() * w_scaled).sum_dim(0).sqrt(); // >= 1.0 on nonzero cols
+    // `shrink = max(0, 1 - (threshold / safe_max) / scaled_norm)`, zeroed on empty columns
+    let ratio = safe_max.recip().mul_scalar(threshold) / scaled_norm;
+    let shrink = ratio
+        .neg()
+        .add_scalar(1.0)
+        .clamp_min(0.0)
+        .mask_where(is_zero, zeros_row);
     let shrink_2d = shrink.expand([rows, cols]);
     w * shrink_2d
 }
@@ -185,27 +218,50 @@ mod tests {
         assert!(z.iter().all(|v| v.is_finite()));
         // 1e9 outlier smoothly compressed to ~asinh(1e9) ≈ 21.4 (finite, bounded!)
         assert!(z[1].abs() < 30.0 && z[dim + 1].abs() < 30.0);
+
+        // Extreme finite subtraction overflow (`f64::MAX - (-f64::MAX)`) must stay finite!
+        let ext_scaler = TrainRobustScaler::fit_train_only(&[-f64::MAX], 1, 1);
+        let z_ext = ext_scaler.transform_to_f32(&[f64::MAX], 1);
+        assert!(
+            z_ext[0].is_finite() && z_ext[0] > 0.0,
+            "overflowed extreme transform: {z_ext:?}"
+        );
     }
 
     #[test]
     fn proximal_group_soft_threshold_zeros_weak_columns_and_shrinks_strong_columns() {
         let dev = Device::default();
-        // Shape [2, 3]: col 0 norm = 5.0, col 1 norm = 0.5 (<= 1.0 -> exact 0), col 2 norm = 0.0 (no NaN)
-        let w_vals = [3.0_f32, 0.3, 0.0, 4.0, 0.4, 0.0];
-        let w = Tensor::<1>::from_floats(w_vals.as_slice(), &dev).reshape([2, 3]);
-        let shrunk: Vec<f32> = proximal_group_soft_threshold(w, 1.0)
+        // Shape [2, 5]: col 0 norm=5.0, col 1 norm=0.5 (<=1 -> 0), col 2 norm=0,
+        // col 3 huge (1e20 -> no square overflow!), col 4 tiny (3e-15, 4e-15, norm=5e-15 > 1e-15).
+        let w_vals = [3.0_f32, 0.3, 0.0, 3e20, 3e-15, 4.0, 0.4, 0.0, 4e20, 4e-15];
+        let w = Tensor::<1>::from_floats(w_vals.as_slice(), &dev).reshape([2, 5]);
+        let shrunk: Vec<f32> = proximal_group_soft_threshold(w.clone(), 1.0)
             .into_data()
             .try_to_vec()
             .unwrap();
-        assert!(shrunk.iter().all(|v| v.is_finite()));
+        assert!(
+            shrunk.iter().all(|v| v.is_finite()),
+            "non-finite shrinkage: {shrunk:?}"
+        );
         // Col 0 scaled by (5 - 1)/5 = 0.8 -> [2.4, 3.2]
         assert!((shrunk[0] - 2.4).abs() < 1e-5);
-        assert!((shrunk[3] - 3.2).abs() < 1e-5);
+        assert!((shrunk[5] - 3.2).abs() < 1e-5);
         // Col 1 (norm 0.5 <= 1.0) -> exact 0
         assert_eq!(shrunk[1], 0.0);
-        assert_eq!(shrunk[4], 0.0);
+        assert_eq!(shrunk[6], 0.0);
         // Col 2 (zero norm) -> exact 0 (no 0/0 NaN)
         assert_eq!(shrunk[2], 0.0);
-        assert_eq!(shrunk[5], 0.0);
+        assert_eq!(shrunk[7], 0.0);
+        // Col 3 (1e20 scale) stays finite and essentially unchanged under threshold 1.0
+        assert!((shrunk[3] - 3e20).abs() / 3e20 < 1e-6);
+        assert!((shrunk[8] - 4e20).abs() / 4e20 < 1e-6);
+
+        // Tiny nonzero column with tiny threshold (`1e-15`) shrinks accurately without floor distortion
+        let shrunk_tiny: Vec<f32> = proximal_group_soft_threshold(w, 1e-15)
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+        assert!((shrunk_tiny[4] - 2.4e-15).abs() < 1e-19);
+        assert!((shrunk_tiny[9] - 3.2e-15).abs() < 1e-19);
     }
 }

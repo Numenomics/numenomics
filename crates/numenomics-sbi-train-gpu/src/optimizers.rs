@@ -254,7 +254,12 @@ where
     let init_val = val_inner_score(initial_params);
     let mut best_params = initial_params.to_vec();
     let mut best_val = init_val;
-    if n == 0 || cfg.max_iters == 0 || !init_val.is_finite() {
+    if n == 0
+        || cfg.max_iters == 0
+        || !init_val.is_finite()
+        || !(cfg.armijo_c1.is_finite() && cfg.armijo_c1 > 0.0 && cfg.armijo_c1 < 1.0)
+        || !(cfg.min_val_improve.is_finite() && cfg.min_val_improve >= 0.0)
+    {
         return GuardedLbfgsOutcome {
             best_params,
             initial_val_score: init_val,
@@ -283,6 +288,7 @@ where
 
     let mut steps_taken = 0_usize;
     let mut best_step = 0_usize;
+    let mut patience_ref = init_val;
     let mut no_improve = 0_usize;
 
     let dot = |a: &[f64], b: &[f64]| -> f64 { a.iter().zip(b.iter()).map(|(u, v)| u * v).sum() };
@@ -388,10 +394,16 @@ where
         steps_taken += 1;
 
         let val_score = val_inner_score(&x);
-        if val_score.is_finite() && val_score > best_val + cfg.min_val_improve {
+        // Track the strict best finite iterate independently of patience thresholding so
+        // every genuine improvement is retained and a worse score can never replace the incumbent.
+        if val_score.is_finite() && val_score > best_val {
             best_val = val_score;
             best_params.clone_from(&x);
             best_step = steps_taken;
+        }
+        let rel_thresh = cfg.min_val_improve * (1.0 + patience_ref.abs());
+        if val_score.is_finite() && val_score > patience_ref + rel_thresh {
+            patience_ref = val_score;
             no_improve = 0;
         } else {
             no_improve += 1;
@@ -587,5 +599,48 @@ mod tests {
         assert!(out_rb.steps_taken <= 2);
         assert!((out_rb.best_val_score - out_rb.initial_val_score).abs() < 1e-12);
         assert_eq!(out_rb.best_params, vec![0.0, 0.0]);
+
+        // 3. Invalid config (non-finite / out-of-range armijo_c1 or negative min_val_improve) fails closed.
+        for bad_cfg in [
+            GuardedLbfgsConfig {
+                armijo_c1: f64::NEG_INFINITY,
+                ..GuardedLbfgsConfig::default()
+            },
+            GuardedLbfgsConfig {
+                armijo_c1: 0.0,
+                ..GuardedLbfgsConfig::default()
+            },
+            GuardedLbfgsConfig {
+                armijo_c1: 1.0,
+                ..GuardedLbfgsConfig::default()
+            },
+            GuardedLbfgsConfig {
+                min_val_improve: -1.0,
+                ..GuardedLbfgsConfig::default()
+            },
+            GuardedLbfgsConfig {
+                min_val_improve: f64::NAN,
+                ..GuardedLbfgsConfig::default()
+            },
+        ] {
+            let res = guarded_val_inner_lbfgs_polish(
+                &[1.0_f64],
+                &bad_cfg,
+                |x| (0.5 * x[0] * x[0], vec![x[0]]),
+                |x| -x[0] * x[0],
+            );
+            assert_eq!(res.steps_taken, 0);
+            assert_eq!(res.best_params, vec![1.0]);
+        }
+
+        // 4. Genuine small improvement (< 1e-6) is still retained as best_params.
+        let out_small = guarded_val_inner_lbfgs_polish(
+            &[1e-4_f64],
+            &GuardedLbfgsConfig::default(),
+            |x| (0.5 * x[0] * x[0], vec![x[0]]),
+            |x| -x[0] * x[0],
+        );
+        assert!(out_small.best_val_score > out_small.initial_val_score);
+        assert!(out_small.best_params[0].abs() < 1e-4);
     }
 }
