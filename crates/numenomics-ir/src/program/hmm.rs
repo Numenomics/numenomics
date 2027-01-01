@@ -414,18 +414,6 @@ impl ProgramBuilder {
             node => self.operands(node).iter().copied().for_each(f),
         }
     }
-
-    /// Nodes that `from` depend on, themselves included, without looking behind `stop`.
-    fn reachable(&self, from: impl Iterator<Item = u32>, stop: impl Fn(u32) -> bool) -> Vec<bool> {
-        let mut seen = vec![false; self.tape.nodes.len()];
-        from.for_each(|r| seen[r as usize] = true);
-        for i in (0..seen.len()).rev() {
-            if seen[i] && !stop(node_id(i)) {
-                self.for_each_operand(node_id(i), |a| seen[a as usize] = true);
-            }
-        }
-        seen
-    }
 }
 
 #[cfg(test)]
