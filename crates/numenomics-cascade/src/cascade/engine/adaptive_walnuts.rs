@@ -812,8 +812,7 @@ fn fit_cascade_metric_with_damping(
     // full `d x d` dense covariance with between-mode variance. Defer cleanly to `BdLr` so the
     // per-coordinate geometric-mean Fisher diagonal is preserved and only Fisher-coherent
     // off-diagonal structure is installed.
-    let eff_allow_dense =
-        allow_dense && !(dim >= 32 && window_lp_rhat(states).is_some_and(|rh| rh > 1.25));
+    let eff_allow_dense = allow_dense && !defer_dense_for_window_lp_disagreement(dim, states);
     fit_metric_from_pooled_histories(
         &pos,
         &grad,
@@ -1024,7 +1023,12 @@ fn eps_is_aligned(states: &[PooledChainState]) -> bool {
 }
 
 /// Compute across-chain split-Rhat on the recent window log-densities, or `None` if fewer
-/// than 2 chains / 16 finite samples are available.
+/// than 2 chains / 16 finite samples are available or if the statistic is undefined (`NaN`,
+/// e.g. identical constant chains).
+///
+/// Preserves `+inf` returned by `numenomics-diag` for distinct constant chains (e.g. chains
+/// stuck at different log-density levels) so severe-disagreement guards (`> 1.25`) treat
+/// distinct frozen chains as maximally disagreeing rather than silently skipping deferral.
 fn window_lp_rhat(states: &[PooledChainState]) -> Option<f64> {
     let n_chains = states.len();
     if n_chains < 2 {
@@ -1044,7 +1048,15 @@ fn window_lp_rhat(states: &[PooledChainState]) -> Option<f64> {
     }
     let mut ws = numenomics_diag::DiagnosticWorkspace::new(n_chains, min_len);
     let rhat = ws.compute_rhat_contiguous(&flat, n_chains, min_len).value;
-    rhat.is_finite().then_some(rhat)
+    (rhat.is_finite() || (rhat.is_infinite() && rhat.is_sign_positive())).then_some(rhat)
+}
+
+/// Whether current-window cross-chain log-density disagreement is severe (`rhat > 1.25`,
+/// including `+inf` for distinct constant chains) at `dim >= 32`, deferring dense promotion to
+/// structured `BdLr`.
+#[inline]
+fn defer_dense_for_window_lp_disagreement(dim: usize, states: &[PooledChainState]) -> bool {
+    dim >= 32 && window_lp_rhat(states).is_some_and(|rh| rh > 1.25)
 }
 
 /// Check whether across-chain split-Rhat on the recent window log-densities is clean (`<= 1.05`).
@@ -1546,11 +1558,12 @@ fn refit_extra_window_pooled_metric(
     } else {
         pooled_fisher_diag_with_incumbent(states, d, Some(incumbent.inv_mass_diag()))
     };
+    let eff_allow_dense = allow_dense_metric && !defer_dense_for_window_lp_disagreement(d, states);
     let (mut next_metric, next_alpha) = fit_metric_from_pooled_histories(
         pooled_pos,
         pooled_grad,
         &pooled_diag,
-        allow_dense_metric,
+        eff_allow_dense,
         max_dense_dim,
         corr_override,
         max_rank_override,
@@ -1558,7 +1571,7 @@ fn refit_extra_window_pooled_metric(
         fisher_damping,
     );
     if symmetry_connected && let Some(s) = sym {
-        next_metric = symmetrize_metric(next_metric, s, allow_dense_metric, plate_blocks);
+        next_metric = symmetrize_metric(next_metric, s, eff_allow_dense, plate_blocks);
     }
 
     let would_downgrade = (old_dense && !next_metric.has_dense())
@@ -2873,7 +2886,8 @@ impl BasinWeighPlan<'_> {
 }
 
 /// The scouted basins to weigh before the chains commit to any, or [`BasinWeighPlan::SingleMode`]
-/// if the scout (plus constructive uphill deduplication) showed that there is only one.
+/// if the scout (plus finite-chord uphill deduplication of unconverged stalls) leaves a single
+/// converged mode.
 ///
 /// Pruned ones take part if they converged. The others are stalls in the tail, which every
 /// heavy-tailed target has. A start that found no mode does not show which basin it is in, so it
@@ -2881,12 +2895,12 @@ impl BasinWeighPlan<'_> {
 /// found one, that bound is one, and a single candidate is no sign of a single basin.
 /// `reaches_a_mode` tells whether such a candidate only ran out of evaluations.
 ///
-/// When multiple candidates exist alongside at least one converged anchor, `same_basin_as_anchor`
-/// checks whether a secondary candidate (an unconverged curved-ridge stall or a collapsed-scale
-/// funnel-wall stop) constructively ascends uphill into an existing converged anchor without
-/// crossing a barrier. Provably-connected duplicates collapse into that anchor so unimodal
-/// funnels do not burn explorer sweeps; genuinely separated modes and unbounded funnels never
-/// merge and remain intact for certified [`explore_basins`] weighing.
+/// Distinct **converged** scout basins are NEVER merged or dropped here. Only **unconverged**
+/// stalls are tested via `same_basin_as_anchor` against existing converged anchors (ordered
+/// internally by `mode_lp` descending for testing only). Surviving candidates are always returned
+/// in the original survivor-first, mass-ranked order (`kept` followed by converged `pruned`) so
+/// downstream `MAX_SCOUTED` truncation never evicts a broad high-mass mode behind narrow
+/// high-density traps.
 fn basins_to_weigh<'a>(
     kept: &'a [DiscoveredBasin],
     pruned: &'a [DiscoveredBasin],
@@ -2908,32 +2922,20 @@ fn basins_to_weigh<'a>(
             BasinWeighPlan::Explore(scouted)
         };
     }
-    // Check if there is at least one converged anchor; if so, deduplicate secondary candidates
-    // that constructively ascend uphill into an existing converged anchor.
-    let mut converged_order: Vec<usize> = scouted
-        .iter()
-        .enumerate()
-        .filter_map(|(i, b)| b.converged.then_some(i))
-        .collect();
-    if converged_order.is_empty() {
+    // Collect converged anchors (sorted internally by `mode_lp` descending for testing order only).
+    // Distinct converged scout basins are never merged here; only unconverged stalls are tested.
+    let mut anchors: Vec<&'a DiscoveredBasin> =
+        scouted.iter().copied().filter(|b| b.converged).collect();
+    if anchors.is_empty() {
         return BasinWeighPlan::Explore(scouted);
     }
-    converged_order.sort_by(|&a, &b| scouted[b].mode_lp.total_cmp(&scouted[a].mode_lp));
-    let mut anchors: Vec<&'a DiscoveredBasin> = Vec::with_capacity(converged_order.len());
+    anchors.sort_by(|a, b| b.mode_lp.total_cmp(&a.mode_lp));
+
+    // Preserve the original survivor-first, mass-ranked order of `scouted` so `MAX_SCOUTED`
+    // truncation in `explore_basins` never evicts a broad high-mass mode behind narrow traps.
     let mut surviving: Vec<&'a DiscoveredBasin> = Vec::with_capacity(scouted.len());
-    for idx in converged_order {
-        let cand = scouted[idx];
-        if anchors.iter().any(|&a| same_basin_as_anchor(cand, a)) {
-            continue;
-        }
-        anchors.push(cand);
-        surviving.push(cand);
-    }
-    for cand in &scouted {
-        if cand.converged {
-            continue;
-        }
-        if anchors.iter().any(|&a| same_basin_as_anchor(cand, a)) {
+    for &cand in &scouted {
+        if !cand.converged && anchors.iter().any(|&a| same_basin_as_anchor(cand, a)) {
             continue;
         }
         surviving.push(cand);
@@ -7248,11 +7250,39 @@ mod tests {
         let one_unconv = [mk(false)];
         let two_conv = [mk(true), mk(true)];
 
-        // Static default eligibility remains capped at MAX_EXPLORED_DIM (80).
+        // Static schedule tiers agree with runtime eligibility across all dimensions:
+        // 0 or > 128 => Never, 1..=80 => Unconditional, 81..=128 => ConditionalMultimodal.
+        use crate::cascade::engine::BasinExplorationSchedule;
+        assert_eq!(
+            CascadeConfig::basin_exploration_schedule(0),
+            BasinExplorationSchedule::Never
+        );
+        assert_eq!(
+            CascadeConfig::basin_exploration_schedule(80),
+            BasinExplorationSchedule::Unconditional
+        );
+        assert_eq!(
+            CascadeConfig::basin_exploration_schedule(81),
+            BasinExplorationSchedule::ConditionalMultimodal
+        );
+        assert_eq!(
+            CascadeConfig::basin_exploration_schedule(92),
+            BasinExplorationSchedule::ConditionalMultimodal
+        );
+        assert_eq!(
+            CascadeConfig::basin_exploration_schedule(128),
+            BasinExplorationSchedule::ConditionalMultimodal
+        );
+        assert_eq!(
+            CascadeConfig::basin_exploration_schedule(129),
+            BasinExplorationSchedule::Never
+        );
         assert!(!CascadeConfig::basin_exploration_eligible(0));
         assert!(CascadeConfig::basin_exploration_eligible(80));
-        assert!(!CascadeConfig::basin_exploration_eligible(81));
-        assert!(!CascadeConfig::basin_exploration_eligible(92));
+        assert!(CascadeConfig::basin_exploration_eligible(81));
+        assert!(CascadeConfig::basin_exploration_eligible(92));
+        assert!(CascadeConfig::basin_exploration_eligible(128));
+        assert!(!CascadeConfig::basin_exploration_eligible(129));
 
         // Unimodal high-D targets in (80, 128] pay zero basin-exploration overhead.
         for d in [81, 92, 100, 128] {
@@ -7591,6 +7621,99 @@ mod tests {
             !m_dis.has_dense() && alpha_dis.is_none(),
             "chains with bimodal lp disagreement must defer cleanly to BdLr"
         );
+
+        // 4. Distinct constant chains return `+inf` R-hat (not `None`), which must still trigger
+        //    dense deferral, while identical constant chains remain undefined (`None`).
+        // 5. Extra-window / neck-continuation pooled refit (`refit_extra_window_pooled_metric`)
+        //    must honor the same current-window `window_lp_rhat > 1.25` (including `+inf`) gate:
+        //    cannot prematurely upgrade a deferred `BdLr` incumbent to `Dense` while disagreement
+        //    remains severe, and upgrades cleanly to `Dense` once disagreement resolves.
+        let mut pooled_pos_40: Vec<Vec<f64>> = Vec::with_capacity(320);
+        let mut pooled_grad_40: Vec<Vec<f64>> = Vec::with_capacity(320);
+        let rho40 = 0.7_f64;
+        let sp40 = (1.0 - rho40 * rho40).sqrt();
+        for _ in 0..320 {
+            let mut z = vec![0.0_f64; 40];
+            for v in &mut z {
+                *v = rng.normal_f64();
+            }
+            let mut x = z.clone();
+            let mut g = vec![0.0_f64; 40];
+            for k in (0..40).step_by(2) {
+                x[k] = z[k];
+                x[k + 1] = rho40 * z[k] + sp40 * z[k + 1];
+                let inv_det = (1.0 - rho40 * rho40).recip();
+                g[k] = -(x[k] - rho40 * x[k + 1]) * inv_det;
+                g[k + 1] = -(x[k + 1] - rho40 * x[k]) * inv_det;
+            }
+            pooled_pos_40.push(x);
+            pooled_grad_40.push(g);
+        }
+        let saved_bimodal_lps: Vec<Vec<f64>> =
+            states40.iter().map(|s| s.window_lps.clone()).collect();
+
+        let mut p_dis = pooled_pos_40.clone();
+        let mut g_dis = pooled_grad_40.clone();
+        let out_dis = refit_extra_window_pooled_metric(
+            &states40, &m40, &mut p_dis, &mut g_dis, 2048, 0, true, 160, None, None, None,
+            &damping, false, None,
+        );
+        assert!(
+            !out_dis.metric.has_dense(),
+            "refit_extra_window_pooled_metric must NOT upgrade BdLr incumbent to Dense while window_lp_rhat > 1.25"
+        );
+
+        for (ci, st) in states40.iter_mut().enumerate() {
+            let level = if ci < 2 { -10.0 } else { -50.0 };
+            st.window_lps.fill(level);
+        }
+        let rhat_inf = window_lp_rhat(&states40).expect("distinct constant chains => +inf");
+        assert!(
+            rhat_inf.is_infinite() && rhat_inf.is_sign_positive(),
+            "distinct constant chains must produce +inf R-hat, got {rhat_inf}"
+        );
+        assert!(defer_dense_for_window_lp_disagreement(40, &states40));
+        assert!(!window_lp_rhat_clean(&states40));
+
+        let mut p_inf = pooled_pos_40.clone();
+        let mut g_inf = pooled_grad_40.clone();
+        let out_inf = refit_extra_window_pooled_metric(
+            &states40, &m40, &mut p_inf, &mut g_inf, 2048, 0, true, 160, None, None, None,
+            &damping, false, None,
+        );
+        assert!(
+            !out_inf.metric.has_dense(),
+            "refit_extra_window_pooled_metric must NOT upgrade BdLr incumbent to Dense when window_lp_rhat == +inf"
+        );
+
+        for st in &mut states40 {
+            st.window_lps.fill(-10.0);
+        }
+        assert!(
+            window_lp_rhat(&states40).is_none(),
+            "identical constant chains must remain undefined (None)"
+        );
+
+        // Once cross-chain log-density disagreement resolves, pooled refit upgrades to Dense.
+        for (ci, st) in states40.iter_mut().enumerate() {
+            st.window_lps.clone_from(&saved_bimodal_lps[ci]);
+            if ci >= 2 {
+                for lp in &mut st.window_lps {
+                    *lp += 60.0;
+                }
+            }
+        }
+        assert!(window_lp_rhat(&states40).expect("resolved rhat") <= 1.25);
+        let mut p_ok = pooled_pos_40;
+        let mut g_ok = pooled_grad_40;
+        let out_ok = refit_extra_window_pooled_metric(
+            &states40, &m40, &mut p_ok, &mut g_ok, 2048, 0, true, 160, None, None, None, &damping,
+            false, None,
+        );
+        assert!(
+            out_ok.metric.has_dense(),
+            "refit_extra_window_pooled_metric must allow Dense upgrade once window_lp_rhat resolves"
+        );
     }
 
     #[test]
@@ -7637,14 +7760,14 @@ mod tests {
             converged: false,
             local_chol: None,
         };
-        let collapsed_wall_stall = DiscoveredBasin {
+        let unconverged_wall_stall = DiscoveredBasin {
             mode: vec![-2.5, 3.125],
             diag_scale: vec![1e-6, 1e-6],
             mode_lp: Banana2D.log_density(&[-2.5, 3.125]),
             elbo: -40.0,
             weight: 0.0,
             hit_count: 1,
-            converged: true,
+            converged: false,
             local_chol: None,
         };
         assert!(
@@ -7652,21 +7775,154 @@ mod tests {
             "unconverged banana ridge stall must ascend into mode"
         );
         assert!(
-            ascends_into_basin(&Banana2D, &collapsed_wall_stall, &mode_b),
-            "collapsed-scale banana wall stall must ascend into mode"
+            ascends_into_basin(&Banana2D, &unconverged_wall_stall, &mode_b),
+            "collapsed-scale unconverged banana wall stall must ascend into mode"
         );
-        let kept_banana = [unconverged_stall, mode_b.clone()];
-        let pruned_banana = [collapsed_wall_stall];
+        // Distinct converged scout basins are NEVER merged by `ascends_into_basin` or
+        // `basins_to_weigh`.
+        let mut fake_converged_stall = unconverged_wall_stall.clone();
+        fake_converged_stall.converged = true;
+        assert!(
+            !ascends_into_basin(&Banana2D, &fake_converged_stall, &mode_b),
+            "ascends_into_basin must never merge already-converged scout basins"
+        );
+        let kept_with_two_conv = [mode_b.clone(), fake_converged_stall];
+        let plan_two_conv = basins_to_weigh(&kept_with_two_conv, &[], |_| true, |_, _| true);
+        assert_eq!(
+            plan_two_conv.explore_len(),
+            2,
+            "basins_to_weigh must NEVER merge distinct converged scout basins"
+        );
+
+        let kept_banana = [unconverged_stall, mode_b.clone(), unconverged_wall_stall];
         let plan_banana = basins_to_weigh(
             &kept_banana,
-            &pruned_banana,
+            &[],
             |b| reaches_a_mode(&Banana2D, b),
             |cand, anchor| ascends_into_basin(&Banana2D, cand, anchor),
         );
         assert!(
             matches!(plan_banana, BasinWeighPlan::SingleMode(a) if a.mode == mode_b.mode),
-            "connected stalls on unimodal banana must collapse to SingleMode(mode)"
+            "connected unconverged stalls on unimodal banana must collapse to SingleMode(mode)"
         );
+
+        // 1b. Astra R1 P1 #1 counterexample: 1D equal-mass bimodal density with a deep valley
+        //     (`-20.125` nats at `x = 1`) where an unconstrained L-BFGS step from `x = -2` can
+        //     leap directly onto the other mode `x = 2`! Per-step chord verification MUST catch
+        //     the barrier jump and return `false`.
+        struct BarrierJump1D;
+        impl Target for BarrierJump1D {
+            fn dim(&self) -> usize {
+                1
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                let t = x[0];
+                if t <= 0.0 {
+                    -2.5 * (1.0 + t * t / 5.0).ln()
+                } else if t < 2.0 {
+                    let u = t * (2.0 - t);
+                    -u * u / 8.0 - 20.0 * u.powi(4)
+                } else {
+                    let d = t - 2.0;
+                    -2.5 * (1.0 + d * d / 5.0).ln()
+                }
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                let t = x[0];
+                if t <= 0.0 {
+                    grad[0] = -2.5 * (2.0 * t / 5.0) / (1.0 + t * t / 5.0);
+                } else if t < 2.0 {
+                    let u = t * (2.0 - t);
+                    let du = 2.0 - 2.0 * t;
+                    grad[0] = (-u / 4.0 - 80.0 * u.powi(3)) * du;
+                } else {
+                    let d = t - 2.0;
+                    grad[0] = -2.5 * (2.0 * d / 5.0) / (1.0 + d * d / 5.0);
+                }
+                self.log_density(x)
+            }
+        }
+        let jump_cand = DiscoveredBasin {
+            mode: vec![-2.0],
+            diag_scale: vec![1.0],
+            mode_lp: BarrierJump1D.log_density(&[-2.0]),
+            elbo: -2.0,
+            weight: 0.4,
+            hit_count: 1,
+            converged: false,
+            local_chol: None,
+        };
+        let jump_anchor = DiscoveredBasin {
+            mode: vec![2.0],
+            diag_scale: vec![1.0],
+            mode_lp: BarrierJump1D.log_density(&[2.0]),
+            elbo: 0.0,
+            weight: 0.6,
+            hit_count: 4,
+            converged: true,
+            local_chol: None,
+        };
+        assert!(
+            !ascends_into_basin(&BarrierJump1D, &jump_cand, &jump_anchor),
+            "per-step chord barrier check must reject L-BFGS barrier jump across x in (0, 2)"
+        );
+        let kept_jump = [jump_anchor, jump_cand];
+        let plan_jump = basins_to_weigh(
+            &kept_jump,
+            &[],
+            |b| reaches_a_mode(&BarrierJump1D, b),
+            |cand, anchor| ascends_into_basin(&BarrierJump1D, cand, anchor),
+        );
+        assert_eq!(
+            plan_jump.explore_len(),
+            2,
+            "BarrierJump1D counterexample must NEVER collapse to SingleMode"
+        );
+
+        // 1c. Astra R1 P1 #2 regression: peak-density (`mode_lp`) anchor ordering must NEVER
+        //     reorder surviving basins and evict a broad dominant mode behind 8 narrow high-density
+        //     traps when `explore_basins` truncates to `MAX_SCOUTED`.
+        let broad_dominant = DiscoveredBasin {
+            mode: vec![0.0, 0.0],
+            diag_scale: vec![10.0, 10.0],
+            mode_lp: 0.0,
+            elbo: 12.0,
+            weight: 0.99,
+            hit_count: 8,
+            converged: true,
+            local_chol: None,
+        };
+        let mut many_kept = vec![broad_dominant.clone()];
+        for k in 0..8 {
+            many_kept.push(DiscoveredBasin {
+                mode: vec![50.0 + (k as f64) * 10.0, 0.0],
+                diag_scale: vec![1e-4, 1e-4],
+                mode_lp: 100.0 + (k as f64),
+                elbo: -20.0,
+                weight: 0.001,
+                hit_count: 1,
+                converged: true,
+                local_chol: None,
+            });
+        }
+        let plan_order = basins_to_weigh(&many_kept, &[], |_| true, |_, _| false);
+        match plan_order {
+            BasinWeighPlan::Explore(list) => {
+                assert_eq!(list.len(), 9);
+                assert_eq!(
+                    list[0].mode, broad_dominant.mode,
+                    "broad highest-mass mode must remain first in survivor-first mass-ranked order"
+                );
+                let truncated = &list[..list
+                    .len()
+                    .min(crate::cascade::engine::basin_explorers::MAX_SCOUTED)];
+                assert!(
+                    truncated.iter().any(|b| b.mode == broad_dominant.mode),
+                    "broad highest-mass mode must survive MAX_SCOUTED truncation"
+                );
+            }
+            _ => panic!("expected Explore with broad mode + 8 traps"),
+        }
 
         // 2. Equal-mass separated Gaussian bimodal (distance = 10): MUST NEVER collapse!
         struct BimodalGauss2D;

@@ -847,15 +847,45 @@ impl<T: Target + ?Sized> Target for ScaledOrigin<'_, T> {
     }
 }
 
-/// Constructively verify whether `candidate` lies strictly in the basin of attraction of
-/// converged `anchor`: runs a capped monotone uphill L-BFGS ascent from `candidate.mode` in
-/// `max(candidate.diag_scale, anchor.diag_scale)` units (avoiding collapsed neck scales) and
-/// checks that the reached endpoint `end_x` has `lp(end_x) >= candidate.mode_lp` and connects
-/// to `anchor.mode` without dropping more than [`MERGE_BARRIER_NATS`] along the straight chord.
+/// Check that three interior points (`t in {0.5, 0.25, 0.75}`) along the straight chord
+/// `a -> b` stay finite and within [`MERGE_BARRIER_NATS`] of `min(lp_a, lp_b)`.
+fn chord_barrier_free<T: Target + ?Sized>(
+    target: &T,
+    a: &[f64],
+    lp_a: f64,
+    b: &[f64],
+    lp_b: f64,
+    mid: &mut [f64],
+) -> bool {
+    let floor = lp_a.min(lp_b) - MERGE_BARRIER_NATS;
+    for &t in &[0.5_f64, 0.25, 0.75] {
+        for j in 0..a.len() {
+            mid[j] = a[j] + t * (b[j] - a[j]);
+        }
+        let lp = target.log_density(mid);
+        if !lp.is_finite() || lp < floor {
+            return false;
+        }
+    }
+    true
+}
+
+/// Finite-chord heuristic check for whether an **unconverged** scout stall `candidate`
+/// ascends into converged `anchor` without crossing a sampled barrier `> MERGE_BARRIER_NATS`.
 ///
-/// A genuinely separated mode (equal-mass, heavy-tailed, rotated ridge, or dead trap separated
-/// by a valley `> MERGE_BARRIER_NATS`) stays in its own superlevel component during monotone
-/// ascent and fails the chord barrier check, returning `false`.
+/// Never merges already-converged scout basins (`candidate.converged` returns `false`
+/// immediately). For an unconverged stall, runs a capped monotone uphill L-BFGS ascent from
+/// `candidate.mode` in `anchor.diag_scale` units (avoiding both collapsed candidate neck scales
+/// and inflated tail scales that ill-condition convergence around `anchor.mode`), fails closed
+/// if the ascent does not converge cleanly before exhausting its iteration/evaluation budget,
+/// and verifies finite-chord barrier freedom (`t in {0.5, 0.25, 0.75}`) along **every accepted
+/// L-BFGS step chord** `(x_{k-1} -> x_k)` as well as the final endpoint-to-anchor chord
+/// `(end_x -> anchor.mode)`.
+///
+/// Note: this is finite-point chord verification (not a universal topological proof); a narrow
+/// barrier missed by `t in {0.25, 0.5, 0.75}` is possible in principle, though checking every
+/// accepted step chord prevents L-BFGS from leaping across an intervening valley into another
+/// basin.
 #[allow(clippy::cast_precision_loss)]
 pub(super) fn ascends_into_basin<T: Target + ?Sized>(
     target: &T,
@@ -863,9 +893,12 @@ pub(super) fn ascends_into_basin<T: Target + ?Sized>(
     anchor: &DiscoveredBasin,
 ) -> bool {
     const LIMITS: AscentLimits = AscentLimits {
-        iters: 100,
-        evals: 120,
+        iters: 400,
+        evals: 400,
     };
+    if candidate.converged || !anchor.converged {
+        return false;
+    }
     let d = anchor.mode.len();
     if d == 0
         || candidate.mode.len() != d
@@ -876,44 +909,69 @@ pub(super) fn ascends_into_basin<T: Target + ?Sized>(
     {
         return false;
     }
-    let scale: Vec<f64> = candidate
+    let scale: Vec<f64> = anchor
         .diag_scale
         .iter()
-        .zip(&anchor.diag_scale)
-        .map(|(&a, &b)| {
-            let s = a.max(b);
-            if s.is_finite() && s > 0.0 { s } else { 1.0 }
-        })
+        .map(|&s| if s.is_finite() && s > 0.0 { s } else { 1.0 })
         .collect();
     let scaled = ScaledOrigin {
         target,
         origin: &candidate.mode,
         scale: &scale,
     };
-    let max_step = 4.0 * (d as f64).sqrt();
-    let end = ascend(&scaled, vec![0.0; d], LIMITS, max_step);
-    if !end.valid || !end.mode_lp.is_finite() || end.mode_lp < candidate.mode_lp - 1e-6 {
+    let mut g0 = vec![0.0_f64; d];
+    let z0 = vec![0.0_f64; d];
+    let lp0 = scaled.log_density_grad(&z0, &mut g0);
+    if !lp0.is_finite() || !g0.iter().all(|v| v.is_finite()) {
         return false;
+    }
+    let max_step = 4.0 * (d as f64).sqrt();
+    let mut path: Vec<PathPoint> = Vec::with_capacity(32);
+    let end = lbfgs_ascend(&scaled, z0, lp0, g0, LIMITS, max_step, 0, Some(&mut path));
+    // Fail closed if the ascent did not reach stationarity cleanly before hitting budget,
+    // dropped below the starting density, or aborted on a funnel spike before `path.last()`.
+    if !end.valid
+        || !end.converged
+        || !end.mode_lp.is_finite()
+        || end.evals + 2 > LIMITS.evals
+        || path.len() > LIMITS.iters
+        || end.mode_lp < candidate.mode_lp - 1e-6
+    {
+        return false;
+    }
+    let Some(last) = path.last() else {
+        return false;
+    };
+    if last
+        .x
+        .iter()
+        .zip(&end.mode)
+        .any(|(&a, &b)| (a - b).abs() > 1e-12)
+    {
+        return false;
+    }
+    // Verify barrier freedom along EVERY accepted L-BFGS step chord so a large Armijo step
+    // cannot leap over an intervening valley into another mode.
+    let mut mid = vec![0.0_f64; d];
+    for step_pair in path.windows(2) {
+        let (prev, next) = (&step_pair[0], &step_pair[1]);
+        if !chord_barrier_free(&scaled, &prev.x, prev.lp, &next.x, next.lp, &mut mid) {
+            return false;
+        }
     }
     let end_x = scaled.point(&end.mode);
     if !end_x.iter().all(|v| v.is_finite()) {
         return false;
     }
-    if scaled_l2(&end_x, &anchor.diag_scale, &anchor.mode, &anchor.diag_scale) < 1.5 {
-        return true;
-    }
-    let floor = end.mode_lp.min(anchor.mode_lp) - MERGE_BARRIER_NATS;
-    let mut mid = vec![0.0_f64; d];
-    for &t in &[0.5_f64, 0.25, 0.75] {
-        for j in 0..d {
-            mid[j] = anchor.mode[j] + t * (end_x[j] - anchor.mode[j]);
-        }
-        let lp = target.log_density(&mid);
-        if !lp.is_finite() || lp < floor {
-            return false;
-        }
-    }
-    true
+    // Always verify the final endpoint-to-anchor chord without a distance shortcut.
+    chord_barrier_free(
+        target,
+        &end_x,
+        end.mode_lp,
+        &anchor.mode,
+        anchor.mode_lp,
+        &mut mid,
+    )
 }
 
 /// Constant-Hessian probe around `anchor` (returns `(is_constant, evals)`).

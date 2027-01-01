@@ -14,8 +14,9 @@ use numenomics_cert::{
 };
 use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_lower::{
-    CascadeConfig, InferenceMode, OutputContract, StaticWhiteboxTransport,
-    replay_plan_certificates, try_count_reduced_coords, try_count_state_coords,
+    BasinExplorationSchedule, CascadeConfig, InferenceMode, OutputContract,
+    StaticWhiteboxTransport, replay_plan_certificates, try_count_reduced_coords,
+    try_count_state_coords,
 };
 use numenomics_model::{
     Atom, DimId, ExprId, ExprKind, Model, Posterior, Size, Support, VarDecl, VarId,
@@ -148,6 +149,7 @@ struct AnalyzedPlan {
     transport_family: Option<TransportFamily>,
     emit_bridge_log_z: bool,
     emit_basin_evidence: bool,
+    basin_exploration_conditional: bool,
     kernel: PlanSamplerKernel,
 }
 
@@ -792,46 +794,56 @@ fn analyze_compiled_plan(
 
     // Derive transport, BridgeLogZ, and BasinEvidence strictly from the production planner
     // (`CascadeConfig` + lifted `ModelGraph` for `Cascade`; direct NUTS with none for `Nuts`).
-    let (transport_family, emit_bridge_log_z, emit_basin_evidence) = match opts.mode {
-        InferenceMode::Cascade => {
-            let cascade_cfg = CascadeConfig {
-                n_chains: opts.n_chains,
-                output_contract: opts.output_contract,
-                ..CascadeConfig::default()
-            };
-            let model_graph = if has_uneliminated_discrete {
-                None
-            } else {
-                bound.and_then(|data| {
-                    ReducedPosterior::bind(compiled.clone(), data)
-                        .ok()
-                        .and_then(|post| {
-                            post.build_model_graph(data, "num")
-                                .filter(|mg| mg.dim == post.layout().total_dim)
-                        })
-                })
-            };
-            let transport = cascade_cfg
-                .planned_static_whitebox_transport(model_graph.as_ref())
-                .map(|t| match t {
-                    StaticWhiteboxTransport::GroupWhitening => TransportFamily::GroupWhitening,
-                    StaticWhiteboxTransport::AffineWhitening => TransportFamily::AffineWhitening,
-                });
-            (
-                transport,
-                cascade_cfg.schedules_bridge_log_z(),
-                cascade_cfg.schedules_basin_evidence(
+    let (transport_family, emit_bridge_log_z, emit_basin_evidence, basin_exploration_conditional) =
+        match opts.mode {
+            InferenceMode::Cascade => {
+                let cascade_cfg = CascadeConfig {
+                    n_chains: opts.n_chains,
+                    output_contract: opts.output_contract,
+                    ..CascadeConfig::default()
+                };
+                let model_graph = if has_uneliminated_discrete {
+                    None
+                } else {
+                    bound.and_then(|data| {
+                        ReducedPosterior::bind(compiled.clone(), data)
+                            .ok()
+                            .and_then(|post| {
+                                post.build_model_graph(data, "num")
+                                    .filter(|mg| mg.dim == post.layout().total_dim)
+                            })
+                    })
+                };
+                let transport = cascade_cfg
+                    .planned_static_whitebox_transport(model_graph.as_ref())
+                    .map(|t| match t {
+                        StaticWhiteboxTransport::GroupWhitening => TransportFamily::GroupWhitening,
+                        StaticWhiteboxTransport::AffineWhitening => {
+                            TransportFamily::AffineWhitening
+                        }
+                    });
+                let emit_basin = cascade_cfg.schedules_basin_evidence(
                     reduced_dim,
                     eliminated,
                     has_uneliminated_discrete,
-                ),
-            )
-        }
-        InferenceMode::Nuts => (None, false, false),
-        InferenceMode::Optimize | InferenceMode::Laplace | InferenceMode::Pathfinder => {
-            unreachable!("validated in validate_emit_options")
-        }
-    };
+                );
+                let conditional = emit_basin
+                    && matches!(
+                        CascadeConfig::basin_exploration_schedule(reduced_dim),
+                        BasinExplorationSchedule::ConditionalMultimodal
+                    );
+                (
+                    transport,
+                    cascade_cfg.schedules_bridge_log_z(),
+                    emit_basin,
+                    conditional,
+                )
+            }
+            InferenceMode::Nuts => (None, false, false, false),
+            InferenceMode::Optimize | InferenceMode::Laplace | InferenceMode::Pathfinder => {
+                unreachable!("validated in validate_emit_options")
+            }
+        };
 
     let kernel = opts.kernel.unwrap_or(match opts.mode {
         InferenceMode::Cascade => PlanSamplerKernel::AdaptiveWalnuts,
@@ -854,6 +866,7 @@ fn analyze_compiled_plan(
         transport_family,
         emit_bridge_log_z,
         emit_basin_evidence,
+        basin_exploration_conditional,
         kernel,
     })
 }
@@ -917,6 +930,12 @@ fn build_schedule_metadata(
     if !analyzed.compiled.conjugate_eliminations.is_empty() {
         assumed.push(
             "Pass 4 non-Gaussian conjugate eliminations (natural supports Unit/Positive/Simplex) are projected onto inference-plan/v3's Eliminate(LogQuad) wire tag over Pass-6 unconstrained Real coordinate counts matching locked pudding@8c71b251 Core.lean; conjugate-specific soundness preconditions are verified by local numenomics-cert Pass 4 certificate replay recorded in rewrite_witnesses"
+                .to_owned(),
+        );
+    }
+    if analyzed.basin_exploration_conditional {
+        assumed.push(
+            "BasinEvidence for reduced_dim in 81..=128 is conditional at runtime on Phase-0 scout multimodality (skipped with zero exploration overhead when Phase-0 finds a single unimodal basin)"
                 .to_owned(),
         );
     }
@@ -1289,6 +1308,7 @@ pub fn emit_rewrite_pair(
     // compares identical requested estimands.
     baseline_analyzed.transport_family = None;
     baseline_analyzed.emit_basin_evidence = after_analyzed.emit_basin_evidence;
+    baseline_analyzed.basin_exploration_conditional = after_analyzed.basin_exploration_conditional;
 
     let before =
         build_declarative_plan_from_analyzed(&baseline_analyzed, baseline_opts, promo_note);

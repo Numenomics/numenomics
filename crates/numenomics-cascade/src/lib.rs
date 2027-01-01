@@ -67,11 +67,11 @@ pub mod target;
 pub mod tce;
 
 pub use cascade::engine::{
-    Adapting, AdaptingTransport, CascadeConfig, CascadeDiagnostics, CascadeKernel, CascadeOutput,
-    CertifiedLogZEnclosure, CollapsedCoreSampleOutput, CollapsedNormalGroup,
-    CollapsedNormalHierarchy, DEFAULT_SQUEEZE_BINS, ESS_ASIS_CERT_PROBE_EVALS,
-    ESS_ASIS_MAX_LATENT_DIM, ESS_ASIS_MAX_PHI_DIM, ESS_ASIS_MIN_LATENT_DIM,
-    ESS_ASIS_MIN_WARMUP_RAM_ACCEPT, ESS_ASIS_SHARPNESS_THRESHOLD,
+    Adapting, AdaptingTransport, BasinExplorationSchedule, CascadeConfig, CascadeDiagnostics,
+    CascadeKernel, CascadeOutput, CertifiedLogZEnclosure, CollapsedCoreSampleOutput,
+    CollapsedNormalGroup, CollapsedNormalHierarchy, DEFAULT_SQUEEZE_BINS,
+    ESS_ASIS_CERT_PROBE_EVALS, ESS_ASIS_MAX_LATENT_DIM, ESS_ASIS_MAX_PHI_DIM,
+    ESS_ASIS_MIN_LATENT_DIM, ESS_ASIS_MIN_WARMUP_RAM_ACCEPT, ESS_ASIS_SHARPNESS_THRESHOLD,
     ESS_ASIS_SHARPNESS_THRESHOLD_X1000, ESS_MAX_SHRINK_ITERS, EssAsisConfig, EssAsisDeclineReason,
     EssAsisError, EssAsisOutput, EssAsisRunOutcome, EssAsisSpecModel, ExactIntegralEstimate,
     FisherDampingConfig, Frozen, FrozenDiffeomorphism, FrozenPullbackTarget, FrozenTransport,

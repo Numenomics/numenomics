@@ -301,6 +301,21 @@ impl Default for CascadeConfig {
     }
 }
 
+/// Static multi-basin exploration eligibility tier for a continuous target of dimension `dim`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BasinExplorationSchedule {
+    /// Dimension `0` or above [`basin_explorers::MAX_MULTIMODAL_EXPLORED_DIM`] (`128`):
+    /// Cascade never runs multi-basin exploration.
+    Never,
+    /// Dimension `1..=MAX_EXPLORED_DIM` (`80`): always eligible for multi-basin exploration
+    /// whenever Phase-0 leaves multiple unresolved candidates.
+    Unconditional,
+    /// Dimension `(MAX_EXPLORED_DIM + 1)..=MAX_MULTIMODAL_EXPLORED_DIM` (`81..=128`):
+    /// conditional at runtime on Phase-0 flagging multimodality (`scout.multimodal` or `>= 2`
+    /// converged distinct basins); unimodal targets pay zero exploration overhead.
+    ConditionalMultimodal,
+}
+
 /// Static white-box diffeomorphic transport family scheduled upfront by
 /// [`run_cascade_with_model`] from a lifted [`ModelGraph`] and [`CascadeConfig`] before
 /// warmup begins.
@@ -362,13 +377,31 @@ impl CascadeConfig {
         matches!(self.output_contract, OutputContract::IntegralEstimate)
     }
 
-    /// Shared production eligibility predicate for unconditional multi-basin exploration
-    /// (`BasinEvidence`): continuous, uneliminated targets within
-    /// [`basin_explorers::MAX_EXPLORED_DIM`] (80).
+    /// Static multi-basin exploration tier for a target of dimension `dim`.
+    #[inline]
+    #[must_use]
+    pub const fn basin_exploration_schedule(dim: usize) -> BasinExplorationSchedule {
+        if dim == 0 || dim > basin_explorers::MAX_MULTIMODAL_EXPLORED_DIM {
+            BasinExplorationSchedule::Never
+        } else if dim <= basin_explorers::MAX_EXPLORED_DIM {
+            BasinExplorationSchedule::Unconditional
+        } else {
+            BasinExplorationSchedule::ConditionalMultimodal
+        }
+    }
+
+    /// Shared production eligibility predicate for multi-basin exploration (`BasinEvidence`):
+    /// `true` iff Cascade may schedule `BasinEvidence` on a continuous, uneliminated target of
+    /// dimension `dim` (`1..=MAX_EXPLORED_DIM` unconditionally, and
+    /// `(MAX_EXPLORED_DIM + 1)..=MAX_MULTIMODAL_EXPLORED_DIM` conditionally when Phase-0 flags
+    /// multimodality).
     #[inline]
     #[must_use]
     pub const fn basin_exploration_eligible(dim: usize) -> bool {
-        dim > 0 && dim <= basin_explorers::MAX_EXPLORED_DIM
+        !matches!(
+            Self::basin_exploration_schedule(dim),
+            BasinExplorationSchedule::Never
+        )
     }
 
     /// Runtime multi-basin exploration eligibility incorporating Phase-0 scout findings:
@@ -385,21 +418,20 @@ impl CascadeConfig {
         basins: &[DiscoveredBasin],
         pruned_basins: &[DiscoveredBasin],
     ) -> bool {
-        if dim == 0 {
-            return false;
+        match Self::basin_exploration_schedule(dim) {
+            BasinExplorationSchedule::Never => false,
+            BasinExplorationSchedule::Unconditional => true,
+            BasinExplorationSchedule::ConditionalMultimodal => {
+                let n_converged = basins.iter().filter(|b| b.converged).count()
+                    + pruned_basins.iter().filter(|b| b.converged).count();
+                scout_multimodal || n_converged >= 2
+            }
         }
-        if dim <= basin_explorers::MAX_EXPLORED_DIM {
-            return true;
-        }
-        if dim <= basin_explorers::MAX_MULTIMODAL_EXPLORED_DIM {
-            let n_converged = basins.iter().filter(|b| b.converged).count()
-                + pruned_basins.iter().filter(|b| b.converged).count();
-            return scout_multimodal || n_converged >= 2;
-        }
-        false
     }
 
-    /// Returns `true` iff Cascade's multi-basin explorer runs `BasinEvidence` on this target.
+    /// Returns `true` iff Cascade's multi-basin explorer may run `BasinEvidence` on this target
+    /// (`1..=80` unconditionally, `81..=128` conditionally on Phase-0 multimodality; never `0` or
+    /// `> 128`).
     #[inline]
     #[must_use]
     pub const fn schedules_basin_evidence(

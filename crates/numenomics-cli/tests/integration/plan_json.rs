@@ -248,6 +248,7 @@ model exact_static {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn plan_json_rejects_non_mcmc_engines_and_nuts_omits_cascade_extras() {
     let dir = TempDir::new("engines");
     let model_path = dir.write(
@@ -306,31 +307,33 @@ model simple_static {
         "nuts plan must not invent Cascade transports or evidence nodes"
     );
 
-    // Regression for Astra R2 P1 #2: Cascade skips multi-basin exploration above MAX_EXPLORED_DIM (80),
-    // so a 100-D continuous target must NOT emit BasinEvidence.
+    // High-D BasinEvidence plan eligibility matches runtime exactly:
+    // - `81..=128` (`MAX_MULTIMODAL_EXPLORED_DIM`): emits `BasinEvidence` and explicitly
+    //   documents the Phase-0 scout multimodality runtime guard in `schedule.assumed`.
+    // - `> 128`: Cascade never runs multi-basin exploration, so must NOT emit `BasinEvidence`.
     let hi_dim_path = dir.write(
-        "hi_dim_100.num",
+        "hi_dim_test.num",
         r"
-model hi_dim_100[D] {
+model hi_dim_test[D] {
     x: real[D] ~ normal(0.0, 1.0)
 }
 ",
     );
-    let hi_dim_data = dir.write("hi_dim_100.json", r#"{"D": 100}"#);
-    let hi_dim_out = run_cli(&s(&[
+    let hi_dim_100_data = dir.write("hi_dim_100.json", r#"{"D": 100}"#);
+    let hi_dim_100_out = run_cli(&s(&[
         "plan",
         hi_dim_path.to_str().expect("utf8"),
         "--data",
-        hi_dim_data.to_str().expect("utf8"),
+        hi_dim_100_data.to_str().expect("utf8"),
         "--engine",
         "cascade",
     ]))
     .expect("plan --engine cascade on 100-D model");
-    let hi_dim_plan: DeclarativeInferencePlan =
-        serde_json::from_str(&hi_dim_out).expect("deserialize 100-D plan");
-    assert_eq!(hi_dim_plan.schedule.reduced_dim, 100);
+    let hi_dim_100_plan: DeclarativeInferencePlan =
+        serde_json::from_str(&hi_dim_100_out).expect("deserialize 100-D plan");
+    assert_eq!(hi_dim_100_plan.schedule.reduced_dim, 100);
     assert!(matches!(
-        hi_dim_plan
+        hi_dim_100_plan
             .nodes
             .iter()
             .find(|n| matches!(n, PlanNode::Sample { .. })),
@@ -340,11 +343,40 @@ model hi_dim_100[D] {
         })
     ));
     assert!(
-        !hi_dim_plan
+        hi_dim_100_plan
             .nodes
             .iter()
             .any(|n| matches!(n, PlanNode::BasinEvidence { .. })),
-        "Cascade skips basin exploration for dim > MAX_EXPLORED_DIM (80), so 100-D must not emit BasinEvidence"
+        "100-D is within MAX_MULTIMODAL_EXPLORED_DIM (128), so static plan must authorize BasinEvidence"
+    );
+    assert!(
+        hi_dim_100_plan
+            .schedule
+            .assumed
+            .iter()
+            .any(|a| a.contains("81..=128") && a.contains("Phase-0")),
+        "100-D plan must document the Phase-0 multimodality runtime guard in schedule.assumed"
+    );
+
+    let hi_dim_150_data = dir.write("hi_dim_150.json", r#"{"D": 150}"#);
+    let hi_dim_150_out = run_cli(&s(&[
+        "plan",
+        hi_dim_path.to_str().expect("utf8"),
+        "--data",
+        hi_dim_150_data.to_str().expect("utf8"),
+        "--engine",
+        "cascade",
+    ]))
+    .expect("plan --engine cascade on 150-D model");
+    let hi_dim_150_plan: DeclarativeInferencePlan =
+        serde_json::from_str(&hi_dim_150_out).expect("deserialize 150-D plan");
+    assert_eq!(hi_dim_150_plan.schedule.reduced_dim, 150);
+    assert!(
+        !hi_dim_150_plan
+            .nodes
+            .iter()
+            .any(|n| matches!(n, PlanNode::BasinEvidence { .. })),
+        "Cascade never runs basin exploration for dim > MAX_MULTIMODAL_EXPLORED_DIM (128), so 150-D must not emit BasinEvidence"
     );
 }
 

@@ -89,7 +89,7 @@ const N_DISPERSED: usize = 12;
 /// indices are launched on escalation.
 const STAGE_A_DISPERSED: [usize; 4] = [0, 3, 6, 7];
 /// Explorers that start at a scouted basin.
-const MAX_SCOUTED: usize = 8;
+pub(super) const MAX_SCOUTED: usize = 8;
 /// Transitions of the first round that find the typical set, settle under the local diagonal
 /// metric, screen, and follow.
 const APPROACH_STEPS: usize = 35;
