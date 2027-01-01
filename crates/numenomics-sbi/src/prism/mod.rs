@@ -2101,17 +2101,30 @@ mod tests {
                 .expect("batch bdry")[0],
             f64::NEG_INFINITY
         );
-        // Callback-based prior shift must fail closed when both priors return -inf (0/0 undefined).
+        // Callback-based prior shift must fail closed when a candidate has `(-inf, -inf)` even
+        // when all other candidates have valid finite prior log densities (0/0 undefined ratio).
+        let call_tr = std::cell::Cell::new(0_usize);
+        let call_new = std::cell::Cell::new(0_usize);
+        let err_undef = cond_b
+            .sample_with_prior_shift(
+                8,
+                4,
+                |_| {
+                    let i = call_tr.get();
+                    call_tr.set(i + 1);
+                    if i == 0 { f64::NEG_INFINITY } else { 0.0 }
+                },
+                |_| {
+                    let i = call_new.get();
+                    call_new.set(i + 1);
+                    if i == 0 { f64::NEG_INFINITY } else { 0.0 }
+                },
+                &mut rng_b,
+            )
+            .expect_err("mixed (-inf, -inf) + finite candidates must fail closed");
         assert!(
-            cond_b
-                .sample_with_prior_shift(
-                    8,
-                    4,
-                    |_| f64::NEG_INFINITY,
-                    |_| f64::NEG_INFINITY,
-                    &mut rng_b,
-                )
-                .is_err()
+            err_undef.to_string().contains("invalid prior log density"),
+            "expected invalid prior log density error, got: {err_undef}"
         );
     }
 
