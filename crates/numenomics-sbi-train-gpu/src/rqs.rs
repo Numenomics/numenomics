@@ -72,15 +72,32 @@ fn unpack_knots_burn(raw: Tensor<3>, n_bins: usize, bound: f32) -> UnpackedRqs {
             }
         }
     }
+    // Compute prefix sums via exact IEEE `f32` elementwise broadcast + sum reduction rather
+    // than `matmul`, so backends that promote `f32` matmuls to `tf32` (e.g. `sm_120` in
+    // `burn-cuda 0.22.1`) never truncate spline knot coordinates.
     let m_right =
-        Tensor::<1>::from_floats(tri_right.as_slice(), &device).reshape([1, n_bins, n_bins]);
+        Tensor::<1>::from_floats(tri_right.as_slice(), &device).reshape([1, 1, n_bins, n_bins]);
     let m_left =
-        Tensor::<1>::from_floats(tri_left.as_slice(), &device).reshape([1, n_bins, n_bins]);
+        Tensor::<1>::from_floats(tri_left.as_slice(), &device).reshape([1, 1, n_bins, n_bins]);
+    let w4 = widths.clone().unsqueeze_dim::<4>(3); // [B, D, K, 1]
+    let h4 = heights.clone().unsqueeze_dim::<4>(3); // [B, D, K, 1]
 
-    let x_left = widths.clone().matmul(m_left.clone()).sub_scalar(bound);
-    let x_right = widths.clone().matmul(m_right.clone()).sub_scalar(bound);
-    let y_left = heights.clone().matmul(m_left).sub_scalar(bound);
-    let y_right = heights.clone().matmul(m_right).sub_scalar(bound);
+    let x_left = (w4.clone() * m_left.clone())
+        .sum_dim(2)
+        .squeeze_dim::<3>(2)
+        .sub_scalar(bound);
+    let x_right = (w4 * m_right.clone())
+        .sum_dim(2)
+        .squeeze_dim::<3>(2)
+        .sub_scalar(bound);
+    let y_left = (h4.clone() * m_left)
+        .sum_dim(2)
+        .squeeze_dim::<3>(2)
+        .sub_scalar(bound);
+    let y_right = (h4 * m_right)
+        .sum_dim(2)
+        .squeeze_dim::<3>(2)
+        .sub_scalar(bound);
 
     let sp_off = rqs_sp_offset();
     let interior_d = softplus(raw_d.add_scalar(sp_off), 1.0).add_scalar(RQS_MIN_DERIVATIVE);
