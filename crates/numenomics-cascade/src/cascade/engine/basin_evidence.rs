@@ -1550,7 +1550,7 @@ pub(crate) fn assign_chains(masses: &[Option<LogMass>], n_chains: usize, u: f64)
         if n_cal_entries > 0 && pos + 1 == n_cal_entries {
             cumulative = cumulative.max(n_cal_min as f64);
         }
-        while assigned.len() < n_chains && (assigned.len() as f64) + u < cumulative {
+        while assigned.len() < n_chains && u < cumulative - assigned.len() as f64 {
             assigned.push(i);
         }
         if last.is_none_or(|(_, best)| nv > best) {
@@ -3640,6 +3640,7 @@ mod tests {
             0.95,
             0.99,
             1.0 - 1e-12,
+            1.0_f64.next_down(),
         ];
         for n_chains in [1_usize, 2, 3, 4, 5, 8] {
             let min_cal = n_chains.div_ceil(2);
@@ -3663,5 +3664,25 @@ mod tests {
                 );
             }
         }
+        // Astra R3 IEEE-754 edge case: `1.0 + 1.0_f64.next_down()` rounds to `2.0`, so comparing
+        // `u < cumulative - assigned.len() as f64` must still assign both calibrated chains for
+        // `n_chains = 4` on `[cal(0), wide(ln 2), cal(0)]`.
+        let cal0 = Some(LogMass {
+            value: 0.0,
+            lower: -1.0,
+            upper: 1.0,
+        });
+        let wide_ln2 = Some(LogMass {
+            value: 2.0_f64.ln(),
+            lower: -5.0,
+            upper: f64::INFINITY,
+        });
+        let edge = assign_chains(&[cal0, wide_ln2, cal0], 4, 1.0_f64.next_down());
+        assert_eq!(edge.len(), 4);
+        assert_eq!(
+            edge.iter().filter(|&&idx| idx != 1).count(),
+            2,
+            "1.0_f64.next_down() must still assign 2 calibrated chains on [cal(0), wide(ln 2), cal(0)]: {edge:?}"
+        );
     }
 }
