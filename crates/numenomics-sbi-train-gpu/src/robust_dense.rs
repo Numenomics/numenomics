@@ -5,6 +5,7 @@
 //! Aligns with `NumenomicsPlan.SbiEncoderRef.groupSoftThreshold` (`Numenomics/pudding#201`).
 
 use burn::prelude::*;
+use numenomics_core::stats::quantile_sorted;
 use serde::{Deserialize, Serialize};
 
 const NORMAL_IQR_TO_STD: f64 = 1.348_979_500_392_163_4;
@@ -18,19 +19,6 @@ pub struct TrainRobustScaler {
     pub medians: Vec<f64>,
     /// Strictly positive per-coordinate scales (`IQR / 1.34898`, MAD fallback, floored at `1e-6`).
     pub scales: Vec<f64>,
-}
-
-fn sorted_quantile(sorted: &[f64], q: f64) -> f64 {
-    let n = sorted.len();
-    debug_assert!(n > 0);
-    if n == 1 {
-        return sorted[0];
-    }
-    let pos = q.clamp(0.0, 1.0) * ((n - 1) as f64);
-    let lo = (pos.floor() as usize).min(n - 1);
-    let hi = (lo + 1).min(n - 1);
-    let frac = pos - (lo as f64);
-    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
 }
 
 impl TrainRobustScaler {
@@ -66,9 +54,9 @@ impl TrainRobustScaler {
                 continue;
             }
             col.sort_by(f64::total_cmp);
-            let med = sorted_quantile(&col, 0.5);
-            let q25 = sorted_quantile(&col, 0.25);
-            let q75 = sorted_quantile(&col, 0.75);
+            let med = quantile_sorted(&col, 0.5);
+            let q25 = quantile_sorted(&col, 0.25);
+            let q75 = quantile_sorted(&col, 0.75);
             let iqr_scale = (q75 - q25) / NORMAL_IQR_TO_STD;
             let scale = if iqr_scale.is_finite() && iqr_scale >= MIN_ROBUST_SCALE {
                 iqr_scale
@@ -76,7 +64,7 @@ impl TrainRobustScaler {
                 // MAD fallback for discrete/sparse coordinates whose IQR collapses to 0
                 let mut abs_dev: Vec<f64> = col.iter().map(|&v| (v - med).abs()).collect();
                 abs_dev.sort_by(f64::total_cmp);
-                let mad_scale = sorted_quantile(&abs_dev, 0.5) * 1.482_602_218_505_602;
+                let mad_scale = quantile_sorted(&abs_dev, 0.5) * 1.482_602_218_505_602;
                 if mad_scale.is_finite() && mad_scale >= MIN_ROBUST_SCALE {
                     mad_scale
                 } else {
