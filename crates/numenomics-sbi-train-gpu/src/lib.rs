@@ -36,14 +36,15 @@ pub use gmm_coupling::{
 pub use hierarchical::{HierarchicalFactorizedFlow, HierarchicalFlowConfig};
 pub use jet_vit::{ConditioningRep, JetCouplingConfig, JetCouplingFlow};
 pub use optimizers::{
-    GuardedLbfgsConfig, GuardedLbfgsOutcome, ParamGroupKind, batched_polar_express_muon_update,
-    cautious_update_mask, classify_param_group, guarded_val_inner_lbfgs_polish,
-    polar_express_muon_update, routed_batched_muon_update, routed_muon_update, soda_anchor_step,
+    GuardedLbfgsConfig, GuardedLbfgsOutcome, ParamGroupKind, PsgdKronConfig,
+    PsgdKronPreconditioner, batched_polar_express_muon_update, cautious_update_mask,
+    classify_param_group, guarded_val_inner_lbfgs_polish, polar_express_muon_update,
+    routed_batched_muon_update, routed_muon_update, soda_anchor_step,
 };
 pub use parity::{
     build_grad_parity_receipt, build_log_density_parity_evidence, quantiles_abs_diff,
 };
-pub use robust_dense::{TrainRobustScaler, proximal_group_soft_threshold};
+pub use robust_dense::{TrainNonlinearRankGate, TrainRobustScaler, proximal_group_soft_threshold};
 pub use rqs::{rqs_forward_1d_f32, rqs_forward_burn, rqs_inverse_burn, rqs_params_per_dim};
 pub use set_transformer::{
     BucketedSetBatch, SET_BUCKETS, SetTransformerConfig, SetTransformerEncoder, bucket_set_len,
