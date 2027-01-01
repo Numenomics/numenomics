@@ -6296,9 +6296,11 @@ pub unsafe extern "C" fn numenomics_prism_prior_shift_resample(
                 "n_out * d_theta overflow",
             );
         };
-        // SAFETY: Caller guarantees valid readable/writable buffers of stated lengths.
+        // SAFETY: Caller guarantees `candidates` is valid and readable for `cand_len` f64 elements.
         let cand_slice = unsafe { std::slice::from_raw_parts(candidates, cand_len) };
+        // SAFETY: Caller guarantees `log_ratios` is valid and readable for `n_candidates` f64 elements.
         let lr_slice = unsafe { std::slice::from_raw_parts(log_ratios, n_candidates) };
+        // SAFETY: Caller guarantees `out_draws` is valid and writable for `out_len` f64 elements.
         let draws_out = unsafe { std::slice::from_raw_parts_mut(out_draws, out_len) };
 
         let mut rng = numenomics_core::rng::Substream::new(
