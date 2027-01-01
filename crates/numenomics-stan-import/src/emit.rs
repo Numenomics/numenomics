@@ -1250,7 +1250,77 @@ impl Emitter {
             return Ok(false);
         };
         if target_form != expected_len_form {
-            return Ok(false);
+            // brms can supply Kc as an independent data dimension. Stan's
+            // shifted writes cover the uninitialized target exactly iff
+            // Kc + shift == K. Check the contract even for prior-only fits.
+            let StanExpr::Ident(source_dim) = strip_parens(end) else {
+                return Ok(false);
+            };
+            // Only admit the paired mean/centered-column construction.
+            // A standalone shifted vector still requires a static proof.
+            let [means, centered] = entries.as_slice() else {
+                return Ok(false);
+            };
+            let column = |e: &StanExpr| match strip_parens(e) {
+                StanExpr::Index { base, indices }
+                    if matches!(indices.as_slice(),
+                        [StanIndex::All, StanIndex::At(StanExpr::Ident(i))] if i == var) =>
+                {
+                    if let StanExpr::Ident(x) = strip_parens(base) {
+                        Some(x.clone())
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            let StanExpr::Call { name, args } = strip_parens(means.value) else {
+                return Ok(false);
+            };
+            let StanExpr::Binary {
+                op: StanBinOp::Sub,
+                lhs,
+                rhs,
+            } = strip_parens(centered.value)
+            else {
+                return Ok(false);
+            };
+            let StanExpr::Index { base, indices } = strip_parens(rhs) else {
+                return Ok(false);
+            };
+            if shift != 1
+                || means.ty.rank() != 1
+                || centered.axis != 1
+                || name != "mean"
+                || args.len() != 1
+                || column(lhs).is_none()
+                || column(lhs) != column(&args[0])
+                || !matches!(strip_parens(base), StanExpr::Ident(v) if v == means.name)
+                || !matches!(indices.as_slice(), [StanIndex::At(i)] if is_var_minus_shift(i))
+                || self.block != Block::TransformedData
+                || !self.if_guards.is_empty()
+                || !self.scope.dims.is_data_dim(source_dim)
+                || !self.scope.dims.is_data_dim(&target_dim)
+                || source_dim == &target_dim
+            {
+                return Ok(false);
+            }
+            let at = |r: Refusal| r.at(line);
+            let extent = Expr::bin(
+                BinOp::Add,
+                Expr::dim_size(target_dim.clone()),
+                Expr::int(shift),
+            )
+            .map_err(at)?;
+            let valid =
+                Expr::bin(BinOp::Eq, extent, Expr::dim_size(source_dim.clone())).map_err(at)?;
+            let indicator =
+                Expr::map("select", vec![valid, Expr::real(1.0), Expr::real(0.0)]).map_err(at)?;
+            let guard = self.constant_potential(Expr::map1("log", indicator), line)?;
+            self.leaves.push(guard);
+            self.warnings.push(format!(
+                "Line {line}: bind `{target_dim}` to `{source_dim} - {shift}` for the shifted loop."
+            ));
         }
         self.check_recurrence_loop_var(var, line)?;
 

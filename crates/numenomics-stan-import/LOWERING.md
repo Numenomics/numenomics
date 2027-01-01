@@ -219,7 +219,13 @@ forms emit the exact `-k * d_lccdf(0 | ...)` normalizer.
   gradients w.r.t. `Ymi` and zero sensitivity to dummy observed entries at `Jmi`),
   and whole-container additive updates (`mu += ...`) lower via SSA versioning.
 - Shifted container-build loops (`for (i in 2:K) { means_X[i - 1] = mean(X[, i]); Xc[, i - 1] = X[, i] - means_X[i - 1]; }`)
-  lower via `scan_all` + `transpose(X)`.
+  lower via `scan_all` + `transpose(X)`. When brms supplies the centered
+  width `Kc` as separate data, the importer recognizes the paired mean and
+  centered-column assignments in unconditional transformed data. It emits
+  a data-only guard for `Kc + 1 == K` and reports the binding in a warning.
+  Other shifted loops still require a statically established length.
+  Generate brms code without Stan threading for import. The distributed
+  `reduce_sum` form remains unsupported.
 
 ## 7. Parameters without a prior
 

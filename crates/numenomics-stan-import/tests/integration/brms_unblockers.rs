@@ -1508,3 +1508,57 @@ model {
     assert!((ref_lp - expected_lp).abs() < 1e-12);
     assert!((comp_lp - ref_lp).abs() < 1e-12);
 }
+
+#[test]
+fn brms_data_supplied_centered_width() {
+    let imported = import(
+        r"
+data {
+  int<lower=1> N;
+  int<lower=1> K;
+  int<lower=1> Kc;
+  matrix[N,K] X;
+  vector[N] Y;
+}
+transformed data {
+  vector[Kc] means_X;
+  matrix[N,Kc] Xc;
+  for (i in 2:K) {
+    means_X[i-1] = mean(X[,i]);
+    Xc[,i-1] = X[,i] - means_X[i-1];
+  }
+}
+parameters { vector[Kc] b; }
+model { target += normal_id_glm_lpdf(Y | Xc, 0.5, b, 1.0); }
+",
+    );
+    let data = |k| {
+        BoundData::new()
+            .with_dim("N", 4)
+            .with_dim("K", 3)
+            .with_dim("Kc", k)
+            .with_reals("X", vec![1., 1., -2., 1., 2., 3., 1., -1., 4., 1., 2., 3.])
+            .with_reals("Y", vec![1., 2., 3., 4.])
+    };
+    verify_compiled_exact_and_fd(
+        &imported,
+        &data(2),
+        &[0.2, 0.3],
+        |q| {
+            [(0., -4.), (1., 1.), (-2., 2.), (1., 1.)]
+                .into_iter()
+                .zip([1., 2., 3., 4.])
+                .map(|((x, z), y)| normal_lpdf(y, 0.5 + x * q[0] + z * q[1], 1.))
+                .sum()
+        },
+        1e-11,
+    );
+    for width in [1, 3] {
+        let plan = compile_plan(&imported.model, CompileOptions::default()).unwrap();
+        if let Ok(post) = ReducedPosterior::bind(plan, &data(width)) {
+            assert!(
+                !matches!(post.eval_value(&vec![0.;width],&mut ReducedScratch::default()), Outcome::Finite(v) if v.is_finite())
+            );
+        }
+    }
+}
