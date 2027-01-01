@@ -17,6 +17,7 @@ use crate::rqs::{rqs_forward_burn, rqs_inverse_burn, rqs_params_per_dim};
 
 /// Extensible conditioning representation avoiding fixed-summary-vector assumptions.
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum ConditioningRep {
     /// Fixed-width summary vector `[B, S]`.
     DenseSummary(Tensor<2>),
@@ -74,6 +75,7 @@ pub struct JetCouplingBlock {
 
 impl JetCouplingBlock {
     /// Construct one `Jet` cross-attention coupling block on `device`.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         dim: usize,
         token_dim: usize,

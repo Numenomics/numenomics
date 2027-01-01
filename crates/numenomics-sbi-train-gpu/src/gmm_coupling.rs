@@ -890,9 +890,12 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "wgpu")]
-    #[test]
-    fn gmm_coupling_flow_trains_and_passes_parity_on_wgpu_vulkan() {
+    #[cfg(any(feature = "wgpu", feature = "cuda"))]
+    fn run_gmm_coupling_gpu_parity_test(
+        device: Device,
+        backend_kind: TrainBackendKind,
+        driver_label: &str,
+    ) {
         let dim = 4_usize;
         let cond_dim = 4_usize;
         let n_train = 128_usize;
@@ -929,7 +932,6 @@ mod tests {
             weight_decay: 1e-3,
             cautious_weight_decay: true,
         };
-        let device = Device::wgpu(Default::default());
         let (model, report) = fit_gmm_coupling_flow(&cfg, &train_u, &train_s, n_train, &device);
         assert!(report.final_nll.is_finite() && report.final_nll <= report.initial_nll + 0.1);
 
@@ -942,7 +944,7 @@ mod tests {
         let snap = model.export_cpu_snapshot();
         assert!(snap.all_weights_finite());
 
-        let wgpu_lp: Vec<f64> = model
+        let gpu_lp: Vec<f64> = model
             .log_prob_u(u_probe, s_probe)
             .into_data()
             .try_to_vec::<f32>()
@@ -967,23 +969,84 @@ mod tests {
                 &train_s[i * cond_dim..(i + 1) * cond_dim],
             ));
         }
-        let parity = build_log_density_parity_evidence(&wgpu_lp, &cpu32_lp, &cpu64_lp);
+        let parity = build_log_density_parity_evidence(&gpu_lp, &cpu32_lp, &cpu64_lp);
+
+        // Measure genuine backward gradient parity (`d(-log q)/du` GPU autodiff vs CPU f64 FD)
+        // on a mini-batch so backend matmul/spline gradient regressions (e.g. TF32 drift) are caught.
+        let n_grad = 8_usize;
+        let u_grad_in = Tensor::<1>::from_floats(&train_u[..n_grad * dim], &ad_dev)
+            .reshape([n_grad, dim])
+            .require_grad();
+        let s_grad_in = Tensor::<1>::from_floats(&train_s[..n_grad * cond_dim], &ad_dev)
+            .reshape([n_grad, cond_dim]);
+        let loss_g = model.log_prob_u(u_grad_in.clone(), s_grad_in).neg().sum();
+        let grads = loss_g.backward();
+        let gpu_du: Vec<f64> = u_grad_in
+            .grad(&grads)
+            .expect("missing dL/du gradient")
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap()
+            .into_iter()
+            .map(f64::from)
+            .collect();
+        let eps = 1e-5_f64;
+        let mut cpu64_du = Vec::with_capacity(n_grad * dim);
+        for i in 0..n_grad {
+            let mut ui64: Vec<f64> = train_u[i * dim..(i + 1) * dim]
+                .iter()
+                .map(|&v| f64::from(v))
+                .collect();
+            let si64: Vec<f64> = train_s[i * cond_dim..(i + 1) * cond_dim]
+                .iter()
+                .map(|&v| f64::from(v))
+                .collect();
+            for j in 0..dim {
+                let orig = ui64[j];
+                ui64[j] = orig + eps;
+                let lp_p = snap.log_prob_u_f64(&ui64, &si64);
+                ui64[j] = orig - eps;
+                let lp_m = snap.log_prob_u_f64(&ui64, &si64);
+                ui64[j] = orig;
+                cpu64_du.push(-(lp_p - lp_m) / (2.0 * eps));
+            }
+        }
         let grad_rec = build_grad_parity_receipt(
-            "burn-wgpu-lavapipe-0.22.1",
+            driver_label,
             true,
             true,
-            &[1.0],
-            &[1.0],
+            &gpu_du,
+            &cpu64_du,
             1e-2,
         );
         assert!(
             receipts_pass_contract(
-                TrainBackendKind::BurnWgpuVulkan,
+                backend_kind,
                 ArtifactCapability::NormalizedPosterior,
                 &parity,
                 &grad_rec,
             ),
-            "wgpu Vulkan parity failed: {parity:?}"
+            "{driver_label} parity failed: parity={parity:?} grad_rec={grad_rec:?}"
+        );
+    }
+
+    #[cfg(feature = "wgpu")]
+    #[test]
+    fn gmm_coupling_flow_trains_and_passes_parity_on_wgpu_vulkan() {
+        run_gmm_coupling_gpu_parity_test(
+            Device::wgpu(Default::default()),
+            TrainBackendKind::BurnWgpuVulkan,
+            "burn-wgpu-0.22.1",
+        );
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn gmm_coupling_flow_trains_and_passes_parity_on_cuda() {
+        run_gmm_coupling_gpu_parity_test(
+            Device::cuda(0),
+            TrainBackendKind::BurnCuda,
+            "burn-cuda-0.22.1",
         );
     }
 }

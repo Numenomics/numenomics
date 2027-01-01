@@ -235,12 +235,13 @@ pub fn burn_sigmoid_scalar(x: Tensor<1>) -> Tensor<1> {
 }
 
 /// Native `#[cube(launch)]` fused 1D RQS forward kernel targeting Vulkan SPIR-V / Metal MSL / CUDA PTX.
-#[cfg(feature = "wgpu")]
+#[cfg(any(feature = "wgpu", feature = "cuda"))]
 pub mod cube_kernel {
     use cubecl::prelude::*;
 
     /// Fused 1D RQS forward launch kernel: reads `x[i]` and `raw[i * (3*K - 1) ..]`, writes
     /// `out_y[i]` and `out_ld[i]` in a single GPU pass with zero intermediate VRAM allocations.
+    #[allow(clippy::manual_clamp)]
     #[cube(launch)]
     pub fn rqs_forward_1d_cube(
         x_in: &[f32],
@@ -468,9 +469,8 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "wgpu")]
-    #[test]
-    fn cube_rqs_forward_matches_cpu_f64_on_wgpu_vulkan() {
+    #[cfg(any(feature = "wgpu", feature = "cuda"))]
+    fn assert_cube_rqs_forward_matches_cpu_f64(device: cubecl::Device, label: &str) {
         use cubecl::prelude::*;
 
         let n_elems = 32_usize;
@@ -495,7 +495,7 @@ mod tests {
             }
         }
 
-        let client = cubecl::Device::default().client();
+        let client = device.client();
         let x_handle = client.create_from_slice(f32::as_bytes(&x_host));
         let raw_handle = client.create_from_slice(f32::as_bytes(&raw_host));
         let y_handle = client.empty(n_elems * core::mem::size_of::<f32>());
@@ -528,14 +528,28 @@ mod tests {
                 rqs_forward_1d(f64::from(x_host[i]), &raw64, n_bins, f64::from(bound));
             assert!(
                 (f64::from(y_gpu[i]) - y_ref).abs() < 2e-4,
-                "wgpu #[cube] y[{i}] mismatch: gpu={} ref={y_ref}",
+                "{label} #[cube] y[{i}] mismatch: gpu={} ref={y_ref}",
                 y_gpu[i]
             );
             assert!(
                 (f64::from(ld_gpu[i]) - ld_ref).abs() < 3e-4,
-                "wgpu #[cube] ld[{i}] mismatch: gpu={} ref={ld_ref}",
+                "{label} #[cube] ld[{i}] mismatch: gpu={} ref={ld_ref}",
                 ld_gpu[i]
             );
         }
+    }
+
+    #[cfg(feature = "wgpu")]
+    #[test]
+    fn cube_rqs_forward_matches_cpu_f64_on_wgpu_vulkan() {
+        let device = cubecl::Device::wgpu(Default::default()).expect("wgpu device unavailable");
+        assert_cube_rqs_forward_matches_cpu_f64(device, "wgpu");
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cube_rqs_forward_matches_cpu_f64_on_cuda() {
+        let device = cubecl::Device::cuda(0).expect("CUDA device 0 unavailable");
+        assert_cube_rqs_forward_matches_cpu_f64(device, "cuda");
     }
 }
