@@ -64,3 +64,50 @@ test_that("sbi_fit, sbi_verify, sbi_sample, sbi_log_prob, sbi_prior_shift, sbi_d
     "NUMSBI_CAPABILITY_VIOLATION"
   )
 })
+
+test_that("R SBI serialization preserves full double precision and 1D matrices/vectors", {
+  # Verify full IEEE-754 precision (not 4-digit default truncation) and 1D array preservation
+  tiny_val <- 1.23456789e-7
+  enc_1d <- numenomics:::.sbi_to_json(
+    list(
+      theta = numenomics:::.sbi_as_row_list(matrix(c(tiny_val, -tiny_val), ncol = 1L)),
+      obs = I(as.numeric(tiny_val)),
+      seed = 42
+    ),
+    auto_unbox = TRUE
+  )
+  dec <- jsonlite::fromJSON(enc_1d, simplifyVector = FALSE)
+  expect_true(is.list(dec$theta) && length(dec$theta) == 2L)
+  expect_true(is.list(dec$theta[[1L]]) && length(dec$theta[[1L]]) == 1L)
+  expect_equal(dec$theta[[1L]][[1L]], tiny_val, tolerance = 1e-15)
+  expect_true(is.list(dec$obs) && length(dec$obs) == 1L)
+  expect_equal(dec$obs[[1L]], tiny_val, tolerance = 1e-15)
+
+  # End-to-end 1D (d_theta = 1, d_y = 1) fit, sample, log_prob, prior_shift, diagnose, compare
+  n <- 64L
+  t_seq <- (seq_len(n) - 1) / n * 2.0 - 1.0
+  th1d <- matrix(t_seq, ncol = 1L)
+  y1d <- matrix(t_seq + 0.05 * ((seq_len(n) - 1L) %% 5L - 2.0), ncol = 1L)
+  fit1d <- sbi_fit(th1d, y1d, seed = 9, epochs = 2L, hidden = 12L, batch_size = 16L)
+  expect_equal(fit1d$receipt$status, "ACCEPTED")
+  s1d <- sbi_sample(fit1d, c(tiny_val), draws = 8L, seed = 3)
+  expect_equal(dim(s1d$draws), c(8L, 1L))
+  lp1d <- sbi_log_prob(fit1d, c(tiny_val), matrix(c(tiny_val, 0.2), ncol = 1L))
+  expect_equal(lp1d$n_queries, 2L)
+  ps1d <- sbi_prior_shift(fit1d, c(tiny_val), s1d$draws, rep(0.0, 8L), draws = 4L, seed = 5)
+  expect_equal(dim(ps1d$draws), c(4L, 1L))
+  d1d <- sbi_diagnose(fit1d, obs = c(tiny_val))
+  expect_true(is.finite(d1d$observation$ood_score))
+
+  idx <- 0:104
+  m0_1d <- matrix(-3.0 + ((idx %% 7L) - 3.0) * 0.1, ncol = 1L)
+  m1_1d <- matrix(3.0 + ((idx %% 7L) - 3.0) * 0.1, ncol = 1L)
+  cmp1d <- sbi_compare(
+    list(left = m0_1d, right = m1_1d),
+    obs = c(500.0),
+    alpha_ood = 0.05,
+    epochs = 4L,
+    hidden = 12L
+  )
+  expect_equal(cmp1d$verdict, "OodAbstain")
+})

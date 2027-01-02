@@ -50,9 +50,17 @@
     @test length(lps) == 2
     @test all(isfinite, lps)
 
+    # P0 guard: short / mismatched obs length must fail closed with ArgumentError (never OOB read)
+    @test_throws ArgumentError sbi_sample(reloaded, [0.0]; draws = 4, seed = 1)
+    @test_throws ArgumentError sbi_sample(reloaded, [0.0, 0.5, 1.0]; draws = 4, seed = 1)
+    @test_throws ArgumentError sbi_log_prob(reloaded, [0.0], [0.0 0.5])
+    @test_throws ArgumentError sbi_log_prob(reloaded, [0.0, 0.5, 1.0], [0.0 0.5])
+
     ps = sbi_prior_shift(samp.draws, zeros(16); n_out = 8, seed = 19)
     @test size(ps.draws) == (8, 2)
     @test isfinite(ps.ess) && ps.ess > 1.0
+    @test_throws ArgumentError sbi_prior_shift(samp.draws, zeros(16); n_out = 0, seed = 19)
+    @test_throws ArgumentError sbi_prior_shift(samp.draws, zeros(16); n_out = -4, seed = 19)
 
     diag = sbi_diagnose(reloaded; obs = obs)
     @test diag["ok"] == true
@@ -62,11 +70,13 @@
     close(reloaded)
     close(model)
 
-    # Compare models: OOD abstention suppresses Bayes factors + PosteriorSampler rejected
+    # Compare models: OOD abstention suppresses Bayes factors + Matrix "y" + PosteriorSampler rejected
     m0 = [[(-3.0 + ((i % 7) - 3.0) * 0.1), (-3.0 + (((i ÷ 7) % 7) - 3.0) * 0.1)] for i in 0:104]
     m1 = [[(3.0 + ((i % 7) - 3.0) * 0.1), (3.0 + (((i ÷ 7) % 7) - 3.0) * 0.1)] for i in 0:104]
+    m0_mat = permutedims(reduce(hcat, m0))
+    m1_mat = permutedims(reduce(hcat, m1))
     cmp_ood = sbi_compare(Dict(
-        "models" => [Dict("name" => "left", "y" => m0), Dict("name" => "right", "y" => m1)],
+        "models" => [Dict("name" => "left", "y" => m0_mat), Dict("name" => "right", "y" => m1_mat)],
         "obs" => [500.0, -500.0],
         "alpha_ood" => 0.05,
         "epochs" => 4,

@@ -198,8 +198,22 @@ function sbi_load(artifact_json::AbstractString)::NumenomicsPrismHandle
     tmp.d_theta = Int(diag["param_dim"])
     schema_s = String(diag["observation_schema"])
     m = match(r"DenseVector\((\d+)\)", schema_s)
+    if m === nothing
+        m = match(r"DenseVector\s*\{\s*dim:\s*(\d+)\s*\}", schema_s)
+    end
     tmp.d_y = m === nothing ? 0 : parse(Int, m.captures[1])
     return tmp
+end
+
+function _check_dense_obs(model::NumenomicsPrismHandle, y_vec::Vector{Float64})
+    model.d_y >= 1 || throw(
+        ArgumentError(
+            "dense observation query requires a DenseVector Prism schema (model d_y=$(model.d_y))",
+        ),
+    )
+    length(y_vec) == model.d_y || throw(
+        ArgumentError("obs length $(length(y_vec)) != model d_y $(model.d_y)"),
+    )
 end
 
 """
@@ -208,6 +222,7 @@ end
 
 Sample `draws` posterior draws for dense observation `obs`, returning `(draws, log_qs, ood_score)`.
 Set `return_log_q=false` when querying `PosteriorSampler` artifacts.
+Throws `ArgumentError` if `length(obs) != model.d_y` or if the model does not use a dense schema.
 """
 function sbi_sample(
     model::NumenomicsPrismHandle,
@@ -218,6 +233,7 @@ function sbi_sample(
 )
     model.closed && error("NumenomicsPrismHandle is closed")
     y_vec = Float64.(obs)
+    _check_dense_obs(model, y_vec)
     n_draws = Int(draws)
     n_draws >= 1 || throw(ArgumentError("draws must be >= 1"))
     out_samples = Vector{Float64}(undef, n_draws * model.d_theta)
@@ -271,6 +287,7 @@ function sbi_log_prob(
     n_pts, d_th = size(theta)
     d_th == model.d_theta || throw(ArgumentError("theta width $(d_th) != model d_theta $(model.d_theta)"))
     y_vec = Float64.(obs)
+    _check_dense_obs(model, y_vec)
     th_flat = vec(permutedims(Float64.(theta)))
     out_lp = Vector{Float64}(undef, n_pts)
     err_ref = Ref{Ptr{Cvoid}}(C_NULL)
@@ -313,8 +330,10 @@ function sbi_prior_shift(
     seed::Integer = 1,
 )
     n_cands, d_th = size(candidates)
+    (n_cands >= 1 && d_th >= 1) || throw(ArgumentError("candidates must be non-empty"))
     length(log_ratios) == n_cands || throw(ArgumentError("log_ratios length mismatch"))
     n_o = Int(n_out)
+    n_o >= 1 || throw(ArgumentError("n_out must be >= 1"))
     c_flat = vec(permutedims(Float64.(candidates)))
     lr_vec = Float64.(log_ratios)
     out_draws = Vector{Float64}(undef, n_o * d_th)
@@ -393,9 +412,34 @@ end
 
 Run calibrated multi-model comparison with conformal all-OOD abstention (`bf_suppressed=true`,
 `log_bayes_factors=nothing` when `OodAbstain`).
+
+Each entry in `request["models"]` may pass `"y"` as either a vector of row vectors or an
+`AbstractMatrix{<:Real}` (automatically converted to row-major rows).
 """
 function sbi_compare(request::AbstractDict)::Dict{String, Any}
-    req_str = JSON3.write(request)
+    normalized = Dict{String, Any}()
+    for (k, v) in request
+        ks = String(k)
+        if ks == "models" && v isa AbstractVector
+            models_norm = Vector{Any}(undef, length(v))
+            for (idx, entry) in enumerate(v)
+                if entry isa AbstractDict
+                    ed = Dict{String, Any}(String(ek) => ev for (ek, ev) in entry)
+                    if haskey(ed, "y") && ed["y"] isa AbstractMatrix
+                        mat = ed["y"]
+                        ed["y"] = [collect(Float64, view(mat, r, :)) for r in 1:size(mat, 1)]
+                    end
+                    models_norm[idx] = ed
+                else
+                    models_norm[idx] = entry
+                end
+            end
+            normalized[ks] = models_norm
+        else
+            normalized[ks] = v
+        end
+    end
+    req_str = JSON3.write(normalized)
     out_ref = Ref{Ptr{Cchar}}(C_NULL)
     err_ref = Ref{Ptr{Cvoid}}(C_NULL)
     status = ccall(

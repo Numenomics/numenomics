@@ -397,7 +397,11 @@ pub fn sbi_sample_inner(
 }
 
 /// Pure-Rust implementation of normalized `log q(theta | y)` (fails closed on `PosteriorSampler`
-/// and support-boundary saturation).
+/// and on any support-boundary saturation in the batch).
+///
+/// If any query point triggers `NUMSBI_SUPPORT_SATURATION`, the entire batch returns an error
+/// (`saturation_count` in successful responses is therefore always `0`, kept for schema parity
+/// with the CLI/Python `log-prob` output).
 ///
 /// # Errors
 /// Returns an error string on capability violation, support saturation, or invalid inputs.

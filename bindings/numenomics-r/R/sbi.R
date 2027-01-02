@@ -30,9 +30,13 @@
   }, numeric(1))
 }
 
+.sbi_to_json <- function(x, auto_unbox = FALSE) {
+  jsonlite::toJSON(x, auto_unbox = auto_unbox, digits = NA)
+}
+
 .sbi_as_row_list <- function(mat) {
   m <- as.matrix(mat)
-  lapply(seq_len(nrow(m)), function(i) as.numeric(m[i, ]))
+  I(lapply(seq_len(nrow(m)), function(i) I(as.numeric(m[i, ]))))
 }
 
 #' Verify a `.numsbi/v1` artifact offline against the contract verifier
@@ -76,7 +80,7 @@ sbi_fit <- function(
     y = .sbi_as_row_list(y),
     seed = as.numeric(seed)
   )
-  if (!is.null(supports)) req$supports <- supports
+  if (!is.null(supports)) req$supports <- I(supports)
   if (!is.null(epochs)) req$epochs <- as.integer(epochs)
   if (!is.null(hidden)) req$hidden <- as.integer(hidden)
   if (!is.null(batch_size)) req$batch_size <- as.integer(batch_size)
@@ -84,7 +88,7 @@ sbi_fit <- function(
   if (!is.null(artifact_id)) req$artifact_id <- as.character(artifact_id)[1L]
   if (!is.null(simulator_version)) req$simulator_version <- as.character(simulator_version)[1L]
 
-  art_json <- numenomics_sbi_fit(jsonlite::toJSON(req, auto_unbox = TRUE))
+  art_json <- numenomics_sbi_fit(.sbi_to_json(req, auto_unbox = TRUE))
   receipt <- jsonlite::fromJSON(numenomics_sbi_verify(art_json), simplifyVector = TRUE)
   structure(
     list(artifact_json = art_json, receipt = receipt),
@@ -101,7 +105,7 @@ sbi_fit <- function(
 #' @export
 sbi_sample <- function(artifact, obs, draws = 1000L, seed = 1) {
   raw <- .sbi_resolve_artifact_json(artifact)
-  obs_json <- jsonlite::toJSON(list(y = as.numeric(obs)), auto_unbox = FALSE)
+  obs_json <- .sbi_to_json(list(y = I(as.numeric(obs))), auto_unbox = FALSE)
   res <- jsonlite::fromJSON(
     numenomics_sbi_sample(raw, obs_json, as.integer(draws), as.numeric(seed)),
     simplifyVector = TRUE
@@ -119,9 +123,9 @@ sbi_sample <- function(artifact, obs, draws = 1000L, seed = 1) {
 #' @export
 sbi_log_prob <- function(artifact, obs, theta) {
   raw <- .sbi_resolve_artifact_json(artifact)
-  obs_json <- jsonlite::toJSON(list(y = as.numeric(obs)), auto_unbox = FALSE)
-  th_payload <- if (is.matrix(theta)) .sbi_as_row_list(theta) else as.numeric(theta)
-  th_json <- jsonlite::toJSON(list(theta = th_payload), auto_unbox = FALSE)
+  obs_json <- .sbi_to_json(list(y = I(as.numeric(obs))), auto_unbox = FALSE)
+  th_payload <- if (is.matrix(theta)) .sbi_as_row_list(theta) else I(as.numeric(theta))
+  th_json <- .sbi_to_json(list(theta = th_payload), auto_unbox = TRUE)
   res <- jsonlite::fromJSON(numenomics_sbi_log_prob(raw, obs_json, th_json), simplifyVector = TRUE)
   if (!is.null(res$log_probs)) res$log_probs <- .sbi_decode_ext_f64(res$log_probs)
   if (!is.null(res$ood_score)) res$ood_score <- .sbi_decode_ext_f64(res$ood_score)
@@ -139,12 +143,12 @@ sbi_log_prob <- function(artifact, obs, theta) {
 #' @export
 sbi_prior_shift <- function(artifact, obs, candidates, log_ratios, draws = 1000L, seed = 1) {
   raw <- .sbi_resolve_artifact_json(artifact)
-  obs_json <- jsonlite::toJSON(list(y = as.numeric(obs)), auto_unbox = FALSE)
-  cand_json <- jsonlite::toJSON(.sbi_as_row_list(candidates), auto_unbox = TRUE)
-  lr_enc <- lapply(as.numeric(log_ratios), function(v) {
+  obs_json <- .sbi_to_json(list(y = I(as.numeric(obs))), auto_unbox = FALSE)
+  cand_json <- .sbi_to_json(.sbi_as_row_list(candidates), auto_unbox = TRUE)
+  lr_enc <- I(lapply(as.numeric(log_ratios), function(v) {
     if (is.infinite(v) && v < 0) "-inf" else v
-  })
-  lr_json <- jsonlite::toJSON(lr_enc, auto_unbox = TRUE)
+  }))
+  lr_json <- .sbi_to_json(lr_enc, auto_unbox = TRUE)
   res <- jsonlite::fromJSON(
     numenomics_sbi_prior_shift(raw, obs_json, cand_json, lr_json, as.integer(draws), as.numeric(seed)),
     simplifyVector = TRUE
@@ -163,7 +167,7 @@ sbi_prior_shift <- function(artifact, obs, candidates, log_ratios, draws = 1000L
 #' @export
 sbi_diagnose <- function(artifact, obs = NULL) {
   raw <- .sbi_resolve_artifact_json(artifact)
-  obs_json <- if (is.null(obs)) NULL else jsonlite::toJSON(list(y = as.numeric(obs)), auto_unbox = FALSE)
+  obs_json <- if (is.null(obs)) NULL else .sbi_to_json(list(y = I(as.numeric(obs))), auto_unbox = FALSE)
   jsonlite::fromJSON(numenomics_sbi_diagnose(raw, obs_json), simplifyVector = TRUE)
 }
 
@@ -191,15 +195,15 @@ sbi_compare <- function(models, obs, alpha_ood = 0.05, seed = 42, epochs = NULL,
     })
   }
   req <- list(
-    models = model_entries,
-    obs = as.numeric(obs),
+    models = I(model_entries),
+    obs = I(as.numeric(obs)),
     alpha_ood = as.numeric(alpha_ood),
     seed = as.numeric(seed)
   )
   if (!is.null(epochs)) req$epochs <- as.integer(epochs)
   if (!is.null(hidden)) req$hidden <- as.integer(hidden)
   jsonlite::fromJSON(
-    numenomics_sbi_compare(jsonlite::toJSON(req, auto_unbox = TRUE)),
+    numenomics_sbi_compare(.sbi_to_json(req, auto_unbox = TRUE)),
     simplifyVector = TRUE
   )
 }
