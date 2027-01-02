@@ -572,7 +572,7 @@ pub fn compile_and_bind(
         .map_err(|e| WorkflowError::invalid(e.to_string()))?;
     let bound = parse_bound_data(data_json, &compiled).map_err(WorkflowError::invalid)?;
     let plan = compile_plan_for_data(&compiled, compile_opts, Some(&bound))
-        .map_err(|e| WorkflowError::runtime(e.to_string()))?;
+        .map_err(|e| WorkflowError::invalid(e.to_string()))?;
     let (certs, _) = replay_plan_certificates(&plan).map_err(WorkflowError::runtime)?;
     let explain_text = normalized_explain_text(&plan, &bound);
     let model_hash = plan.model_hash.to_hex();

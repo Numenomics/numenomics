@@ -4149,6 +4149,17 @@ class _NumPyroTranslator:
 
         if orig.dtype.kind in ("i", "u"):
             self.seq_dims.add(target_dim)
+            if orig.dtype.kind == "i" and not _is_op(orig.expr, "scan_idx"):
+                # Preserve JAX negative-index wraparound `select(idx < 0, idx + dim_sz, idx)`
+                # on non-proven-nonnegative computed signed integer indices.
+                return _SymExpr(
+                    "select",
+                    (
+                        _SymExpr("lt", (orig.expr, 0)),
+                        _SymExpr("add", (orig.expr, dim_sz)),
+                        orig.expr,
+                    ),
+                )
             return orig.expr
 
         raise UnsupportedNumPyroModelError(
@@ -4235,8 +4246,10 @@ class _NumPyroTranslator:
         shapes: list[tuple[int, ...]],
         dims_list: list[tuple[str, ...]],
         pack_dim: str,
+        *,
+        is_int: bool = False,
     ) -> _SymExpr:
-        """Pack multiple scalar/1D real carry expressions into one 1D vector over `pack_dim`."""
+        """Pack multiple scalar/1D carry expressions into one 1D vector over `pack_dim`."""
         self.seq_dims.add(pack_dim)
         self.scan_counter += 1
         p_var = _sanitize_ident(f"sp_{self.scan_counter}", self.used_idents, prefix="sp_")
@@ -4279,7 +4292,8 @@ class _NumPyroTranslator:
         for j in range(len(pieces) - 2, -1, -1):
             bound = offsets[j] + sizes[j]
             body = _SymExpr("select", (_SymExpr("lt", (p_idx, bound)), pieces[j], body))
-        return _SymExpr("scan", (pack_dim, p_var, "_", 0.0, body, True), dims=(pack_dim,))
+        zero_lit: Any = 0 if is_int else 0.0
+        return _SymExpr("scan", (pack_dim, p_var, "_", zero_lit, body, True), dims=(pack_dim,))
 
     def _unpack_carry_expr(
         self,
@@ -4288,6 +4302,8 @@ class _NumPyroTranslator:
         shape: tuple[int, ...],
         dims: tuple[str, ...],
         pack_dim: str,
+        *,
+        is_int: bool = False,
     ) -> Any:
         """Unpack one scalar or 1D carry element starting at `offset` from `packed_expr`."""
         self.seq_dims.add(pack_dim)
@@ -4301,7 +4317,8 @@ class _NumPyroTranslator:
             k_idx = _SymExpr("scan_idx", name=k_var, dims=(d0,))
             idx_e = _SymExpr("add", (k_idx, offset)) if offset != 0 else _SymExpr("add", (k_idx, 0))
             elem = self._make_index_expr(packed_expr, [idx_e])
-            return _SymExpr("scan", (d0, k_var, "_", 0.0, elem, True), dims=(d0,))
+            zero_lit: Any = 0 if is_int else 0.0
+            return _SymExpr("scan", (d0, k_var, "_", zero_lit, elem, True), dims=(d0,))
         raise UnsupportedNumPyroModelError(
             f"multi-element jax.lax.scan carry with rank-{len(shape)} element shape {shape} is not supported"
         )
@@ -4542,7 +4559,11 @@ class _NumPyroTranslator:
             ys_outs[yi] = yn
             ys_dims_list.append(y_dims)
 
-        def _maybe_reverse_y(y_expr: Any, y_dims: tuple[str, ...]) -> Any:
+        def _zero_init_for_dtype(dims: tuple[str, ...], dtype: Any) -> Any:
+            z_lit: Any = 0 if getattr(dtype, "kind", "") in ("i", "u") else 0.0
+            return _SymExpr("const_fill", (z_lit,), dims=dims) if dims else z_lit
+
+        def _maybe_reverse_y(y_expr: Any, y_dims: tuple[str, ...], y_dtype: Any) -> Any:
             if not reverse:
                 return y_expr
             self.scan_counter += 1
@@ -4550,7 +4571,7 @@ class _NumPyroTranslator:
             r_idx = _SymExpr("scan_idx", name=rv, dims=(seq_dim,))
             rev_i = _SymExpr("sub", (length - 1, r_idx))
             elem = self._make_index_expr(y_expr, [rev_i, *([slice(None)] * len(y_dims))])
-            zero_init: Any = _SymExpr("const_fill", (0.0,), dims=y_dims) if y_dims else 0.0
+            zero_init = _zero_init_for_dtype(y_dims, y_dtype)
             return _SymExpr(
                 "scan", (seq_dim, rv, "_", zero_init, elem, True), dims=(seq_dim, *y_dims)
             )
@@ -4560,13 +4581,13 @@ class _NumPyroTranslator:
         # ---- Case 0: zero carries (pure map over xs -> ys via scan_all)
         if num_carry == 0:
             for yi, (y_out, y_dims) in enumerate(zip(ys_outs, ys_dims_list)):
-                zero_init: Any = _SymExpr("const_fill", (0.0,), dims=y_dims) if y_dims else 0.0
+                zero_init = _zero_init_for_dtype(y_dims, y_out.dtype)
                 y_scan = _SymExpr(
                     "scan",
                     (seq_dim, t_var, "_", zero_init, y_out.expr, True),
                     dims=(seq_dim, *y_dims),
                 )
-                y_final = _maybe_reverse_y(y_scan, y_dims)
+                y_final = _maybe_reverse_y(y_scan, y_dims, y_out.dtype)
                 out_nodes_result.append(
                     _Node(y_final, (length, *y_out.shape), (seq_dim, *y_dims), y_out.dtype)
                 )
@@ -4621,29 +4642,37 @@ class _NumPyroTranslator:
                         y_out.expr,
                         {("scan_carry", c_var): prev_c_at_t, ("scan_idx", t_var): t_idx_y},
                     )
-                    zero_init: Any = _SymExpr("const_fill", (0.0,), dims=y_dims) if y_dims else 0.0
+                    zero_init = _zero_init_for_dtype(y_dims, y_out.dtype)
                     y_raw = _SymExpr(
                         "scan",
                         (seq_dim, t_var_y, "_", zero_init, y_body, True),
                         dims=(seq_dim, *y_dims),
                     )
-                y_final = _maybe_reverse_y(y_raw, y_dims)
+                y_final = _maybe_reverse_y(y_raw, y_dims, y_out.dtype)
                 out_nodes_result.append(
                     _Node(y_final, (length, *y_out.shape), (seq_dim, *y_dims), y_out.dtype)
                 )
             return out_nodes_result
 
         # ---- Case 2: multi-element carry (pack into 1D flat carry vector over `pack_dim`)
+        carry_kind_tags: set[str] = set()
         for ci, c_in in enumerate(norm_carries):
             if c_in.dtype.kind not in ("f", "i", "u"):
                 raise UnsupportedNumPyroModelError(
                     f"multi-element jax.lax.scan carry[{ci}] has unsupported dtype {c_in.dtype}"
                 )
+            carry_kind_tags.add("int" if c_in.dtype.kind in ("i", "u") else "float")
             if len(c_in.shape) > 1:
                 raise UnsupportedNumPyroModelError(
                     f"multi-element jax.lax.scan carry[{ci}] with rank-{len(c_in.shape)} shape "
                     f"{c_in.shape} is not supported (only scalar and 1D carries are supported)"
                 )
+        if len(carry_kind_tags) > 1:
+            raise UnsupportedNumPyroModelError(
+                "multi-element jax.lax.scan CarryPack with mixed integer and floating-point carries is not supported"
+            )
+        pack_is_int = "int" in carry_kind_tags
+        pack_zero: Any = 0 if pack_is_int else 0.0
         total_pack = sum(1 if not c.shape else int(c.shape[0]) for c in norm_carries)
         pack_dim = self._create_anon_dim(f"carry_pack_{total_pack}", total_pack)
         self.seq_dims.add(pack_dim)
@@ -4653,6 +4682,7 @@ class _NumPyroTranslator:
             [c.shape for c in norm_carries],
             carry_dims_list,
             pack_dim,
+            is_int=pack_is_int,
         )
         self.scan_counter += 1
         pack_var = _sanitize_ident(f"cp_{self.scan_counter}", self.used_idents, prefix="cp_")
@@ -4666,7 +4696,7 @@ class _NumPyroTranslator:
         for ci, (c_var, c_in, c_dims) in enumerate(zip(carry_vars, norm_carries, carry_dims_list)):
             offsets_c.append(off)
             unpack_map[("scan_carry", c_var)] = self._unpack_carry_expr(
-                pack_ref, off, c_in.shape, c_dims, pack_dim
+                pack_ref, off, c_in.shape, c_dims, pack_dim, is_int=pack_is_int
             )
             off += 1 if not c_in.shape else int(c_in.shape[0])
 
@@ -4676,6 +4706,7 @@ class _NumPyroTranslator:
             [c.shape for c in norm_carries],
             carry_dims_list,
             pack_dim,
+            is_int=pack_is_int,
         )
 
         if num_ys == 0:
@@ -4685,7 +4716,9 @@ class _NumPyroTranslator:
                 dims=(pack_dim,),
             )
             for ci, (c_in, c_dims, c_off) in enumerate(zip(norm_carries, carry_dims_list, offsets_c)):
-                u_expr = self._unpack_carry_expr(final_packed, c_off, c_in.shape, c_dims, pack_dim)
+                u_expr = self._unpack_carry_expr(
+                    final_packed, c_off, c_in.shape, c_dims, pack_dim, is_int=pack_is_int
+                )
                 out_nodes_result.append(_Node(u_expr, c_in.shape, c_dims, c_in.dtype))
             return out_nodes_result
 
@@ -4696,7 +4729,9 @@ class _NumPyroTranslator:
         )
         final_packed = self._make_index_expr(all_packed, [length - 1, slice(None)])
         for ci, (c_in, c_dims, c_off) in enumerate(zip(norm_carries, carry_dims_list, offsets_c)):
-            u_expr = self._unpack_carry_expr(final_packed, c_off, c_in.shape, c_dims, pack_dim)
+            u_expr = self._unpack_carry_expr(
+                final_packed, c_off, c_in.shape, c_dims, pack_dim, is_int=pack_is_int
+            )
             out_nodes_result.append(_Node(u_expr, c_in.shape, c_dims, c_in.dtype))
 
         # Unpack each carry element directly from `init` vs `all_packed[prev_t, ...]` so `.num` never indexes a `select`!
@@ -4729,7 +4764,7 @@ class _NumPyroTranslator:
                 row_elem = self._make_index_expr(
                     all_packed, [prev_t_clamped, _SymExpr("add", (k_idx, c_off))]
                 )
-                prev_vec = _SymExpr("scan", (d0, kv, "_", 0.0, row_elem, True), dims=(d0,))
+                prev_vec = _SymExpr("scan", (d0, kv, "_", pack_zero, row_elem, True), dims=(d0,))
                 prev_elem = _SymExpr(
                     "select",
                     (_SymExpr("eq", (t_idx_y, 0)), c_in.expr, prev_vec),
@@ -4737,13 +4772,13 @@ class _NumPyroTranslator:
             ys_unpack_map[("scan_carry", c_var)] = prev_elem
         for yi, (y_out, y_dims) in enumerate(zip(ys_outs, ys_dims_list)):
             y_body = self._subst_sym_expr(y_out.expr, ys_unpack_map)
-            zero_init: Any = _SymExpr("const_fill", (0.0,), dims=y_dims) if y_dims else 0.0
+            zero_init = _zero_init_for_dtype(y_dims, y_out.dtype)
             y_raw = _SymExpr(
                 "scan",
                 (seq_dim, t_var_y, "_", zero_init, y_body, True),
                 dims=(seq_dim, *y_dims),
             )
-            y_final = _maybe_reverse_y(y_raw, y_dims)
+            y_final = _maybe_reverse_y(y_raw, y_dims, y_out.dtype)
             out_nodes_result.append(
                 _Node(y_final, (length, *y_out.shape), (seq_dim, *y_dims), y_out.dtype)
             )

@@ -649,6 +649,12 @@ fn ppl_sample(
     let inf_mode = InferenceMode::parse(mode).map_err(PyValueError::new_err)?;
     let target_ess_config = build_target_ess_config(target_ess, target_ess_mode, topology)
         .map_err(PyValueError::new_err)?;
+    if target_ess_config.is_some() && inf_mode != InferenceMode::Cascade {
+        return Err(PyValueError::new_err(format!(
+            "`target_ess` is only supported with `cascade` mode (got `{}`)",
+            inf_mode.as_str()
+        )));
+    }
     let sample_opts = SampleOptions {
         n_chains: chains,
         n_warmup: warmup,

@@ -1254,6 +1254,19 @@ fn is_plate_gather(d: &Density<Constrained>, expr: ExprId, var_id: VarId, dim: D
 }
 
 fn expr_const_f64(d: &Density<Constrained>, expr: ExprId) -> Option<f64> {
+    let mut visited = Vec::new();
+    expr_const_f64_inner(d, expr, &mut visited, 0)
+}
+
+fn expr_const_f64_inner(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    visited: &mut Vec<VarId>,
+    depth: usize,
+) -> Option<f64> {
+    if depth > 32 {
+        return None;
+    }
     match d.exprs.get(expr).map(|n| &n.kind)? {
         ExprKind::Atom {
             atom:
@@ -1272,10 +1285,32 @@ fn expr_const_f64(d: &Density<Constrained>, expr: ExprId) -> Option<f64> {
                 },
             ..
         } => Some(*v as f64),
+        ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            ..
+        } => {
+            if visited.contains(vid) {
+                return None;
+            }
+            let init = d
+                .deterministic_vars
+                .iter()
+                .find(|v| v.id == *vid)
+                .and_then(|v| v.init)?;
+            visited.push(*vid);
+            let res = expr_const_f64_inner(d, init, visited, depth + 1);
+            visited.pop();
+            res
+        }
+        ExprKind::Gather { source, .. } => expr_const_f64_inner(d, *source, visited, depth + 1),
         ExprKind::Map {
             op: MapOp::Neg,
             args,
-        } if args.len() == 1 => expr_const_f64(d, args[0]).map(|v| -v),
+        } if args.len() == 1 => expr_const_f64_inner(d, args[0], visited, depth + 1).map(|v| -v),
+        ExprKind::Map {
+            op: MapOp::Expand(_),
+            args,
+        } if args.len() == 1 => expr_const_f64_inner(d, args[0], visited, depth + 1),
         _ => None,
     }
 }
@@ -1288,34 +1323,109 @@ fn expr_is_negative_const(d: &Density<Constrained>, expr: ExprId) -> bool {
     expr_const_f64(d, expr).is_some_and(|v| v < 0.0)
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct ConjSupportBounds {
+    lo: Option<f64>,
+    hi: Option<f64>,
+    lo_open_state: bool,
+    hi_open_state: bool,
+}
+
+#[allow(clippy::too_many_lines)]
 fn expr_support_bounds(
     d: &Density<Constrained>,
     expr: ExprId,
+    visited: &mut Vec<VarId>,
     depth: usize,
-) -> (Option<f64>, Option<f64>) {
-    if depth > 16 {
-        return (None, None);
+) -> ConjSupportBounds {
+    if depth > 32 {
+        return ConjSupportBounds::default();
     }
     if let Some(c) = expr_const_f64(d, expr) {
-        return (Some(c), Some(c));
+        return ConjSupportBounds {
+            lo: Some(c),
+            hi: Some(c),
+            lo_open_state: false,
+            hi_open_state: false,
+        };
     }
     match d.exprs.get(expr).map(|n| &n.kind) {
         Some(ExprKind::Atom {
             atom: Atom::Ref(vid),
             ..
         }) => {
-            if let Some(v) = d
-                .state_vars
-                .iter()
-                .chain(&d.data_vars)
-                .find(|v| v.id == *vid)
-            {
+            if let Some(v) = d.state_vars.iter().find(|v| v.id == *vid) {
                 return match v.ty.support {
-                    Support::Lower(lo) => (expr_const_f64(d, lo), None),
-                    Support::Upper(hi) => (None, expr_const_f64(d, hi)),
-                    Support::Interval(lo, hi) => (expr_const_f64(d, lo), expr_const_f64(d, hi)),
-                    Support::Simplex(_) => (Some(0.0), Some(1.0)),
-                    _ => (None, None),
+                    Support::Lower(lo) => {
+                        let lo_v = expr_const_f64(d, lo);
+                        ConjSupportBounds {
+                            lo: lo_v,
+                            hi: None,
+                            lo_open_state: lo_v.is_some(),
+                            hi_open_state: false,
+                        }
+                    }
+                    Support::Upper(hi) => {
+                        let hi_v = expr_const_f64(d, hi);
+                        ConjSupportBounds {
+                            lo: None,
+                            hi: hi_v,
+                            lo_open_state: false,
+                            hi_open_state: hi_v.is_some(),
+                        }
+                    }
+                    Support::Interval(lo, hi) => {
+                        if let (Some(a), Some(b)) = (expr_const_f64(d, lo), expr_const_f64(d, hi))
+                            && b > a
+                        {
+                            ConjSupportBounds {
+                                lo: Some(a),
+                                hi: Some(b),
+                                lo_open_state: true,
+                                hi_open_state: true,
+                            }
+                        } else {
+                            ConjSupportBounds::default()
+                        }
+                    }
+                    Support::Simplex(_) => ConjSupportBounds {
+                        lo: Some(0.0),
+                        hi: Some(1.0),
+                        lo_open_state: true,
+                        hi_open_state: false,
+                    },
+                    _ => ConjSupportBounds::default(),
+                };
+            }
+            if let Some(v) = d.data_vars.iter().find(|v| v.id == *vid) {
+                return match v.ty.support {
+                    Support::Lower(lo) => ConjSupportBounds {
+                        lo: expr_const_f64(d, lo),
+                        hi: None,
+                        lo_open_state: false,
+                        hi_open_state: false,
+                    },
+                    Support::Upper(hi) => ConjSupportBounds {
+                        lo: None,
+                        hi: expr_const_f64(d, hi),
+                        lo_open_state: false,
+                        hi_open_state: false,
+                    },
+                    Support::Interval(lo, hi) => {
+                        if let (Some(a), Some(b)) = (expr_const_f64(d, lo), expr_const_f64(d, hi))
+                            && b > a
+                        {
+                            ConjSupportBounds {
+                                lo: Some(a),
+                                hi: Some(b),
+                                lo_open_state: false,
+                                hi_open_state: false,
+                            }
+                        } else {
+                            ConjSupportBounds::default()
+                        }
+                    }
+                    _ => ConjSupportBounds::default(),
                 };
             }
             if let Some(init) = d
@@ -1324,17 +1434,35 @@ fn expr_support_bounds(
                 .find(|v| v.id == *vid)
                 .and_then(|v| v.init)
             {
-                return expr_support_bounds(d, init, depth + 1);
+                if visited.contains(vid) {
+                    return ConjSupportBounds::default();
+                }
+                visited.push(*vid);
+                let res = expr_support_bounds(d, init, visited, depth + 1);
+                visited.pop();
+                return res;
             }
-            (None, None)
+            ConjSupportBounds::default()
         }
-        Some(ExprKind::Gather { source, .. }) => expr_support_bounds(d, *source, depth + 1),
-        _ => (None, None),
+        Some(ExprKind::Gather { source, .. }) => {
+            expr_support_bounds(d, *source, visited, depth + 1)
+        }
+        _ => ConjSupportBounds::default(),
     }
 }
 
-#[allow(clippy::too_many_lines)]
 fn is_strictly_positive_conjugate(d: &Density<Constrained>, expr: ExprId, depth: usize) -> bool {
+    let mut visited = Vec::new();
+    is_strictly_positive_conjugate_inner(d, expr, &mut visited, depth)
+}
+
+#[allow(clippy::too_many_lines)]
+fn is_strictly_positive_conjugate_inner(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    visited: &mut Vec<VarId>,
+    depth: usize,
+) -> bool {
     if depth > 32 {
         return false;
     }
@@ -1362,19 +1490,24 @@ fn is_strictly_positive_conjugate(d: &Density<Constrained>, expr: ExprId, depth:
             atom: Atom::Ref(vid),
             ..
         } => {
-            if let Some(v) = d
-                .state_vars
-                .iter()
-                .chain(&d.data_vars)
-                .find(|v| v.id == *vid)
-            {
+            if let Some(v) = d.state_vars.iter().find(|v| v.id == *vid) {
                 return match v.ty.support {
                     Support::Lower(lo) => expr_const_f64(d, lo).is_some_and(|c| c >= 0.0),
                     Support::Interval(lo, hi) => matches!(
                         (expr_const_f64(d, lo), expr_const_f64(d, hi)),
                         (Some(a), Some(b)) if a >= 0.0 && b > a
                     ),
-                    Support::Simplex(_) => true,
+                    Support::Simplex(_) | Support::PositiveOrdered(_) => true,
+                    _ => false,
+                };
+            }
+            if let Some(v) = d.data_vars.iter().find(|v| v.id == *vid) {
+                return match v.ty.support {
+                    Support::Lower(lo) => expr_const_f64(d, lo).is_some_and(|c| c > 0.0),
+                    Support::Interval(lo, hi) => matches!(
+                        (expr_const_f64(d, lo), expr_const_f64(d, hi)),
+                        (Some(a), Some(b)) if a > 0.0 && b > a
+                    ),
                     _ => false,
                 };
             }
@@ -1384,69 +1517,82 @@ fn is_strictly_positive_conjugate(d: &Density<Constrained>, expr: ExprId, depth:
                 .find(|v| v.id == *vid)
                 .and_then(|v| v.init)
             {
-                return is_strictly_positive_conjugate(d, init, depth + 1);
+                if visited.contains(vid) {
+                    return false;
+                }
+                visited.push(*vid);
+                let ok = is_strictly_positive_conjugate_inner(d, init, visited, depth + 1);
+                visited.pop();
+                return ok;
             }
             false
         }
-        ExprKind::Gather { source, .. } => is_strictly_positive_conjugate(d, *source, depth + 1),
+        ExprKind::Gather { source, .. } => {
+            is_strictly_positive_conjugate_inner(d, *source, visited, depth + 1)
+        }
         ExprKind::Map {
             op: MapOp::Exp | MapOp::Softplus | MapOp::Log1pExp | MapOp::Sigmoid,
-            args,
-        } => args.len() == 1,
+            ..
+        } => numenomics_cert::is_circulant_positive_expr(d, expr),
         ExprKind::Map {
             op: MapOp::Sqrt | MapOp::Inv | MapOp::Expand(_),
             args,
-        } => args.len() == 1 && is_strictly_positive_conjugate(d, args[0], depth + 1),
+        } => {
+            args.len() == 1 && is_strictly_positive_conjugate_inner(d, args[0], visited, depth + 1)
+        }
         ExprKind::Map {
             op: MapOp::Mul | MapOp::Div | MapOp::Add,
             args,
         } => {
             args.len() == 2
-                && is_strictly_positive_conjugate(d, args[0], depth + 1)
-                && is_strictly_positive_conjugate(d, args[1], depth + 1)
+                && is_strictly_positive_conjugate_inner(d, args[0], visited, depth + 1)
+                && is_strictly_positive_conjugate_inner(d, args[1], visited, depth + 1)
         }
         ExprKind::Map {
             op: MapOp::Sub,
             args,
         } if args.len() == 2 => {
-            if let Some(a_const) = expr_const_f64(d, args[0])
-                && let (_, Some(b_hi)) = expr_support_bounds(d, args[1], depth + 1)
-                && expr_const_f64(d, args[1]).is_none()
-                && a_const >= b_hi
-            {
-                return true;
-            }
-            if let Some(b_const) = expr_const_f64(d, args[1])
-                && let (Some(a_lo), _) = expr_support_bounds(d, args[0], depth + 1)
-                && expr_const_f64(d, args[0]).is_none()
-                && a_lo >= b_const
-            {
-                return true;
-            }
-            if let (Some(a_c), Some(b_c)) = (expr_const_f64(d, args[0]), expr_const_f64(d, args[1]))
-            {
+            let a_const = expr_const_f64(d, args[0]);
+            let b_const = expr_const_f64(d, args[1]);
+            if let (Some(a_c), Some(b_c)) = (a_const, b_const) {
                 return a_c > b_c;
+            }
+            if let Some(a_c) = a_const {
+                let b_bounds = expr_support_bounds(d, args[1], visited, depth + 1);
+                if let Some(b_hi) = b_bounds.hi {
+                    return a_c > b_hi || (b_bounds.hi_open_state && a_c >= b_hi);
+                }
+            }
+            if let Some(b_c) = b_const {
+                let a_bounds = expr_support_bounds(d, args[0], visited, depth + 1);
+                if let Some(a_lo) = a_bounds.lo {
+                    return a_lo > b_c || (a_bounds.lo_open_state && a_lo >= b_c);
+                }
             }
             false
         }
         ExprKind::Map {
             op: MapOp::Pow,
             args,
-        } => args.len() == 2 && is_strictly_positive_conjugate(d, args[0], depth + 1),
+        } => {
+            args.len() == 2
+                && is_strictly_positive_conjugate_inner(d, args[0], visited, depth + 1)
+                && expr_const_f64(d, args[1]).is_some()
+        }
         ExprKind::Map {
             op: MapOp::Select,
             args,
         } => {
             args.len() == 3
-                && is_strictly_positive_conjugate(d, args[1], depth + 1)
-                && is_strictly_positive_conjugate(d, args[2], depth + 1)
+                && is_strictly_positive_conjugate_inner(d, args[1], visited, depth + 1)
+                && is_strictly_positive_conjugate_inner(d, args[2], visited, depth + 1)
         }
         ExprKind::Call { kernel, args }
             if kernel.0 == numenomics_model::VEC_LIKE_KERNEL && args.len() >= 2 =>
         {
             args[1..]
                 .iter()
-                .all(|&a| is_strictly_positive_conjugate(d, a, depth + 1))
+                .all(|&a| is_strictly_positive_conjugate_inner(d, a, visited, depth + 1))
         }
         _ => false,
     }

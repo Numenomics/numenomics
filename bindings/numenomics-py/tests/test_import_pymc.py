@@ -749,5 +749,142 @@ class TestPyMcScanAndHsgpUnit(unittest.TestCase):
                 b_dyn.audit(b_dyn.extracted_data)
 
 
+class TestPyMcHardeningUnit(unittest.TestCase):
+    """Dependency-free unit tests for P1-7 PyMC importer hardening fixes."""
+
+    def test_constant_bessel_ive_rejects_non_integer_v_and_missing_scipy(self) -> None:
+        import builtins
+        from unittest import mock
+        from numenomics.import_pymc import _constant_bessel_ive
+
+        # 1. Non-integer / bool / non-finite order `v` must raise (never return NaN).
+        for bad_v in (0.5, -1.25, float("nan"), float("inf"), True):
+            with self.assertRaises(RuntimeError):
+                _constant_bessel_ive(bad_v, 1.5)  # type: ignore[arg-type]
+
+        # 2. Missing scipy must raise ImportError (never silently return NaN).
+        real_import = builtins.__import__
+
+        def _block_scipy(name: str, *args: object, **kwargs: object) -> object:
+            if name == "scipy" or name.startswith("scipy."):
+                raise ImportError("simulated missing scipy")
+            return real_import(name, *args, **kwargs)
+
+        with mock.patch("builtins.__import__", side_effect=_block_scipy):
+            with self.assertRaises(ImportError):
+                _constant_bessel_ive(0, 1.5)
+
+    def test_carry_pack_dtype_zero_and_mixed_int_float_and_nit_len_mismatch(self) -> None:
+        import numpy as np
+        from numenomics.import_pymc import _PyMcTranslator
+
+        tr = _PyMcTranslator.__new__(_PyMcTranslator)
+        tr.seq_dims = set()
+        tr._scan_counter = 0
+        tr._scan_var_dims = {}
+        tr._scan_env = {}
+        tr._scan_origin_ref = {}
+        tr._used_idents = set()
+        tr.dims = {}
+        tr._num_ident = lambda base: base
+        tr._synth_dim = lambda sz, hint, seq=False: hint
+        tr._dims_of = lambda e: getattr(e, "dims", ())
+        tr._coord_size = lambda d: 3
+        tr._resolve_dims = lambda ds: ds
+        tr._try_unify_dims = lambda a, b: a
+
+        # 1. `_pack_carry_exprs` / `_unpack_carry_expr` pick `0` vs `0.0` by dtype.
+        int_pack = tr._pack_carry_exprs([1, 2], [(), ()], [(), ()], "cp_2", is_int=True)
+        self.assertIs(type(int_pack.args[3]), int)
+        self.assertEqual(int_pack.args[3], 0)
+        flt_pack = tr._pack_carry_exprs([1.0, 2.0], [(), ()], [(), ()], "cp_2", is_int=False)
+        self.assertIs(type(flt_pack.args[3]), float)
+        self.assertEqual(flt_pack.args[3], 0.0)
+        int_unpack = tr._unpack_carry_expr(
+            PyMcExpr("ref", name="cp", dims=("cp_3",)), 0, (3,), ("D",), "cp_3", is_int=True
+        )
+        self.assertIs(type(int_unpack.args[3]), int)
+        self.assertEqual(int_unpack.args[3], 0)
+
+        # 2. `_outer_nit_lens != n_steps` must fail closed!
+        class _FakeType:
+            def __init__(self, dtype: str = "float64") -> None:
+                self.dtype = dtype
+
+        class _FakeVar:
+            def __init__(self, val: object = None, dtype: str = "float64", ndim: int = 0) -> None:
+                self.val = val
+                self.type = _FakeType(dtype)
+                self.ndim = ndim
+                self.owner = None
+
+        class _FakeInfo:
+            def __init__(self, n_sit_sot: int, n_nit_sot: int) -> None:
+                self.n_seqs = 0
+                self.sit_sot_in_slices = [[-1]] * n_sit_sot
+                self.n_nit_sot = n_nit_sot
+                self.n_non_seqs = 0
+                self.mit_mot_in_slices: list[object] = []
+                self.mit_mot_out_slices: list[object] = []
+                self.mit_sot_in_slices: list[object] = []
+                self.n_shared_outs = 0
+                self.as_while = False
+
+        tr._eval_const_array = lambda v: np.asarray(v.val) if v.val is not None else None
+
+        n_steps_var = _FakeVar(5, "int64")
+        bad_nit_len_var = _FakeVar(3, "int64")  # 3 != 5!
+        scan_out_nit = _FakeVar(None, "float64")
+
+        class _FakeScanOpNit:
+            info = _FakeInfo(n_sit_sot=0, n_nit_sot=1)
+            inner_inputs: list[object] = []
+            inner_outputs = [_FakeVar(0.0, "float64")]
+
+        scan_out_nit.owner = type(
+            "_Owner",
+            (),
+            {
+                "op": _FakeScanOpNit(),
+                "inputs": [n_steps_var, bad_nit_len_var],
+                "outputs": [scan_out_nit],
+            },
+        )()
+        with self.assertRaisesRegex(NotImplementedError, "length 3 != n_steps 5"):
+            tr._normalize_scan(scan_out_nit, want_final_only=False)
+
+        # 3. Mixed int/float CarryPack must fail closed!
+        init_int = _FakeVar(0, "int64", ndim=0)
+        init_flt = _FakeVar(0.0, "float64", ndim=0)
+        ss_int = _FakeVar(None, "int64", ndim=1)
+        ss_flt = _FakeVar(None, "float64", ndim=1)
+        tr._unwrap_scan_sit_sot_init = lambda v: init_int if v is ss_int else init_flt
+        tr._normalize = lambda v: 0 if v is init_int else 0.0
+
+        c_in_0 = _FakeVar(None, "int64", ndim=0)
+        c_in_1 = _FakeVar(None, "float64", ndim=0)
+        c_out_0 = _FakeVar(None, "int64", ndim=0)
+        c_out_1 = _FakeVar(None, "float64", ndim=0)
+        scan_out_c0 = _FakeVar(None, "int64", ndim=1)
+        scan_out_c1 = _FakeVar(None, "float64", ndim=1)
+
+        class _FakeScanOpMixed:
+            info = _FakeInfo(n_sit_sot=2, n_nit_sot=0)
+            inner_inputs = [c_in_0, c_in_1]
+            inner_outputs = [c_out_0, c_out_1]
+
+        scan_out_c0.owner = type(
+            "_Owner",
+            (),
+            {
+                "op": _FakeScanOpMixed(),
+                "inputs": [_FakeVar(4, "int64"), ss_int, ss_flt],
+                "outputs": [scan_out_c0, scan_out_c1],
+            },
+        )()
+        with self.assertRaisesRegex(NotImplementedError, "mixed integer and floating-point"):
+            tr._normalize_scan(scan_out_c0, want_final_only=True, dropped_init_row=True)
+
+
 if __name__ == "__main__":
     unittest.main()

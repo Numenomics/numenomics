@@ -816,3 +816,731 @@ fn red_team_fp_stabilize_mutants_always_rejected() {
         Err(CertError::InvalidFpStabilize(_))
     ));
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn redteam_positivity_rejects_forged_det_support_degenerate_interval_and_nonfinite_ops() {
+    use crate::checker::expr_walk::is_algebraically_positive;
+    use numenomics_model::{Size, Stage, Ty};
+
+    let sp = SourceSpan::SYNTHETIC;
+    let mut model = Model::new("positivity_redteam", None, sp);
+    let k_dim = model.add_dim("K", Size::Static(3), DimKind::Set, sp);
+
+    let zero = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Real(0.0)),
+            dims: vec![],
+        },
+        sp,
+    );
+    let one = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Real(1.0)),
+            dims: vec![],
+        },
+        sp,
+    );
+    let two = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Real(2.0)),
+            dims: vec![],
+        },
+        sp,
+    );
+    let neg_one = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Real(-1.0)),
+            dims: vec![],
+        },
+        sp,
+    );
+    let neg_inf = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Real(f64::NEG_INFINITY)),
+            dims: vec![],
+        },
+        sp,
+    );
+    let pos_inf = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Real(f64::INFINITY)),
+            dims: vec![],
+        },
+        sp,
+    );
+    let nan = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Real(f64::NAN)),
+            dims: vec![],
+        },
+        sp,
+    );
+    let cond_true = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Bool(true)),
+            dims: vec![],
+        },
+        sp,
+    );
+
+    // 1. Forged `Support::Lower(0.0)` on deterministic_vars with init `-1.0` and `0.0`.
+    let det_neg = model.add_var(
+        "det_neg",
+        VarKind::Deterministic,
+        Ty {
+            dtype: Dtype::Real,
+            dims: vec![],
+            support: Support::Lower(zero),
+            stage: Stage::Param,
+        },
+        Some(neg_one),
+        sp,
+    );
+    let det_zero = model.add_var(
+        "det_zero",
+        VarKind::Deterministic,
+        Ty {
+            dtype: Dtype::Real,
+            dims: vec![],
+            support: Support::Lower(zero),
+            stage: Stage::Param,
+        },
+        Some(zero),
+        sp,
+    );
+
+    // 2. Degenerate `Support::Interval(1.0, 1.0)` and reversed `Support::Interval(2.0, 1.0)`.
+    let degen_state = model.add_var(
+        "degen_state",
+        VarKind::Param,
+        Ty {
+            dtype: Dtype::Real,
+            dims: vec![],
+            support: Support::Interval(one, one),
+            stage: Stage::Param,
+        },
+        None,
+        sp,
+    );
+    let rev_state = model.add_var(
+        "rev_state",
+        VarKind::Param,
+        Ty {
+            dtype: Dtype::Real,
+            dims: vec![],
+            support: Support::Interval(two, one),
+            stage: Stage::Param,
+        },
+        None,
+        sp,
+    );
+    let free_param = model.add_var(
+        "free_param",
+        VarKind::Param,
+        Ty::scalar_real(Stage::Param),
+        None,
+        sp,
+    );
+    let free_ref = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(free_param),
+            dims: vec![],
+        },
+        sp,
+    );
+    let nonconst_hi_state = model.add_var(
+        "nonconst_hi_state",
+        VarKind::Param,
+        Ty {
+            dtype: Dtype::Real,
+            dims: vec![],
+            support: Support::Interval(zero, free_ref),
+            stage: Stage::Param,
+        },
+        None,
+        sp,
+    );
+
+    // 3. `data_var` with `Support::Simplex` (can have 0.0 boundary entries) and `Support::Interval(1.0, 1.0)`.
+    let data_simplex = model.add_var(
+        "data_simplex",
+        VarKind::Data,
+        Ty {
+            dtype: Dtype::Real,
+            dims: vec![k_dim],
+            support: Support::Simplex(k_dim),
+            stage: Stage::Data,
+        },
+        None,
+        sp,
+    );
+    let data_degen = model.add_var(
+        "data_degen",
+        VarKind::Data,
+        Ty {
+            dtype: Dtype::Real,
+            dims: vec![],
+            support: Support::Interval(one, one),
+            stage: Stage::Data,
+        },
+        None,
+        sp,
+    );
+    let mut d = model.to_constrained_density();
+
+    let push_ref = |d: &mut Density<Constrained>, v: VarId| {
+        d.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(v),
+                dims: vec![],
+            },
+            sp,
+        )
+    };
+    let det_neg_e = push_ref(&mut d, det_neg);
+    let det_zero_e = push_ref(&mut d, det_zero);
+    let degen_state_e = push_ref(&mut d, degen_state);
+    let rev_state_e = push_ref(&mut d, rev_state);
+    let nonconst_hi_e = push_ref(&mut d, nonconst_hi_state);
+    let data_simplex_e = push_ref(&mut d, data_simplex);
+    let data_degen_e = push_ref(&mut d, data_degen);
+
+    // 4. Non-finite child operands under Exp/Softplus/Log1pExp/Sigmoid/Pow/Select.
+    let exp_neg_inf = d.exprs.push(
+        ExprKind::Map {
+            op: MapOp::Exp,
+            args: vec![neg_inf],
+        },
+        sp,
+    );
+    let softplus_nan = d.exprs.push(
+        ExprKind::Map {
+            op: MapOp::Softplus,
+            args: vec![nan],
+        },
+        sp,
+    );
+    let sigmoid_neg_inf = d.exprs.push(
+        ExprKind::Map {
+            op: MapOp::Sigmoid,
+            args: vec![neg_inf],
+        },
+        sp,
+    );
+    let log1pexp_nan = d.exprs.push(
+        ExprKind::Map {
+            op: MapOp::Log1pExp,
+            args: vec![nan],
+        },
+        sp,
+    );
+    let pow_neg_inf = d.exprs.push(
+        ExprKind::Map {
+            op: MapOp::Pow,
+            args: vec![two, neg_inf],
+        },
+        sp,
+    );
+    let select_nan_branch = d.exprs.push(
+        ExprKind::Map {
+            op: MapOp::Select,
+            args: vec![cond_true, one, nan],
+        },
+        sp,
+    );
+    let select_inf_branch = d.exprs.push(
+        ExprKind::Map {
+            op: MapOp::Select,
+            args: vec![cond_true, one, pos_inf],
+        },
+        sp,
+    );
+    let select_nan_cond = d.exprs.push(
+        ExprKind::Map {
+            op: MapOp::Select,
+            args: vec![nan, one, two],
+        },
+        sp,
+    );
+    let exp_valid = d.exprs.push(
+        ExprKind::Map {
+            op: MapOp::Exp,
+            args: vec![free_ref],
+        },
+        sp,
+    );
+
+    for (label, expr) in [
+        ("forged positive det_var init=-1.0", det_neg_e),
+        ("forged positive det_var init=0.0", det_zero_e),
+        ("degenerate state Interval(1.0, 1.0)", degen_state_e),
+        ("reversed state Interval(2.0, 1.0)", rev_state_e),
+        ("non-const hi state Interval(0.0, free)", nonconst_hi_e),
+        ("data_var Simplex", data_simplex_e),
+        ("data_var degenerate Interval(1.0, 1.0)", data_degen_e),
+        ("exp(-inf)", exp_neg_inf),
+        ("softplus(NaN)", softplus_nan),
+        ("sigmoid(-inf)", sigmoid_neg_inf),
+        ("log1p_exp(NaN)", log1pexp_nan),
+        ("pow(2.0, -inf)", pow_neg_inf),
+        ("select(true, 1.0, NaN)", select_nan_branch),
+        ("select(true, 1.0, +inf)", select_inf_branch),
+        ("select(NaN, 1.0, 2.0)", select_nan_cond),
+    ] {
+        assert!(
+            !is_algebraically_positive(&d, expr),
+            "TCB positivity check MUST reject `{label}`"
+        );
+    }
+    assert!(
+        is_algebraically_positive(&d, exp_valid),
+        "exp(finite_param) must remain accepted"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn redteam_logquad_block_diag_and_mv_reject_leaked_deterministic_var_ref() {
+    use crate::cert::{
+        KERNEL_LOGQUAD_MV_COND_LINEAR, KERNEL_LOGQUAD_MV_COND_PREC, LogQuadBlockDiagMvWitness,
+        RULE_LOGQUAD_BLOCK_DIAG_MV, THEOREM_LOGQUAD_BLOCK_DIAG_MV,
+    };
+    use numenomics_model::{FactorId, KernelId, LinOp, PotentialRole, Size, Stage, Ty, VarDecl};
+
+    let sp = SourceSpan::SYNTHETIC;
+
+    // 1. `verify_logquad_block_diag`: a deterministic_var referencing `w.eliminated_var` MUST be rejected!
+    {
+        let (mut pre, mut post, w, _cert) = valid_logquad_fixture();
+        let elim_ref = pre.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(w.eliminated_var),
+                dims: vec![],
+            },
+            sp,
+        );
+        let leak_det = VarDecl {
+            id: VarId(999),
+            name: "leaked_alpha".into(),
+            kind: VarKind::Deterministic,
+            ty: Ty {
+                dtype: Dtype::Real,
+                dims: vec![w.plate_dim],
+                support: Support::Real,
+                stage: Stage::Param,
+            },
+            init: Some(elim_ref),
+            span: sp,
+        };
+        pre.deterministic_vars.push(leak_det.clone());
+        // Rebuild post keeping pre.exprs prefix intact and same deterministic_vars.
+        let mut post_leak = pre.clone();
+        post_leak.state_vars.retain(|v| v.id != w.eliminated_var);
+        post_leak
+            .factors
+            .retain(|f| f.id != w.prior_factor_id && f.id != w.obs_factor_id);
+        let marg_expr = post_leak.exprs.push(
+            ExprKind::Call {
+                kernel: KernelId("logquad.block_diag_marginal".into()),
+                args: vec![w.prior_mean, w.prior_sd, w.obs_sd],
+            },
+            sp,
+        );
+        let recon_prec = post_leak.exprs.push(
+            ExprKind::Call {
+                kernel: KernelId(KERNEL_LOGQUAD_COND_PREC.into()),
+                args: vec![w.prior_sd, w.obs_sd],
+            },
+            sp,
+        );
+        let y_ref = post_leak.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(w.obs_var),
+                dims: vec![],
+            },
+            sp,
+        );
+        let recon_lin = post_leak.exprs.push(
+            ExprKind::Call {
+                kernel: KernelId(KERNEL_LOGQUAD_COND_LINEAR.into()),
+                args: vec![y_ref, w.prior_mean, w.prior_sd, w.obs_sd],
+            },
+            sp,
+        );
+        let mut scope = Vec::new();
+        crate::checker::expr_walk::collect_expr_vars(&pre, w.prior_mean, &mut scope);
+        crate::checker::expr_walk::collect_expr_vars(&pre, w.prior_sd, &mut scope);
+        crate::checker::expr_walk::collect_expr_vars(&pre, w.obs_sd, &mut scope);
+        scope.sort_unstable();
+        scope.dedup();
+        post_leak.factors.push(Factor {
+            id: w.marginal_factor_id,
+            plates: vec![],
+            kind: FactorKind::Potential {
+                expr: marg_expr,
+                scope,
+                role: PotentialRole::Raw,
+            },
+            modifier: None,
+            span: sp,
+        });
+        let _ = &mut post;
+        let mut w_leak = w.clone();
+        w_leak.reconstruct_precision = recon_prec;
+        w_leak.reconstruct_linear = recon_lin;
+        let cert = RewriteCertificate::seal(
+            RULE_LOGQUAD_BLOCK_DIAG,
+            THEOREM_LOGQUAD_BLOCK_DIAG,
+            pre.model_hash,
+            pre.content_hash(),
+            post_leak.content_hash(),
+            CertWitness::LogQuadBlockDiag(w_leak),
+        );
+        assert!(
+            matches!(
+                verify_certificate(&pre, &post_leak, &cert),
+                Err(CertError::LeakedVariableReference(v)) if v == w.eliminated_var
+            ),
+            "verify_logquad_block_diag MUST reject deterministic_var referencing eliminated_var"
+        );
+    }
+
+    // 2. `verify_logquad_block_diag_mv`: a deterministic_var referencing `w.eliminated_var` MUST be rejected!
+    {
+        let mut model = Model::new("lq_mv_leak", None, sp);
+        let g_dim = model.add_dim("G", Size::Static(3), DimKind::Set, sp);
+        let k_dim = model.add_dim("K", Size::Static(2), DimKind::Set, sp);
+        let n_dim = model.add_dim("N", Size::Static(6), DimKind::Set, sp);
+        let zero = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(0.0)),
+                dims: vec![],
+            },
+            sp,
+        );
+        let mu_v = model.add_var(
+            "mu",
+            VarKind::Param,
+            Ty {
+                dtype: Dtype::Real,
+                dims: vec![k_dim],
+                support: Support::Real,
+                stage: Stage::Param,
+            },
+            None,
+            sp,
+        );
+        let tau_v = model.add_var(
+            "tau",
+            VarKind::Param,
+            Ty {
+                dtype: Dtype::Real,
+                dims: vec![k_dim],
+                support: Support::Lower(zero),
+                stage: Stage::Param,
+            },
+            None,
+            sp,
+        );
+        let sigma_v = model.add_var(
+            "sigma",
+            VarKind::Param,
+            Ty {
+                dtype: Dtype::Real,
+                dims: vec![],
+                support: Support::Lower(zero),
+                stage: Stage::Param,
+            },
+            None,
+            sp,
+        );
+        let beta_v = model.add_var(
+            "beta",
+            VarKind::Param,
+            Ty {
+                dtype: Dtype::Real,
+                dims: vec![g_dim, k_dim],
+                support: Support::Real,
+                stage: Stage::Param,
+            },
+            None,
+            sp,
+        );
+        let x_v = model.add_var(
+            "X",
+            VarKind::Data,
+            Ty {
+                dtype: Dtype::Real,
+                dims: vec![n_dim, k_dim],
+                support: Support::Real,
+                stage: Stage::Data,
+            },
+            None,
+            sp,
+        );
+        let gmap_v = model.add_var(
+            "gmap",
+            VarKind::Data,
+            Ty {
+                dtype: Dtype::Index(g_dim),
+                dims: vec![n_dim],
+                support: Support::Real,
+                stage: Stage::Data,
+            },
+            None,
+            sp,
+        );
+        let y_v = model.add_var(
+            "y",
+            VarKind::Data,
+            Ty {
+                dtype: Dtype::Real,
+                dims: vec![n_dim],
+                support: Support::Real,
+                stage: Stage::Data,
+            },
+            None,
+            sp,
+        );
+        let mu_e = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(mu_v),
+                dims: vec![],
+            },
+            sp,
+        );
+        let tau_e = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(tau_v),
+                dims: vec![],
+            },
+            sp,
+        );
+        let sig_e = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(sigma_v),
+                dims: vec![],
+            },
+            sp,
+        );
+        let beta_e = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(beta_v),
+                dims: vec![],
+            },
+            sp,
+        );
+        let x_e = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(x_v),
+                dims: vec![],
+            },
+            sp,
+        );
+        let gmap_e = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(gmap_v),
+                dims: vec![],
+            },
+            sp,
+        );
+        let y_e = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(y_v),
+                dims: vec![],
+            },
+            sp,
+        );
+        let idx_g = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::PlateIndex(g_dim),
+                dims: vec![],
+            },
+            sp,
+        );
+        let idx_n = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::PlateIndex(n_dim),
+                dims: vec![],
+            },
+            sp,
+        );
+        let beta_g = model.exprs.push(
+            ExprKind::Gather {
+                source: beta_e,
+                dim: g_dim,
+                axis: 0,
+                index: idx_g,
+            },
+            sp,
+        );
+        let diag_tau = model.exprs.push(
+            ExprKind::LinOp(LinOp::Diag {
+                dim: k_dim,
+                diag: tau_e,
+            }),
+            sp,
+        );
+        let x_i = model.exprs.push(
+            ExprKind::Gather {
+                source: x_e,
+                dim: n_dim,
+                axis: 0,
+                index: idx_n,
+            },
+            sp,
+        );
+        let g_i = model.exprs.push(
+            ExprKind::Gather {
+                source: gmap_e,
+                dim: n_dim,
+                axis: 0,
+                index: idx_n,
+            },
+            sp,
+        );
+        let beta_gi = model.exprs.push(
+            ExprKind::Gather {
+                source: beta_e,
+                dim: g_dim,
+                axis: 0,
+                index: g_i,
+            },
+            sp,
+        );
+        let dot_e = model.exprs.push(
+            ExprKind::Contract {
+                inputs: vec![(x_i, vec![0]), (beta_gi, vec![0])],
+                output: vec![],
+            },
+            sp,
+        );
+        let y_i = model.exprs.push(
+            ExprKind::Gather {
+                source: y_e,
+                dim: n_dim,
+                axis: 0,
+                index: idx_n,
+            },
+            sp,
+        );
+        let prior_fid = model.add_factor(
+            vec![g_dim],
+            FactorKind::Dist {
+                family: DistFamily::MvNormalChol,
+                value: beta_g,
+                args: vec![mu_e, diag_tau],
+                role: FactorRole::Latent,
+            },
+            sp,
+        );
+        let obs_fid = model.add_factor(
+            vec![n_dim],
+            FactorKind::Dist {
+                family: DistFamily::Normal,
+                value: y_i,
+                args: vec![dot_e, sig_e],
+                role: FactorRole::Observed,
+            },
+            sp,
+        );
+
+        let build_mv_post = |pre_d: &Density<Constrained>| {
+            let mut post_d = pre_d.clone();
+            post_d.state_vars.retain(|v| v.id != beta_v);
+            post_d
+                .factors
+                .retain(|f| f.id != prior_fid && f.id != obs_fid);
+            let marg = post_d.exprs.push(
+                ExprKind::Call {
+                    kernel: KernelId(RULE_LOGQUAD_BLOCK_DIAG_MV.into()),
+                    args: vec![mu_e, sig_e, tau_e],
+                },
+                sp,
+            );
+            let r_prec = post_d.exprs.push(
+                ExprKind::Call {
+                    kernel: KernelId(KERNEL_LOGQUAD_MV_COND_PREC.into()),
+                    args: vec![sig_e, x_e, gmap_e, tau_e],
+                },
+                sp,
+            );
+            let r_lin = post_d.exprs.push(
+                ExprKind::Call {
+                    kernel: KernelId(KERNEL_LOGQUAD_MV_COND_LINEAR.into()),
+                    args: vec![y_e, sig_e, x_e, gmap_e, mu_e, tau_e],
+                },
+                sp,
+            );
+            let marg_fid = FactorId(2);
+            let mut scope = vec![mu_v, sigma_v, tau_v];
+            scope.sort_unstable();
+            post_d.factors.push(Factor {
+                id: marg_fid,
+                plates: vec![],
+                kind: FactorKind::Potential {
+                    expr: marg,
+                    scope,
+                    role: PotentialRole::Raw,
+                },
+                modifier: None,
+                span: sp,
+            });
+            let w = LogQuadBlockDiagMvWitness {
+                eliminated_var: beta_v,
+                group_dim: g_dim,
+                feature_dim: k_dim,
+                prior_factor: prior_fid,
+                obs_factor: obs_fid,
+                marginal_factor: marg_fid,
+                prior_mu_var: mu_v,
+                prior_tau_var: Some(tau_v),
+                prior_chol_corr_var: None,
+                obs_sigma_var: sigma_v,
+                design_var: x_v,
+                group_map_var: gmap_v,
+                obs_y_var: y_v,
+                reconstruct_precision: r_prec,
+                reconstruct_linear: r_lin,
+            };
+            let cert = RewriteCertificate::seal(
+                RULE_LOGQUAD_BLOCK_DIAG_MV,
+                THEOREM_LOGQUAD_BLOCK_DIAG_MV,
+                pre_d.model_hash,
+                pre_d.content_hash(),
+                post_d.content_hash(),
+                CertWitness::LogQuadBlockDiagMv(w),
+            );
+            (post_d, cert)
+        };
+
+        let pre_ok = model.to_constrained_density();
+        let (post_ok, cert_ok) = build_mv_post(&pre_ok);
+        verify_certificate(&pre_ok, &post_ok, &cert_ok)
+            .expect("valid MV LogQuad fixture must verify");
+
+        let mut pre_leak = pre_ok;
+        pre_leak.deterministic_vars.push(VarDecl {
+            id: VarId(998),
+            name: "leaked_beta".into(),
+            kind: VarKind::Deterministic,
+            ty: Ty {
+                dtype: Dtype::Real,
+                dims: vec![g_dim, k_dim],
+                support: Support::Real,
+                stage: Stage::Param,
+            },
+            init: Some(beta_e),
+            span: sp,
+        });
+        let (post_leak, cert_leak) = build_mv_post(&pre_leak);
+        assert!(
+            matches!(
+                verify_certificate(&pre_leak, &post_leak, &cert_leak),
+                Err(CertError::LeakedVariableReference(v)) if v == beta_v
+            ),
+            "verify_logquad_block_diag_mv MUST reject deterministic_var referencing eliminated_var"
+        );
+    }
+}

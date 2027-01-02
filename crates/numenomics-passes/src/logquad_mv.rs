@@ -104,8 +104,12 @@ pub fn eliminate_block_diag_mv(
             continue;
         }
 
-        // Exhaustiveness: eliminated variable must not leak into any other factor, modifier, or support bound.
+        // Exhaustiveness: eliminated variable must not leak into any other factor, deterministic var, modifier, or support bound.
         if support_bounds_use_var(pre, var.id)
+            || pre
+                .deterministic_vars
+                .iter()
+                .any(|dv| dv.init.is_some_and(|e| expr_uses_var(pre, e, var.id)))
             || pre.factors.iter().any(|f| {
                 f.id != prior.factor.id && f.id != obs.factor.id && factor_uses_var(pre, f, var.id)
             })
@@ -603,27 +607,35 @@ fn is_valid_chol(d: &Density<Constrained>, vid: VarId, feature_dim: DimId) -> bo
 }
 
 fn var_has_nonneg_lower(d: &Density<Constrained>, vid: VarId) -> bool {
+    let const_real = |e: ExprId| match d.exprs.get(e).map(|n| &n.kind) {
+        Some(ExprKind::Atom {
+            atom: Atom::Const(numenomics_model::Literal::Real(c)),
+            ..
+        }) if c.is_finite() => Some(*c),
+        Some(ExprKind::Atom {
+            atom: Atom::Const(numenomics_model::Literal::Int(c)),
+            ..
+        }) =>
+        {
+            #[allow(clippy::cast_precision_loss)]
+            Some(*c as f64)
+        }
+        _ => None,
+    };
     let Some(v) = d
         .state_vars
         .iter()
         .chain(&d.data_vars)
-        .chain(&d.deterministic_vars)
         .find(|v| v.id == vid)
     else {
         return false;
     };
     match v.ty.support {
-        Support::Lower(lo) | Support::Interval(lo, _) => match d.exprs.get(lo).map(|n| &n.kind) {
-            Some(ExprKind::Atom {
-                atom: Atom::Const(numenomics_model::Literal::Real(c)),
-                ..
-            }) => *c >= 0.0 && c.is_finite(),
-            Some(ExprKind::Atom {
-                atom: Atom::Const(numenomics_model::Literal::Int(c)),
-                ..
-            }) => *c >= 0,
-            _ => false,
-        },
+        Support::Lower(lo) => const_real(lo).is_some_and(|c| c >= 0.0),
+        Support::Interval(lo, hi) => matches!(
+            (const_real(lo), const_real(hi)),
+            (Some(a), Some(b)) if a >= 0.0 && b > a
+        ),
         _ => false,
     }
 }

@@ -326,9 +326,10 @@ impl AlgebraSolver {
             // Armijo backtracking line search on phi(y) = 0.5 * ||F(y)||_2^2.
             let mut alpha = 1.0_f64;
             let mut accepted = false;
+            let mut full_step = false;
             let mut cand_f_inf = 0.0_f64;
             let mut cand_phi = 0.0_f64;
-            for _ls in 0..=MAX_LINE_SEARCH_STEPS {
+            for ls in 0..=MAX_LINE_SEARCH_STEPS {
                 let mut all_finite = true;
                 for i in 0..n {
                     let v = sc.y_cur[i] + alpha * sc.step[i];
@@ -342,15 +343,18 @@ impl AlgebraSolver {
                     let (ci, cp) = residual_norms(&sc.f_cand[..n]);
                     // Exact Newton direction has directional derivative -2 * phi, so Armijo
                     // condition is phi(y + alpha * p) <= (1 - 2 * c1 * alpha) * phi(y).
+                    // Only allow the `ci <= f_tol` relaxation on a full undamped step (`ls == 0`)
+                    // so backtracking cannot accept a non-decreasing tiny step.
                     if ci.is_finite()
                         && cp.is_finite()
                         && (cp <= (1.0 - 2.0 * ARMIJO_C1 * alpha) * phi
-                            || ci <= self.f_tol
+                            || (ls == 0 && ci <= self.f_tol)
                             || cp <= 1e-30 * phi.max(1.0))
                     {
                         cand_f_inf = ci;
                         cand_phi = cp;
                         accepted = true;
+                        full_step = ls == 0;
                         break;
                     }
                 }
@@ -360,13 +364,15 @@ impl AlgebraSolver {
                 return false;
             }
 
-            let step_rel = relative_step_norm_scaled(alpha, &sc.step[..n], &sc.y_cand[..n]);
+            // Check the unscaled Newton step and require a full undamped step (`full_step`)
+            // so tiny Armijo backtracking steps (e.g. `alpha = 2^-25`) never declare false convergence.
+            let step_rel = relative_step_norm(&sc.step[..n], &sc.y_cand[..n]);
             sc.y_cur[..n].copy_from_slice(&sc.y_cand[..n]);
             sc.f_cur[..n].copy_from_slice(&sc.f_cand[..n]);
             f_inf = cand_f_inf;
             phi = cand_phi;
 
-            if f_inf <= self.f_tol && step_rel <= self.rel_tol {
+            if full_step && f_inf <= self.f_tol && step_rel <= self.rel_tol {
                 converged = true;
             }
         }
@@ -491,18 +497,6 @@ fn relative_step_norm(step: &[f64], y: &[f64]) -> f64 {
     let mut max_r = 0.0_f64;
     for (&s, &yv) in step.iter().zip(y) {
         let r = s.abs() / (1.0 + yv.abs());
-        if r > max_r {
-            max_r = r;
-        }
-    }
-    max_r
-}
-
-#[inline]
-fn relative_step_norm_scaled(alpha: f64, step: &[f64], y: &[f64]) -> f64 {
-    let mut max_r = 0.0_f64;
-    for (&s, &yv) in step.iter().zip(y) {
-        let r = (alpha * s).abs() / (1.0 + yv.abs());
         if r > max_r {
             max_r = r;
         }
@@ -696,6 +690,34 @@ mod tests {
                 .algebra_solver_compiled(1e-10, 1e-10, 50, &[Expr::c(1.0)], &[p_slot], sys_inactive)
                 .is_err(),
             "algebra_solver_compiled must reject active_params mismatch"
+        );
+    }
+
+    #[test]
+    fn algebra_solver_no_false_convergence_on_tiny_backtracking_step() {
+        // F(y) = 1e-8 * (exp(20 * y) - 1), exact root y* = 0.0.
+        // At y0 = -0.6: |F(y0)| ≈ 1e-8 <= f_tol (1e-6), while the unscaled Newton step is
+        // ~+8137 >> rel_tol (1e-2). Armijo backtracking must shrink alpha without declaring
+        // false convergence on a tiny damped step `alpha * step <= rel_tol`.
+        let y = Expr::slot(0);
+        let residual = Expr::c(1e-8) * ((Expr::c(20.0) * y).exp() - Expr::c(1.0));
+
+        // With max_steps = 1, the damped step cannot converge -> must fail closed (not falsely succeed).
+        let one_step = build_solver(1, 0, false, 1e-2, 1e-6, 1, std::slice::from_ref(&residual));
+        let mut out = [0.0_f64];
+        assert!(
+            !one_step.solve(&[-0.6], &mut out, &mut []),
+            "tiny Armijo backtracking step must not falsely declare convergence (got y={})",
+            out[0]
+        );
+
+        // With sufficient budget, Newton continues past backtracking to the true root y* = 0.0.
+        let full = build_solver(1, 0, false, 1e-10, 1e-12, 100, &[residual]);
+        assert!(full.solve(&[-0.6], &mut out, &mut []));
+        assert!(
+            out[0].abs() < 1e-8,
+            "expected convergence to true root y*=0.0, got {}",
+            out[0]
         );
     }
 }

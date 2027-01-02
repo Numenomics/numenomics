@@ -118,12 +118,9 @@ pub fn numenomics_ppl_sample_with_mode(
     draws: i32,
     seed: f64,
 ) -> extendr_api::Result<String> {
-    let n_chains =
-        usize::try_from(chains).map_err(|_| Error::Other("chains must be >= 1".to_owned()))?;
-    let n_warmup =
-        usize::try_from(warmup).map_err(|_| Error::Other("warmup must be >= 0".to_owned()))?;
-    let n_draws =
-        usize::try_from(draws).map_err(|_| Error::Other("draws must be >= 0".to_owned()))?;
+    let n_chains = validate_usize_arg(f64::from(chains), "chains", 1)?;
+    let n_warmup = validate_usize_arg(f64::from(warmup), "warmup", 0)?;
+    let n_draws = validate_usize_arg(f64::from(draws), "draws", 0)?;
     let (inf_mode, target_ess, target_ess_config) =
         parse_sample_mode_and_options(mode, n_draws).map_err(Error::Other)?;
     let seed_u = validate_seed(seed)?;
@@ -156,8 +153,7 @@ pub fn numenomics_ppl_optimize(
     grad_tol: f64,
     seed: f64,
 ) -> extendr_api::Result<String> {
-    let max_it = usize::try_from(max_iters)
-        .map_err(|_| Error::Other("max_iters must be >= 0".to_owned()))?;
+    let max_it = validate_usize_arg(f64::from(max_iters), "max_iters", 0)?;
     let seed_u = validate_seed(seed)?;
     let defaults = PplOptimizeOptions::default();
     let opts = PplOptimizeOptions {
@@ -193,10 +189,8 @@ pub fn numenomics_ppl_laplace(
     grad_tol: f64,
     seed: f64,
 ) -> extendr_api::Result<String> {
-    let n_draws =
-        usize::try_from(draws).map_err(|_| Error::Other("draws must be >= 1".to_owned()))?;
-    let max_it = usize::try_from(max_iters)
-        .map_err(|_| Error::Other("max_iters must be >= 0".to_owned()))?;
+    let n_draws = validate_usize_arg(f64::from(draws), "draws", 1)?;
+    let max_it = validate_usize_arg(f64::from(max_iters), "max_iters", 0)?;
     let seed_u = validate_seed(seed)?;
     let defaults = PplLaplaceOptions::default();
     let opts = PplLaplaceOptions {
@@ -233,14 +227,10 @@ pub fn numenomics_ppl_pathfinder(
     max_evals_per_path: i32,
     seed: f64,
 ) -> extendr_api::Result<String> {
-    let n_paths =
-        usize::try_from(paths).map_err(|_| Error::Other("paths must be >= 0".to_owned()))?;
-    let n_draws =
-        usize::try_from(draws).map_err(|_| Error::Other("draws must be >= 1".to_owned()))?;
-    let dpp = usize::try_from(draws_per_path)
-        .map_err(|_| Error::Other("draws_per_path must be >= 0".to_owned()))?;
-    let mep = usize::try_from(max_evals_per_path)
-        .map_err(|_| Error::Other("max_evals_per_path must be >= 0".to_owned()))?;
+    let n_paths = validate_usize_arg(f64::from(paths), "paths", 0)?;
+    let n_draws = validate_usize_arg(f64::from(draws), "draws", 1)?;
+    let dpp = validate_usize_arg(f64::from(draws_per_path), "draws_per_path", 0)?;
+    let mep = validate_usize_arg(f64::from(max_evals_per_path), "max_evals_per_path", 0)?;
     let seed_u = validate_seed(seed)?;
     let defaults = PplPathfinderOptions::default();
     let opts = PplPathfinderOptions {

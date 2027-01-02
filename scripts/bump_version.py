@@ -4,6 +4,7 @@
 Managed manifests:
   - Cargo.toml                                ([workspace.package].version)
   - crates/*/Cargo.toml                       (internal `numenomics-*` path dependency versions)
+  - crates/numenomics-sbi-train-gpu/Cargo.toml ([package].version)
   - bindings/julia/Project.toml               (top-level `version`)
   - bindings/numenomics-py/pyproject.toml     ([project].version)
   - bindings/numenomics-py/Cargo.toml         ([package].version)
@@ -102,19 +103,22 @@ def _read_internal_dep_versions(root: pathlib.Path) -> list[tuple[str, str]]:
     return found
 
 
+MANIFEST_SPECS: list[tuple[str, str]] = [
+    ("Cargo.toml", "[workspace.package]"),
+    ("crates/numenomics-sbi-train-gpu/Cargo.toml", "[package]"),
+    ("bindings/julia/Project.toml", "<top-level>"),
+    ("bindings/numenomics-py/pyproject.toml", "[project]"),
+    ("bindings/numenomics-py/Cargo.toml", "[package]"),
+    ("bindings/numenomics-r/DESCRIPTION", "<description>"),
+    ("bindings/numenomics-r/src/rust/Cargo.toml", "[package]"),
+    ("bindings/numenomics-wasm/Cargo.toml", "[package]"),
+]
+
+
 def read_versions(root: pathlib.Path) -> dict[str, str]:
     """Read versions from every managed manifest relative to repo root."""
-    specs: list[tuple[str, str]] = [
-        ("Cargo.toml", "[workspace.package]"),
-        ("bindings/julia/Project.toml", "<top-level>"),
-        ("bindings/numenomics-py/pyproject.toml", "[project]"),
-        ("bindings/numenomics-py/Cargo.toml", "[package]"),
-        ("bindings/numenomics-r/DESCRIPTION", "<description>"),
-        ("bindings/numenomics-r/src/rust/Cargo.toml", "[package]"),
-        ("bindings/numenomics-wasm/Cargo.toml", "[package]"),
-    ]
     versions: dict[str, str] = {}
-    for rel, mode in specs:
+    for rel, mode in MANIFEST_SPECS:
         path = root / rel
         text = path.read_text(encoding="utf-8")
         if mode == "<description>":
@@ -180,17 +184,7 @@ def bump_versions(root: pathlib.Path, new_version: str) -> int:
         print(f"ERROR: `{new_version}` is not a valid SemVer version", file=sys.stderr)
         return 1
 
-    specs: list[tuple[str, str]] = [
-        ("Cargo.toml", "[workspace.package]"),
-        ("bindings/julia/Project.toml", "<top-level>"),
-        ("bindings/numenomics-py/pyproject.toml", "[project]"),
-        ("bindings/numenomics-py/Cargo.toml", "[package]"),
-        ("bindings/numenomics-r/DESCRIPTION", "<description>"),
-        ("bindings/numenomics-r/src/rust/Cargo.toml", "[package]"),
-        ("bindings/numenomics-wasm/Cargo.toml", "[package]"),
-    ]
-
-    for rel, mode in specs:
+    for rel, mode in MANIFEST_SPECS:
         path = root / rel
         text = path.read_text(encoding="utf-8")
         if mode == "<description>":
