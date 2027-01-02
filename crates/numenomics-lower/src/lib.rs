@@ -15,6 +15,7 @@ mod replicate;
 pub mod sbc;
 pub mod tabular;
 mod target;
+pub mod workflow;
 
 pub use audit::{
     AUDIT_REL_TOL, AUDIT_TOL, AuditReport, GRAD_AUDIT_REL_TOL, GRAD_AUDIT_TOL, VerifiedCertificate,
@@ -37,9 +38,9 @@ pub use effects::{
 pub use emit::attach_emits;
 pub use fit::{
     FitParamSummary, NUMFIT_SCHEMA_VERSION, NumFit, PredictData, PredictKind, PredictObsSummary,
-    PredictObservableDraws, PredictResult, parse_bound_data_str, parse_bound_data_value,
-    posterior_epred, posterior_linpred, posterior_predict, predict_by_observable,
-    predict_out_of_sample, predict_with_kind,
+    PredictObservableDraws, PredictResult, is_public_fit_quantity, parse_bound_data_str,
+    parse_bound_data_value, posterior_epred, posterior_linpred, posterior_predict,
+    predict_by_observable, predict_out_of_sample, predict_with_kind,
 };
 pub use loo::{
     DEFAULT_POWER_SCALE_ALPHA, LooCompareRow, LooResult, PowerScaleParam, PowerScaleResult,

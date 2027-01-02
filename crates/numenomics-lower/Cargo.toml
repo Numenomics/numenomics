@@ -27,6 +27,7 @@ numenomics-diag = { version = "0.10.0", path = "../numenomics-diag" }
 numenomics-model = { version = "0.10.0", path = "../numenomics-model" }
 numenomics-passes = { version = "0.10.0", path = "../numenomics-passes", default-features = false }
 numenomics-ref = { version = "0.10.0", path = "../numenomics-ref" }
+numenomics-stan-import = { version = "0.10.0", path = "../numenomics-stan-import" }
 numenomics-syntax = { version = "0.10.0", path = "../numenomics-syntax" }
 serde.workspace = true
 serde_json.workspace = true

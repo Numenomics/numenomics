@@ -479,12 +479,22 @@ pub struct PosteriorEvalAdapter {
     inner: Box<dyn Evaluator>,
     dim: usize,
     grad_scratch: Vec<f64>,
+    eval_count: u64,
+}
+
+impl PosteriorEvalAdapter {
+    /// Total number of `log_density` / `log_density_grad` evaluations performed by this adapter.
+    #[must_use]
+    pub const fn eval_count(&self) -> u64 {
+        self.eval_count
+    }
 }
 
 impl fmt::Debug for PosteriorEvalAdapter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PosteriorEvalAdapter")
             .field("dim", &self.dim)
+            .field("eval_count", &self.eval_count)
             .finish_non_exhaustive()
     }
 }
@@ -501,6 +511,7 @@ impl DensityEvaluator for PosteriorEvalAdapter {
                 actual: theta.len(),
             });
         }
+        self.eval_count = self.eval_count.saturating_add(1);
         map_outcome(self.inner.value_grad(theta, &mut self.grad_scratch))
     }
 }
@@ -523,6 +534,7 @@ impl GradEvaluator for PosteriorEvalAdapter {
                 actual: grad_out.len(),
             });
         }
+        self.eval_count = self.eval_count.saturating_add(1);
         map_outcome(self.inner.value_grad(theta, grad_out))
     }
 }
@@ -546,6 +558,7 @@ impl DensityOracle for PosteriorOracle<'_> {
             inner,
             dim,
             grad_scratch: vec![0.0_f64; dim],
+            eval_count: 0,
         })
     }
 }
@@ -560,6 +573,7 @@ impl SyncOracle for PosteriorOracle<'_> {
             inner,
             dim,
             grad_scratch: vec![0.0_f64; dim],
+            eval_count: 0,
         })
     }
 }

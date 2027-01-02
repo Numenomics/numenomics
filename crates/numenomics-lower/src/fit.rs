@@ -1792,7 +1792,8 @@ fn json_as_f64(val: &Value, ctx: &str) -> Result<f64, String> {
 /// Keeps constrained model parameters, parameter-dependent deterministics (`Stage >= Param`),
 /// and user `emit` quantities, while filtering out Pass 5 internal non-centering auxiliaries
 /// (not declared in `model`) and constant `Stage::Static`/`Stage::Data` deterministics.
-fn is_public_fit_quantity(model: &Model, name: &str) -> bool {
+#[must_use]
+pub fn is_public_fit_quantity(model: &Model, name: &str) -> bool {
     if model.emits.iter().any(|e| e.name == name) {
         return true;
     }
