@@ -13,11 +13,18 @@ import math
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np
 
 from . import ppl
+
+
+def _np() -> Any:
+    import numpy as np
+
+    return np
 
 
 def _native_sbi() -> Any | None:
@@ -42,19 +49,21 @@ def _decode_ext_f64(val: Any) -> float:
 
 
 def _to_json_array(arr: Any) -> Any:
-    if isinstance(arr, np.ndarray):
-        return arr.tolist()
+    if type(arr).__module__.startswith("numpy"):
+        if hasattr(arr, "tolist"):
+            return arr.tolist()
+        if hasattr(arr, "item"):
+            return arr.item()
     if isinstance(arr, Mapping):
         return {str(k): _to_json_array(v) for k, v in arr.items()}
     if isinstance(arr, (list, tuple)):
         return [_to_json_array(x) for x in arr]
-    if isinstance(arr, np.generic):
-        return arr.item()
     return arr
 
 
 def _encode_log_ratios(log_ratios: Sequence[float] | np.ndarray) -> list[Any]:
     out: list[Any] = []
+    np = _np()
     for raw in np.asarray(log_ratios, dtype=np.float64).ravel().tolist():
         if math.isfinite(raw):
             out.append(float(raw))
@@ -224,6 +233,7 @@ class Prism:
         simulator_version: str | None = None,
     ) -> Prism:
         """Fit a pure-Rust CPU `f64` Prism portfolio on `(theta, y)` and return a verified `.numsbi/v1` artifact."""
+        np = _np()
         theta_arr = np.asarray(theta, dtype=np.float64)
         if theta_arr.ndim == 1:
             theta_arr = theta_arr[:, None]
@@ -296,6 +306,7 @@ class Prism:
         """Draw `n_sim` pairs from `(prior_fn, simulator_fn)` and fit a verified Prism artifact."""
         if n_sim < 1:
             raise ValueError("`n_sim` must be >= 1")
+        np = _np()
         rng = np.random.default_rng(int(seed))
         theta = np.asarray(prior_fn(int(n_sim), rng), dtype=np.float64)
         y = simulator_fn(theta, rng)
@@ -329,6 +340,7 @@ class Prism:
                         "--json",
                     ]
                 )
+        np = _np()
         res["draws"] = np.asarray(res["draws"], dtype=np.float64)
         res["log_qs"] = (
             np.asarray(res["log_qs"], dtype=np.float64) if res.get("log_qs") is not None else None
@@ -346,6 +358,7 @@ class Prism:
         seed: int = 1,
     ) -> dict[str, Any]:
         """Zero-retrain HZ-PSIS prior-shift importance resampling (fails closed on `PosteriorSampler`)."""
+        np = _np()
         obs_json = json.dumps({"y": _to_json_array(y_obs)})
         cand_arr = np.asarray(candidates, dtype=np.float64)
         if cand_arr.ndim == 1:
@@ -431,6 +444,7 @@ class Prism:
                     )
                 except RuntimeError as exc:
                     raise ValueError(str(exc)) from exc
+        np = _np()
         res["log_probs"] = np.array(
             [_decode_ext_f64(v) for v in res["log_probs"]], dtype=np.float64
         )
@@ -541,6 +555,7 @@ def compare_models(
             except RuntimeError as exc:
                 raise ValueError(str(exc)) from exc
 
+    np = _np()
     res["probs"] = np.asarray(res["probs"], dtype=np.float64)
     res["log_probs"] = np.asarray(res["log_probs"], dtype=np.float64)
     res["conformal_p_values"] = np.asarray(res["conformal_p_values"], dtype=np.float64)
