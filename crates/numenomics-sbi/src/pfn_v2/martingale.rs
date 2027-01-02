@@ -154,8 +154,10 @@ impl BaggedMartingalePosterior {
             .map(|(&r, &wi)| wi * r * r)
             .sum::<f64>()
             / w_sum)
-            .max(1e-6);
-        let sigma2 = (bessel_scale * bessel_scale * emp_var).max(1e-6);
+            .max(0.0);
+        // Never apply an asymmetric floor to tail variance vs rollout residuals: both share the
+        // exact same scale `bessel_scale^2 * emp_var` at every response magnitude!
+        let sigma2 = bessel_scale * bessel_scale * emp_var;
 
         // Compute orthogonal projector Pi_X onto rowspan(X) so unidentifiable zero-column directions
         // in ker(X) stay invariant under the recurrence (zero tail variance in ker(X)!).

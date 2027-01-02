@@ -458,22 +458,35 @@ impl SchurStudentTLaw {
             } else if ep_var <= 1e-16 * s_al * s_al {
                 out.push(student_t_logpdf(y_star[j], self.nu_hat, self.mean[j], s_al));
             } else {
-                // Always use scale-aware composite 48-node Gauss-Legendre resolving BOTH the
-                // Student-t peak around y_star (width s_al) AND the Gaussian bulk around mean
-                // (eliminates GH24 boundary error on heavy tails such as nu=2.2!).
+                // Scale-aware geometric knot ladder + composite 48-node Gauss-Legendre resolving
+                // EVERY Student-t shoulder scale across arbitrary ep_sd / s_al ratios (even 10^4+)
+                // alongside the Gaussian bulk around mu!
                 let ep_sd = ep_var.sqrt();
                 let yj = y_star[j];
                 let mu = self.mean[j];
-                let mut knots = [
-                    (mu - 9.0 * ep_sd).min(yj - 30.0 * s_al),
-                    yj - 12.0 * s_al,
-                    yj - 2.0 * s_al,
-                    yj + 2.0 * s_al,
-                    yj + 12.0 * s_al,
-                    mu - 4.0 * ep_sd,
-                    mu + 4.0 * ep_sd,
-                    (mu + 9.0 * ep_sd).max(yj + 30.0 * s_al),
-                ];
+                let lo = (mu - 9.0 * ep_sd).min(yj - 30.0 * s_al);
+                let hi = (mu + 9.0 * ep_sd).max(yj + 30.0 * s_al);
+                let mut knots = Vec::with_capacity(24);
+                knots.push(lo);
+                knots.push(hi);
+                for &g_mult in &[-4.0_f64, 0.0, 4.0] {
+                    let k = mu + g_mult * ep_sd;
+                    if k > lo && k < hi {
+                        knots.push(k);
+                    }
+                }
+                let mut step = s_al;
+                while step < 0.5 * (hi - lo) && knots.len() < 22 {
+                    let km = yj - step;
+                    let kp = yj + step;
+                    if km > lo && km < hi {
+                        knots.push(km);
+                    }
+                    if kp > lo && kp < hi {
+                        knots.push(kp);
+                    }
+                    step *= 4.0;
+                }
                 knots.sort_by(f64::total_cmp);
                 let mut log_terms = Vec::with_capacity(self.gl_u.len() * knots.len());
                 for win in knots.windows(2) {

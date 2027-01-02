@@ -135,6 +135,22 @@ impl ScoreNewtonMesaFiber {
                 actual: x_flat.len(),
             });
         }
+        if let Some(vm) = valid_mask
+            && vm.len() != n
+        {
+            return Err(SbiError::DimensionMismatch {
+                expected: n,
+                actual: vm.len(),
+            });
+        }
+        if let Some(of) = obs_frac
+            && of.len() != n
+        {
+            return Err(SbiError::DimensionMismatch {
+                expected: n,
+                actual: of.len(),
+            });
+        }
         let lambda = self.prior_precision();
         let tau_lik = softplus(self.log_tau_lik) + 1e-3;
         let alpha_lin = sigmoid(self.raw_alpha_lin);

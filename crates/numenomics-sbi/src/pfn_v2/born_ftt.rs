@@ -113,19 +113,69 @@ impl BornRuleFtt {
             return Err(invalid("BornRuleFtt core/loc/scale length mismatch"));
         }
         let k_deg = cores[0].k_deg;
-        let mut gram_mats = Vec::with_capacity(m);
-        for g in &cores {
-            let rl2 = g.r_left * g.r_left;
-            let rr2 = g.r_right * g.r_right;
+        if k_deg == 0 || !(0.0..=1.0).contains(&eps_floor) || !eps_floor.is_finite() {
+            return Err(invalid("invalid BornRuleFtt degree or eps_floor"));
+        }
+        if !locs.iter().all(|v| v.is_finite()) || !scales.iter().all(|&v| v > 0.0 && v.is_finite())
+        {
+            return Err(invalid(
+                "BornRuleFtt locs must be finite and scales positive",
+            ));
+        }
+        // Pre-normalize each core by max-abs entry so tiny/huge input amplitudes (e.g. [0, 1e-16])
+        // never underflow or overflow when building site Gram matrices.
+        let mut cores = cores;
+        for (j, g) in cores.iter_mut().enumerate() {
+            if g.k_deg != k_deg
+                || g.r_left == 0
+                || g.r_right == 0
+                || g.data.len() != g.r_left * g.k_deg * g.r_right
+                || !g.data.iter().all(|v| v.is_finite())
+            {
+                return Err(invalid(
+                    "inconsistent BornRuleFtt core dimensions or non-finite data",
+                ));
+            }
+            if j == 0 && g.r_left != 1 {
+                return Err(invalid("first BornRuleFtt core must have r_left == 1"));
+            }
+            if j + 1 == m && g.r_right != 1 {
+                return Err(invalid("last BornRuleFtt core must have r_right == 1"));
+            }
+            let max_abs = g.data.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+            if max_abs <= 0.0 {
+                return Err(invalid("degenerate all-zero BornRuleFtt core"));
+            }
+            for x in &mut g.data {
+                *x /= max_abs;
+            }
+        }
+        for j in 0..(m - 1) {
+            if cores[j].r_right != cores[j + 1].r_left {
+                return Err(invalid("adjacent BornRuleFtt bond ranks mismatch"));
+            }
+        }
+
+        // Canonical right-to-left unit-trace TT gauge: rescales every core G_j, gram_mats[j], and
+        // suffix_r[j] so tr(suffix_r[j]) == 1 and z_norm == 1 identically at ANY dimension m (even m=1000!).
+        let mut gram_mats = vec![Vec::new(); m];
+        let mut suffix_r = vec![Vec::new(); m + 1];
+        suffix_r[m] = vec![1.0];
+        for j in (0..m).rev() {
+            let g = &mut cores[j];
+            let rl = g.r_left;
+            let rr = g.r_right;
+            let rl2 = rl * rl;
+            let rr2 = rr * rr;
             let mut m_mat = vec![0.0; rl2 * rr2];
-            for a in 0..g.r_left {
-                for c in 0..g.r_left {
-                    let row = a * g.r_left + c;
-                    for b in 0..g.r_right {
-                        for d in 0..g.r_right {
-                            let col = b * g.r_right + d;
+            for a in 0..rl {
+                for c in 0..rl {
+                    let row = a * rl + c;
+                    for b in 0..rr {
+                        for d in 0..rr {
+                            let col = b * rr + d;
                             let mut s = 0.0;
-                            for k in 0..g.k_deg {
+                            for k in 0..k_deg {
                                 s += g.get(a, k, b) * g.get(c, k, d);
                             }
                             m_mat[row * rr2 + col] = s;
@@ -133,23 +183,11 @@ impl BornRuleFtt {
                     }
                 }
             }
-            gram_mats.push(m_mat);
-        }
-
-        let mut suffix_r = vec![Vec::new(); m + 1];
-        suffix_r[m] = vec![1.0];
-        for j in (0..m).rev() {
-            let rl = cores[j].r_left;
-            let rr = cores[j].r_right;
-            let rl2 = rl * rl;
-            let rr2 = rr * rr;
             let r_next = &suffix_r[j + 1];
-            let m_mat = &gram_mats[j];
             let mut r_cur = vec![0.0; rl2];
             for row in 0..rl2 {
                 r_cur[row] = dot(&m_mat[row * rr2..(row + 1) * rr2], r_next);
             }
-            // Symmetrize
             for a in 0..rl {
                 for b in 0..a {
                     let avg = f64::midpoint(r_cur[a * rl + b], r_cur[b * rl + a]);
@@ -157,6 +195,21 @@ impl BornRuleFtt {
                     r_cur[b * rl + a] = avg;
                 }
             }
+            let trace_r: f64 = (0..rl).map(|a| r_cur[a * rl + a]).sum();
+            if !(trace_r > 0.0 && trace_r.is_finite()) {
+                return Err(invalid("degenerate zero-norm BornRuleFtt"));
+            }
+            let inv_sqrt_tr = 1.0 / trace_r.sqrt();
+            for x in &mut g.data {
+                *x *= inv_sqrt_tr;
+            }
+            for x in &mut m_mat {
+                *x /= trace_r;
+            }
+            for x in &mut r_cur {
+                *x /= trace_r;
+            }
+            gram_mats[j] = m_mat;
             suffix_r[j] = r_cur;
         }
 
@@ -334,7 +387,9 @@ impl BornRuleFtt {
         }
         let k_deg = self.cores[0].k_deg;
         let mut v = vec![1.0_f64];
+        let mut log_v_scale = 0.0_f64;
         let mut log_jac_sum = 0.0_f64;
+        let mut vanished = false;
         for j in 0..m {
             let (u, lj) = self.y_to_u_and_logjac(y[j], j);
             log_jac_sum += lj;
@@ -349,11 +404,36 @@ impl BornRuleFtt {
                     v_next[b] += va * mat[a * rr + b];
                 }
             }
+            let norm = v_next.iter().map(|x| x * x).sum::<f64>().sqrt();
+            if norm > 0.0 && norm.is_finite() {
+                log_v_scale += norm.ln();
+                for x in &mut v_next {
+                    *x /= norm;
+                }
+            } else {
+                vanished = true;
+                v = v_next;
+                break;
+            }
             v = v_next;
         }
-        let p_tt = (v[0] * v[0]) / self.z_norm;
-        let p_u = (1.0 - self.eps_floor) * p_tt + self.eps_floor * 0.5_f64.powi(m as i32);
-        Ok(p_u.max(1e-300).ln() + log_jac_sum)
+        let log_p_tt = if !vanished && v[0].abs() > 0.0 {
+            2.0 * (log_v_scale + v[0].abs().ln()) - self.z_norm.ln()
+        } else {
+            f64::NEG_INFINITY
+        };
+        let log_unif = -(m as f64) * std::f64::consts::LN_2;
+        let log_p_u = if self.eps_floor <= 0.0 {
+            log_p_tt
+        } else if self.eps_floor >= 1.0 {
+            log_unif
+        } else {
+            logaddexp(
+                (1.0 - self.eps_floor).ln() + log_p_tt,
+                self.eps_floor.ln() + log_unif,
+            )
+        };
+        Ok(log_p_u + log_jac_sum)
     }
 
     /// Exact algebraic Kolmogorov marginal `log p(y_S)` for any arbitrary subset `subset_idx`.
@@ -378,11 +458,13 @@ impl BornRuleFtt {
         }
 
         let mut rho = vec![1.0_f64];
+        let mut log_rho_scale = 0.0_f64;
         let mut log_jac_sum = 0.0_f64;
+        let mut vanished = false;
         for j in 0..m {
             let rl = self.cores[j].r_left;
             let rr = self.cores[j].r_right;
-            if let Some(yj) = obs[j] {
+            let mut rho_next = if let Some(yj) = obs[j] {
                 let (u, lj) = self.y_to_u_and_logjac(yj, j);
                 log_jac_sum += lj;
                 let psi = orthonormal_legendre(u, k_deg);
@@ -398,36 +480,61 @@ impl BornRuleFtt {
                         tmp[a * rr + b] = s;
                     }
                 }
-                let mut rho_next = vec![0.0; rr * rr];
+                let mut rn = vec![0.0; rr * rr];
                 for b1 in 0..rr {
                     for b2 in 0..rr {
                         let mut s = 0.0;
                         for a in 0..rl {
                             s += mat[a * rr + b1] * tmp[a * rr + b2];
                         }
-                        rho_next[b1 * rr + b2] = s;
+                        rn[b1 * rr + b2] = s;
                     }
                 }
-                rho = rho_next;
+                rn
             } else {
                 let rr2 = rr * rr;
                 let rl2 = rl * rl;
                 let m_mat = &self.gram_mats[j];
-                let mut rho_next = vec![0.0; rr2];
+                let mut rn = vec![0.0; rr2];
                 for r_i in 0..rl2 {
                     let rv = rho[r_i];
                     let row = &m_mat[r_i * rr2..(r_i + 1) * rr2];
                     for c_i in 0..rr2 {
-                        rho_next[c_i] += rv * row[c_i];
+                        rn[c_i] += rv * row[c_i];
                     }
                 }
+                rn
+            };
+            let max_abs = rho_next.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
+            if max_abs > 0.0 && max_abs.is_finite() {
+                log_rho_scale += max_abs.ln();
+                for x in &mut rho_next {
+                    *x /= max_abs;
+                }
+            } else {
+                vanished = true;
                 rho = rho_next;
+                break;
             }
+            rho = rho_next;
         }
-        let p_tt = (rho[0] / self.z_norm).max(0.0);
-        let p_u =
-            (1.0 - self.eps_floor) * p_tt + self.eps_floor * 0.5_f64.powi(subset_idx.len() as i32);
-        Ok(p_u.max(1e-300).ln() + log_jac_sum)
+        let log_p_tt = if !vanished && rho[0] > 0.0 {
+            log_rho_scale + rho[0].ln() - self.z_norm.ln()
+        } else {
+            f64::NEG_INFINITY
+        };
+        let log_unif = -(subset_idx.len() as f64) * std::f64::consts::LN_2;
+        let log_p_u = if self.eps_floor <= 0.0 {
+            log_p_tt
+        } else if self.eps_floor >= 1.0 {
+            log_unif
+        } else {
+            logaddexp(
+                (1.0 - self.eps_floor).ln() + log_p_tt,
+                self.eps_floor.ln() + log_unif,
+            )
+        };
+        Ok(log_p_u + log_jac_sum)
     }
 
     /// Exact single-query marginal `log p(y_j)`.
@@ -458,7 +565,7 @@ impl BornRuleFtt {
                 let rr = self.cores[j].r_right;
                 let r_next = &self.suffix_r[j + 1];
 
-                // Pre-contract v with G_j -> C_j of shape (k_deg, rr)
+                // Pre-contract v with G_j -> C_j of shape (k_deg, rr) and rescale to O(1)
                 let mut c_mat = vec![0.0; k_deg * rr];
                 for k in 0..k_deg {
                     for b in 0..rr {
@@ -467,6 +574,12 @@ impl BornRuleFtt {
                             sum += va * self.cores[j].get(a, k, b);
                         }
                         c_mat[k * rr + b] = sum;
+                    }
+                }
+                let c_scale = c_mat.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
+                if c_scale > 0.0 {
+                    for x in &mut c_mat {
+                        *x /= c_scale;
                     }
                 }
 
@@ -533,7 +646,7 @@ impl BornRuleFtt {
                 }
                 let total = cdf[N_BINS];
 
-                let u_samp = if total > 1e-30 {
+                let u_samp = if total > 0.0 && total.is_finite() {
                     let target = rng.uniform_f64() * total;
                     let hi_idx = cdf.partition_point(|&c| c < target).clamp(1, N_BINS);
                     let mut lo = edges[hi_idx - 1];
@@ -554,7 +667,7 @@ impl BornRuleFtt {
                             hi = x;
                         }
                         let px = eval_q(x);
-                        let cand = if px > 1e-30 {
+                        let cand = if px > 1e-30 * total {
                             x - err / px
                         } else {
                             f64::midpoint(lo, hi)

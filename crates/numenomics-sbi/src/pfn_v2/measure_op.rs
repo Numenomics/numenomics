@@ -139,6 +139,14 @@ impl HeavyTailMeasureOpEncoder {
                 actual: rows_flat.len(),
             });
         }
+        if let Some(vm) = valid_mask
+            && vm.len() != n
+        {
+            return Err(SbiError::DimensionMismatch {
+                expected: n,
+                actual: vm.len(),
+            });
+        }
         let d_m = self.d_model;
         let hd = d_m / self.n_heads;
         let c_hub = softplus(self.raw_huber_c) + 1.0;

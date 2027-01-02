@@ -275,7 +275,25 @@ pub fn exact_conformal_radius(abs_u: &[f64], alpha: f64) -> Result<f64> {
     sorted.sort_by(f64::total_cmp);
 
     let m = sorted.len();
-    let rank = (((m + 1) as f64) * (1.0 - alpha)).ceil() as usize;
+    // Exact 128-bit integer evaluation of ceil((m + 1) * (1 - alpha)) = (m + 1) - floor((m + 1) * alpha)
+    // directly from the exact IEEE-754 significand/exponent of `alpha` (zero double-rounding on
+    // boundaries such as M=99, alpha=0.44 -> exact rank 56, never 57!).
+    let bits = alpha.to_bits();
+    let raw_exp = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & ((1u64 << 52) - 1);
+    let (sig, shift): (u64, i32) = if raw_exp == 0 {
+        (frac, 1074)
+    } else {
+        ((1u64 << 52) | frac, 1075 - raw_exp)
+    };
+    let floor_part = if shift >= 128 {
+        0usize
+    } else if shift <= 0 {
+        m + 1
+    } else {
+        ((((m + 1) as u128) * u128::from(sig)) >> (shift as u32)) as usize
+    };
+    let rank = (m + 1).saturating_sub(floor_part);
     if rank == 0 || rank > m {
         return Err(SbiError::InsufficientData {
             detail: format!(

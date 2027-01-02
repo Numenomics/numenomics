@@ -912,3 +912,112 @@ fn regression_flow_consistent_diagonal_normalization_tiny_scale() {
         "sample sd {sample_sd:.3e} must match density sd {sigma:.3e}"
     );
 }
+
+#[test]
+fn regression_round3_all_six_numerical_and_api_counterexamples() {
+    let mut rng = Substream::new(2027, PhaseDomain::Pilot, 0, 0);
+
+    // 1. Tiny-norm FTT core [0, 1e-16]: normalized density is 1.5 * u^2 with Var[U] = 0.6
+    let tiny_core = FttCore {
+        r_left: 1,
+        k_deg: 2,
+        r_right: 1,
+        data: vec![0.0, 1e-16],
+    };
+    let ftt_tiny = BornRuleFtt::new(vec![tiny_core], vec![0.0], vec![1.0], 0.0).expect("tiny");
+    let draws_t = ftt_tiny.sample(16_384, &mut rng);
+    let var_u: f64 = draws_t
+        .iter()
+        .map(|&y| {
+            let u = y.tanh();
+            u * u
+        })
+        .sum::<f64>()
+        / (draws_t.len() as f64);
+    assert!(
+        (var_u - 0.6).abs() < 0.015,
+        "tiny-norm FTT core [0, 1e-16] must have Var[U] = 0.6, got {var_u:.5}"
+    );
+
+    // 2. High-D m=1000 constant-amplitude FTT log-density must equal exact -1000 * ln(2),
+    // never floored at ln(1e-300) = -690.7755!
+    let m_big = 1000;
+    let cores_big: Vec<FttCore> = (0..m_big)
+        .map(|_| FttCore {
+            r_left: 1,
+            k_deg: 2,
+            r_right: 1,
+            data: vec![1.0, 0.0],
+        })
+        .collect();
+    let ftt_big =
+        BornRuleFtt::new(cores_big, vec![0.0; m_big], vec![1.0; m_big], 0.0).expect("m=1000");
+    let jlp_big = ftt_big
+        .joint_log_prob(&vec![0.0; m_big])
+        .expect("jlp m=1000");
+    let expected_big = -(m_big as f64) * std::f64::consts::LN_2;
+    assert!(
+        (jlp_big - expected_big).abs() < 1e-9,
+        "m=1000 FTT joint_log_prob must be exact {expected_big:.6}, got {jlp_big:.6}"
+    );
+
+    // 3. H5 Martingale small-scale responses +-1e-4: T=12 and T=48 must agree on exact
+    // telescoping variance (48/47) * 1e-8 / 48.01 = 2.1272e-10 (no asymmetric 1e-6 floor!)
+    let n = 48;
+    let x = vec![1.0; n];
+    let y_small: Vec<f64> = (0..n)
+        .map(|i| if i % 2 == 0 { 1e-4 } else { -1e-4 })
+        .collect();
+    let ctx_s = VisiblePosteriorContext {
+        n_context: n,
+        x_dim: 1,
+        y_dim: 1,
+        theta_dim: 1,
+        context_x: &x,
+        context_y: &y_small,
+        context_mask: None,
+        group_ids: None,
+    };
+    let expected_small_var = (48.0 / 47.0) * 1e-8 / 48.01;
+    for &t_steps in &[12usize, 48usize] {
+        let mart = BaggedMartingalePosterior::new(MartingaleConfig {
+            rollout_steps: t_steps,
+            ridge_floor: 0.01,
+        });
+        let mut r_m = Substream::new(404, PhaseDomain::Pilot, 0, 0);
+        let est = mart.sample(&ctx_s, 8192, &mut r_m).expect("mart small");
+        let mean: f64 = est.draws.iter().sum::<f64>() / (est.n_draws as f64);
+        let var: f64 =
+            est.draws.iter().map(|&v| (v - mean).powi(2)).sum::<f64>() / (est.n_draws as f64);
+        assert!(
+            (var - expected_small_var).abs() < 0.12 * expected_small_var,
+            "small-scale T={t_steps}: expected var ~ {expected_small_var:.4e}, got {var:.4e}"
+        );
+    }
+
+    // 4. Exact 128-bit IEEE-754 conformal rank: M=99, alpha=0.44 -> exact rank 56 (NOT 57!)
+    let s99: Vec<f64> = (1..=99).map(|k| k as f64).collect();
+    assert_eq!(
+        exact_conformal_radius(&s99, 0.44).expect("M=99 a=0.44"),
+        56.0
+    );
+
+    // 5. Extreme scale ratio Student-t marginal: ep_sd=1, s_al=1e-4, nu=2.2, y=mu=0 -> 0.398942262
+    let law_ext =
+        SchurStudentTLaw::new(vec![0.0], vec![1.0], vec![1e-4], 2.2, 1.0, 128, 17).expect("ext");
+    let p_ext = law_ext.marginal_log_prob_all(&[0.0]).expect("m ext")[0].exp();
+    assert!(
+        (p_ext - 0.398_942_262).abs() < 2e-6,
+        "extreme scale ratio Student-t marginal mismatch: got {p_ext:.9}, exact=0.398942262"
+    );
+
+    // 6. Public Result APIs reject mismatched optional valid_mask / obs_frac cleanly (no panic!)
+    let model = make_random_frozen_pfn(4, &mut rng);
+    let rows = vec![0.0; 8 * model.encoder.obs_dim];
+    assert!(model.encoder.encode(&rows, 8, Some(&[true; 3])).is_err());
+    let mesa = model.mesa.as_ref().unwrap();
+    let xm = vec![0.1; 8 * 4];
+    let ym = vec![0.2; 8];
+    assert!(mesa.solve(&xm, &ym, Some(&[true; 3]), None, 2).is_err());
+    assert!(mesa.solve(&xm, &ym, None, Some(&[1.0; 3]), 2).is_err());
+}
