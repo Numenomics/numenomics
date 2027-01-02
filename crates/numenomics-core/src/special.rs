@@ -600,11 +600,12 @@ fn olver_bessel_ive_derivs_pos(nu: u32, x: f64) -> (f64, f64, f64) {
 /// - `nu >= 30`: Olver's uniform asymptotic expansion (DLMF 10.41.3).
 /// - `nu < 30`, `20 < x <= max(80, 2.5 * nu^2) <= 2102.5`: bounded Miller backward recurrence.
 fn bessel_ive_pos(nu: u32, x: f64) -> f64 {
-    if x == 0.0 {
-        return if nu == 0 { 1.0 } else { 0.0 };
-    }
     if !x.is_finite() {
         return if x > 0.0 { 0.0 } else { f64::NAN };
+    }
+    let half_x = 0.5 * x;
+    if half_x == 0.0 {
+        return if nu == 0 { 1.0 } else { 0.0 };
     }
     let nf = f64::from(nu);
     if x > 80.0_f64.max(2.5 * nf * nf) {
@@ -630,7 +631,6 @@ fn bessel_ive_pos(nu: u32, x: f64) -> f64 {
         return total / ((2.0 * PI).sqrt() * x.sqrt());
     }
     if x <= 20.0 {
-        let half_x = 0.5 * x;
         let log_half_x = half_x.ln();
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let k_peak = (0.5 * ((nf * nf + x * x).sqrt() - nf)).max(0.0) as u32;
@@ -4402,6 +4402,22 @@ mod student_t_lccdf_tests {
         assert_eq!(bessel_ive_int_derivs(-1, 0.0), (0.0, 0.5, 0.0));
         assert_eq!(bessel_ive_int_derivs(2, 0.0), (0.0, 0.0, 0.25));
         assert_eq!(bessel_ive_int_derivs(3, 0.0), (0.0, 0.0, 0.0));
+
+        // R2 P2 #1: smallest subnormal `±f64::from_bits(1)` (`±5e-324`) where `0.5 * x == 0.0`
+        // must never produce `0.0 * -inf = NaN`.
+        let tiny = f64::from_bits(1);
+        assert_eq!(bessel_ive_int(0, tiny), 1.0);
+        assert_eq!(bessel_ive_int(0, -tiny), 1.0);
+        assert_eq!(bessel_ive_int(1, tiny), 0.0);
+        assert_eq!(bessel_ive_int(1, -tiny), 0.0);
+        assert_eq!(bessel_ive_int(2, tiny), 0.0);
+        assert_eq!(bessel_ive_int_derivs(0, tiny), (1.0, -1.0, 1.5));
+        assert_eq!(bessel_ive_int_derivs(0, -tiny), (1.0, 1.0, 1.5));
+        assert_eq!(bessel_ive_int_derivs(1, tiny), (0.0, 0.5, -1.0));
+        assert_eq!(bessel_ive_int_derivs(1, -tiny), (0.0, 0.5, 1.0));
+        assert_eq!(bessel_ive_int_derivs(2, tiny), (0.0, 0.0, 0.25));
+        assert_eq!(bessel_ive_int_derivs(2, -tiny), (0.0, 0.0, 0.25));
+        assert_eq!(bessel_ive_int_derivs(3, tiny), (0.0, 0.0, 0.0));
 
         // Continuity & finite-difference derivatives across Taylor, Miller, Olver, and Hankel regimes.
         for &n in &[0_i32, 1, 2, 10, 29, 30, 50, 100, 1000, -1, -30] {

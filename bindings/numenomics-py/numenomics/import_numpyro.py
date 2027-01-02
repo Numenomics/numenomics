@@ -2396,17 +2396,62 @@ class _NumPyroTranslator:
             lhs_e, rhs_e = self._simplify_trailing_axis_maps([lhs, rhs], final_dims)
             explicit_dims = self._explicit_elemwise_dims(final_dims, [lhs_e, rhs_e])
             if sym_op == "max_elem":
-                expr = _SymExpr(
-                    "select",
-                    (_SymExpr("ge", (lhs_e, rhs_e), dims=explicit_dims), lhs_e, rhs_e),
-                    dims=explicit_dims,
-                )
+                if out_dtype.kind == "f":
+                    # Exact JAX `max_p` semantics: propagate NaN from either operand (both `>`
+                    # comparisons are false on NaN, falling into `0.5*lhs + 0.5*rhs = NaN`) AND
+                    # route exact tie gradients `(0.5, 0.5)` matching JAX's `_balanced_cmp`.
+                    mid = _SymExpr(
+                        "add",
+                        (
+                            _SymExpr("mul", (0.5, lhs_e), dims=explicit_dims),
+                            _SymExpr("mul", (0.5, rhs_e), dims=explicit_dims),
+                        ),
+                        dims=explicit_dims,
+                    )
+                    inner = _SymExpr(
+                        "select",
+                        (_SymExpr("gt", (rhs_e, lhs_e), dims=explicit_dims), rhs_e, mid),
+                        dims=explicit_dims,
+                    )
+                    expr = _SymExpr(
+                        "select",
+                        (_SymExpr("gt", (lhs_e, rhs_e), dims=explicit_dims), lhs_e, inner),
+                        dims=explicit_dims,
+                    )
+                else:
+                    expr = _SymExpr(
+                        "select",
+                        (_SymExpr("ge", (lhs_e, rhs_e), dims=explicit_dims), lhs_e, rhs_e),
+                        dims=explicit_dims,
+                    )
             elif sym_op == "min_elem":
-                expr = _SymExpr(
-                    "select",
-                    (_SymExpr("le", (lhs_e, rhs_e), dims=explicit_dims), lhs_e, rhs_e),
-                    dims=explicit_dims,
-                )
+                if out_dtype.kind == "f":
+                    # Exact JAX `min_p` semantics: propagate NaN from either operand AND route
+                    # exact tie gradients `(0.5, 0.5)` matching JAX's `_balanced_cmp`.
+                    mid = _SymExpr(
+                        "add",
+                        (
+                            _SymExpr("mul", (0.5, lhs_e), dims=explicit_dims),
+                            _SymExpr("mul", (0.5, rhs_e), dims=explicit_dims),
+                        ),
+                        dims=explicit_dims,
+                    )
+                    inner = _SymExpr(
+                        "select",
+                        (_SymExpr("lt", (rhs_e, lhs_e), dims=explicit_dims), rhs_e, mid),
+                        dims=explicit_dims,
+                    )
+                    expr = _SymExpr(
+                        "select",
+                        (_SymExpr("lt", (lhs_e, rhs_e), dims=explicit_dims), lhs_e, inner),
+                        dims=explicit_dims,
+                    )
+                else:
+                    expr = _SymExpr(
+                        "select",
+                        (_SymExpr("le", (lhs_e, rhs_e), dims=explicit_dims), lhs_e, rhs_e),
+                        dims=explicit_dims,
+                    )
             else:
                 expr = _SymExpr(sym_op, (lhs_e, rhs_e), dims=explicit_dims)
             dyn_src = (

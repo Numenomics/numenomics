@@ -1215,6 +1215,36 @@ class TestNumPyroScanLowering(unittest.TestCase):
                 obs=jnp.array(0.0),
             )
 
+        def concat_fallthrough_gather_only_cast(idx_arr):
+            # R2 P2 #3: `jnp.where(idx < 0, idx + 3, idx)` sets `is_jax_index_norm_of`, so
+            # `.astype(jnp.int32)` passes `convert_element_type` with `gather_only_cast_error`
+            # and genuinely reaches `concatenate`'s fall-through rejection!
+            x = numpyro.sample("x", dist.Normal(0.0, 1.0))
+            norm = jnp.where(idx_arr < 0, idx_arr + 3, idx_arr)
+            narrowed = norm.astype(jnp.int32)
+            joined = jnp.concatenate([narrowed, jnp.array([1], dtype=jnp.int32)], axis=0)
+            numpyro.sample(
+                "y",
+                dist.Normal(x + jnp.sum(joined.astype(jnp.float64)), 1.0),
+                obs=jnp.array(0.0),
+            )
+
+        def concat_gather_indices_propagated_cast(idx_arr):
+            # R2 P2 #3: `concatenate(..., axis=1)` over shape `(2, 1)` takes the `gather_indices`
+            # branch and propagates `gather_only_cast_error`, which must still fail closed when
+            # consumed outside `gather`!
+            x = numpyro.sample("x", dist.Normal(0.0, 1.0))
+            norm = jnp.where(idx_arr < 0, idx_arr + 3, idx_arr)
+            narrowed = norm.astype(jnp.int32)
+            joined = jnp.concatenate(
+                [narrowed[:, None], jnp.array([[0], [1]], dtype=jnp.int32)], axis=1
+            )
+            numpyro.sample(
+                "y",
+                dist.Normal(x + jnp.sum(joined.astype(jnp.float64)), 1.0),
+                obs=jnp.array(0.0),
+            )
+
         self.assert_rejected(side_effect_scan, pattern="effect|debug|scan")
         self.assert_rejected(cond_in_scan, pattern="cond")
         self.assert_rejected(rank2_multi_carry_scan, pattern="multi-carry|rank")
@@ -1226,6 +1256,16 @@ class TestNumPyroScanLowering(unittest.TestCase):
         )
         self.assert_rejected(
             concat_leaking_int64_to_int32_cast,
+            (jnp.array([1, 2], dtype=jnp.int64),),
+            pattern="narrowing|cast",
+        )
+        self.assert_rejected(
+            concat_fallthrough_gather_only_cast,
+            (jnp.array([1, 2], dtype=jnp.int64),),
+            pattern="narrowing|cast",
+        )
+        self.assert_rejected(
+            concat_gather_indices_propagated_cast,
             (jnp.array([1, 2], dtype=jnp.int64),),
             pattern="narrowing|cast",
         )

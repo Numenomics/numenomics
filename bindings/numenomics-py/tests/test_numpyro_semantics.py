@@ -949,6 +949,114 @@ class TestNumPyroV010Semantics(unittest.TestCase):
             ],
         )
 
+    def test_maximum_minimum_clip_tie_gradient_and_nan_parity(self) -> None:
+        """R2 P1 #2: JAX `maximum`/`minimum`/`clip` route exact ties `(0.5, 0.5)` and propagate NaN."""
+        import os
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from numenomics import ppl_log_density
+
+        def max_min_clip_model():
+            a = numpyro.sample("a", dist.Normal(0.0, 2.0))
+            b = numpyro.sample("b", dist.Normal(0.0, 2.0))
+            c = numpyro.sample("c", dist.Normal(0.0, 2.0))
+            numpyro.factor("max_zero", jnp.maximum(a, 0.0))
+            numpyro.factor("max_ab", jnp.maximum(a, b))
+            numpyro.factor("min_ab", 0.25 * jnp.minimum(a, b))
+            numpyro.factor("clip_c", jnp.clip(c, -0.5, 0.5))
+
+        mb = from_numpyro(max_min_clip_model)
+        self.assertTrue(mb.check()["ok"])
+        aud = mb.audit(mb.extracted_data)
+        self.assertTrue(aud["passed"] and aud["grad_passed"], aud)
+
+        # Verify exact logp AND JAX grad at ties (`a == 0.0`, `a == b`, `c == ±0.5`) and strict points!
+        probes = [
+            {"a": 0.0, "b": 0.0, "c": 0.5},
+            {"a": 0.7, "b": 0.7, "c": -0.5},
+            {"a": 0.0, "b": -0.4, "c": 0.1},
+            {"a": -0.3, "b": 0.9, "c": 1.2},
+        ]
+        self.assert_parity(max_min_clip_model, (), {}, probes)
+
+        repo_root = Path(__file__).resolve().parents[3]
+        candidates = [
+            Path(os.environ["NUM_BENCH_BIN"]) if "NUM_BENCH_BIN" in os.environ else None,
+            repo_root / "target" / "release" / "num_bench",
+            repo_root / "target" / "debug" / "num_bench",
+        ]
+        bench = next((p for p in candidates if p is not None and p.is_file()), None)
+        if bench is not None:
+            def _jax_lp(vec):
+                lp, _ = numpyro.infer.util.log_density(
+                    max_min_clip_model, (), {}, {"a": vec[0], "b": vec[1], "c": vec[2]}
+                )
+                return lp
+
+            jax_val_grad = jax.value_and_grad(_jax_lp)
+            q_list = [[p["a"], p["b"], p["c"]] for p in probes]
+            data_flat = {}
+            for k, v in mb.extracted_data.items():
+                if k == "dims" and isinstance(v, dict):
+                    data_flat.update({dk: int(dv) for dk, dv in v.items()})
+                else:
+                    data_flat[k] = v
+            with tempfile.TemporaryDirectory() as td:
+                nf, df, qf = Path(td) / "m.num", Path(td) / "d.json", Path(td) / "q.json"
+                nf.write_text(mb.export_num(), encoding="utf-8")
+                df.write_text(json.dumps(data_flat), encoding="utf-8")
+                qf.write_text(json.dumps(q_list), encoding="utf-8")
+                proc = subprocess.run(
+                    [
+                        str(bench),
+                        "--num-model",
+                        str(nf),
+                        "--data",
+                        str(df),
+                        "--regime",
+                        "blackbox",
+                        "--probe-parity",
+                        str(qf),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                rep = json.loads(proc.stdout)
+            for q_pt, pr in zip(q_list, rep["probes"]):
+                self.assertEqual(pr["status"], "finite", pr)
+                lp_ref, g_ref = jax_val_grad(jnp.asarray(q_pt, dtype=jnp.float64))
+                self.assertAlmostEqual(float(pr["logp"]) - float(pr["log_jac"]), float(lp_ref), places=11)
+                self.assertTrue(
+                    np.allclose(np.asarray(pr["grad"], dtype=float), np.asarray(g_ref, dtype=float), rtol=1e-11, atol=1e-11),
+                    (q_pt, pr["grad"], g_ref),
+                )
+
+        # NaN in EITHER operand of `jnp.maximum` / `jnp.minimum` must propagate NaN (OutsideSupport).
+        for label, build_fn in [
+            ("max_lhs_nan", lambda a, b: jnp.maximum(jnp.log(a), b)),
+            ("max_rhs_nan", lambda a, b: jnp.maximum(b, jnp.log(a))),
+            ("min_lhs_nan", lambda a, b: jnp.minimum(jnp.log(a), b)),
+            ("min_rhs_nan", lambda a, b: jnp.minimum(b, jnp.log(a))),
+        ]:
+            with self.subTest(label=label):
+                def _nan_model(fn=build_fn):
+                    a = numpyro.sample("a", dist.Normal(0.0, 2.0))
+                    b = numpyro.sample("b", dist.Normal(0.0, 2.0))
+                    numpyro.factor("f", fn(a, b))
+
+                mb_nan = from_numpyro(_nan_model)
+                self.assertTrue(mb_nan.check()["ok"])
+                doc = json.loads(
+                    ppl_log_density(
+                        mb_nan.export_num(),
+                        json.dumps(mb_nan.extracted_data),
+                        json.dumps({"a": -1.0, "b": 2.0}),
+                    )
+                )
+                self.assertNotEqual(doc["status"], "finite", (label, doc))
+
 
 if __name__ == "__main__":
     unittest.main()

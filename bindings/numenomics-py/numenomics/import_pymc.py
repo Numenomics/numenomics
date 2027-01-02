@@ -1934,14 +1934,40 @@ class _PyMcTranslator:
             if scalar == "log" and len(inputs) == 1:
                 # Recognize PyMC 5.x expanded `log(sum(exp(u), axis=...))` BEFORE reducing so
                 # positional axes (non-trailing / repeated-dim `log_sum_exp_axes`) are preserved!
+                # Remap `Sum.axis` across any intermediate new-axis-only `DimShuffle` layers so
+                # inserted `'x'` axes are never confused with real axes of `u`.
                 sum_v = _strip_new_axes(inputs[0])
                 sum_in = _apply_of(sum_v, "Sum")
-                if sum_in is not None:
-                    exp_v = _strip_new_axes(sum_in[0])
-                    exp_in = _apply_of(exp_v, "Exp")
+                if sum_in is not None and len(sum_in) == 1:
+                    cur_v = sum_in[0]
+                    raw_ax = getattr(sum_v.owner.op, "axis", None)
+                    if raw_ax is None:
+                        remapped_axes: tuple[int, ...] = tuple(range(cur_v.ndim))
+                    elif isinstance(raw_ax, int):
+                        remapped_axes = (raw_ax % cur_v.ndim,)
+                    else:
+                        remapped_axes = tuple(a % cur_v.ndim for a in raw_ax)
+                    while (ds_in := _apply_of(cur_v, "DimShuffle")) is not None:
+                        order = cur_v.owner.op.new_order
+                        if [a for a in order if a != "x"] != list(range(ds_in[0].ndim)):
+                            break
+                        remapped_axes = tuple(
+                            int(order[ax]) for ax in remapped_axes if order[ax] != "x"
+                        )
+                        cur_v = ds_in[0]
+                    exp_in = _apply_of(cur_v, "Exp")
                     if exp_in is not None:
+                        if not remapped_axes:
+                            # Reduction was strictly over inserted size-1 `'x'` axes: identity on `u`.
+                            return self._in_dtype(var, self._normalize(exp_in[0]))
                         return self._in_dtype(
-                            var, self._normalize_reduce(sum_v.owner.op, exp_in[0], "log_sum_exp")
+                            var,
+                            self._normalize_reduce(
+                                sum_v.owner.op,
+                                exp_in[0],
+                                "log_sum_exp",
+                                axes_override=remapped_axes,
+                            ),
                         )
             # Pure-constant HSGP elemwise graph (e.g. Switch(Gt(ARange(20), 0), 2, 1))
             if self._is_pure_const_pytensor(var) and var.ndim >= 1:
@@ -3369,15 +3395,25 @@ class _PyMcTranslator:
                         names[axis] = u
         return tuple(self._resolve_dim(names[axis]) for axis in sorted(names))
 
-    def _normalize_reduce(self, op: Any, arg: Any, reduce_name: str) -> Any:
+    def _normalize_reduce(
+        self,
+        op: Any,
+        arg: Any,
+        reduce_name: str,
+        *,
+        axes_override: tuple[int, ...] | None = None,
+    ) -> Any:
         """Lower PyTensor reductions (`Sum`, `Mean`, `LogSumExp`, `Prod`, `Max`, `Min`)."""
-        raw_axis = getattr(op, "axis", None)
-        if raw_axis is None:
-            norm_axes = tuple(range(arg.ndim))
-        elif isinstance(raw_axis, int):
-            norm_axes = (raw_axis % arg.ndim,)
+        if axes_override is not None:
+            norm_axes = axes_override
         else:
-            norm_axes = tuple(a % arg.ndim for a in raw_axis)
+            raw_axis = getattr(op, "axis", None)
+            if raw_axis is None:
+                norm_axes = tuple(range(arg.ndim))
+            elif isinstance(raw_axis, int):
+                norm_axes = (raw_axis % arg.ndim,)
+            else:
+                norm_axes = tuple(a % arg.ndim for a in raw_axis)
 
         # If reducing a 1D expression in an untargeted context (e.g., `pm.Potential` with
         # raw constant arrays), offer a provisional dim that is dropped if unused.
