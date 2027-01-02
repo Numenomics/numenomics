@@ -147,6 +147,53 @@ impl Grid {
         }
     }
 
+    /// Validate that this grid represents a continuous Riemann-bar + two-sided Lomax wing law.
+    pub(crate) fn validate_continuous(&self) -> Result<()> {
+        self.validate()?;
+        if self.binary() {
+            return Err(invalid("expected continuous Riemann-bar + Lomax grid"));
+        }
+        Ok(())
+    }
+
+    /// Total number of partition cells (`B + 2` for continuous grids).
+    #[must_use]
+    pub(crate) fn n_cells(&self) -> usize {
+        self.cells()
+    }
+
+    /// Map a unit-scale continuous value `x` to `(cell_idx, log_cell_density)`.
+    pub(crate) fn continuous_cell_and_log_density(&self, x: f64) -> Result<(usize, f64)> {
+        if self.binary() {
+            return Err(invalid("expected continuous Riemann-bar + Lomax grid"));
+        }
+        self.observation(
+            ResponseScale {
+                shift: 0.0,
+                scale: 1.0,
+                unit_fallback: false,
+            },
+            x,
+        )
+    }
+
+    /// Exact inverse-CDF draw inside cell `cell` given uniform draw `u_unit in (0, 1)`.
+    pub(crate) fn sample_continuous_cell(&self, cell: usize, u_unit: f64) -> Result<f64> {
+        if self.binary() {
+            return Err(invalid("expected continuous Riemann-bar + Lomax grid"));
+        }
+        if cell >= self.cells() {
+            return Err(invalid("cell index out of range for Grid"));
+        }
+        if !u_unit.is_finite() {
+            return Err(invalid(
+                "non-finite uniform draw for Grid::sample_continuous_cell",
+            ));
+        }
+        let p = u_unit.clamp(1e-12, 1.0 - 1e-12);
+        finite(self.jitter(cell, p))
+    }
+
     pub(super) fn cell(&self, i: usize) -> LinearMoments {
         if self.binary() {
             LinearMoments {
