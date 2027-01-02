@@ -76,16 +76,32 @@ impl Emitter {
     /// Emits zero-parameter runtime equality guards
     /// `potential() += log(select(sum(ones(D)) == rhs, 1, 0))` for:
     /// 1. used dimensions whose linear form mentions a constant-indexed 1D integer
-    ///    data array (such as `knots_1[1]` or `Jmo[1]`), and
-    /// 2. dynamic `data` dimensions unified equal to another canonical `data`
+    ///    data array (such as `knots_1[1]` or `Jmo[1]`),
+    /// 2. used derived `max(a, b)` / `min(a, b)` dimensions (such as `max_lag = max(Kar, Kma)`), and
+    /// 3. dynamic `data` dimensions unified equal to another canonical `data`
     ///    dimension (`sum(ones(D_alias)) == sum(ones(D_canon))`).
     fn emit_dim_guards(&mut self) -> Res<()> {
         let indexed = self.scope.dims.indexed_guard_entries(&self.facts.dims);
+        let extrema = self.scope.dims.extrema_guard_entries(&self.facts.dims);
         let unified = self.scope.dims.unified_data_guard_entries();
-        let mut guards = Vec::with_capacity(indexed.len() + unified.len());
+        let mut guards = Vec::with_capacity(indexed.len() + extrema.len() + unified.len());
         for (dim_name, form) in indexed {
             let rhs = self.linear_form_expr(&form)?;
             let valid = Expr::bin(BinOp::Eq, Expr::dim_size(dim_name), rhs).map_err(|r| r.at(1))?;
+            let indicator = Expr::map("select", vec![valid, Expr::real(1.0), Expr::real(0.0)])
+                .map_err(|r| r.at(1))?;
+            let guard_expr = Expr::map1("log", indicator);
+            self.facts.check(&guard_expr).map_err(|r| r.at(1))?;
+            guards.push(self.leaf(Vec::new(), LeafKind::Potential(guard_expr), 1));
+        }
+        for (dim_name, is_max, lhs_form, rhs_form) in extrema {
+            let lhs = self.linear_form_expr(&lhs_form)?;
+            let rhs = self.linear_form_expr(&rhs_form)?;
+            let cmp = if is_max { BinOp::Ge } else { BinOp::Le };
+            let cond = Expr::bin(cmp, lhs.clone(), rhs.clone()).map_err(|r| r.at(1))?;
+            let expected = Expr::map("select", vec![cond, lhs, rhs]).map_err(|r| r.at(1))?;
+            let valid =
+                Expr::bin(BinOp::Eq, Expr::dim_size(dim_name), expected).map_err(|r| r.at(1))?;
             let indicator = Expr::map("select", vec![valid, Expr::real(1.0), Expr::real(0.0)])
                 .map_err(|r| r.at(1))?;
             let guard_expr = Expr::map1("log", indicator);
@@ -111,7 +127,7 @@ impl Emitter {
         Ok(())
     }
 
-    fn linear_form_expr(&self, form: &LinearForm) -> Res<Expr> {
+    pub(super) fn linear_form_expr(&self, form: &LinearForm) -> Res<Expr> {
         let at = |r: Refusal| r.at(1);
         let mut acc: Option<Expr> = None;
         let combine = |acc: Option<Expr>, negative: bool, term: Expr| -> Result<Expr, Refusal> {

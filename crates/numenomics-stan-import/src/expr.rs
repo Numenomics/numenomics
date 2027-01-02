@@ -24,6 +24,16 @@ pub(crate) struct SliceBound {
     pub(crate) hi_form: Option<LinearForm>,
 }
 
+/// Data-only index partition slice `J_k[1:N_k]` recognized from a `transformed data`
+/// counting loop `for (n in 1:N) { if (P_k(n)) { N_k += 1; J_k[N_k] = n; } }`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DataPartition {
+    pub(crate) id: usize,
+    pub(crate) dim: Dim,
+    pub(crate) plate: Plate,
+    pub(crate) pred: Box<Expr>,
+}
+
 type Res<T> = Result<T, Refusal>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -291,6 +301,13 @@ pub(crate) enum Node {
         hi: Option<Box<Expr>>,
         lo_form: Option<LinearForm>,
         hi_form: Option<LinearForm>,
+    },
+    /// Data-only index-partition slice `base[J_k[1:N_k]]` along `axis`, keeping original
+    /// dimension `D` until lowered to a `| mi(!P_k(i))` masked observation plate.
+    PartitionSlice {
+        base: Box<Expr>,
+        axis: usize,
+        partition: DataPartition,
     },
     Transpose(Box<Expr>),
     Flat(Box<Expr>),
@@ -609,10 +626,25 @@ impl Expr {
         ty.simplex = false;
         ty.symmetric = false;
         match arg.node {
-            // Keep a transpose outermost, where products and indexing can use it.
+            // Keep a transpose or data-partition slice outermost, where products and densities use it.
             Node::Transpose(inner) => {
                 let inner = Self::unary(*inner, scalar, make);
                 Self::new(Node::Transpose(Box::new(inner)), ty)
+            }
+            Node::PartitionSlice {
+                base,
+                axis,
+                partition,
+            } => {
+                let inner = Self::unary(*base, scalar, make);
+                Self::new(
+                    Node::PartitionSlice {
+                        base: Box::new(inner),
+                        axis,
+                        partition,
+                    },
+                    ty,
+                )
             }
             _ => Self::new(make(Box::new(arg)), ty),
         }
@@ -752,6 +784,37 @@ impl Expr {
             let mut out = Self::bin(BinOp::Mul, lhs, rhs)?;
             out.ty.tri = tri;
             return Ok(out);
+        }
+        if lhs.ty.is_plain_matrix()
+            && matches!(lhs.node, Node::PartitionSlice { axis: 0, .. })
+            && !rhs.any(&|n| matches!(n, Node::PartitionSlice { .. }))
+        {
+            let Node::PartitionSlice {
+                base,
+                axis: 0,
+                partition,
+            } = lhs.node
+            else {
+                unreachable!("matched above");
+            };
+            let prod = Self::mul(*base, rhs)?;
+            let ty = prod.ty.clone();
+            return Ok(Self::new(
+                Node::PartitionSlice {
+                    base: Box::new(prod),
+                    axis: 0,
+                    partition,
+                },
+                ty,
+            ));
+        }
+        if lhs.any(&|n| matches!(n, Node::PartitionSlice { .. }))
+            || rhs.any(&|n| matches!(n, Node::PartitionSlice { .. }))
+        {
+            return refuse(
+                "matrix product on data partition slice",
+                "only row-partitioned `X[J[1:N_k], ] * b` or elementwise expressions are supported on partition slices",
+            );
         }
         if !lhs.ty.array.is_empty() || !rhs.ty.array.is_empty() {
             return refuse("array product", "Stan arrays have no `*` operator");
@@ -955,6 +1018,29 @@ impl Expr {
             return Ok(Self::new(Node::VecLit(out), ty));
         }
         let node = match self.node {
+            Node::PartitionSlice {
+                base,
+                axis: part_axis,
+                partition,
+            } => {
+                if axis == part_axis {
+                    return refuse(
+                        "index into a data partition slice",
+                        "a data partition slice `x[J[1:N_k]]` cannot be indexed again along the partitioned axis",
+                    );
+                }
+                let base = base.at(axis, idx)?;
+                let new_axis = if axis < part_axis && kept.is_none() {
+                    part_axis - 1
+                } else {
+                    part_axis
+                };
+                Node::PartitionSlice {
+                    base: Box::new(base),
+                    axis: new_axis,
+                    partition,
+                }
+            }
             Node::Slice {
                 base,
                 axis: slice_axis,
@@ -1269,6 +1355,32 @@ impl Expr {
         plates.iter().try_fold(self, |e, p| e.at(0, Self::plate(p)))
     }
 
+    /// Unwraps an outer [`Node::PartitionSlice`] layer, refusing nested partition slices.
+    pub(crate) fn unwrap_partition_slice(self) -> Res<(Self, Option<(usize, DataPartition)>)> {
+        if let Node::PartitionSlice {
+            base,
+            axis,
+            partition,
+        } = self.node
+        {
+            if base.any(&|n| matches!(n, Node::PartitionSlice { .. })) {
+                return refuse(
+                    "nested data partition slice",
+                    "a data partition slice cannot be nested inside another partition slice",
+                );
+            }
+            Ok((*base, Some((axis, partition))))
+        } else {
+            if self.any(&|n| matches!(n, Node::PartitionSlice { .. })) {
+                return refuse(
+                    "nested data partition slice",
+                    "a data partition slice `J[1:N_k]` can only appear at the top level of elementwise arguments to a density statement",
+                );
+            }
+            Ok((self, None))
+        }
+    }
+
     /// Unwraps any outer [`Node::Slice`] layers, returning `(base, slices)` where
     /// each entry carries 1-based inclusive expressions and affine forms.
     pub(crate) fn unwrap_slices(self) -> (Self, Vec<SliceBound>) {
@@ -1340,6 +1452,15 @@ impl Expr {
                 hi: hi.map(&mut one).transpose()?,
                 lo_form,
                 hi_form,
+            },
+            Node::PartitionSlice {
+                base,
+                axis,
+                partition,
+            } => Node::PartitionSlice {
+                base: one(base)?,
+                axis,
+                partition,
             },
             Node::Transpose(a) => Node::Transpose(one(a)?),
             Node::Flat(a) => Node::Flat(one(a)?),
@@ -1481,6 +1602,7 @@ impl Expr {
                     f(hi);
                 }
             }
+            Node::PartitionSlice { base, .. } => f(base),
         }
     }
 
@@ -1766,6 +1888,52 @@ fn same_dim(a: &Dim, b: &Dim) -> Res<()> {
 }
 
 fn elementwise(args: Vec<Expr>, scalar: Scalar, make: impl FnOnce(Vec<Expr>) -> Node) -> Res<Expr> {
+    let has_partition = args
+        .iter()
+        .any(|a| matches!(a.node, Node::PartitionSlice { .. }));
+    if has_partition {
+        let mut common: Option<(usize, DataPartition)> = None;
+        let mut unwrapped = Vec::with_capacity(args.len());
+        for arg in args {
+            if arg.ty.is_scalar() {
+                unwrapped.push(arg);
+                continue;
+            }
+            let Node::PartitionSlice {
+                base,
+                axis,
+                partition,
+            } = arg.node
+            else {
+                return refuse(
+                    "mixing partitioned and unpartitioned containers",
+                    "all non-scalar operands in an expression over a data partition slice `J[1:N_k]` must use the exact same partition slice",
+                );
+            };
+            if let Some((prev_axis, ref prev_part)) = common {
+                if prev_axis != axis || prev_part.id != partition.id {
+                    return refuse(
+                        "mismatched data partition slices",
+                        "all non-scalar operands in an expression must use the exact same data partition slice `J_k[1:N_k]`",
+                    );
+                }
+            } else {
+                common = Some((axis, partition));
+            }
+            unwrapped.push(*base);
+        }
+        let inner = elementwise(unwrapped, scalar, make)?;
+        let ty = inner.ty.clone();
+        let (axis, partition) = common.expect("has_partition implies at least one");
+        return Ok(Expr::new(
+            Node::PartitionSlice {
+                base: Box::new(inner),
+                axis,
+                partition,
+            },
+            ty,
+        ));
+    }
     let containers: Vec<&Expr> = args.iter().filter(|a| !a.ty.is_scalar()).collect();
     let Some(first) = containers.first() else {
         return Ok(Expr::new(make(args), Ty::scalar(scalar)));

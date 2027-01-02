@@ -123,6 +123,33 @@ pub(crate) fn call(name: &str, args: Vec<Expr>, need: Need) -> Res<Expr> {
             Ok(Expr::reduce("log_sum_exp", x))
         }
         "sum" | "prod" | "mean" | "max" | "min" => {
+            if matches!(name, "max" | "min") && args.len() == 2 {
+                let [a, b] = take(name, args)?;
+                if !a.ty.is_scalar()
+                    || !b.ty.is_scalar()
+                    || a.ty.scalar == Scalar::Real
+                    || b.ty.scalar == Scalar::Real
+                {
+                    return refuse(
+                        format!("{name} with 2 non-integer arguments"),
+                        "2-argument Stan `max(a, b)` / `min(a, b)` applies to scalar integers; use `fmax` / `fmin` for reals",
+                    );
+                }
+                if !a.is_defined(need) || !b.is_defined(need) {
+                    return refuse(name, SKIPS_NAN);
+                }
+                if let (Some(av), Some(bv)) = (a.const_int(), b.const_int()) {
+                    let out = if name == "max" {
+                        av.max(bv)
+                    } else {
+                        av.min(bv)
+                    };
+                    return Ok(Expr::int(i64::from(out)));
+                }
+                let cmp = if name == "max" { BinOp::Ge } else { BinOp::Le };
+                let cond = Expr::bin(cmp, a.clone(), b.clone())?;
+                return Expr::map("select", vec![cond, a, b]);
+            }
             let [x] = take(name, args)?;
             if x.ty.is_scalar() {
                 return Ok(x);

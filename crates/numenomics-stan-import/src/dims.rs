@@ -244,14 +244,20 @@ enum DimOrigin {
     Static(usize),
     /// A constant-indexed 1D integer data array element (`arr[index]`, 1-based).
     IndexedData { array: String, index: usize },
-    /// A computed size that the caller must bind consistently.
+    /// A computed affine size that the caller must bind consistently.
     Derived,
+    /// A computed `max(lhs, rhs)` or `min(lhs, rhs)` over affine integer data sizes.
+    DerivedExtrema {
+        is_max: bool,
+        lhs: LinearForm,
+        rhs: LinearForm,
+    },
 }
 
 #[derive(Debug, Clone)]
 struct DimEntry {
     name: String,
-    form: LinearForm,
+    form: Option<LinearForm>,
     origin: DimOrigin,
 }
 
@@ -280,6 +286,8 @@ pub(crate) struct DimTable {
     entries: Vec<DimEntry>,
     /// Integer data and `transformed data` integers with a linear form.
     forms: BTreeMap<String, LinearForm>,
+    /// `transformed data` integer aliases defined as `max(a, b)` or `min(a, b)` over linear forms.
+    extrema_aliases: BTreeMap<String, (bool, LinearForm, LinearForm)>,
     /// Declared 1D integer `data` arrays (`name -> optional static length`).
     int_data_arrays: BTreeMap<String, Option<i64>>,
     /// Declared scalar integer `data` variables with compile-time constant `<lower, upper>` bounds.
@@ -338,25 +346,37 @@ impl DimTable {
         if !self.entries.iter().any(|e| e.name == name) {
             self.entries.push(DimEntry {
                 name: name.to_owned(),
-                form: LinearForm::variable(name),
+                form: Some(LinearForm::variable(name)),
                 origin: DimOrigin::Data,
             });
         }
     }
 
-    /// Records `int name = init;` when `init` is a size expression.
+    /// Records `int name = init;` when `init` is a linear or `max(a, b)`/`min(a, b)` size expression.
     pub(crate) fn add_alias(&mut self, name: &str, init: &StanExpr) -> bool {
-        let Ok(form) = self.try_linear_form(init) else {
-            return false;
-        };
-        self.aliases.push((form.clone(), name.to_owned()));
-        self.forms.insert(name.to_owned(), form);
-        true
+        if let Ok(form) = self.try_linear_form(init) {
+            self.aliases.push((form.clone(), name.to_owned()));
+            self.forms.insert(name.to_owned(), form);
+            return true;
+        }
+        if let Some((is_max, lhs, rhs)) = self.try_extrema_forms(init) {
+            if let (Some(a), Some(b)) = (lhs.as_constant(), rhs.as_constant()) {
+                let form = LinearForm::constant(if is_max { a.max(b) } else { a.min(b) });
+                self.aliases.push((form.clone(), name.to_owned()));
+                self.forms.insert(name.to_owned(), form);
+                return true;
+            }
+            self.extrema_aliases
+                .insert(name.to_owned(), (is_max, lhs, rhs));
+            return true;
+        }
+        false
     }
 
     /// Whether `name` is a `transformed data` integer that stands for a size.
     pub(crate) fn is_alias(&self, name: &str) -> bool {
         self.aliases.iter().any(|(_, alias)| alias == name)
+            || self.extrema_aliases.contains_key(name)
     }
 
     /// Whether `name` was declared as a scalar integer in `data {}`.
@@ -395,7 +415,17 @@ impl DimTable {
 
     /// Linear form of a previously registered dimension name.
     pub(crate) fn dim_form(&self, name: &str) -> Option<LinearForm> {
-        self.entry(name).map(|e| e.form.clone())
+        self.entry(name).and_then(|e| e.form.clone())
+    }
+
+    /// If `name` is a derived `max(a, b)` / `min(a, b)` dimension, returns `(is_max, lhs, rhs)`.
+    pub(crate) fn extrema_forms(&self, name: &str) -> Option<(bool, LinearForm, LinearForm)> {
+        match &self.entry(name)?.origin {
+            DimOrigin::DerivedExtrema { is_max, lhs, rhs } => {
+                Some((*is_max, lhs.clone(), rhs.clone()))
+            }
+            _ => None,
+        }
     }
 
     /// Collects every scalar `data` integer currently in `root`'s equivalence class (including `root`).
@@ -881,7 +911,7 @@ impl DimTable {
             if !self.entries.iter().any(|e| e.name == name) {
                 self.entries.push(DimEntry {
                     name: name.clone(),
-                    form: LinearForm::variable(&name),
+                    form: Some(LinearForm::variable(&name)),
                     origin: DimOrigin::Data,
                 });
             }
@@ -902,21 +932,21 @@ impl DimTable {
             if let Some(k) = subst.as_constant()
                 && let Ok(k_usize) = usize::try_from(k)
             {
-                entry.form = LinearForm::constant(k);
+                entry.form = Some(LinearForm::constant(k));
                 entry.origin = if claimed_static.insert(k_usize) {
                     DimOrigin::SpecializedStatic(k_usize)
                 } else {
                     DimOrigin::StaticAlias(k_usize)
                 };
             } else if let Some(target) = subst.as_variable() {
-                entry.form = LinearForm::variable(target);
+                entry.form = Some(LinearForm::variable(target));
                 entry.origin = DimOrigin::UnifiedData {
                     target: target.to_owned(),
                 };
             }
         }
 
-        // Normalize `forms` and `aliases` through `substitutions`.
+        // Normalize `forms`, `aliases`, and `extrema_aliases` through `substitutions`.
         let forms_keys: Vec<String> = self.forms.keys().cloned().collect();
         for key in forms_keys {
             if let Some(form) = self.forms.get(&key)
@@ -934,6 +964,17 @@ impl DimTable {
             })
             .collect();
         self.aliases = normalized_aliases;
+        let normalized_extrema: BTreeMap<String, (bool, LinearForm, LinearForm)> = self
+            .extrema_aliases
+            .iter()
+            .map(|(name, (is_max, lhs, rhs))| {
+                let a = self.normalize(lhs).unwrap_or_else(|| lhs.clone());
+                let b = self.normalize(rhs).unwrap_or_else(|| rhs.clone());
+                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                (name.clone(), (*is_max, lo, hi))
+            })
+            .collect();
+        self.extrema_aliases = normalized_extrema;
     }
 
     /// Import warnings documenting every static specialization and inferred data-dimension
@@ -988,7 +1029,7 @@ impl DimTable {
         if let Some(entry) = self
             .entries
             .iter()
-            .find(|e| e.is_canonical() && e.form == form)
+            .find(|e| e.is_canonical() && e.form.as_ref() == Some(&form))
         {
             return Ok(Some(entry.name.clone()));
         }
@@ -1004,7 +1045,7 @@ impl DimTable {
             let name = alias.unwrap_or_else(|| self.fresh(format!("Dim{n}")));
             self.entries.push(DimEntry {
                 name: name.clone(),
-                form,
+                form: Some(form),
                 origin: DimOrigin::Static(n),
             });
             return Ok(Some(name));
@@ -1018,10 +1059,34 @@ impl DimTable {
         let name = self.fresh(format!("Dim{n}"));
         self.entries.push(DimEntry {
             name: name.clone(),
-            form: LinearForm::constant(i64::try_from(n).expect("static dim fits i64")),
+            form: Some(LinearForm::constant(
+                i64::try_from(n).expect("static dim fits i64"),
+            )),
             origin: DimOrigin::Static(n),
         });
         name
+    }
+
+    fn try_extrema_forms(&self, expr: &StanExpr) -> Option<(bool, LinearForm, LinearForm)> {
+        let mut inner = expr;
+        while let StanExpr::Paren(e) = inner {
+            inner = e;
+        }
+        let (is_max, a, b) = match inner {
+            StanExpr::Ident(name) => self.extrema_aliases.get(name).cloned()?,
+            StanExpr::Call { name, args }
+                if matches!(name.as_str(), "max" | "min") && args.len() == 2 =>
+            {
+                let a = self.try_linear_form(&args[0]).ok()?;
+                let b = self.try_linear_form(&args[1]).ok()?;
+                (name == "max", a, b)
+            }
+            _ => return None,
+        };
+        let a = self.normalize(&a).unwrap_or(a);
+        let b = self.normalize(&b).unwrap_or(b);
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        Some((is_max, lo, hi))
     }
 
     fn try_linear_form(&self, expr: &StanExpr) -> Result<LinearForm, Refusal> {
@@ -1122,8 +1187,49 @@ impl DimTable {
     }
 
     /// Resolves a size expression to its canonical `.num` dimension name, creating a
-    /// static, indexed-data, or derived dimension on first use.
+    /// static, indexed-data, extrema, or derived dimension on first use.
     pub(crate) fn resolve(&mut self, size: &StanExpr) -> Result<String, Refusal> {
+        if let Some((is_max, lhs, rhs)) = self.try_extrema_forms(size) {
+            if let (Some(a), Some(b)) = (lhs.as_constant(), rhs.as_constant()) {
+                let c = if is_max { a.max(b) } else { a.min(b) };
+                return self.resolve(&StanExpr::Num(StanNum::Int(c)));
+            }
+            if lhs == rhs
+                && let Some(entry) = self
+                    .entries
+                    .iter()
+                    .find(|e| e.is_canonical() && e.form.as_ref() == Some(&lhs))
+            {
+                return Ok(entry.name.clone());
+            }
+            let origin = DimOrigin::DerivedExtrema {
+                is_max,
+                lhs: lhs.clone(),
+                rhs: rhs.clone(),
+            };
+            if let Some(entry) = self.entries.iter().find(|e| e.origin == origin) {
+                return Ok(entry.name.clone());
+            }
+            let alias = self
+                .extrema_aliases
+                .iter()
+                .find(|(_, v)| v.0 == is_max && v.1 == lhs && v.2 == rhs)
+                .map(|(k, _)| k.clone());
+            let prefix = if is_max { "max" } else { "min" };
+            let name = alias.unwrap_or_else(|| {
+                self.fresh(format!(
+                    "{prefix}_{}_{}",
+                    lhs.identifier(),
+                    rhs.identifier()
+                ))
+            });
+            self.entries.push(DimEntry {
+                name: name.clone(),
+                form: None,
+                origin,
+            });
+            return Ok(name);
+        }
         let raw = self.try_linear_form(size)?;
         let Some(form) = self.normalize(&raw) else {
             return refuse(
@@ -1134,7 +1240,7 @@ impl DimTable {
         if let Some(entry) = self
             .entries
             .iter()
-            .find(|e| e.is_canonical() && e.form == form)
+            .find(|e| e.is_canonical() && e.form.as_ref() == Some(&form))
         {
             return Ok(entry.name.clone());
         }
@@ -1173,7 +1279,7 @@ impl DimTable {
         };
         self.entries.push(DimEntry {
             name: name.clone(),
-            form,
+            form: Some(form),
             origin,
         });
         Ok(name)
@@ -1199,7 +1305,8 @@ impl DimTable {
             DimOrigin::Data
             | DimOrigin::UnifiedData { .. }
             | DimOrigin::IndexedData { .. }
-            | DimOrigin::Derived => None,
+            | DimOrigin::Derived
+            | DimOrigin::DerivedExtrema { .. } => None,
         }
     }
 
@@ -1217,8 +1324,32 @@ impl DimTable {
     ) -> Vec<(String, LinearForm)> {
         self.entries
             .iter()
-            .filter(|e| used.contains(&e.name) && e.form.has_indexed())
-            .map(|e| (e.name.clone(), e.form.clone()))
+            .filter_map(|e| {
+                let form = e.form.as_ref()?;
+                (used.contains(&e.name) && form.has_indexed())
+                    .then(|| (e.name.clone(), form.clone()))
+            })
+            .collect()
+    }
+
+    /// Used derived `max(a, b)` / `min(a, b)` dimensions paired with their defining forms so
+    /// the emitter can attach a zero-parameter runtime equality guard.
+    pub(crate) fn extrema_guard_entries(
+        &self,
+        used: &BTreeSet<String>,
+    ) -> Vec<(String, bool, LinearForm, LinearForm)> {
+        self.entries
+            .iter()
+            .filter_map(|e| {
+                if !used.contains(&e.name) {
+                    return None;
+                }
+                if let DimOrigin::DerivedExtrema { is_max, lhs, rhs } = &e.origin {
+                    Some((e.name.clone(), *is_max, lhs.clone(), rhs.clone()))
+                } else {
+                    None
+                }
+            })
             .collect()
     }
 
@@ -1257,7 +1388,8 @@ impl DimTable {
                 DimOrigin::Data
                 | DimOrigin::UnifiedData { .. }
                 | DimOrigin::IndexedData { .. }
-                | DimOrigin::Derived => {
+                | DimOrigin::Derived
+                | DimOrigin::DerivedExtrema { .. } => {
                     format!("{prefix}{name}")
                 }
             });
@@ -1268,17 +1400,29 @@ impl DimTable {
                         "Size `{array}[{index}]` is emitted as its own dimension `{name}` (corresponding to 0-based `{array}[{zero_based}]`); bind `{name}` to that value if not inferred from data shapes."
                     ));
                 }
-                DimOrigin::Derived if entry.form.has_indexed() => {
+                DimOrigin::Derived if entry.form.as_ref().is_some_and(LinearForm::has_indexed) => {
+                    let form = entry.form.as_ref().expect("Derived has LinearForm");
                     notes.push(format!(
                         "Size `{}` is emitted as its own dimension `{name}` (checked at runtime against 0-based `{}`); bind `{name}` to that value.",
-                        entry.form.describe(),
-                        entry.form.describe_zero_based()
+                        form.describe(),
+                        form.describe_zero_based()
                     ));
                 }
                 DimOrigin::Derived => {
+                    let form = entry.form.as_ref().expect("Derived has LinearForm");
                     notes.push(format!(
                         "Size `{}` is emitted as its own dimension `{name}`; bind `{name}` to that value.",
-                        entry.form.describe()
+                        form.describe()
+                    ));
+                }
+                DimOrigin::DerivedExtrema { is_max, lhs, rhs } => {
+                    let op = if *is_max { "max" } else { "min" };
+                    notes.push(format!(
+                        "Size `{op}({}, {})` is emitted as its own dimension `{name}` (checked at runtime against `{op}({}, {})`); bind `{name}` to that value.",
+                        lhs.describe(),
+                        rhs.describe(),
+                        lhs.describe(),
+                        rhs.describe()
                     ));
                 }
                 DimOrigin::Data

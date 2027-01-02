@@ -657,7 +657,7 @@ impl Emitter {
         Ok(true)
     }
 
-    fn check_recurrence_loop_var(&self, var: &str, line: usize) -> Res<()> {
+    pub(super) fn check_recurrence_loop_var(&self, var: &str, line: usize) -> Res<()> {
         let at = |r: Refusal| r.at(line);
         check_name(var).map_err(at)?;
         if self.globals.contains(var) || self.is_loop_var(var) {
@@ -673,7 +673,7 @@ impl Emitter {
         Ok(())
     }
 
-    fn fresh_carry_name(&mut self, state_var: &str) -> String {
+    pub(super) fn fresh_carry_name(&mut self, state_var: &str) -> String {
         let mut carry_name = format!("prev_{state_var}");
         while self.idents.contains(&carry_name) || self.globals.contains(&carry_name) {
             carry_name.push('_');
@@ -723,7 +723,7 @@ impl Emitter {
         Ok(saved)
     }
 
-    fn restore_names(&mut self, saved: Vec<(String, Option<Name>)>) {
+    pub(super) fn restore_names(&mut self, saved: Vec<(String, Option<Name>)>) {
         for (name, prev) in saved.into_iter().rev() {
             match prev {
                 Some(v) => {

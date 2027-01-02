@@ -1,3 +1,6 @@
+use super::brms_loops::{
+    is_data_partition_counter, is_lagged_residual_matrix, match_zero_rep_matrix,
+};
 use super::syntax::{
     Writes, all_writes_are_mutable_local, expr_mentions_ident, extract_2d_static_init_slot,
     extract_self_add, has_2d_recurrence_loop_for, has_recurrence_loop_for, has_unsupported_writes,
@@ -73,6 +76,47 @@ impl Emitter {
             if let Some(previous) = self.accumulated.insert(name.clone(), accumulator) {
                 check_counted(name, &previous)?;
             }
+            return Ok(());
+        }
+        if self.block == Block::TransformedData
+            && self.loops.is_empty()
+            && is_data_partition_counter(decl, rest)
+        {
+            check_name(name).map_err(|r| r.at(decl.line))?;
+            self.scope
+                .names
+                .insert(name.clone(), Name::PartitionCounterPending);
+            return Ok(());
+        }
+        if self.loops.is_empty() && is_lagged_residual_matrix(decl, rest) {
+            let at = |r: Refusal| r.at(decl.line);
+            check_name(name).map_err(at)?;
+            let ty = self.scope.declared_type(decl)?;
+            let dims = ty.dims();
+            let [rows_dim, cols_dim] = dims.as_slice() else {
+                unreachable!("is_lagged_residual_matrix verified 2D matrix");
+            };
+            let Some((r_expr, c_expr)) = decl.init.as_ref().and_then(match_zero_rep_matrix) else {
+                unreachable!("is_lagged_residual_matrix verified rep_matrix(0, R, C)");
+            };
+            let init_r = self.scope.dims.resolve(r_expr).map_err(at)?;
+            let init_c = self.scope.dims.resolve(c_expr).map_err(at)?;
+            if init_r != *rows_dim || init_c != *cols_dim {
+                return refuse(
+                    format!("mismatched rep_matrix dimensions for {name}"),
+                    format!("expected `rep_matrix(0, {rows_dim}, {cols_dim})`"),
+                )
+                .map_err(at);
+            }
+            self.scope.names.insert(
+                name.clone(),
+                Name::LaggedErrInit {
+                    ty,
+                    decl: Box::new(decl.clone()),
+                    rows_dim: rows_dim.clone(),
+                    cols_dim: cols_dim.clone(),
+                },
+            );
             return Ok(());
         }
         let is_recurrence = writes.assigned >= 2
@@ -952,7 +996,7 @@ impl Emitter {
             .insert(stan_name.to_owned(), Name::Value(bound));
     }
 
-    fn top_level_binding(
+    pub(super) fn top_level_binding(
         &mut self,
         name: &str,
         value: Expr,

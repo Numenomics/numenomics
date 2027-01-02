@@ -335,6 +335,12 @@ impl Emitter {
             return Ok(());
         }
         if is_one(start) && self.loops.is_empty() {
+            if self.try_data_partition_loop(var, end, body, line)? {
+                return Ok(());
+            }
+            if self.try_lagged_residual_loop(var, end, body, line, rest)? {
+                return Ok(());
+            }
             if self.try_outer_plate_recurrence_loop(var, end, body, line)? {
                 return Ok(());
             }

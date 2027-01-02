@@ -10,7 +10,9 @@ use crate::brms_helpers::{
     ZeroProbLink,
 };
 use crate::dims::DimTable;
-use crate::expr::{BinOp, Dim, Expr, Node, Scalar, Shape, Tri, Ty, UserAlgebraNode, UserOdeNode};
+use crate::expr::{
+    BinOp, DataPartition, Dim, Expr, Node, Scalar, Shape, Tri, Ty, UserAlgebraNode, UserOdeNode,
+};
 use crate::functions::{self, SKIPS_NAN};
 use crate::range::Need;
 use crate::refusal::{Refusal, refuse};
@@ -65,8 +67,33 @@ pub(crate) enum Name {
     },
     /// `real lprior = 0;` followed only by `lprior += ...`.
     Accumulator,
+    /// `int N_k = 0;` awaiting population by a `transformed data` index-partitioning loop.
+    PartitionCounterPending,
+    /// Populated counter `N_k` from a `transformed data` index-partitioning loop.
+    PartitionCounter,
+    /// Populated 1D index array `J_k` from a `transformed data` index-partitioning loop.
+    PartitionArray {
+        partition: DataPartition,
+        counter: String,
+    },
+    /// `matrix[N, L] Err = rep_matrix(0, N, L);` awaiting a lagged-residual AR/ARMA loop.
+    LaggedErrInit {
+        ty: Ty,
+        decl: Box<StanDecl>,
+        rows_dim: Dim,
+        cols_dim: Dim,
+    },
     /// Its definition has no `.num` form; reading it reports why.
     Refused(StanImportError),
+}
+
+/// Active lagged residual matrix `Err[n, ...]` carry while translating an AR/ARMA loop step.
+#[derive(Debug, Clone)]
+pub(crate) struct LaggedErrCarry {
+    pub(crate) var: String,
+    pub(crate) time_var: String,
+    pub(crate) carry_expr: Expr,
+    pub(crate) carry_dim: Dim,
 }
 
 /// Active recurrence carry binding while translating a 1D or 2D recurrence step.
@@ -105,6 +132,10 @@ pub(crate) struct Translator {
     pub(crate) need: Need,
     /// Active recurrence carry while translating a 1D or 2D recurrence step.
     pub(crate) recurrence_carry: Option<RecurrenceCarry>,
+    /// Active lagged residual matrix `Err[n, ...]` carry while translating an AR/ARMA step.
+    pub(crate) lagged_err_carry: Option<LaggedErrCarry>,
+    /// Active loop-local element override (e.g. `mu[n]` -> `mu_pre_n` inside an AR/ARMA step).
+    pub(crate) lagged_step_elem: Option<(String, String, Expr)>,
     /// Sibling recurrence targets already finished inside the same outer `for (c in 1:C)` loop:
     /// maps `var_name -> (plate_var, time_axis)`. Reading a sibling target is only sound at the
     /// exact same plate index `plate_var`.
@@ -217,6 +248,29 @@ impl Translator {
             }
             StanExpr::Index { base, indices } => {
                 if let StanExpr::Ident(name) = base.as_ref() {
+                    if let Some(lec) = self.lagged_err_carry.clone()
+                        && lec.var == *name
+                    {
+                        return self.translate_lagged_err_index(&lec, indices, line);
+                    }
+                    if let Some((ref target_var, ref time_var, ref elem_expr)) =
+                        self.lagged_step_elem
+                        && target_var == name
+                    {
+                        if let [StanIndex::At(idx)] = indices.as_slice()
+                            && is_ident_expr(idx, time_var)
+                        {
+                            self.reads.insert(name.clone());
+                            return Ok(elem_expr.clone());
+                        }
+                        return refuse(
+                            format!("invalid lagged recurrence read of {name}"),
+                            format!(
+                                "inside a lagged residual recurrence loop, `{name}` may only be read at the current index `{time_var}`"
+                            ),
+                        )
+                        .map_err(at);
+                    }
                     if let Some(rc) = self.recurrence_carry.clone()
                         && rc.var == *name
                     {
@@ -298,6 +352,13 @@ impl Translator {
                             axis += 1;
                         }
                         StanIndex::At(idx) => {
+                            if let Some(part_expr) =
+                                self.try_partition_slice_index(&out, axis, idx, line)?
+                            {
+                                out = part_expr;
+                                axis += 1;
+                                continue;
+                            }
                             let idx = self.expr(idx, line)?;
                             self.check_bounds(&out, &idx).map_err(at)?;
                             let keeps_axis = !idx.ty.is_scalar();
@@ -400,6 +461,180 @@ impl Translator {
 
     pub(crate) fn exprs(&mut self, exprs: &[StanExpr], line: usize) -> Res<Vec<Expr>> {
         exprs.iter().map(|e| self.expr(e, line)).collect()
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn translate_lagged_err_index(
+        &mut self,
+        lec: &LaggedErrCarry,
+        indices: &[StanIndex],
+        line: usize,
+    ) -> Res<Expr> {
+        let at = |refusal: Refusal| refusal.at(line);
+        let invalid = || {
+            refuse(
+                format!("invalid lagged residual read of {}", lec.var),
+                format!(
+                    "inside a lagged residual recurrence, `{}` may only be read at the current row `{}` (e.g. `{}[{}, 1:K]`)",
+                    lec.var, lec.time_var, lec.var, lec.time_var
+                ),
+            )
+            .map_err(at)
+        };
+        let row_matches =
+            |idx: &StanIndex| matches!(idx, StanIndex::At(e) if is_ident_expr(e, &lec.time_var));
+        let row_vec = |expr: Expr, dim: Dim| {
+            Expr::new(
+                expr.node,
+                Ty::new(Scalar::Real, Vec::new(), Shape::RowVector(dim)),
+            )
+        };
+        match indices {
+            [row] if row_matches(row) => {
+                self.reads.insert(lec.var.clone());
+                Ok(row_vec(lec.carry_expr.clone(), lec.carry_dim.clone()))
+            }
+            [row, StanIndex::All] if row_matches(row) => {
+                self.reads.insert(lec.var.clone());
+                Ok(row_vec(lec.carry_expr.clone(), lec.carry_dim.clone()))
+            }
+            [row, StanIndex::Range { start, end }] if row_matches(row) => {
+                if let Some(s) = start
+                    && !is_literal_one_expr(s)
+                {
+                    return refuse(
+                        format!("lagged residual slice on {} not starting at 1", lec.var),
+                        "lagged residual slices must start at 1 (e.g. `Err[n, 1:Kar]`)",
+                    )
+                    .map_err(at);
+                }
+                self.reads.insert(lec.var.clone());
+                let Some(end_expr) = end else {
+                    return Ok(row_vec(lec.carry_expr.clone(), lec.carry_dim.clone()));
+                };
+                let k_dim = self.dims.resolve(end_expr).map_err(at)?;
+                if k_dim == lec.carry_dim {
+                    return Ok(row_vec(lec.carry_expr.clone(), lec.carry_dim.clone()));
+                }
+                let plate = crate::expr::Plate {
+                    var: self.fresh_slice_var(),
+                    dim: k_dim.clone(),
+                };
+                let idx = Expr::bin(BinOp::Add, Expr::plate(&plate), Expr::int(0)).map_err(at)?;
+                let elem = lec.carry_expr.clone().at(0, idx).map_err(at)?;
+                Ok(Expr::new(
+                    Node::Comp {
+                        vars: vec![plate],
+                        body: Box::new(elem),
+                    },
+                    Ty::new(Scalar::Real, Vec::new(), Shape::RowVector(k_dim)),
+                ))
+            }
+            [row, StanIndex::At(col_expr)] if row_matches(row) => {
+                self.reads.insert(lec.var.clone());
+                let col = self.expr(col_expr, line)?;
+                self.check_bounds(&lec.carry_expr, &col).map_err(at)?;
+                lec.carry_expr.clone().at(0, col).map_err(at)
+            }
+            _ => invalid(),
+        }
+    }
+
+    fn try_partition_slice_index(
+        &mut self,
+        base: &Expr,
+        axis: usize,
+        idx: &StanExpr,
+        line: usize,
+    ) -> Res<Option<Expr>> {
+        let at = |refusal: Refusal| refusal.at(line);
+        let mut inner = idx;
+        while let StanExpr::Paren(e) = inner {
+            inner = e;
+        }
+        let StanExpr::Index {
+            base: idx_base,
+            indices: idx_subs,
+        } = inner
+        else {
+            return Ok(None);
+        };
+        let mut base_unparen = idx_base.as_ref();
+        while let StanExpr::Paren(e) = base_unparen {
+            base_unparen = e;
+        }
+        let StanExpr::Ident(arr_name) = base_unparen else {
+            return Ok(None);
+        };
+        let Some(Name::PartitionArray { partition, counter }) = self.names.get(arr_name).cloned()
+        else {
+            return Ok(None);
+        };
+        let [StanIndex::Range { start, end }] = idx_subs.as_slice() else {
+            return refuse(
+                format!("unsupported indexing of data partition array {arr_name}"),
+                format!("index `{arr_name}` only as `{arr_name}[1:{counter}]`"),
+            )
+            .map_err(at);
+        };
+        if let Some(lo) = start
+            && !is_literal_one_expr(lo)
+        {
+            return refuse(
+                format!("data partition slice `{arr_name}[lo:{counter}]` not starting at 1"),
+                format!("data partition slices must start at 1 (`{arr_name}[1:{counter}]`)"),
+            )
+            .map_err(at);
+        }
+        let Some(hi_expr) = end else {
+            return refuse(
+                format!("open-ended data partition slice on {arr_name}"),
+                format!("slice `{arr_name}` with its paired counter `{arr_name}[1:{counter}]`"),
+            )
+            .map_err(at);
+        };
+        if !is_ident_expr(hi_expr, &counter) {
+            return refuse(
+                format!("mismatched data partition slice on {arr_name}"),
+                format!("`{arr_name}` must be sliced with its paired counter `{counter}` (`{arr_name}[1:{counter}]`)"),
+            )
+            .map_err(at);
+        }
+        if base.any(&|n| matches!(n, Node::PartitionSlice { .. } | Node::Slice { .. })) {
+            return refuse(
+                "chained or nested data partition slice",
+                "a container cannot combine multiple partition or range slices",
+            )
+            .map_err(at);
+        }
+        let dims = base.ty.dims();
+        let Some(axis_dim) = dims.get(axis) else {
+            return refuse(
+                "data partition slice",
+                "too many indices for this expression",
+            )
+            .map_err(at);
+        };
+        if *axis_dim != partition.dim {
+            return refuse(
+                format!("mismatched data partition dimension for {arr_name}"),
+                format!(
+                    "`{arr_name}` partitions dimension `{}` and cannot index dimension `{axis_dim}`",
+                    partition.dim
+                ),
+            )
+            .map_err(at);
+        }
+        self.reads.insert(arr_name.clone());
+        self.reads.insert(counter);
+        Ok(Some(Expr::new(
+            Node::PartitionSlice {
+                base: Box::new(base.clone()),
+                axis,
+                partition,
+            },
+            base.ty.clone(),
+        )))
     }
 
     #[allow(clippy::too_many_lines)]
@@ -548,6 +783,29 @@ impl Translator {
             )
             .map_err(|r| r.at(line));
         }
+        if let Some(lec) = &self.lagged_err_carry
+            && lec.var == name
+        {
+            return refuse(
+                format!("invalid lagged residual read of {name}"),
+                format!(
+                    "cannot read the whole matrix `{name}` inside its own lagged residual recurrence; index it at row `{}`",
+                    lec.time_var
+                ),
+            )
+            .map_err(|r| r.at(line));
+        }
+        if let Some((ref target_var, ref time_var, _)) = self.lagged_step_elem
+            && target_var == name
+        {
+            return refuse(
+                format!("invalid lagged recurrence read of {name}"),
+                format!(
+                    "cannot read the whole vector `{name}` inside its own lagged residual recurrence; index it at `{time_var}`"
+                ),
+            )
+            .map_err(|r| r.at(line));
+        }
         if let Some(rc) = &self.recurrence_carry
             && rc.var == name
         {
@@ -576,6 +834,23 @@ impl Translator {
             Some(Name::Accumulator) => refuse(
                 format!("reading accumulator {name}"),
                 "a `+=` accumulator can only be added to `target`",
+            )
+            .map_err(|r| r.at(line)),
+            Some(Name::PartitionCounterPending | Name::PartitionCounter) => refuse(
+                format!("data partition counter {name} used outside partition slice"),
+                "a `transformed data` partition counter `N_k` may only appear as the upper bound of its paired index slice `J_k[1:N_k]` in a density statement",
+            )
+            .map_err(|r| r.at(line)),
+            Some(Name::PartitionArray { counter, .. }) => refuse(
+                format!("data partition array {name} used outside partition slice"),
+                format!(
+                    "a `transformed data` partition index array `{name}` may only appear as `expr[{name}[1:{counter}]]` in a density statement"
+                ),
+            )
+            .map_err(|r| r.at(line)),
+            Some(Name::LaggedErrInit { .. }) => refuse(
+                format!("lagged residual matrix {name} read outside its recurrence loop"),
+                "initialize `Err = rep_matrix(0, N, max_lag)` and update it in a `for (n in 1:N)` lagged residual loop",
             )
             .map_err(|r| r.at(line)),
             None => Err(StanImportError::Parse {
