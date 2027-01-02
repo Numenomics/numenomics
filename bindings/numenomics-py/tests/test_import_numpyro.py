@@ -1271,5 +1271,120 @@ class TestNumPyroScanLowering(unittest.TestCase):
         )
 
 
+class TestNumPyroHardeningUnit(unittest.TestCase):
+    """Dependency-free unit tests for P1-7 NumPyro importer hardening fixes."""
+
+    def _make_translator(self) -> Any:
+        from numenomics.import_numpyro import _NumPyroTranslator
+
+        tr = _NumPyroTranslator.__new__(_NumPyroTranslator)
+        tr.np = np
+        tr.seq_dims = set()
+        tr.latent_num_names = set()
+        tr.raw_data_arrays = {}
+        tr.index_of = {}
+        tr.scan_counter = 0
+        tr.used_idents = set()
+        tr.scan_var_dims = {}
+        tr.dim_sizes = {}
+        return tr
+
+    def test_computed_signed_index_preserves_negative_wraparound_select(self) -> None:
+        from numenomics.import_numpyro import _Node, _SymExpr
+
+        tr = self._make_translator()
+        t_idx = _SymExpr("scan_idx", name="t_1", dims=("T",))
+        computed = _SymExpr("sub", (t_idx, 1))
+        node = _Node(expr=computed, shape=(), dims=(), dtype=np.dtype(np.int64))
+
+        resolved = tr._resolve_scalar_index_node(node, "T", 5)
+        self.assertIsInstance(resolved, _SymExpr)
+        self.assertEqual(resolved.op, "select")
+        cond, on_true, on_false = resolved.args
+        self.assertEqual(cond.op, "lt")
+        self.assertEqual(cond.args, (computed, 0))
+        self.assertEqual(on_true.op, "add")
+        self.assertEqual(on_true.args, (computed, 5))
+        self.assertEqual(on_false, computed)
+
+        # Unsigned computed index cannot be negative -> no wraparound needed.
+        u_node = _Node(expr=computed, shape=(), dims=(), dtype=np.dtype(np.uint32))
+        self.assertEqual(tr._resolve_scalar_index_node(u_node, "T", 5), computed)
+
+        # Bare `scan_idx` is provably non-negative -> preserved without redundant wraparound.
+        scan_node = _Node(expr=t_idx, shape=(), dims=(), dtype=np.dtype(np.int64))
+        self.assertEqual(tr._resolve_scalar_index_node(scan_node, "T", 5), t_idx)
+
+    def test_carry_pack_selects_zero_by_dtype_and_rejects_mixed_int_float(self) -> None:
+        from numenomics.import_numpyro import _Node, _SymExpr
+
+        tr = self._make_translator()
+        int_pack = tr._pack_carry_exprs(
+            [1, 2], [(), ()], [(), ()], "cp_2", is_int=True
+        )
+        self.assertEqual(int_pack.op, "scan")
+        self.assertIs(type(int_pack.args[3]), int)
+        self.assertEqual(int_pack.args[3], 0)
+
+        float_pack = tr._pack_carry_exprs(
+            [1.0, 2.0], [(), ()], [(), ()], "cp_2", is_int=False
+        )
+        self.assertIs(type(float_pack.args[3]), float)
+        self.assertEqual(float_pack.args[3], 0.0)
+
+        int_unpack = tr._unpack_carry_expr(
+            _SymExpr("ref", name="cp"), 0, (3,), ("D",), "cp_3", is_int=True
+        )
+        self.assertEqual(int_unpack.op, "scan")
+        self.assertIs(type(int_unpack.args[3]), int)
+        self.assertEqual(int_unpack.args[3], 0)
+
+        # Mixed int/float CarryPack must fail closed.
+        tr._eval_jaxpr_body = lambda *a, **k: []  # not reached before CarryPack dtype check
+        tr._create_anon_dim = lambda hint, sz: hint
+        tr._ensure_named_carry_node = lambda n, hint: (n, ())
+        tr.dim_sizes["T"] = 3
+
+        class _FakeEqn:
+            pass
+
+        # Directly verify mixed carry rejection in `_eval_scan` Case 2 by supplying 1 int + 1 float carry.
+        int_c = _Node(expr=0, shape=(), dims=(), dtype=np.dtype(np.int64))
+        flt_c = _Node(expr=0.0, shape=(), dims=(), dtype=np.dtype(np.float64))
+
+        class _FakeVar:
+            def __init__(self, shape: tuple[int, ...], dtype: Any) -> None:
+                self.aval = type("_Aval", (), {"shape": shape, "dtype": dtype})()
+
+        v_int = _FakeVar((), np.dtype(np.int64))
+        v_flt = _FakeVar((), np.dtype(np.float64))
+
+        class _FakeJaxpr:
+            invars = [v_int, v_flt]
+            outvars = [v_int, v_flt]
+            constvars: list[Any] = []
+            eqns: list[Any] = []
+            effects: set[Any] = set()
+
+        class _FakeClosedJaxpr:
+            jaxpr = _FakeJaxpr()
+            consts: list[Any] = []
+
+        tr._eval_jaxpr_body = lambda _j, _c, _env: [int_c, flt_c]
+        with self.assertRaisesRegex(UnsupportedNumPyroModelError, "mixed integer and floating-point"):
+            tr._eval_scan(
+                [int_c, flt_c],
+                {
+                    "jaxpr": _FakeClosedJaxpr(),
+                    "length": 3,
+                    "reverse": False,
+                    "num_consts": 0,
+                    "num_carry": 2,
+                    "unroll": 1,
+                },
+                _FakeJaxpr.outvars,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -545,3 +545,22 @@ model {
         assert!(!matches!(bad_mono_out, Outcome::Finite(v) if v.is_finite()));
     }
 }
+
+#[test]
+fn sample_json_rejects_target_ess_on_non_cascade_mode_as_invalid_input() {
+    let opts = SampleOptions {
+        n_chains: 2,
+        n_warmup: 10,
+        n_draws: 10,
+        seed: 42,
+        mode: InferenceMode::Nuts,
+        target_ess: Some(400),
+        target_ess_config: Some(crate::TargetEssConfig::with_target_ess(400)),
+    };
+    let err = sample_json("model m() { x ~ normal(0, 1) }", "{}", None, &opts)
+        .expect_err("target_ess with mode=nuts must fail fast");
+    assert!(
+        matches!(err, WorkflowError::InvalidInput(ref msg) if msg.contains("target_ess")),
+        "expected WorkflowError::InvalidInput mentioning target_ess, got {err:?}"
+    );
+}

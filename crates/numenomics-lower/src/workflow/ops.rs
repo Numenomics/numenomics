@@ -190,8 +190,8 @@ pub fn format_source_str(source: &str) -> Result<String, WorkflowError> {
 /// returns the canonical `explain` JSON payload.
 ///
 /// # Errors
-/// Returns [`WorkflowError::InvalidInput`] on invalid `optimize`, compile, or data errors, and
-/// [`WorkflowError::Runtime`] on pass-compilation or certificate-replay errors.
+/// Returns [`WorkflowError::InvalidInput`] on invalid `optimize`, compile, data, or plan-compile
+/// refusal errors, and [`WorkflowError::Runtime`] on certificate-replay or serialization errors.
 pub fn explain_json(
     source: &str,
     data_json: &str,
@@ -217,7 +217,7 @@ pub fn explain_json(
         },
         Some(&bound),
     )
-    .map_err(|e| WorkflowError::runtime(e.to_string()))?;
+    .map_err(|e| WorkflowError::invalid(e.to_string()))?;
     let compile_us = timer.elapsed_us_u64();
     let (certs, _) = replay_plan_certificates(&plan).map_err(WorkflowError::runtime)?;
     let orig_dim = try_count_state_coords(&plan.pre_density.state_vars, &plan.model, dim_sizes);
@@ -254,7 +254,7 @@ pub fn audit_json(
         .map_err(|e| WorkflowError::invalid(e.to_string()))?;
     let bound = parse_bound_data(data_json, &m).map_err(WorkflowError::invalid)?;
     let plan = compile_plan_for_data(&m, CompileOptions::default(), Some(&bound))
-        .map_err(|e| WorkflowError::runtime(e.to_string()))?;
+        .map_err(|e| WorkflowError::invalid(e.to_string()))?;
     let report = audit_plan(&plan, &bound).map_err(WorkflowError::runtime)?;
     serde_json::to_string(&report).map_err(|e| WorkflowError::runtime(e.to_string()))
 }
@@ -265,7 +265,7 @@ fn compile_and_bind_model(
     compile_opts: CompileOptions,
 ) -> Result<(ReducedPosterior, String, String, usize), WorkflowError> {
     let plan = compile_plan_for_data(model, compile_opts, Some(bound))
-        .map_err(|e| WorkflowError::runtime(e.to_string()))?;
+        .map_err(|e| WorkflowError::invalid(e.to_string()))?;
     let model_hash = plan.model_hash.to_hex();
     let explain_text = normalized_explain_text(&plan, bound);
     let (certs, _) = replay_plan_certificates(&plan).map_err(WorkflowError::runtime)?;
@@ -363,6 +363,14 @@ pub fn sample_json(
     model: Option<&str>,
     sample_opts: &SampleOptions,
 ) -> Result<String, WorkflowError> {
+    if (sample_opts.target_ess.is_some() || sample_opts.target_ess_config.is_some())
+        && sample_opts.mode != InferenceMode::Cascade
+    {
+        return Err(WorkflowError::invalid(format!(
+            "`target_ess` is only supported with `cascade` mode (got `{}`)",
+            sample_opts.mode.as_str()
+        )));
+    }
     let canonical = format_source(source).map_err(|e| WorkflowError::invalid(e.to_string()))?;
     let m = compile_source(&canonical, &ModuleRegistry::new(), model)
         .map_err(|e| WorkflowError::invalid(e.to_string()))?;

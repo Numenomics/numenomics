@@ -1649,6 +1649,7 @@ fn match_design_beta_site(
                     return None;
                 }
                 match_standard_ref(x_e)
+                    .filter(|&(_, obs_dim, _)| obs_dim != pred_dim)
                     .or_else(|| {
                         match_transposed_ref(x_e).filter(|&(_, obs_dim, _)| obs_dim != pred_dim)
                     })

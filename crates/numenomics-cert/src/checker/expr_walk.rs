@@ -8,7 +8,7 @@
 use crate::cert::ObsIndexSpec;
 use numenomics_model::{
     Atom, Constrained, Density, DimId, DistModifier, Dtype, ExprId, ExprKind, Factor, FactorKind,
-    Literal, MapOp, Stage, Support, VarId,
+    Literal, MapOp, ReduceOp, Stage, Support, VarId,
 };
 use std::collections::BTreeSet;
 
@@ -732,27 +732,234 @@ pub(super) fn is_algebraically_positive(d: &Density<Constrained>, expr: ExprId) 
     classify_positivity(d, expr, &mut visited, 0).0
 }
 
-fn const_real_value(d: &Density<Constrained>, expr: ExprId) -> Option<f64> {
-    match d.exprs.get(expr).map(|n| &n.kind) {
-        Some(ExprKind::Atom {
-            atom: Atom::Const(Literal::Real(c)),
+pub(super) fn const_real_value(d: &Density<Constrained>, expr: ExprId) -> Option<f64> {
+    let mut visited = Vec::new();
+    const_real_value_inner(d, expr, &mut visited, 0)
+}
+
+fn const_real_value_inner(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    visited: &mut Vec<VarId>,
+    depth: usize,
+) -> Option<f64> {
+    if depth > 64 {
+        return None;
+    }
+    match d.exprs.get(expr).map(|n| &n.kind)? {
+        ExprKind::Atom {
+            atom:
+                Atom::Const(Literal::Real(c))
+                | Atom::Fill {
+                    value: Literal::Real(c),
+                },
             ..
-        }) if c.is_finite() => Some(*c),
-        Some(ExprKind::Atom {
-            atom: Atom::Const(Literal::Int(c)),
+        } if c.is_finite() => Some(*c),
+        ExprKind::Atom {
+            atom:
+                Atom::Const(Literal::Int(c))
+                | Atom::Fill {
+                    value: Literal::Int(c),
+                },
             ..
-        }) =>
+        } =>
         {
             #[allow(clippy::cast_precision_loss)]
             Some(*c as f64)
         }
+        ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            ..
+        } => {
+            if visited.contains(vid) {
+                return None;
+            }
+            let init = d
+                .deterministic_vars
+                .iter()
+                .find(|v| v.id == *vid)
+                .and_then(|v| v.init)?;
+            visited.push(*vid);
+            let res = const_real_value_inner(d, init, visited, depth + 1);
+            visited.pop();
+            res
+        }
+        ExprKind::Gather { source, .. } => const_real_value_inner(d, *source, visited, depth + 1),
+        ExprKind::Map {
+            op: MapOp::Neg,
+            args,
+        } if args.len() == 1 => const_real_value_inner(d, args[0], visited, depth + 1).map(|v| -v),
+        ExprKind::Map {
+            op: MapOp::Expand(_),
+            args,
+        } if args.len() == 1 => const_real_value_inner(d, args[0], visited, depth + 1),
         _ => None,
+    }
+}
+
+/// Conservatively verifies that `expr` exists in `d.exprs`, contains no non-finite real
+/// constants (`NaN`, `±inf`), has no dangling variable/dimension references or deterministic
+/// cycles, and uses only total finite-preserving ops (or guarded domain ops).
+///
+/// Prevents unsound positivity proofs such as `exp(-inf) == 0.0`, `softplus(NaN) == NaN`,
+/// `sigmoid(-inf) == 0.0`, or `select(NaN, 1.0, 2.0)`.
+#[allow(clippy::too_many_lines)]
+pub(super) fn is_finite_expr_cert(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    visited: &mut Vec<VarId>,
+    depth: usize,
+    allow_bool: bool,
+) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    let Some(node) = d.exprs.get(expr) else {
+        return false;
+    };
+    match &node.kind {
+        ExprKind::Atom {
+            atom:
+                Atom::Const(Literal::Real(v))
+                | Atom::Fill {
+                    value: Literal::Real(v),
+                },
+            ..
+        } => v.is_finite(),
+        ExprKind::Atom {
+            atom:
+                Atom::Const(Literal::Int(_))
+                | Atom::Fill {
+                    value: Literal::Int(_),
+                },
+            ..
+        } => true,
+        ExprKind::Atom {
+            atom:
+                Atom::Const(Literal::Bool(_))
+                | Atom::Fill {
+                    value: Literal::Bool(_),
+                },
+            ..
+        } => allow_bool,
+        ExprKind::Atom {
+            atom: Atom::PlateIndex(dim),
+            ..
+        } => d.dims.iter().any(|dd| dd.id == *dim),
+        ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            ..
+        } => {
+            if let Some(v) = d
+                .state_vars
+                .iter()
+                .chain(&d.data_vars)
+                .find(|v| v.id == *vid)
+            {
+                return matches!(v.ty.dtype, Dtype::Real | Dtype::Int | Dtype::Index(_))
+                    || (allow_bool && v.ty.dtype == Dtype::Bool);
+            }
+            if let Some(det) = d.deterministic_vars.iter().find(|v| v.id == *vid) {
+                if visited.contains(vid) {
+                    return false;
+                }
+                let Some(init) = det.init else {
+                    return false;
+                };
+                visited.push(*vid);
+                let ok = is_finite_expr_cert(d, init, visited, depth + 1, allow_bool);
+                visited.pop();
+                return ok;
+            }
+            false
+        }
+        ExprKind::Gather { source, index, .. } => {
+            is_finite_expr_cert(d, *source, visited, depth + 1, allow_bool)
+                && is_finite_expr_cert(d, *index, visited, depth + 1, false)
+        }
+        ExprKind::Map { op, args } => match op {
+            MapOp::Neg
+            | MapOp::Exp
+            | MapOp::Abs
+            | MapOp::Tanh
+            | MapOp::Sigmoid
+            | MapOp::Softplus
+            | MapOp::Log1pExp
+            | MapOp::Sin
+            | MapOp::Cos
+            | MapOp::Square
+            | MapOp::Relu
+            | MapOp::Expand(_)
+                if args.len() == 1 =>
+            {
+                is_finite_expr_cert(d, args[0], visited, depth + 1, false)
+            }
+            MapOp::Not if allow_bool && args.len() == 1 => {
+                is_finite_expr_cert(d, args[0], visited, depth + 1, true)
+            }
+            MapOp::Sqrt if args.len() == 1 => classify_positivity(d, args[0], visited, depth + 1).1,
+            MapOp::Log if args.len() == 1 => classify_positivity(d, args[0], visited, depth + 1).0,
+            MapOp::Inv if args.len() == 1 => {
+                classify_positivity(d, args[0], visited, depth + 1).0
+                    || const_real_value_inner(d, args[0], visited, depth + 1)
+                        .is_some_and(|c| c != 0.0)
+            }
+            MapOp::Add | MapOp::Sub | MapOp::Mul if args.len() == 2 => {
+                is_finite_expr_cert(d, args[0], visited, depth + 1, false)
+                    && is_finite_expr_cert(d, args[1], visited, depth + 1, false)
+            }
+            MapOp::Div if args.len() == 2 => {
+                is_finite_expr_cert(d, args[0], visited, depth + 1, false)
+                    && (classify_positivity(d, args[1], visited, depth + 1).0
+                        || const_real_value_inner(d, args[1], visited, depth + 1)
+                            .is_some_and(|c| c != 0.0))
+            }
+            MapOp::Pow if args.len() == 2 => {
+                classify_positivity(d, args[0], visited, depth + 1).0
+                    && const_real_value_inner(d, args[1], visited, depth + 1).is_some()
+            }
+            MapOp::Lt | MapOp::Le | MapOp::Gt | MapOp::Ge | MapOp::Eq | MapOp::Ne
+                if allow_bool && args.len() == 2 =>
+            {
+                is_finite_expr_cert(d, args[0], visited, depth + 1, false)
+                    && is_finite_expr_cert(d, args[1], visited, depth + 1, false)
+            }
+            MapOp::And | MapOp::Or if allow_bool && args.len() == 2 => {
+                is_finite_expr_cert(d, args[0], visited, depth + 1, true)
+                    && is_finite_expr_cert(d, args[1], visited, depth + 1, true)
+            }
+            MapOp::Select if args.len() == 3 => {
+                is_finite_expr_cert(d, args[0], visited, depth + 1, true)
+                    && is_finite_expr_cert(d, args[1], visited, depth + 1, allow_bool)
+                    && is_finite_expr_cert(d, args[2], visited, depth + 1, allow_bool)
+            }
+            _ => false,
+        },
+        ExprKind::Reduce { op, arg, .. } => {
+            matches!(
+                op,
+                ReduceOp::Sum
+                    | ReduceOp::Prod
+                    | ReduceOp::Mean
+                    | ReduceOp::Max
+                    | ReduceOp::Min
+                    | ReduceOp::LogSumExp
+            ) && is_finite_expr_cert(d, *arg, visited, depth + 1, false)
+        }
+        ExprKind::Contract { inputs, .. } => {
+            !inputs.is_empty()
+                && inputs
+                    .iter()
+                    .all(|&(e, _)| is_finite_expr_cert(d, e, visited, depth + 1, false))
+        }
+        _ => false,
     }
 }
 
 /// Returns `(is_strictly_positive, is_nonnegative)` in the TCB without trusting declared
 /// `Support` annotations on `VarKind::Deterministic` variables (always recursing acyclically
 /// into `det.init`).
+#[allow(clippy::too_many_lines)]
 fn classify_positivity(
     d: &Density<Constrained>,
     expr: ExprId,
@@ -767,14 +974,22 @@ fn classify_positivity(
     };
     match &node.kind {
         ExprKind::Atom {
-            atom: Atom::Const(Literal::Real(v)),
+            atom:
+                Atom::Const(Literal::Real(v))
+                | Atom::Fill {
+                    value: Literal::Real(v),
+                },
             ..
         } => {
             let finite = v.is_finite();
             (finite && *v > 0.0, finite && *v >= 0.0)
         }
         ExprKind::Atom {
-            atom: Atom::Const(Literal::Int(v)),
+            atom:
+                Atom::Const(Literal::Int(v))
+                | Atom::Fill {
+                    value: Literal::Int(v),
+                },
             ..
         } => (*v > 0, *v >= 0),
         ExprKind::Atom {
@@ -796,19 +1011,37 @@ fn classify_positivity(
             let pos = var_has_nonneg_lower_support(d, *vid);
             (pos, pos)
         }
-        ExprKind::Gather { source, .. } => classify_positivity(d, *source, visited, depth + 1),
+        ExprKind::Gather { source, index, .. } => {
+            if !is_finite_expr_cert(d, *index, visited, depth + 1, false) {
+                return (false, false);
+            }
+            classify_positivity(d, *source, visited, depth + 1)
+        }
         ExprKind::Map { op, args } => match op {
             MapOp::Exp | MapOp::Softplus | MapOp::Log1pExp | MapOp::Sigmoid if args.len() == 1 => {
-                (true, true)
+                if is_finite_expr_cert(d, args[0], visited, depth + 1, false) {
+                    (true, true)
+                } else {
+                    (false, false)
+                }
             }
             MapOp::Expand(_) if args.len() == 1 => {
                 classify_positivity(d, args[0], visited, depth + 1)
             }
             MapOp::Square if args.len() == 1 => {
+                if !is_finite_expr_cert(d, args[0], visited, depth + 1, false) {
+                    return (false, false);
+                }
                 let (pos, _) = classify_positivity(d, args[0], visited, depth + 1);
                 (pos, true)
             }
-            MapOp::Abs | MapOp::Relu if args.len() == 1 => (false, true),
+            MapOp::Abs | MapOp::Relu if args.len() == 1 => {
+                if is_finite_expr_cert(d, args[0], visited, depth + 1, false) {
+                    (false, true)
+                } else {
+                    (false, false)
+                }
+            }
             MapOp::Sqrt | MapOp::Inv if args.len() == 1 => {
                 let (pos, nonneg) = classify_positivity(d, args[0], visited, depth + 1);
                 (
@@ -837,13 +1070,16 @@ fn classify_positivity(
             }
             MapOp::Pow if args.len() == 2 => {
                 let (pa, _) = classify_positivity(d, args[0], visited, depth + 1);
-                if pa && const_real_value(d, args[1]).is_some() {
+                if pa && const_real_value_inner(d, args[1], visited, depth + 1).is_some() {
                     (true, true)
                 } else {
                     (false, false)
                 }
             }
             MapOp::Select if args.len() == 3 => {
+                if !is_finite_expr_cert(d, args[0], visited, depth + 1, true) {
+                    return (false, false);
+                }
                 let (pt, nt) = classify_positivity(d, args[1], visited, depth + 1);
                 let (pe, ne) = classify_positivity(d, args[2], visited, depth + 1);
                 (pt && pe, nt && ne)
@@ -855,31 +1091,36 @@ fn classify_positivity(
 }
 
 pub(super) fn var_has_nonneg_lower_support(d: &Density<Constrained>, vid: VarId) -> bool {
-    // Only trust declared supports on `state_vars` (enforced by Pass 6 bijectors & runtime
-    // `check_supports`) and `data_vars` (enforced at bind/eval). Never trust declared supports
-    // on `deterministic_vars` without recursing into their `init` expression.
-    let var = d
-        .state_vars
-        .iter()
-        .chain(&d.data_vars)
-        .find(|v| v.id == vid);
-    let Some(v) = var else {
-        return false;
-    };
-    match v.ty.support {
-        Support::Lower(lo) => const_real_value(d, lo).is_some_and(|c| c >= 0.0),
-        Support::Interval(lo, hi) => {
-            let Some(a) = const_real_value(d, lo) else {
-                return false;
-            };
-            if a < 0.0 {
-                return false;
-            }
-            const_real_value(d, hi).is_none_or(|b| b > a)
-        }
-        Support::Simplex(_) | Support::PositiveOrdered(_) => true,
-        _ => false,
+    // Never trust declared supports on `deterministic_vars` (no Pass-6 bijector); callers
+    // must recurse into `det.init` with cycle tracking.
+    // On `state_vars`, Pass 6 bijectors enforce strict open intervals (`LowerExp`,
+    // `IntervalSigmoid`, `Simplex`, `PositiveOrdered`).
+    if let Some(v) = d.state_vars.iter().find(|v| v.id == vid) {
+        return match v.ty.support {
+            Support::Lower(lo) => const_real_value(d, lo).is_some_and(|c| c >= 0.0),
+            Support::Interval(lo, hi) => matches!(
+                (const_real_value(d, lo), const_real_value(d, hi)),
+                (Some(a), Some(b)) if a >= 0.0 && b > a
+            ),
+            Support::Simplex(_) | Support::PositiveOrdered(_) => true,
+            _ => false,
+        };
     }
+    // On `data_vars`, `Support::Lower(lo)` represents the open domain `(lo, +∞)` (including
+    // `: positive` -> `Support::Lower(0.0)`, validated strictly `> 0.0` by every Pass 3/4/5
+    // runtime binder), and `Support::Interval(lo, hi)` requires strict `hi > lo`.
+    // Restrict `Simplex` and `PositiveOrdered` strictly to bijector-enforced `state_vars`.
+    if let Some(v) = d.data_vars.iter().find(|v| v.id == vid) {
+        return match v.ty.support {
+            Support::Lower(lo) => const_real_value(d, lo).is_some_and(|c| c >= 0.0),
+            Support::Interval(lo, hi) => matches!(
+                (const_real_value(d, lo), const_real_value(d, hi)),
+                (Some(a), Some(b)) if a >= 0.0 && b > a
+            ),
+            _ => false,
+        };
+    }
+    false
 }
 
 /// Checks that `expr` is strictly `Stage::Data` (`Bool`/`Int` typed, scalar in `obs_plate`,

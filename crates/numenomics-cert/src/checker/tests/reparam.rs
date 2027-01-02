@@ -2520,3 +2520,301 @@ fn verify_partial_center_from_non_centered_accepts_valid_and_rejects_mutants() {
         "verify_partial_center MUST reject non-centered binding missing MapOp::Inv(scale)"
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn redteam_verify_thin_qr_rejects_aliased_sum_mul_dims_and_static_dim_bounds() {
+    use crate::CertError;
+    use numenomics_model::{KernelId, ReduceOp, Size, Ty, VarDecl};
+
+    let sp = SourceSpan::SYNTHETIC;
+    let build_fixture = |n_size: Size, p_size: Size, alias_dims: bool, use_sum_mul: bool| {
+        let mut model = Model::new("thin_qr_bounds_rt", None, sp);
+        let n_dim = model.add_dim("N", n_size, DimKind::Set, sp);
+        let p_dim = if alias_dims {
+            n_dim
+        } else {
+            model.add_dim("P", p_size, DimKind::Set, sp)
+        };
+        let x_v = model.add_var(
+            "X",
+            VarKind::Data,
+            Ty {
+                dtype: Dtype::Real,
+                dims: vec![n_dim, p_dim],
+                support: Support::Real,
+                stage: Stage::Data,
+            },
+            None,
+            sp,
+        );
+        let y_v = model.add_var(
+            "y",
+            VarKind::Data,
+            Ty {
+                dtype: Dtype::Real,
+                dims: vec![n_dim],
+                support: Support::Real,
+                stage: Stage::Data,
+            },
+            None,
+            sp,
+        );
+        let beta_v = model.add_var(
+            "beta",
+            VarKind::Param,
+            Ty {
+                dtype: Dtype::Real,
+                dims: vec![p_dim],
+                support: Support::Real,
+                stage: Stage::Param,
+            },
+            None,
+            sp,
+        );
+        let x_e = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(x_v),
+                dims: vec![],
+            },
+            sp,
+        );
+        let beta_e = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(beta_v),
+                dims: vec![],
+            },
+            sp,
+        );
+        let y_e = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(y_v),
+                dims: vec![],
+            },
+            sp,
+        );
+        let zero_e = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(0.0)),
+                dims: vec![],
+            },
+            sp,
+        );
+        let one_e = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(1.0)),
+                dims: vec![],
+            },
+            sp,
+        );
+        let x_beta_e = if use_sum_mul {
+            let mul_e = model.exprs.push(
+                ExprKind::Map {
+                    op: MapOp::Mul,
+                    args: vec![x_e, beta_e],
+                },
+                sp,
+            );
+            model.exprs.push(
+                ExprKind::Reduce {
+                    op: ReduceOp::Sum,
+                    dims: vec![p_dim],
+                    arg: mul_e,
+                },
+                sp,
+            )
+        } else {
+            model.exprs.push(
+                ExprKind::Contract {
+                    inputs: vec![(x_e, vec![0, 1]), (beta_e, vec![1])],
+                    output: vec![0],
+                },
+                sp,
+            )
+        };
+        model.factors = vec![
+            Factor {
+                id: FactorId(0),
+                plates: vec![],
+                kind: FactorKind::Dist {
+                    value: beta_e,
+                    family: DistFamily::Normal,
+                    args: vec![zero_e, one_e],
+                    role: FactorRole::Latent,
+                },
+                modifier: None,
+                span: sp,
+            },
+            Factor {
+                id: FactorId(1),
+                plates: vec![],
+                kind: FactorKind::Dist {
+                    value: y_e,
+                    family: DistFamily::Normal,
+                    args: vec![x_beta_e, one_e],
+                    role: FactorRole::Observed,
+                },
+                modifier: None,
+                span: sp,
+            },
+        ];
+
+        let pre = model.to_constrained_density();
+        let theta_v = VarId(99);
+        let mut post = pre.clone();
+        post.state_vars[0] = VarDecl {
+            id: theta_v,
+            name: "beta__qr_theta".into(),
+            kind: VarKind::Param,
+            ty: Ty {
+                dtype: Dtype::Real,
+                dims: vec![p_dim],
+                support: Support::Real,
+                stage: Stage::Param,
+            },
+            init: None,
+            span: sp,
+        };
+        let q_ast_e = post.exprs.push(
+            ExprKind::Call {
+                kernel: KernelId::new(THIN_QR_Q_AST_KERNEL),
+                args: vec![x_e],
+            },
+            sp,
+        );
+        let r_ast_inv_e = post.exprs.push(
+            ExprKind::Call {
+                kernel: KernelId::new(THIN_QR_R_AST_INV_KERNEL),
+                args: vec![x_e],
+            },
+            sp,
+        );
+        let theta_e = post.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(theta_v),
+                dims: vec![],
+            },
+            sp,
+        );
+        let beta_init = post.exprs.push(
+            ExprKind::Contract {
+                inputs: vec![(r_ast_inv_e, vec![0, 1]), (theta_e, vec![1])],
+                output: vec![0],
+            },
+            sp,
+        );
+        let q_theta_e = post.exprs.push(
+            ExprKind::Contract {
+                inputs: vec![(q_ast_e, vec![0, 1]), (theta_e, vec![1])],
+                output: vec![0],
+            },
+            sp,
+        );
+        let jac_e = post.exprs.push(
+            ExprKind::Call {
+                kernel: KernelId::new(THIN_QR_LOG_ABS_DET_INV_KERNEL),
+                args: vec![x_e],
+            },
+            sp,
+        );
+        post.deterministic_vars.push(VarDecl {
+            id: beta_v,
+            name: "beta".into(),
+            kind: VarKind::Deterministic,
+            ty: Ty {
+                dtype: Dtype::Real,
+                dims: vec![p_dim],
+                support: Support::Real,
+                stage: Stage::Param,
+            },
+            init: Some(beta_init),
+            span: sp,
+        });
+        post.factors[1].kind = FactorKind::Dist {
+            value: y_e,
+            family: DistFamily::Normal,
+            args: vec![q_theta_e, one_e],
+            role: FactorRole::Observed,
+        };
+        post.factors.push(Factor {
+            id: FactorId(2),
+            plates: vec![],
+            kind: FactorKind::Potential {
+                expr: jac_e,
+                scope: vec![x_v],
+                role: PotentialRole::Raw,
+            },
+            modifier: None,
+            span: sp,
+        });
+        let w = ThinQrWitness {
+            beta_var: beta_v,
+            theta_var: theta_v,
+            design_var: x_v,
+            obs_dim: n_dim,
+            pred_dim: p_dim,
+            transposed: false,
+            q_ast_expr: q_ast_e,
+            r_ast_inv_expr: r_ast_inv_e,
+            jacobian_factor_id: FactorId(2),
+            rewritten_sites: vec![(x_beta_e, q_theta_e)],
+        };
+        let cert = RewriteCertificate::seal(
+            RULE_THIN_QR,
+            THEOREM_THIN_QR,
+            pre.model_hash,
+            pre.content_hash(),
+            post.content_hash(),
+            CertWitness::ThinQr(w),
+        );
+        (pre, post, cert)
+    };
+
+    // Baseline valid: N=4, P=2, distinct dims, ReduceOp::Sum(X * beta, P) -> accepted.
+    let (pre_ok, post_ok, cert_ok) = build_fixture(Size::Static(4), Size::Static(2), false, true);
+    verify_certificate(&pre_ok, &post_ok, &cert_ok)
+        .expect("valid distinct-dim sum_mul thin-QR must verify");
+
+    // 1. Aliased square dims `obs_dim == pred_dim` on `!transposed` ReduceOp::Sum(X * beta, P) -> REJECTED!
+    let (pre_alias, post_alias, cert_alias) =
+        build_fixture(Size::Static(4), Size::Static(4), true, true);
+    assert!(
+        matches!(
+            verify_certificate(&pre_alias, &post_alias, &cert_alias),
+            Err(CertError::InvalidThinQr(_))
+        ),
+        "verify_thin_qr MUST reject obs_dim == pred_dim on ReduceOp::Sum(X * beta, P)"
+    );
+
+    // 2. Static N < 2 (`N = 1, P = 1`) -> REJECTED!
+    let (pre_n1, post_n1, cert_n1) = build_fixture(Size::Static(1), Size::Static(1), false, false);
+    assert!(
+        matches!(
+            verify_certificate(&pre_n1, &post_n1, &cert_n1),
+            Err(CertError::InvalidThinQr(_))
+        ),
+        "verify_thin_qr MUST reject static N < 2"
+    );
+
+    // 3. Static P < 1 (`N = 4, P = 0`) -> REJECTED!
+    let (pre_zero_p, post_zero_p, cert_zero_p) =
+        build_fixture(Size::Static(4), Size::Static(0), false, false);
+    assert!(
+        matches!(
+            verify_certificate(&pre_zero_p, &post_zero_p, &cert_zero_p),
+            Err(CertError::InvalidThinQr(_))
+        ),
+        "verify_thin_qr MUST reject static P < 1"
+    );
+
+    // 4. Static P > N (`N = 3, P = 4`) -> REJECTED!
+    let (pre_p_gt_n, post_p_gt_n, cert_p_gt_n) =
+        build_fixture(Size::Static(3), Size::Static(4), false, false);
+    assert!(
+        matches!(
+            verify_certificate(&pre_p_gt_n, &post_p_gt_n, &cert_p_gt_n),
+            Err(CertError::InvalidThinQr(_))
+        ),
+        "verify_thin_qr MUST reject static P > N"
+    );
+}

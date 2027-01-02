@@ -1359,9 +1359,10 @@ where
 
         let mut alpha = 1.0_f64;
         let mut accepted = false;
+        let mut full_step = false;
         let mut cand_inf = 0.0_f64;
         let mut cand_phi = 0.0_f64;
-        for _ls in 0..=25usize {
+        for ls in 0..=25usize {
             let mut ok = true;
             for i in 0..n {
                 let v = y[i] + alpha * step[i];
@@ -1377,12 +1378,13 @@ where
                 if ci.is_finite()
                     && cp.is_finite()
                     && (cp <= (1.0 - 2.0 * 1e-4 * alpha) * phi
-                        || ci <= f_tol
+                        || (ls == 0 && ci <= f_tol)
                         || cp <= 1e-30 * phi.max(1.0))
                 {
                     cand_inf = ci;
                     cand_phi = cp;
                     accepted = true;
+                    full_step = ls == 0;
                     break;
                 }
             }
@@ -1395,13 +1397,14 @@ where
                 message: "`algebra_solver` line search failed to decrease residual".into(),
             });
         }
-        let scaled_step: Vec<f64> = step.iter().map(|s| alpha * s).collect();
-        let sr = rel_step_norm(&scaled_step, &y_cand);
+        // Check the unscaled Newton step and require a full undamped step (`full_step`)
+        // so tiny Armijo backtracking steps never declare false convergence.
+        let sr = rel_step_norm(&step, &y_cand);
         y.copy_from_slice(&y_cand);
         f.copy_from_slice(&f_cand);
         f_inf = cand_inf;
         phi = cand_phi;
-        if f_inf <= f_tol && sr <= rel_tol {
+        if full_step && f_inf <= f_tol && sr <= rel_tol {
             converged = true;
         }
     }
@@ -1776,4 +1779,35 @@ fn solve_linear_system(n: usize, mat: &[f64], rhs: &[f64]) -> Option<Vec<f64>> {
         result[row] = val;
     }
     Some(result)
+}
+
+#[cfg(test)]
+mod algebra_solver_tests {
+    use super::*;
+
+    #[test]
+    fn ref_algebra_solver_no_false_convergence_on_tiny_backtracking_step() {
+        let mut residual = |y: &[f64], out: &mut [f64]| -> Result<(), Outcome> {
+            out[0] = 1e-8 * ((20.0 * y[0]).exp() - 1.0);
+            Ok(())
+        };
+        let sp = SourceSpan::SYNTHETIC;
+
+        // With max_steps = 1, a tiny Armijo backtracking step from y0 = -0.6 must NOT declare
+        // false convergence even though |F(y0)| <= f_tol and alpha * |step| <= rel_tol.
+        let one_step = solve_algebra_newton_ref(&[-0.6], 1e-2, 1e-6, 1, sp, &mut residual);
+        assert!(
+            one_step.is_err(),
+            "ref algebra_solver must not falsely converge on damped step, got {one_step:?}"
+        );
+
+        // With sufficient budget, it converges to the true root y* = 0.0.
+        let root = solve_algebra_newton_ref(&[-0.6], 1e-10, 1e-12, 100, sp, &mut residual)
+            .expect("converges to true root");
+        assert!(
+            root[0].abs() < 1e-8,
+            "expected convergence to true root y*=0.0, got {}",
+            root[0]
+        );
+    }
 }

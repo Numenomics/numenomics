@@ -131,13 +131,21 @@ pub(super) fn verify_logquad_block_diag(
         }
     }
 
-    // 5. Exhaustiveness: eliminated_var may not appear in any other factor, support bound, or scale/mean args.
+    // 5. Exhaustiveness: eliminated_var may not appear in any other factor, deterministic var, support bound, or scale/mean args.
     if expr_refs_var(pre, w.prior_mean, w.eliminated_var)
         || expr_refs_var(pre, w.prior_sd, w.eliminated_var)
         || expr_refs_var(pre, w.obs_sd, w.eliminated_var)
         || support_bounds_ref_var(pre, w.eliminated_var)
     {
         return Err(CertError::LeakedVariableReference(w.eliminated_var));
+    }
+    for dv in &pre.deterministic_vars {
+        if dv
+            .init
+            .is_some_and(|e| expr_refs_var(pre, e, w.eliminated_var))
+        {
+            return Err(CertError::LeakedVariableReference(w.eliminated_var));
+        }
     }
     for factor in &pre.factors {
         if factor.id != w.prior_factor_id
@@ -1033,9 +1041,17 @@ pub(super) fn verify_logquad_block_diag_mv(
         }
     }
 
-    // 6. Exhaustiveness: eliminated_var must not leak into any other pre/post factor or support bound.
+    // 6. Exhaustiveness: eliminated_var must not leak into any other pre/post factor, deterministic var, or support bound.
     if support_bounds_ref_var(pre, w.eliminated_var) {
         return Err(CertError::LeakedVariableReference(w.eliminated_var));
+    }
+    for dv in &pre.deterministic_vars {
+        if dv
+            .init
+            .is_some_and(|e| expr_refs_var(pre, e, w.eliminated_var))
+        {
+            return Err(CertError::LeakedVariableReference(w.eliminated_var));
+        }
     }
     for factor in &pre.factors {
         if factor.id != w.prior_factor

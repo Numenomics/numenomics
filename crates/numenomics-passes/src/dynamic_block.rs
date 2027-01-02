@@ -1087,70 +1087,8 @@ fn is_const_real(d: &Density<Constrained>, expr: ExprId, expected: f64) -> bool 
     })
 }
 
-fn is_strictly_positive_dynamic(d: &Density<Constrained>, expr: ExprId, depth: usize) -> bool {
-    if depth > 32 {
-        return false;
-    }
-    let Some(node) = d.exprs.get(expr) else {
-        return false;
-    };
-    match &node.kind {
-        ExprKind::Atom {
-            atom: Atom::Const(Literal::Real(v)),
-            ..
-        } => *v > 0.0 && v.is_finite(),
-        ExprKind::Atom {
-            atom: Atom::Const(Literal::Int(v)),
-            ..
-        } => *v > 0,
-        ExprKind::Atom {
-            atom: Atom::Ref(vid),
-            ..
-        } => {
-            if var_has_nonneg_lower(d, *vid) {
-                return true;
-            }
-            if let Some(init) = d
-                .deterministic_vars
-                .iter()
-                .find(|v| v.id == *vid)
-                .and_then(|v| v.init)
-            {
-                return is_strictly_positive_dynamic(d, init, depth + 1);
-            }
-            false
-        }
-        ExprKind::Gather { source, .. } => is_strictly_positive_dynamic(d, *source, depth + 1),
-        ExprKind::Map {
-            op: MapOp::Exp | MapOp::Softplus,
-            args,
-        } => args.len() == 1,
-        ExprKind::Map {
-            op: MapOp::Sqrt,
-            args,
-        } => args.len() == 1 && is_strictly_positive_dynamic(d, args[0], depth + 1),
-        ExprKind::Map {
-            op: MapOp::Mul | MapOp::Div | MapOp::Add,
-            args,
-        } => {
-            args.len() == 2
-                && is_strictly_positive_dynamic(d, args[0], depth + 1)
-                && is_strictly_positive_dynamic(d, args[1], depth + 1)
-        }
-        ExprKind::Map {
-            op: MapOp::Pow,
-            args,
-        } => args.len() == 2 && is_strictly_positive_dynamic(d, args[0], depth + 1),
-        ExprKind::Map {
-            op: MapOp::Select,
-            args,
-        } => {
-            args.len() == 3
-                && is_strictly_positive_dynamic(d, args[1], depth + 1)
-                && is_strictly_positive_dynamic(d, args[2], depth + 1)
-        }
-        _ => false,
-    }
+fn is_strictly_positive_dynamic(d: &Density<Constrained>, expr: ExprId, _depth: usize) -> bool {
+    numenomics_cert::is_circulant_positive_expr(d, expr)
 }
 
 fn parse_markov_prior_mean(
@@ -1760,32 +1698,6 @@ pub(crate) fn is_strictly_data_mask_dynamic(
     }
     let mut visited = Vec::new();
     is_data_only(d, expr, obs_plate, &mut visited) && expr_is_scalar_in_plate(d, expr, obs_plate, 0)
-}
-
-fn var_has_nonneg_lower(d: &Density<Constrained>, vid: VarId) -> bool {
-    let var = d
-        .state_vars
-        .iter()
-        .chain(&d.data_vars)
-        .chain(&d.deterministic_vars)
-        .find(|v| v.id == vid);
-    let Some(v) = var else {
-        return false;
-    };
-    match v.ty.support {
-        Support::Lower(lo) | Support::Interval(lo, _) => match d.exprs.get(lo).map(|n| &n.kind) {
-            Some(ExprKind::Atom {
-                atom: Atom::Const(Literal::Real(c)),
-                ..
-            }) => *c >= 0.0 && c.is_finite(),
-            Some(ExprKind::Atom {
-                atom: Atom::Const(Literal::Int(c)),
-                ..
-            }) => *c >= 0,
-            _ => false,
-        },
-        _ => false,
-    }
 }
 
 fn collect_dependent_det_vars(d: &Density<Constrained>, roots: &[VarId]) -> BTreeSet<VarId> {

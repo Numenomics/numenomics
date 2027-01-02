@@ -2,9 +2,10 @@
 //! covering Beta-Binomial, Gamma-Poisson, and Dirichlet-Multinomial families.
 
 use super::expr_walk::{
-    collect_expr_vars, dynamic_expr_is_scalar_in_plate, dynamic_expr_plate_indices_subset,
-    expr_refs_var, factor_refs_var, is_const_real_val, is_direct_var_ref, is_plate_gather,
-    is_strictly_data_mask_opt, matches_indexed_ref, support_bounds_ref_var,
+    collect_expr_vars, const_real_value, dynamic_expr_is_scalar_in_plate,
+    dynamic_expr_plate_indices_subset, expr_refs_var, factor_refs_var, is_const_real_val,
+    is_direct_var_ref, is_finite_expr_cert, is_plate_gather, is_strictly_data_mask_opt,
+    matches_indexed_ref, support_bounds_ref_var,
 };
 use super::frame::{
     CertError, ExpectedDynamicCallArg, FrameDetVars, ensure_frame_preserved,
@@ -978,66 +979,120 @@ fn matches_unit_design_col_obs(
 }
 
 fn expr_const_f64_cert(d: &Density<Constrained>, expr: ExprId) -> Option<f64> {
-    match d.exprs.get(expr).map(|n| &n.kind)? {
-        ExprKind::Atom {
-            atom:
-                Atom::Const(Literal::Real(v))
-                | Atom::Fill {
-                    value: Literal::Real(v),
-                },
-            ..
-        } if v.is_finite() => Some(*v),
-        #[allow(clippy::cast_precision_loss)]
-        ExprKind::Atom {
-            atom:
-                Atom::Const(Literal::Int(v))
-                | Atom::Fill {
-                    value: Literal::Int(v),
-                },
-            ..
-        } => Some(*v as f64),
-        ExprKind::Map {
-            op: MapOp::Neg,
-            args,
-        } if args.len() == 1 => expr_const_f64_cert(d, args[0]).map(|v| -v),
-        _ => None,
-    }
+    const_real_value(d, expr)
 }
 
 fn expr_is_negative_const(d: &Density<Constrained>, expr: ExprId) -> bool {
     expr_const_f64_cert(d, expr).is_some_and(|v| v < 0.0)
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct CertSupportBounds {
+    lo: Option<f64>,
+    hi: Option<f64>,
+    /// `true` iff `lo` is enforced as a strict open lower bound by a Pass-6 bijector on a `state_var`.
+    lo_open_state: bool,
+    /// `true` iff `hi` is enforced as a strict open upper bound by a Pass-6 bijector on a `state_var`.
+    hi_open_state: bool,
+}
+
+#[allow(clippy::too_many_lines)]
 fn expr_support_bounds_cert(
     d: &Density<Constrained>,
     expr: ExprId,
+    visited: &mut Vec<VarId>,
     depth: usize,
-) -> (Option<f64>, Option<f64>) {
-    if depth > 16 {
-        return (None, None);
+) -> CertSupportBounds {
+    if depth > 32 {
+        return CertSupportBounds::default();
     }
     if let Some(c) = expr_const_f64_cert(d, expr) {
-        return (Some(c), Some(c));
+        return CertSupportBounds {
+            lo: Some(c),
+            hi: Some(c),
+            lo_open_state: false,
+            hi_open_state: false,
+        };
     }
     match d.exprs.get(expr).map(|n| &n.kind) {
         Some(ExprKind::Atom {
             atom: Atom::Ref(vid),
             ..
         }) => {
-            if let Some(v) = d
-                .state_vars
-                .iter()
-                .chain(&d.data_vars)
-                .find(|v| v.id == *vid)
-            {
+            if let Some(v) = d.state_vars.iter().find(|v| v.id == *vid) {
                 return match v.ty.support {
-                    Support::Lower(lo) => (expr_const_f64_cert(d, lo), None),
-                    Support::Upper(hi) => (None, expr_const_f64_cert(d, hi)),
-                    Support::Interval(lo, hi) => {
-                        (expr_const_f64_cert(d, lo), expr_const_f64_cert(d, hi))
+                    Support::Lower(lo) => {
+                        let lo_v = expr_const_f64_cert(d, lo);
+                        CertSupportBounds {
+                            lo: lo_v,
+                            hi: None,
+                            lo_open_state: lo_v.is_some(),
+                            hi_open_state: false,
+                        }
                     }
-                    Support::Simplex(_) => (Some(0.0), Some(1.0)),
-                    _ => (None, None),
+                    Support::Upper(hi) => {
+                        let hi_v = expr_const_f64_cert(d, hi);
+                        CertSupportBounds {
+                            lo: None,
+                            hi: hi_v,
+                            lo_open_state: false,
+                            hi_open_state: hi_v.is_some(),
+                        }
+                    }
+                    Support::Interval(lo, hi) => {
+                        if let (Some(a), Some(b)) =
+                            (expr_const_f64_cert(d, lo), expr_const_f64_cert(d, hi))
+                            && b > a
+                        {
+                            CertSupportBounds {
+                                lo: Some(a),
+                                hi: Some(b),
+                                lo_open_state: true,
+                                hi_open_state: true,
+                            }
+                        } else {
+                            CertSupportBounds::default()
+                        }
+                    }
+                    Support::Simplex(_) => CertSupportBounds {
+                        lo: Some(0.0),
+                        hi: Some(1.0),
+                        lo_open_state: true,
+                        hi_open_state: false,
+                    },
+                    _ => CertSupportBounds::default(),
+                };
+            }
+            if let Some(v) = d.data_vars.iter().find(|v| v.id == *vid) {
+                return match v.ty.support {
+                    Support::Lower(lo) => CertSupportBounds {
+                        lo: expr_const_f64_cert(d, lo),
+                        hi: None,
+                        lo_open_state: false,
+                        hi_open_state: false,
+                    },
+                    Support::Upper(hi) => CertSupportBounds {
+                        lo: None,
+                        hi: expr_const_f64_cert(d, hi),
+                        lo_open_state: false,
+                        hi_open_state: false,
+                    },
+                    Support::Interval(lo, hi) => {
+                        if let (Some(a), Some(b)) =
+                            (expr_const_f64_cert(d, lo), expr_const_f64_cert(d, hi))
+                            && b > a
+                        {
+                            CertSupportBounds {
+                                lo: Some(a),
+                                hi: Some(b),
+                                lo_open_state: false,
+                                hi_open_state: false,
+                            }
+                        } else {
+                            CertSupportBounds::default()
+                        }
+                    }
+                    _ => CertSupportBounds::default(),
                 };
             }
             if let Some(init) = d
@@ -1046,21 +1101,43 @@ fn expr_support_bounds_cert(
                 .find(|v| v.id == *vid)
                 .and_then(|v| v.init)
             {
-                return expr_support_bounds_cert(d, init, depth + 1);
+                if visited.contains(vid) {
+                    return CertSupportBounds::default();
+                }
+                visited.push(*vid);
+                let res = expr_support_bounds_cert(d, init, visited, depth + 1);
+                visited.pop();
+                return res;
             }
-            (None, None)
+            CertSupportBounds::default()
         }
-        Some(ExprKind::Gather { source, .. }) => expr_support_bounds_cert(d, *source, depth + 1),
-        _ => (None, None),
+        Some(ExprKind::Gather { source, index, .. }) => {
+            if !is_finite_expr_cert(d, *index, visited, depth + 1, false) {
+                return CertSupportBounds::default();
+            }
+            expr_support_bounds_cert(d, *source, visited, depth + 1)
+        }
+        _ => CertSupportBounds::default(),
     }
 }
 
 /// Conservative algebraic strict-positivity checker for conjugate hyperparameters (`α > 0`, `β > 0`).
 ///
-/// Extends `is_strictly_positive_dynamic` with bounded-interval difference rules such as
-/// `1.0 - m > 0` for `m: unit` (`Interval(0, 1)`), `Simplex` support, and `Fill`/`vec_like`.
-#[allow(clippy::too_many_lines)]
+/// Extends `is_algebraically_positive` with bounded-interval difference rules such as
+/// `1.0 - m > 0` for bijector-enforced open-interval `state_var` `m: unit` (`Interval(0, 1)`),
+/// `Simplex` support, and `Fill`/`vec_like`.
 fn is_strictly_positive_conjugate(d: &Density<Constrained>, expr: ExprId, depth: usize) -> bool {
+    let mut visited = Vec::new();
+    is_strictly_positive_conjugate_inner(d, expr, &mut visited, depth)
+}
+
+#[allow(clippy::too_many_lines)]
+fn is_strictly_positive_conjugate_inner(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    visited: &mut Vec<VarId>,
+    depth: usize,
+) -> bool {
     if depth > 32 {
         return false;
     }
@@ -1088,19 +1165,26 @@ fn is_strictly_positive_conjugate(d: &Density<Constrained>, expr: ExprId, depth:
             atom: Atom::Ref(vid),
             ..
         } => {
-            if let Some(v) = d
-                .state_vars
-                .iter()
-                .chain(&d.data_vars)
-                .find(|v| v.id == *vid)
-            {
+            if let Some(v) = d.state_vars.iter().find(|v| v.id == *vid) {
                 return match v.ty.support {
                     Support::Lower(lo) => expr_const_f64_cert(d, lo).is_some_and(|c| c >= 0.0),
                     Support::Interval(lo, hi) => matches!(
                         (expr_const_f64_cert(d, lo), expr_const_f64_cert(d, hi)),
                         (Some(a), Some(b)) if a >= 0.0 && b > a
                     ),
-                    Support::Simplex(_) => true,
+                    Support::Simplex(_) | Support::PositiveOrdered(_) => true,
+                    _ => false,
+                };
+            }
+            if let Some(v) = d.data_vars.iter().find(|v| v.id == *vid) {
+                // Require strict `lo > 0.0` on data_vars (no Pass-6 bijector enforces `x > 0`
+                // on `lower(0)` data).
+                return match v.ty.support {
+                    Support::Lower(lo) => expr_const_f64_cert(d, lo).is_some_and(|c| c > 0.0),
+                    Support::Interval(lo, hi) => matches!(
+                        (expr_const_f64_cert(d, lo), expr_const_f64_cert(d, hi)),
+                        (Some(a), Some(b)) if a > 0.0 && b > a
+                    ),
                     _ => false,
                 };
             }
@@ -1110,71 +1194,84 @@ fn is_strictly_positive_conjugate(d: &Density<Constrained>, expr: ExprId, depth:
                 .find(|v| v.id == *vid)
                 .and_then(|v| v.init)
             {
-                return is_strictly_positive_conjugate(d, init, depth + 1);
+                if visited.contains(vid) {
+                    return false;
+                }
+                visited.push(*vid);
+                let ok = is_strictly_positive_conjugate_inner(d, init, visited, depth + 1);
+                visited.pop();
+                return ok;
             }
             false
         }
-        ExprKind::Gather { source, .. } => is_strictly_positive_conjugate(d, *source, depth + 1),
+        ExprKind::Gather { source, index, .. } => {
+            is_finite_expr_cert(d, *index, visited, depth + 1, false)
+                && is_strictly_positive_conjugate_inner(d, *source, visited, depth + 1)
+        }
         ExprKind::Map {
             op: MapOp::Exp | MapOp::Softplus | MapOp::Log1pExp | MapOp::Sigmoid,
             args,
-        } => args.len() == 1,
+        } => args.len() == 1 && is_finite_expr_cert(d, args[0], visited, depth + 1, false),
         ExprKind::Map {
             op: MapOp::Sqrt | MapOp::Inv | MapOp::Expand(_),
             args,
-        } => args.len() == 1 && is_strictly_positive_conjugate(d, args[0], depth + 1),
+        } => {
+            args.len() == 1 && is_strictly_positive_conjugate_inner(d, args[0], visited, depth + 1)
+        }
         ExprKind::Map {
             op: MapOp::Mul | MapOp::Div | MapOp::Add,
             args,
         } => {
             args.len() == 2
-                && is_strictly_positive_conjugate(d, args[0], depth + 1)
-                && is_strictly_positive_conjugate(d, args[1], depth + 1)
+                && is_strictly_positive_conjugate_inner(d, args[0], visited, depth + 1)
+                && is_strictly_positive_conjugate_inner(d, args[1], visited, depth + 1)
         }
         ExprKind::Map {
             op: MapOp::Sub,
             args,
         } if args.len() == 2 => {
-            if let Some(a_const) = expr_const_f64_cert(d, args[0])
-                && let (_, Some(b_hi)) = expr_support_bounds_cert(d, args[1], depth + 1)
-                && expr_const_f64_cert(d, args[1]).is_none()
-                && a_const >= b_hi
-            {
-                return true;
-            }
-            if let Some(b_const) = expr_const_f64_cert(d, args[1])
-                && let (Some(a_lo), _) = expr_support_bounds_cert(d, args[0], depth + 1)
-                && expr_const_f64_cert(d, args[0]).is_none()
-                && a_lo >= b_const
-            {
-                return true;
-            }
-            if let (Some(a_c), Some(b_c)) = (
-                expr_const_f64_cert(d, args[0]),
-                expr_const_f64_cert(d, args[1]),
-            ) {
+            let a_const = expr_const_f64_cert(d, args[0]);
+            let b_const = expr_const_f64_cert(d, args[1]);
+            if let (Some(a_c), Some(b_c)) = (a_const, b_const) {
                 return a_c > b_c;
+            }
+            if let Some(a_c) = a_const {
+                let b_bounds = expr_support_bounds_cert(d, args[1], visited, depth + 1);
+                if let Some(b_hi) = b_bounds.hi {
+                    return a_c > b_hi || (b_bounds.hi_open_state && a_c >= b_hi);
+                }
+            }
+            if let Some(b_c) = b_const {
+                let a_bounds = expr_support_bounds_cert(d, args[0], visited, depth + 1);
+                if let Some(a_lo) = a_bounds.lo {
+                    return a_lo > b_c || (a_bounds.lo_open_state && a_lo >= b_c);
+                }
             }
             false
         }
         ExprKind::Map {
             op: MapOp::Pow,
             args,
-        } => args.len() == 2 && is_strictly_positive_conjugate(d, args[0], depth + 1),
+        } => {
+            args.len() == 2
+                && is_strictly_positive_conjugate_inner(d, args[0], visited, depth + 1)
+                && expr_const_f64_cert(d, args[1]).is_some()
+        }
         ExprKind::Map {
             op: MapOp::Select,
             args,
         } => {
             args.len() == 3
-                && is_strictly_positive_conjugate(d, args[1], depth + 1)
-                && is_strictly_positive_conjugate(d, args[2], depth + 1)
+                && is_finite_expr_cert(d, args[0], visited, depth + 1, true)
+                && is_strictly_positive_conjugate_inner(d, args[1], visited, depth + 1)
+                && is_strictly_positive_conjugate_inner(d, args[2], visited, depth + 1)
         }
         ExprKind::Call { kernel, args }
             if kernel.0 == numenomics_model::VEC_LIKE_KERNEL && args.len() >= 2 =>
         {
             args[1..]
                 .iter()
-                .all(|&a| is_strictly_positive_conjugate(d, a, depth + 1))
+                .all(|&a| is_strictly_positive_conjugate_inner(d, a, visited, depth + 1))
         }
         _ => false,
     }

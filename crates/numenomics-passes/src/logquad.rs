@@ -79,13 +79,17 @@ pub fn eliminate_block_diag_logquad(
             continue;
         };
 
-        // Ensure no other factor, modifier, scale, support bound, or hyperparameter references `var.id`
+        // Ensure no other factor, deterministic var, modifier, scale, support bound, or hyperparameter references `var.id`
         // (explicit GDSEM/DFLVM latent-to-scale & heteroscedastic coupling guard).
         if expr_uses_var(pre, prior_mean, var.id)
             || expr_uses_var(pre, prior_sd, var.id)
             || expr_uses_var(pre, obs_sd, var.id)
             || support_bounds_use_var(pre, var.id)
             || var_feeds_non_location_or_scale(pre, var.id)
+            || pre
+                .deterministic_vars
+                .iter()
+                .any(|dv| dv.init.is_some_and(|e| expr_uses_var(pre, e, var.id)))
             || pre.factors.iter().any(|f| {
                 f.id != prior_factor.id && f.id != obs_factor.id && factor_uses_var(pre, f, var.id)
             })
@@ -524,6 +528,21 @@ fn is_even_positive_int_const(d: &Density<Constrained>, expr: ExprId) -> bool {
 /// guaranteed to pass `numenomics-cert` verification. For Pass 6 lowering optimizations
 /// (guard elision / `IrFactorKind::Normal`), use [`is_provably_positive_expr`].
 pub(crate) fn is_positive_expr(d: &Density<Constrained>, expr: ExprId) -> bool {
+    let const_real = |e: ExprId| match d.exprs.get(e).map(|n| &n.kind) {
+        Some(ExprKind::Atom {
+            atom: Atom::Const(Literal::Real(c)),
+            ..
+        }) if c.is_finite() => Some(*c),
+        Some(ExprKind::Atom {
+            atom: Atom::Const(Literal::Int(c)),
+            ..
+        }) =>
+        {
+            #[allow(clippy::cast_precision_loss)]
+            Some(*c as f64)
+        }
+        _ => None,
+    };
     let Some(node) = d.exprs.get(expr) else {
         return false;
     };
@@ -543,24 +562,13 @@ pub(crate) fn is_positive_expr(d: &Density<Constrained>, expr: ExprId) -> bool {
             .state_vars
             .iter()
             .chain(&d.data_vars)
-            .chain(&d.deterministic_vars)
             .find(|v| v.id == *vid)
             .is_some_and(|v| match v.ty.support {
-                Support::Lower(lo) | Support::Interval(lo, _) => {
-                    matches!(
-                        d.exprs.get(lo).map(|n| &n.kind),
-                        Some(ExprKind::Atom {
-                            atom: Atom::Const(Literal::Real(c)),
-                            ..
-                        }) if *c >= 0.0 && c.is_finite()
-                    ) || matches!(
-                        d.exprs.get(lo).map(|n| &n.kind),
-                        Some(ExprKind::Atom {
-                            atom: Atom::Const(Literal::Int(c)),
-                            ..
-                        }) if *c >= 0
-                    )
-                }
+                Support::Lower(lo) => const_real(lo).is_some_and(|c| c >= 0.0),
+                Support::Interval(lo, hi) => matches!(
+                    (const_real(lo), const_real(hi)),
+                    (Some(a), Some(b)) if a >= 0.0 && b > a
+                ),
                 _ => false,
             }),
         ExprKind::Gather { source, .. } => is_positive_expr(d, *source),

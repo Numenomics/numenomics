@@ -26,7 +26,7 @@ numenomics-stan-import = { version = "0.10.0", path = "../numenomics-stan-import
 numenomics-syntax = { version = "0.10.0", path = "../numenomics-syntax" }
 numenomics-diag = { version = "0.10.0", path = "../numenomics-diag" }
 numenomics-algo = { version = "0.10.0", path = "../numenomics-algo" }
-numenomics-sbi = { version = "0.10.0", path = "../numenomics-sbi", features = ["parallel"] }
+numenomics-sbi = { version = "0.10.0", path = "../numenomics-sbi", default-features = false, features = ["parallel"] }
 numenomics-cascade = { version = "0.10.0", path = "../numenomics-cascade" }
 numenomics-gpu = { version = "0.10.0", path = "../numenomics-gpu" }
 numenomics-stan = { version = "0.10.0", path = "../numenomics-stan" }

@@ -558,12 +558,23 @@ _CONSTANT_FNS: dict[str, Any] = {
     "erfcx": _constant_erfcx,
 }
 def _constant_bessel_ive(v: float, x: float) -> float:
+    if (
+        isinstance(v, bool)
+        or not isinstance(v, (int, float))
+        or not math.isfinite(float(v))
+        or not float(v).is_integer()
+    ):
+        raise RuntimeError(f"bessel_ive requires a finite integer order v, got {v!r}")
     try:
         from scipy.special import ive
-
-        return float(ive(v, x))
-    except Exception:
-        return math.nan
+    except ImportError as exc:
+        raise ImportError(
+            "scipy is required to evaluate constant bessel_ive(v, x); install scipy"
+        ) from exc
+    res = float(ive(int(v), float(x)))
+    if not math.isfinite(res):
+        raise RuntimeError(f"bessel_ive({int(v)}, {x!r}) evaluated to non-finite {res!r}")
+    return res
 
 
 _CONSTANT_OPS: dict[str, Any] = {
@@ -2008,6 +2019,16 @@ class _PyMcTranslator:
             return self._in_dtype(var, node)
         if cls == "ive":
             args = self._normalize_elemwise_inputs(inputs)
+            v_const = self._constant(args[0])
+            if v_const is not None and (
+                isinstance(v_const, bool)
+                or not isinstance(v_const, (int, float))
+                or not math.isfinite(float(v_const))
+                or not float(v_const).is_integer()
+            ):
+                raise NotImplementedError(
+                    f"bessel_ive requires an integer order v, got {v_const!r}"
+                )
             aligned = self._align([(i, self._dims_of(a)) for i, a in zip(inputs, args)])
             node = self._apply("bessel_ive", args, var)
             return self._in_dtype(var, node)
@@ -2411,6 +2432,8 @@ class _PyMcTranslator:
         shapes: list[tuple[int, ...]],
         dims_list: list[tuple[str, ...]],
         pack_dim: str,
+        *,
+        is_int: bool = False,
     ) -> PyMcExpr:
         """Pack multiple scalar/1D carry expressions into one 1D vector over `pack_dim`."""
         self.seq_dims.add(pack_dim)
@@ -2449,7 +2472,8 @@ class _PyMcTranslator:
         for j in range(len(pieces) - 2, -1, -1):
             bound = offsets[j] + sizes[j]
             body = _call("select", _call("lt", p_idx, bound), pieces[j], body)
-        return PyMcExpr("scan", (pack_dim, p_var, "_", 0.0, body, True), dims=(pack_dim,))
+        zero_lit: Any = 0 if is_int else 0.0
+        return PyMcExpr("scan", (pack_dim, p_var, "_", zero_lit, body, True), dims=(pack_dim,))
 
     def _unpack_carry_expr(
         self,
@@ -2458,6 +2482,8 @@ class _PyMcTranslator:
         shape: tuple[int, ...],
         dims: tuple[str, ...],
         pack_dim: str,
+        *,
+        is_int: bool = False,
     ) -> Any:
         """Unpack one scalar or 1D carry element starting at `offset` from `packed_expr`."""
         self.seq_dims.add(pack_dim)
@@ -2471,7 +2497,8 @@ class _PyMcTranslator:
             k_idx = PyMcExpr("scan_idx", name=k_var, dims=(d0,))
             idx_e = _call("add", k_idx, offset)
             elem = self._index(packed_expr, [idx_e])
-            return PyMcExpr("scan", (d0, k_var, "_", 0.0, elem, True), dims=(d0,))
+            zero_lit: Any = 0 if is_int else 0.0
+            return PyMcExpr("scan", (d0, k_var, "_", zero_lit, elem, True), dims=(d0,))
         raise NotImplementedError(
             f"multi-carry pytensor.scan element with rank-{len(shape)} shape {shape} is not supported"
         )
@@ -2598,8 +2625,27 @@ class _PyMcTranslator:
         cursor += n_seqs
         outer_sit_sots = inputs[cursor : cursor + n_sit_sot]
         cursor += n_sit_sot
-        _outer_nit_lens = inputs[cursor : cursor + n_nit_sot]
+        outer_nit_lens = inputs[cursor : cursor + n_nit_sot]
         cursor += n_nit_sot
+        for ni, nit_len_var in enumerate(outer_nit_lens):
+            nit_len_val = self._eval_const_array(nit_len_var)
+            if nit_len_val is None or getattr(nit_len_val, "ndim", 0) != 0:
+                raise NotImplementedError(
+                    f"pytensor.scan nit_sot[{ni}] requires a constant scalar length matching n_steps={n_steps}"
+                )
+            raw_len = nit_len_val.item() if hasattr(nit_len_val, "item") else nit_len_val
+            if isinstance(raw_len, bool) or (
+                isinstance(raw_len, float)
+                and (not math.isfinite(raw_len) or not raw_len.is_integer())
+            ):
+                raise NotImplementedError(
+                    f"pytensor.scan nit_sot[{ni}] length must be an integer, got {raw_len!r}"
+                )
+            nit_len = int(raw_len)
+            if nit_len != n_steps:
+                raise NotImplementedError(
+                    f"pytensor.scan nit_sot[{ni}] length {nit_len} != n_steps {n_steps} is not supported"
+                )
         outer_non_seqs = inputs[cursor : cursor + n_non_seqs]
 
         out_idx = owner.outputs.index(scan_out_var)
@@ -2667,6 +2713,7 @@ class _PyMcTranslator:
         init_carries: list[Any] = []
         carry_dims_list: list[tuple[str, ...]] = []
         carry_shapes: list[tuple[int, ...]] = []
+        carry_dtypes: list[str] = []
         carry_vars: list[str] = []
         for ci, ss_var in enumerate(outer_sit_sots):
             init_var = self._unwrap_scan_sit_sot_init(ss_var)
@@ -2680,6 +2727,7 @@ class _PyMcTranslator:
             init_carries.append(init_expr)
             carry_dims_list.append(c_dims)
             carry_shapes.append(c_shape)
+            carry_dtypes.append(str(getattr(getattr(init_var, "type", None), "dtype", "float64")))
             self._scan_counter += 1
             c_var = self._num_ident(f"c_{self._scan_counter}")
             carry_vars.append(c_var)
@@ -2742,12 +2790,17 @@ class _PyMcTranslator:
             if new_cd and _is_scalar(co_expr):
                 inner_carry_outs[ci] = _call("mul", co_expr, PyMcExpr("ones", dims=new_cd))
 
+        def _is_int_var(v: Any) -> bool:
+            dt = str(getattr(getattr(v, "type", None), "dtype", ""))
+            return dt.startswith(("int", "uint"))
+
         # ---- Case 0: pure nit_sot (no carries)
         if n_sit_sot == 0:
             nit_idx = out_idx
             y_expr = inner_nit_outs[nit_idx]
             y_dims = self._dims_of(y_expr)
-            z_init: Any = PyMcExpr("zeros", dims=y_dims) if y_dims else 0.0
+            y_zero: Any = 0 if _is_int_var(inner_outputs[out_idx]) else 0.0
+            z_init: Any = PyMcExpr("zeros", dims=y_dims) if y_dims else y_zero
             scan_all_e = PyMcExpr(
                 "scan", (seq_dim, t_var, "_", z_init, y_expr, True), dims=(seq_dim, *y_dims)
             )
@@ -2792,7 +2845,8 @@ class _PyMcTranslator:
                 {("scan_carry", c_var): prev_c, ("scan_idx", t_var): t_idx_y},
             )
             y_dims = self._dims_of(y_expr)
-            z_init = PyMcExpr("zeros", dims=y_dims) if y_dims else 0.0
+            y_zero = 0 if _is_int_var(inner_outputs[out_idx]) else 0.0
+            z_init = PyMcExpr("zeros", dims=y_dims) if y_dims else y_zero
             y_all = PyMcExpr(
                 "scan", (seq_dim, t_var_y, "_", z_init, y_expr, True), dims=(seq_dim, *y_dims)
             )
@@ -2801,14 +2855,31 @@ class _PyMcTranslator:
             return y_all
 
         # ---- Case 2: multi-element carry (`n_sit_sot >= 2`) via 1D CarryPack
-        for ci, sh in enumerate(carry_shapes):
+        carry_kind_tags: set[str] = set()
+        for ci, (sh, dt) in enumerate(zip(carry_shapes, carry_dtypes)):
+            if dt.startswith(("int", "uint")):
+                carry_kind_tags.add("int")
+            elif dt.startswith("float"):
+                carry_kind_tags.add("float")
+            else:
+                raise NotImplementedError(
+                    f"multi-carry pytensor.scan carry[{ci}] has unsupported dtype {dt!r}"
+                )
             if len(sh) > 1:
                 raise NotImplementedError(
                     f"multi-carry pytensor.scan carry[{ci}] with rank-{len(sh)} shape {sh} is not supported"
                 )
+        if len(carry_kind_tags) > 1:
+            raise NotImplementedError(
+                "multi-carry pytensor.scan CarryPack with mixed integer and floating-point carries is not supported"
+            )
+        pack_is_int = "int" in carry_kind_tags
+        pack_zero: Any = 0 if pack_is_int else 0.0
         total_pack = sum(1 if not sh else int(sh[0]) for sh in carry_shapes)
         pack_dim = self._synth_dim(total_pack, f"carry_pack_{total_pack}", seq=True)
-        init_packed = self._pack_carry_exprs(init_carries, carry_shapes, carry_dims_list, pack_dim)
+        init_packed = self._pack_carry_exprs(
+            init_carries, carry_shapes, carry_dims_list, pack_dim, is_int=pack_is_int
+        )
         self._scan_counter += 1
         pack_var = self._num_ident(f"cp_{self._scan_counter}")
         self._scan_var_dims[pack_var] = (pack_dim,)
@@ -2820,11 +2891,13 @@ class _PyMcTranslator:
         for c_var, sh, cd in zip(carry_vars, carry_shapes, carry_dims_list):
             offsets_c.append(off)
             unpack_map[("scan_carry", c_var)] = self._unpack_carry_expr(
-                pack_ref, off, sh, cd, pack_dim
+                pack_ref, off, sh, cd, pack_dim, is_int=pack_is_int
             )
             off += 1 if not sh else int(sh[0])
         subst_outs = [self._subst_pymc_expr(co, unpack_map) for co in inner_carry_outs]
-        body_packed = self._pack_carry_exprs(subst_outs, carry_shapes, carry_dims_list, pack_dim)
+        body_packed = self._pack_carry_exprs(
+            subst_outs, carry_shapes, carry_dims_list, pack_dim, is_int=pack_is_int
+        )
 
         if out_idx < n_sit_sot and want_final_only:
             final_packed = PyMcExpr(
@@ -2833,7 +2906,12 @@ class _PyMcTranslator:
                 dims=(pack_dim,),
             )
             return self._unpack_carry_expr(
-                final_packed, offsets_c[out_idx], carry_shapes[out_idx], carry_dims_list[out_idx], pack_dim
+                final_packed,
+                offsets_c[out_idx],
+                carry_shapes[out_idx],
+                carry_dims_list[out_idx],
+                pack_dim,
+                is_int=pack_is_int,
             )
 
         all_packed = PyMcExpr(
@@ -2857,8 +2935,8 @@ class _PyMcTranslator:
                 k_var = self._num_ident(f"uk_{self._scan_counter}")
                 k_idx = PyMcExpr("scan_idx", name=k_var, dims=(d0,))
                 row_e = self._index(all_packed, [t_idx_u, _call("add", k_idx, c_off)])
-                u_at_t = PyMcExpr("scan", (d0, k_var, "_", 0.0, row_e, True), dims=(d0,))
-            z_init = PyMcExpr("zeros", dims=cd) if cd else 0.0
+                u_at_t = PyMcExpr("scan", (d0, k_var, "_", pack_zero, row_e, True), dims=(d0,))
+            z_init = PyMcExpr("zeros", dims=cd) if cd else pack_zero
             return PyMcExpr(
                 "scan", (seq_dim, t_var_u, "_", z_init, u_at_t, True), dims=(seq_dim, *cd)
             )
@@ -2884,12 +2962,13 @@ class _PyMcTranslator:
                 k_var = self._num_ident(f"uk_{self._scan_counter}")
                 k_idx = PyMcExpr("scan_idx", name=k_var, dims=(d0,))
                 row_e = self._index(all_packed, [prev_t, _call("add", k_idx, c_off)])
-                prev_vec = PyMcExpr("scan", (d0, k_var, "_", 0.0, row_e, True), dims=(d0,))
+                prev_vec = PyMcExpr("scan", (d0, k_var, "_", pack_zero, row_e, True), dims=(d0,))
                 prev_el = _call("select", _call("eq", t_idx_y, 0), init_c, prev_vec)
             ys_map[("scan_carry", c_var)] = prev_el
         y_expr = self._subst_pymc_expr(inner_nit_outs[out_idx - n_sit_sot], ys_map)
         y_dims = self._dims_of(y_expr)
-        z_init = PyMcExpr("zeros", dims=y_dims) if y_dims else 0.0
+        y_zero = 0 if _is_int_var(inner_outputs[out_idx]) else 0.0
+        z_init = PyMcExpr("zeros", dims=y_dims) if y_dims else y_zero
         y_all = PyMcExpr(
             "scan", (seq_dim, t_var_y, "_", z_init, y_expr, True), dims=(seq_dim, *y_dims)
         )

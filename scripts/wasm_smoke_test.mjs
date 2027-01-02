@@ -46,6 +46,13 @@ for (const filename of REQUIRED_FILES) {
   assert.ok(stat.size > 0, `Empty wasm-pack output file: ${fullPath}`);
 }
 
+const MAX_WASM_BYTES = 25 * 1024 * 1024;
+const wasmStat = fs.statSync(path.join(pkgDir, "numenomics_wasm_bg.wasm"));
+assert.ok(
+  wasmStat.size < MAX_WASM_BYTES,
+  `numenomics_wasm_bg.wasm size ${wasmStat.size} bytes (${(wasmStat.size / (1024 * 1024)).toFixed(2)} MiB) must be < 25 MiB (${MAX_WASM_BYTES} bytes)`,
+);
+
 const dtsText = fs.readFileSync(path.join(pkgDir, "numenomics_wasm.d.ts"), "utf8");
 for (const expectedExport of [
   "check_num",

@@ -3,8 +3,8 @@
 
 use super::expr_walk::{
     collect_expr_vars, dynamic_expr_is_scalar_in_plate, expr_has_free_plate_index, expr_refs_var,
-    factor_refs_var, is_const_real_val, is_direct_var_ref, is_plate_gather, is_strictly_data_mask,
-    support_bounds_ref_var, var_has_nonneg_lower_support,
+    factor_refs_var, is_algebraically_positive, is_const_real_val, is_direct_var_ref,
+    is_plate_gather, is_strictly_data_mask, support_bounds_ref_var,
 };
 use super::frame::{
     CertError, ExpectedDynamicCallArg, FrameDetVars, ensure_frame_preserved,
@@ -777,70 +777,8 @@ fn expr_refs_any_var(d: &Density<Constrained>, expr: ExprId, targets: &[VarId]) 
     targets.iter().any(|&t| expr_refs_var(d, expr, t))
 }
 
-fn is_strictly_positive_dynamic(d: &Density<Constrained>, expr: ExprId, depth: usize) -> bool {
-    if depth > 32 {
-        return false;
-    }
-    let Some(node) = d.exprs.get(expr) else {
-        return false;
-    };
-    match &node.kind {
-        ExprKind::Atom {
-            atom: Atom::Const(Literal::Real(v)),
-            ..
-        } => *v > 0.0 && v.is_finite(),
-        ExprKind::Atom {
-            atom: Atom::Const(Literal::Int(v)),
-            ..
-        } => *v > 0,
-        ExprKind::Atom {
-            atom: Atom::Ref(vid),
-            ..
-        } => {
-            if var_has_nonneg_lower_support(d, *vid) {
-                return true;
-            }
-            if let Some(init) = d
-                .deterministic_vars
-                .iter()
-                .find(|v| v.id == *vid)
-                .and_then(|v| v.init)
-            {
-                return is_strictly_positive_dynamic(d, init, depth + 1);
-            }
-            false
-        }
-        ExprKind::Gather { source, .. } => is_strictly_positive_dynamic(d, *source, depth + 1),
-        ExprKind::Map {
-            op: MapOp::Exp | MapOp::Softplus,
-            args,
-        } => args.len() == 1,
-        ExprKind::Map {
-            op: MapOp::Sqrt,
-            args,
-        } => args.len() == 1 && is_strictly_positive_dynamic(d, args[0], depth + 1),
-        ExprKind::Map {
-            op: MapOp::Mul | MapOp::Div | MapOp::Add,
-            args,
-        } => {
-            args.len() == 2
-                && is_strictly_positive_dynamic(d, args[0], depth + 1)
-                && is_strictly_positive_dynamic(d, args[1], depth + 1)
-        }
-        ExprKind::Map {
-            op: MapOp::Pow,
-            args,
-        } => args.len() == 2 && is_strictly_positive_dynamic(d, args[0], depth + 1),
-        ExprKind::Map {
-            op: MapOp::Select,
-            args,
-        } => {
-            args.len() == 3
-                && is_strictly_positive_dynamic(d, args[1], depth + 1)
-                && is_strictly_positive_dynamic(d, args[2], depth + 1)
-        }
-        _ => false,
-    }
+fn is_strictly_positive_dynamic(d: &Density<Constrained>, expr: ExprId, _depth: usize) -> bool {
+    is_algebraically_positive(d, expr)
 }
 
 #[allow(clippy::too_many_lines)]

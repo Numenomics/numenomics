@@ -969,7 +969,40 @@ pub(super) fn verify_thin_qr(
 ) -> Result<(), CertError> {
     let invalid = |msg: String| CertError::InvalidThinQr(msg);
 
-    // 1. Validate `beta_var`, `design_var`, and freshness of `theta_var`.
+    // 1. Validate dimensions (`N >= 2`, `1 <= P <= N` when statically known), `beta_var`,
+    //    `design_var`, and freshness of `theta_var`.
+    let obs_dim_decl = pre
+        .dims
+        .iter()
+        .find(|d| d.id == w.obs_dim)
+        .ok_or_else(|| invalid("obs_dim not found in pre.dims".into()))?;
+    let pred_dim_decl = pre
+        .dims
+        .iter()
+        .find(|d| d.id == w.pred_dim)
+        .ok_or_else(|| invalid("pred_dim not found in pre.dims".into()))?;
+    if let numenomics_model::Size::Static(n) = obs_dim_decl.size
+        && n < 2
+    {
+        return Err(invalid(format!(
+            "thin-QR requires static obs_dim N >= 2 (got {n})"
+        )));
+    }
+    if let numenomics_model::Size::Static(p) = pred_dim_decl.size
+        && p < 1
+    {
+        return Err(invalid(format!(
+            "thin-QR requires static pred_dim P >= 1 (got {p})"
+        )));
+    }
+    if let (numenomics_model::Size::Static(n), numenomics_model::Size::Static(p)) =
+        (&obs_dim_decl.size, &pred_dim_decl.size)
+        && p > n
+    {
+        return Err(invalid(format!(
+            "thin-QR requires static pred_dim P <= obs_dim N (got P={p}, N={n})"
+        )));
+    }
     let beta = pre
         .state_vars
         .iter()
@@ -1829,10 +1862,12 @@ fn is_matvec_sum_mul_var(
     if args.len() != 2 {
         return false;
     }
+    if obs_dim == pred_dim {
+        return false;
+    }
     let is_design = |e: ExprId| {
         if transposed {
-            obs_dim != pred_dim
-                && (is_direct_var_ref(d, e, design_var) || is_transpose_of_var(d, e, design_var))
+            is_direct_var_ref(d, e, design_var) || is_transpose_of_var(d, e, design_var)
         } else {
             is_direct_var_ref(d, e, design_var)
         }

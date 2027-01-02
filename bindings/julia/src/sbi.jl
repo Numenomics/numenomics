@@ -2,6 +2,22 @@
 # Pure-Rust Simulation-Based Inference (`.numsbi/v1`) Bindings via `libnumenomics_ffi`
 # ============================================================================
 
+function _require_v011_sbi_symbol(
+    sym::Symbol,
+    api_name::AbstractString;
+    resolver::Function = _try_dlsym,
+)::Ptr{Cvoid}
+    ptr = resolver(sym)
+    if ptr == C_NULL
+        error(
+            "$(api_name) requires libnumenomics_ffi >= 0.11.0 " *
+            "(symbol `$(sym)` not found in loaded shared library). " *
+            "Rebuild `numenomics-ffi` or set ENV[\"NUMENOMICS_FFI_LIB\"] to a >= 0.11.0 library.",
+        )
+    end
+    return ptr
+end
+
 """
     NumenomicsPrismHandle
 
@@ -19,7 +35,7 @@ mutable struct NumenomicsPrismHandle
         handle = new(ptr, d_y, d_theta, false)
         finalizer(handle) do h
             if !h.closed && h.ptr != C_NULL
-                ccall(_dlsym(:numenomics_prism_free), Cvoid, (Ptr{Cvoid},), h.ptr)
+                ccall(_require_v011_sbi_symbol(:numenomics_prism_free, "close(::NumenomicsPrismHandle)"), Cvoid, (Ptr{Cvoid},), h.ptr)
                 h.ptr = C_NULL
                 h.closed = true
             end
@@ -30,7 +46,7 @@ end
 
 function Base.close(h::NumenomicsPrismHandle)
     if !h.closed && h.ptr != C_NULL
-        ccall(_dlsym(:numenomics_prism_free), Cvoid, (Ptr{Cvoid},), h.ptr)
+        ccall(_require_v011_sbi_symbol(:numenomics_prism_free, "close(::NumenomicsPrismHandle)"), Cvoid, (Ptr{Cvoid},), h.ptr)
         h.ptr = C_NULL
         h.closed = true
     end
@@ -62,7 +78,7 @@ function sbi_verify(artifact_json::AbstractString)::Dict{String, Any}
     err_ref = Ref{Ptr{Cvoid}}(C_NULL)
     s = String(artifact_json)
     status = ccall(
-        _dlsym(:numenomics_sbi_verify_json),
+        _require_v011_sbi_symbol(:numenomics_sbi_verify_json, "sbi_verify"),
         Cint,
         (Cstring, Ref{Ptr{Cchar}}, Ref{Ptr{Cvoid}}),
         s,
@@ -104,7 +120,7 @@ function sbi_fit(
     GC.@preserve y_flat th_flat cfg_str begin
         cfg_ptr = _opt_cstr(cfg_str)
         status = ccall(
-            _dlsym(:numenomics_prism_fit_dense),
+            _require_v011_sbi_symbol(:numenomics_prism_fit_dense, "sbi_fit"),
             Cint,
             (
                 Ptr{Cdouble},
@@ -162,7 +178,7 @@ function sbi_to_numsbi(
         m_ptr = _opt_cstr(m_s)
         v_ptr = _opt_cstr(v_s)
         status = ccall(
-            _dlsym(:numenomics_prism_to_numsbi_json),
+            _require_v011_sbi_symbol(:numenomics_prism_to_numsbi_json, "sbi_to_numsbi"),
             Cint,
             (Ptr{Cvoid}, Cstring, Cstring, Cstring, Ref{Ptr{Cchar}}, Ref{Ptr{Cvoid}}),
             model.ptr,
@@ -188,7 +204,7 @@ function sbi_load(artifact_json::AbstractString)::NumenomicsPrismHandle
     model_ref = Ref{Ptr{Cvoid}}(C_NULL)
     err_ref = Ref{Ptr{Cvoid}}(C_NULL)
     status = ccall(
-        _dlsym(:numenomics_prism_from_numsbi_json),
+        _require_v011_sbi_symbol(:numenomics_prism_from_numsbi_json, "sbi_load"),
         Cint,
         (Cstring, Ref{Ptr{Cvoid}}, Ref{Ptr{Cvoid}}),
         s,
@@ -247,7 +263,7 @@ function sbi_sample(
     GC.@preserve model y_vec out_samples out_lqs out_ood begin
         lq_ptr = out_lqs === nothing ? C_NULL : pointer(out_lqs)
         status = ccall(
-            _dlsym(:numenomics_prism_sample_dense),
+            _require_v011_sbi_symbol(:numenomics_prism_sample_dense, "sbi_sample"),
             Cint,
             (
                 Ptr{Cvoid},
@@ -297,7 +313,7 @@ function sbi_log_prob(
     err_ref = Ref{Ptr{Cvoid}}(C_NULL)
     GC.@preserve model y_vec th_flat out_lp begin
         status = ccall(
-            _dlsym(:numenomics_prism_log_prob_dense),
+            _require_v011_sbi_symbol(:numenomics_prism_log_prob_dense, "sbi_log_prob"),
             Cint,
             (
                 Ptr{Cvoid},
@@ -346,7 +362,7 @@ function sbi_prior_shift(
     err_ref = Ref{Ptr{Cvoid}}(C_NULL)
     GC.@preserve c_flat lr_vec out_draws begin
         status = ccall(
-            _dlsym(:numenomics_prism_prior_shift_resample),
+            _require_v011_sbi_symbol(:numenomics_prism_prior_shift_resample, "sbi_prior_shift"),
             Cint,
             (
                 Ptr{Cdouble},
@@ -397,7 +413,7 @@ function sbi_diagnose(
         y_ptr = y_vec === nothing ? C_NULL : pointer(y_vec)
         y_len = y_vec === nothing ? Csize_t(0) : Csize_t(length(y_vec))
         status = ccall(
-            _dlsym(:numenomics_prism_diagnose_json),
+            _require_v011_sbi_symbol(:numenomics_prism_diagnose_json, "sbi_diagnose"),
             Cint,
             (Ptr{Cvoid}, Ptr{Cdouble}, Csize_t, Ref{Ptr{Cchar}}, Ref{Ptr{Cvoid}}),
             model.ptr,
@@ -447,7 +463,7 @@ function sbi_compare(request::AbstractDict)::Dict{String, Any}
     out_ref = Ref{Ptr{Cchar}}(C_NULL)
     err_ref = Ref{Ptr{Cvoid}}(C_NULL)
     status = ccall(
-        _dlsym(:numenomics_sbi_compare_json),
+        _require_v011_sbi_symbol(:numenomics_sbi_compare_json, "sbi_compare"),
         Cint,
         (Cstring, Ref{Ptr{Cchar}}, Ref{Ptr{Cvoid}}),
         req_str,
@@ -474,7 +490,7 @@ function sbi_verify_policy(
     receipt_ref = Ref{Ptr{Cchar}}(C_NULL)
     err_ref = Ref{Ptr{Cvoid}}(C_NULL)
     status = ccall(
-        _dlsym(:numenomics_sbi_verify_policy_json),
+        _require_v011_sbi_symbol(:numenomics_sbi_verify_policy_json, "sbi_verify_policy"),
         Cint,
         (Cstring, Ref{Ptr{Cchar}}, Ref{Ptr{Cvoid}}),
         s,
@@ -545,7 +561,7 @@ function sbi_escalate(;
     out_ref = Ref{Ptr{Cchar}}(C_NULL)
     err_ref = Ref{Ptr{Cvoid}}(C_NULL)
     status = ccall(
-        _dlsym(:numenomics_sbi_escalate_json),
+        _require_v011_sbi_symbol(:numenomics_sbi_escalate_json, "sbi_escalate"),
         Cint,
         (Cstring, Ref{Ptr{Cchar}}, Ref{Ptr{Cvoid}}),
         req_str,

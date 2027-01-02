@@ -1208,3 +1208,373 @@ fn verify_conjugate_unit_design_col_and_mi_mask_accepts_valid_and_rejects_mutant
         "verify_non_gaussian_conjugate MUST reject pruned_det_vars entry leaked into surviving factor"
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn redteam_conjugate_rejects_det_one_sub_bypass_data_lower_zero_and_nonfinite_ops() {
+    use crate::cert::{
+        ConjugateFamily, ConjugateObsAccess, ConjugateObsWitness,
+        KERNEL_CONJUGATE_BETA_BINOMIAL_MARGINAL, KERNEL_CONJUGATE_BETA_BINOMIAL_RECONSTRUCT,
+        NonGaussianConjugateWitness, RULE_CONJUGATE_BETA_BINOMIAL, THEOREM_CONJUGATE_BETA_BINOMIAL,
+    };
+    use numenomics_model::{KernelId, Model, Ty};
+
+    let sp = SourceSpan::SYNTHETIC;
+    let mut model = Model::new("conj_redteam", None, sp);
+    let zero = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Real(0.0)),
+            dims: vec![],
+        },
+        sp,
+    );
+    let one = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Real(1.0)),
+            dims: vec![],
+        },
+        sp,
+    );
+    let p_var = model.add_var(
+        "p",
+        VarKind::Param,
+        Ty {
+            dtype: Dtype::Real,
+            dims: vec![],
+            support: Support::Interval(zero, one),
+            stage: Stage::Param,
+        },
+        None,
+        sp,
+    );
+    let n_var = model.add_var(
+        "n",
+        VarKind::Data,
+        Ty {
+            dtype: Dtype::Int,
+            dims: vec![],
+            support: Support::Real,
+            stage: Stage::Data,
+        },
+        None,
+        sp,
+    );
+    let y_var = model.add_var(
+        "y",
+        VarKind::Data,
+        Ty {
+            dtype: Dtype::Int,
+            dims: vec![],
+            support: Support::Real,
+            stage: Stage::Data,
+        },
+        None,
+        sp,
+    );
+    let p_e = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(p_var),
+            dims: vec![],
+        },
+        sp,
+    );
+    let n_e = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(n_var),
+            dims: vec![],
+        },
+        sp,
+    );
+    let y_e = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(y_var),
+            dims: vec![],
+        },
+        sp,
+    );
+    let prior_fid = model.add_factor(
+        vec![],
+        FactorKind::Dist {
+            family: DistFamily::Beta,
+            value: p_e,
+            args: vec![one, one],
+            role: FactorRole::Latent,
+        },
+        sp,
+    );
+    let obs_fid = model.add_factor(
+        vec![],
+        FactorKind::Dist {
+            family: DistFamily::Binomial,
+            value: y_e,
+            args: vec![n_e, p_e],
+            role: FactorRole::Observed,
+        },
+        sp,
+    );
+    let pre_base = model.to_constrained_density();
+    let w_base = NonGaussianConjugateWitness {
+        family: ConjugateFamily::BetaBinomial,
+        eliminated_var: p_var,
+        plate_dim: None,
+        event_dim: None,
+        prior_factor_id: prior_fid,
+        prior_param1: one,
+        prior_param2: Some(one),
+        obs_factors: vec![ConjugateObsWitness {
+            factor_id: obs_fid,
+            obs_var: y_var,
+            access: ConjugateObsAccess::Shared { obs_dim: None },
+            aux_expr: Some(n_e),
+            missing_mask: None,
+        }],
+        pruned_det_vars: vec![],
+        marginal_factor_id: FactorId(2),
+        reconstruct_expr: ExprId(0),
+    };
+
+    let test_param2 = |label: &str, build: &dyn Fn(&mut Density<Constrained>) -> ExprId| {
+        let mut pre = pre_base.clone();
+        let bad_p2 = build(&mut pre);
+        if let Some(Factor {
+            kind: FactorKind::Dist { args, .. },
+            ..
+        }) = pre
+            .factors
+            .iter_mut()
+            .find(|f| f.id == w_base.prior_factor_id)
+        {
+            args[1] = bad_p2;
+        }
+        let mut post = pre.clone();
+        post.state_vars.retain(|v| v.id != w_base.eliminated_var);
+        post.factors.retain(|f| {
+            f.id != w_base.prior_factor_id
+                && !w_base.obs_factors.iter().any(|o| o.factor_id == f.id)
+        });
+        let y_arg = post.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(w_base.obs_factors[0].obs_var),
+                dims: vec![],
+            },
+            sp,
+        );
+        let mut call_args = vec![w_base.prior_param1, bad_p2, y_arg];
+        if let Some(aux) = w_base.obs_factors[0].aux_expr {
+            call_args.push(aux);
+        }
+        let marg_e = post.exprs.push(
+            ExprKind::Call {
+                kernel: KernelId::new(KERNEL_CONJUGATE_BETA_BINOMIAL_MARGINAL),
+                args: call_args.clone(),
+            },
+            sp,
+        );
+        let recon_e = post.exprs.push(
+            ExprKind::Call {
+                kernel: KernelId::new(KERNEL_CONJUGATE_BETA_BINOMIAL_RECONSTRUCT),
+                args: call_args,
+            },
+            sp,
+        );
+        let mut scope = Vec::new();
+        crate::checker::expr_walk::collect_expr_vars(&pre, w_base.prior_param1, &mut scope);
+        crate::checker::expr_walk::collect_expr_vars(&pre, bad_p2, &mut scope);
+        if let Some(aux) = w_base.obs_factors[0].aux_expr {
+            crate::checker::expr_walk::collect_expr_vars(&pre, aux, &mut scope);
+        }
+        scope.sort_unstable();
+        scope.dedup();
+        post.factors.push(Factor {
+            id: w_base.marginal_factor_id,
+            plates: vec![],
+            kind: FactorKind::Potential {
+                expr: marg_e,
+                scope,
+                role: PotentialRole::Raw,
+            },
+            modifier: None,
+            span: sp,
+        });
+        let mut mw = w_base.clone();
+        mw.prior_param2 = Some(bad_p2);
+        mw.reconstruct_expr = recon_e;
+        let cert = RewriteCertificate::seal(
+            RULE_CONJUGATE_BETA_BINOMIAL,
+            THEOREM_CONJUGATE_BETA_BINOMIAL,
+            pre.model_hash,
+            pre.content_hash(),
+            post.content_hash(),
+            CertWitness::NonGaussianConjugate(mw),
+        );
+        assert!(
+            matches!(
+                verify_certificate(&pre, &post, &cert),
+                Err(CertError::UnprovedPositiveDefiniteness(_))
+            ),
+            "conjugate TCB MUST reject `{label}` as UnprovedPositiveDefiniteness"
+        );
+    };
+
+    // 1. Concrete `0.0 > 0` bypass: `Sub(Const(1.0), Ref(det_one))` where `det_one = 1.0`.
+    test_param2("Sub(Const(1.0), Ref(det_one))", &|d| {
+        let c1 = d.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(1.0)),
+                dims: vec![],
+            },
+            sp,
+        );
+        let det_one_v = VarId(900);
+        d.deterministic_vars.push(numenomics_model::VarDecl {
+            id: det_one_v,
+            name: "det_one".into(),
+            kind: VarKind::Deterministic,
+            ty: Ty::scalar_real(Stage::Static),
+            init: Some(c1),
+            span: sp,
+        });
+        let det_ref = d.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(det_one_v),
+                dims: vec![],
+            },
+            sp,
+        );
+        d.exprs.push(
+            ExprKind::Map {
+                op: MapOp::Sub,
+                args: vec![c1, det_ref],
+            },
+            sp,
+        )
+    });
+
+    // 2. Non-bijector data_var `Interval(0.0, 1.0)` in `Sub(Const(1.0), Ref(data_unit))`.
+    test_param2("Sub(Const(1.0), Ref(data_unit))", &|d| {
+        let c0 = d.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(0.0)),
+                dims: vec![],
+            },
+            sp,
+        );
+        let c1 = d.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(1.0)),
+                dims: vec![],
+            },
+            sp,
+        );
+        let dv = VarId(901);
+        d.data_vars.push(numenomics_model::VarDecl {
+            id: dv,
+            name: "data_unit".into(),
+            kind: VarKind::Data,
+            ty: Ty {
+                dtype: Dtype::Real,
+                dims: vec![],
+                support: Support::Interval(c0, c1),
+                stage: Stage::Data,
+            },
+            init: None,
+            span: sp,
+        });
+        let dv_ref = d.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(dv),
+                dims: vec![],
+            },
+            sp,
+        );
+        d.exprs.push(
+            ExprKind::Map {
+                op: MapOp::Sub,
+                args: vec![c1, dv_ref],
+            },
+            sp,
+        )
+    });
+
+    // 3. `data_var` with `Support::Lower(0.0)` directly as conjugate hyperparameter.
+    test_param2("data_var Support::Lower(0.0)", &|d| {
+        let c0 = d.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(0.0)),
+                dims: vec![],
+            },
+            sp,
+        );
+        let dv = VarId(902);
+        d.data_vars.push(numenomics_model::VarDecl {
+            id: dv,
+            name: "data_lo0".into(),
+            kind: VarKind::Data,
+            ty: Ty {
+                dtype: Dtype::Real,
+                dims: vec![],
+                support: Support::Lower(c0),
+                stage: Stage::Data,
+            },
+            init: None,
+            span: sp,
+        });
+        d.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(dv),
+                dims: vec![],
+            },
+            sp,
+        )
+    });
+
+    // 4. `exp(-inf)` as conjugate hyperparameter.
+    test_param2("exp(-inf)", &|d| {
+        let ninf = d.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(f64::NEG_INFINITY)),
+                dims: vec![],
+            },
+            sp,
+        );
+        d.exprs.push(
+            ExprKind::Map {
+                op: MapOp::Exp,
+                args: vec![ninf],
+            },
+            sp,
+        )
+    });
+
+    // 5. `Select(true, 1.0, NaN)` as conjugate hyperparameter.
+    test_param2("Select(true, 1.0, NaN)", &|d| {
+        let ct = d.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Bool(true)),
+                dims: vec![],
+            },
+            sp,
+        );
+        let c1 = d.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(1.0)),
+                dims: vec![],
+            },
+            sp,
+        );
+        let cnan = d.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(f64::NAN)),
+                dims: vec![],
+            },
+            sp,
+        );
+        d.exprs.push(
+            ExprKind::Map {
+                op: MapOp::Select,
+                args: vec![ct, c1, cnan],
+            },
+            sp,
+        )
+    });
+}
