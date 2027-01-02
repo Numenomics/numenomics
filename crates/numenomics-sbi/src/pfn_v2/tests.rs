@@ -1279,3 +1279,114 @@ fn regression_round5_all_five_counterexamples() {
         "binary probabilities must sum to 1.0"
     );
 }
+
+#[test]
+fn regression_round6_all_four_counterexamples() {
+    // 1. P0 #1: Rank >= 2 (m=2, cov=I_2, s_al=0.001, nu=2.2) integrates to <= 1.000000 over [-4,4]^2
+    // (old deterministic IS gave 1.01878879; exact MVN scale-mixture has algebraic integral == 1.0!)
+    let law_2d = SchurStudentTLaw::new(
+        vec![0.0, 0.0],
+        vec![1.0, 0.0, 0.0, 1.0],
+        vec![0.001, 0.001],
+        2.2,
+        1.0,
+        384,
+        42,
+    )
+    .expect("law2d");
+    let (u_gl, w_gl) = gauss_legendre(24).expect("gl24");
+    let mut mass_2d = 0.0;
+    for (&u0, &w0) in u_gl.iter().zip(&w_gl) {
+        let y0 = 4.0 * u0;
+        for (&u1, &w1) in u_gl.iter().zip(&w_gl) {
+            let y1 = 4.0 * u1;
+            mass_2d += law_2d.joint_log_prob(&[y0, y1]).expect("j2d").exp() * 16.0 * w0 * w1;
+        }
+    }
+    // Exact 2D normal mass over [-4,4]^2 is erf(4/sqrt(2))^2 = 0.999873; must NEVER exceed 1.0!
+    assert!(
+        (0.999..=1.00001).contains(&mass_2d),
+        "rank-2 SchurStudentTLaw mass over [-4,4]^2 violated normalization: {mass_2d:.8}"
+    );
+
+    // 2. P0 #2: Extreme aspect-ratio covariance diag(1e24, 0), s_al=0.001, nu=2.2 at (0, 0)
+    // Analytic product of N(0; 0, 1e24) * t_{2.2}(0; 0, 0.001) = 3.9894e-13 * 357.25 = 1.4252e-10
+    let law_ext = SchurStudentTLaw::new(
+        vec![0.0, 0.0],
+        vec![1e24, 0.0, 0.0, 0.0],
+        vec![0.001, 0.001],
+        2.2,
+        1e12,
+        384,
+        42,
+    )
+    .expect("law_ext");
+    let p_ext = law_ext.joint_log_prob(&[0.0, 0.0]).expect("j_ext").exp();
+    let p_expected = (2.0 * std::f64::consts::PI * 1e24_f64).sqrt().recip()
+        * super::linalg::student_t_logpdf(0.0, 2.2, 0.0, 0.001).exp();
+    assert!(
+        (p_ext - p_expected).abs() / p_expected < 1e-3,
+        "diag(1e24,0) density collapsed: got {p_ext:.6e}, expected {p_expected:.6e}"
+    );
+
+    // 3. P1 #3: VFE exact S_N x S_p invariance on X=[[1,-1],[-1,1],[0,0]], y=[1,1,-2], m_ind=1
+    let cfg_vfe = RawPfnConfig {
+        enable_bimodal_ftt_gate: false,
+        vfe_threshold: 1,
+        vfe_landmarks: 1,
+        ..RawPfnConfig::default()
+    };
+    let pfn_vfe = RawPredictivePfn::new(cfg_vfe);
+    let req_a = VisiblePredictiveRequest {
+        n_context: 3,
+        m_queries: 1,
+        p_dim: 2,
+        x_ctx: &[1.0, -1.0, -1.0, 1.0, 0.0, 0.0],
+        y_ctx: &[1.0, 1.0, -2.0],
+        x_query: &[1.0, -1.0],
+        binary: false,
+        x_ctx_mask: None,
+        x_query_mask: None,
+    };
+    let req_b = VisiblePredictiveRequest {
+        n_context: 3,
+        m_queries: 1,
+        p_dim: 2,
+        x_ctx: &[-1.0, 1.0, 1.0, -1.0, 0.0, 0.0],
+        y_ctx: &[1.0, 1.0, -2.0],
+        x_query: &[1.0, -1.0],
+        binary: false,
+        x_ctx_mask: None,
+        x_query_mask: None,
+    };
+    let la = pfn_vfe.fit_law(&req_a, 7).expect("la");
+    let lb = pfn_vfe.fit_law(&req_b, 7).expect("lb");
+    let lpa = la.joint_log_prob(&[1.0]).expect("lpa");
+    let lpb = lb.joint_log_prob(&[1.0]).expect("lpb");
+    assert!(
+        (lpa - lpb).abs() < 1e-12,
+        "VFE tied-row swap changed log_prob: {lpa:.6} vs {lpb:.6}"
+    );
+
+    // 4. P1 #4: BinaryLaplaceLaw accuracy at mu=1, var=100 (P(1) = 0.539196) + strict bitwise {0,1}
+    let bin_wide = BinaryLaplaceLaw {
+        m: 1,
+        mu_q: vec![1.0],
+        cov_q: vec![100.0],
+        sqrt_cov: vec![10.0],
+        lp_seed: 17,
+    };
+    let p1 = bin_wide.joint_log_prob(&[1.0]).expect("p1").exp();
+    assert!(
+        (p1 - 0.539_196).abs() < 1e-5,
+        "binary P(1) at mu=1, var=100 mismatch: got {p1:.6}, expected 0.539196"
+    );
+    assert!(
+        bin_wide.joint_log_prob(&[1e-13]).is_err(),
+        "near-binary 1e-13 must be rejected"
+    );
+    assert!(
+        bin_wide.marginal_log_prob_all(&[1.0 + 1e-13]).is_err(),
+        "near-binary 1 + 1e-13 must be rejected"
+    );
+}

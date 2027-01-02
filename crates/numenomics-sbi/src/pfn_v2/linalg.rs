@@ -4,7 +4,6 @@ use crate::SbiError;
 use faer::dyn_stack::{MemBuffer, MemStack};
 use faer::linalg::evd::{ComputeEigenvectors, self_adjoint_evd, self_adjoint_evd_scratch};
 use faer::{Mat, Par};
-use numenomics_core::rng::Substream;
 use numenomics_core::special::lgamma;
 use std::f64::consts::PI;
 
@@ -234,7 +233,7 @@ pub(crate) fn solve_lower_vec(l: &[f64], d: usize, b: &[f64]) -> Vec<f64> {
         for j in 0..i {
             rhs -= row[j] * x[j];
         }
-        x[i] = rhs / l[i * d + i].max(1e-12);
+        x[i] = rhs / l[i * d + i].max(1e-150);
     }
     x
 }
@@ -247,7 +246,7 @@ pub(crate) fn solve_upper_t_vec(l: &[f64], d: usize, b: &[f64]) -> Vec<f64> {
         for j in (i + 1)..d {
             rhs -= l[j * d + i] * x[j];
         }
-        x[i] = rhs / l[i * d + i].max(1e-12);
+        x[i] = rhs / l[i * d + i].max(1e-150);
     }
     x
 }
@@ -355,48 +354,9 @@ pub(crate) fn student_t_logpdf(x: f64, df: f64, loc: f64, scale: f64) -> f64 {
 /// Exact 1D Normal log-pdf.
 #[inline]
 pub(crate) fn normal_logpdf(x: f64, loc: f64, scale: f64) -> f64 {
-    let s = scale.max(1e-15);
+    let s = scale.max(1e-150);
     let z = (x - loc) / s;
     -0.5 * ((2.0 * PI).ln() + z * z) - s.ln()
-}
-
-/// Deterministic Marsaglia-Tsang Gamma(shape, 1) draw using `Substream`.
-pub(crate) fn sample_gamma(shape: f64, rng: &mut Substream) -> f64 {
-    if shape < 1.0 {
-        let u = rng.uniform_f64().clamp(1e-15, 1.0 - 1e-15);
-        return sample_gamma(shape + 1.0, rng) * u.powf(1.0 / shape);
-    }
-    let d = shape - 1.0 / 3.0;
-    let c = 1.0 / (9.0 * d).sqrt();
-    loop {
-        let x = rng.normal_f64();
-        let v = 1.0 + c * x;
-        if v <= 0.0 {
-            continue;
-        }
-        let v3 = v * v * v;
-        let u = rng.uniform_f64().clamp(1e-15, 1.0 - 1e-15);
-        if u < 1.0 - 0.0331 * x * x * x * x {
-            return d * v3;
-        }
-        if u.ln() < 0.5 * x * x + d * (1.0 - v3 + v3.ln()) {
-            return d * v3;
-        }
-    }
-}
-
-/// Deterministic Chi-square(df) draw using `Substream`.
-#[inline]
-pub(crate) fn sample_chi2(df: f64, rng: &mut Substream) -> f64 {
-    2.0 * sample_gamma(0.5 * df, rng)
-}
-
-/// Deterministic Student-t(df) draw using `Substream`.
-#[inline]
-pub(crate) fn sample_student_t(df: f64, rng: &mut Substream) -> f64 {
-    let z = rng.normal_f64();
-    let c2 = sample_chi2(df, rng).max(1e-12);
-    z * (df / c2).sqrt()
 }
 
 /// Exact empirical quantile (linear interpolation, matching `NumPy` default).
