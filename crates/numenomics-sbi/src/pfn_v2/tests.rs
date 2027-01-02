@@ -544,3 +544,219 @@ fn h5_martingale_posterior_outlier_robust_and_sampler_capability() {
         "H5 martingale should resist 10% +10sigma outliers, got RMSE={rmse:.3}"
     );
 }
+
+#[test]
+fn regression_ftt_constant_amplitude_sampling_unbiased_and_duplicate_subset_rejected() {
+    // Regression for P0 #1: constant amplitude in u in [-1, 1] must have E[U] = 0
+    // (previously Gauss-Legendre binning biased E[U] to -0.0254).
+    let core = FttCore {
+        r_left: 1,
+        k_deg: 2,
+        r_right: 1,
+        data: vec![1.0, 0.0], // constant psi(u) = P_0(u) = 1/sqrt(2)
+    };
+    let ftt = BornRuleFtt::new(vec![core], vec![0.0], vec![1.0], 0.0).expect("ftt");
+    let mut rng = Substream::new(2027, PhaseDomain::Pilot, 0, 0);
+    let n_draws = 8192;
+    let draws = ftt.sample(n_draws, &mut rng);
+    let u_vals: Vec<f64> = draws.iter().map(|&y| y.tanh()).collect();
+    let mean_u: f64 = u_vals.iter().sum::<f64>() / (n_draws as f64);
+    let var_u: f64 = u_vals.iter().map(|&u| (u - mean_u).powi(2)).sum::<f64>() / (n_draws as f64);
+    assert!(
+        mean_u.abs() < 0.012,
+        "constant-amplitude FTT E[U] biased: {mean_u:.6}"
+    );
+    assert!(
+        (var_u - 1.0 / 3.0).abs() < 0.015,
+        "constant-amplitude FTT Var[U] wrong: {var_u:.6}"
+    );
+
+    // Regression for P2 #11: duplicate indices in subset_marginal_log_prob must return Err
+    let dup = ftt.subset_marginal_log_prob(&[0, 0], &[0.1, 0.2]);
+    assert!(dup.is_err(), "duplicate subset indices must be rejected");
+}
+
+#[test]
+fn regression_frozen_model_validation_enforces_bijectivity_and_graph_integrity() {
+    let mut rng = Substream::new(123, PhaseDomain::Pilot, 0, 0);
+    let base = make_random_frozen_pfn(4, &mut rng);
+    base.validate().expect("valid model passes");
+
+    // 1. Non-orthogonal Q must be rejected (P0 #2)
+    let mut bad_q = base.clone();
+    bad_q.flow.layers[0].q_orth[0] = 2.0;
+    assert!(
+        bad_q.validate().is_err(),
+        "non-orthogonal Q must fail validate()"
+    );
+
+    // 2. Non-binary mask must be rejected (P0 #2)
+    let mut bad_mask = base.clone();
+    bad_mask.flow.layers[0].mask[0] = 0.5;
+    assert!(
+        bad_mask.validate().is_err(),
+        "non-binary mask must fail validate()"
+    );
+
+    // 3. Mismatched direct head dims must be rejected (P0 #2)
+    let mut bad_head = base.clone();
+    bad_head.direct_head.as_mut().unwrap().res_mu_1.out_dim = 3;
+    assert!(
+        bad_head.validate().is_err(),
+        "bad direct_head dims must fail validate()"
+    );
+
+    // 4. Non-positive theta_std must be rejected (P0 #2)
+    let mut bad_std = base.clone();
+    bad_std.theta_std[0] = 0.0;
+    assert!(
+        bad_std.validate().is_err(),
+        "zero theta_std must fail validate()"
+    );
+}
+
+#[test]
+fn regression_student_t_marginal_scale_aware_convolution_accuracy() {
+    // Regression for P0 #3: unit epistemic variance, nu=5, aleatoric scale=0.02, y=mu=0.0
+    // Independent exact integral = 0.398809 (old 24-node GH gave 0.00006755!).
+    let law =
+        SchurStudentTLaw::new(vec![0.0], vec![1.0], vec![0.02], 5.0, 1.0, 128, 17).expect("law");
+    let lp = law.marginal_log_prob_all(&[0.0]).expect("marginal");
+    let p_val = lp[0].exp();
+    assert!(
+        (p_val - 0.398_809).abs() < 2e-4,
+        "scale-aware Student-t marginal density mismatch: got {p_val:.6}, expected ~0.398809"
+    );
+    // Also verify tail accuracy at y = 3.0 (normal(3; 0, 1) ~ 0.0044318)
+    let lp_tail = law.marginal_log_prob_all(&[3.0]).expect("marginal tail");
+    let p_tail = lp_tail[0].exp();
+    assert!(
+        (p_tail - 0.004_436).abs() < 2e-4,
+        "scale-aware tail density mismatch: got {p_tail:.6}, expected ~0.004436"
+    );
+}
+
+#[test]
+fn regression_conformal_exact_rank_and_arbitrary_alpha() {
+    // Regression for P1 #5: exact_conformal_radius must fail closed when rank > M
+    let small = [0.5, 1.0, 1.5];
+    assert!(
+        exact_conformal_radius(&small, 0.10).is_err(),
+        "M=3 at alpha=0.10 has rank=4 > 3 and must return InsufficientData"
+    );
+    // Arbitrary alpha = 0.05 must use probit(0.975) ~ 1.96, not hardcoded 1.64485!
+    let mut rng = Substream::new(55, PhaseDomain::Pilot, 0, 0);
+    let u_cal: Vec<f64> = (0..1000).map(|_| (rng.normal_f64() * 1.15).abs()).collect();
+    let tau_05 = calibrate_split_conformal_tau(&u_cal, 0.05).expect("tau 0.05");
+    assert!(
+        (tau_05 - 1.15).abs() < 0.10,
+        "expected tau ~ 1.15 at alpha=0.05, got {tau_05:.4}"
+    );
+}
+
+#[test]
+fn regression_h5_martingale_analytic_tail_variance_not_double_shrunk() {
+    // Regression for P1 #7: 48 intercept-only observations with balanced +-1 residuals
+    // and T=48 rollout steps must have posterior variance ~ 0.0208 (tail ~ 0.0104 + rollout ~ 0.0104),
+    // NOT double-shrunk to ~0.0156 (tail ~ 0.0053)!
+    let n = 48;
+    let x = vec![1.0; n];
+    let y: Vec<f64> = (0..n)
+        .map(|i| if i % 2 == 0 { 1.0 } else { -1.0 })
+        .collect();
+    let ctx = VisiblePosteriorContext {
+        n_context: n,
+        x_dim: 1,
+        y_dim: 1,
+        theta_dim: 1,
+        context_x: &x,
+        context_y: &y,
+        context_mask: None,
+        group_ids: None,
+    };
+    let cfg = MartingaleConfig {
+        rollout_steps: 48,
+        ridge_floor: 1e-4,
+    };
+    let mart = BaggedMartingalePosterior::new(cfg);
+    let mut rng = Substream::new(2027, PhaseDomain::Pilot, 0, 0);
+    let est = mart.sample(&ctx, 4096, &mut rng).expect("martingale");
+    let mean: f64 = est.draws.iter().sum::<f64>() / (est.n_draws as f64);
+    let var: f64 =
+        est.draws.iter().map(|&v| (v - mean).powi(2)).sum::<f64>() / (est.n_draws as f64);
+    // Exact variance of N(0, 1/48) ~ 0.02083; allow MC tolerance [0.017, 0.025]
+    assert!(
+        (0.017..=0.025).contains(&var),
+        "expected H5 intercept variance ~ 0.0208 (no double-shrinkage), got {var:.5}"
+    );
+}
+
+#[test]
+fn regression_flow_consistent_diagonal_normalization_tiny_scale() {
+    // Regression for P1 #4: conditioning with extreme precision (raw chol_fiber diagonal < 1e-8)
+    // must floor chol_fiber once consistently at 1e-7 for log_det_l, sampling, AND log_prob solve,
+    // so numerical integral of exp(log_prob) == 1.000!
+    let mut rng = Substream::new(7, PhaseDomain::Pilot, 0, 0);
+    let mut model = make_random_frozen_pfn(1, &mut rng);
+    // Zero out coupling shift/scale so the flow is the identity map; force huge precision (~e^40)
+    // so raw Cholesky diagonal is ~e^-20 << 1e-7.
+    for layer in &mut model.flow.layers {
+        layer.fc2.weight.fill(0.0);
+        layer.fc2.bias.fill(0.0);
+    }
+    let mesa = model.mesa.as_mut().unwrap();
+    mesa.log_tau_lik = 40.0;
+    mesa.prior_l_raw = vec![20.0];
+    let x = vec![1.0; 16];
+    let y = vec![0.0; 16];
+    let ctx = VisiblePosteriorContext {
+        n_context: 16,
+        x_dim: 1,
+        y_dim: 1,
+        theta_dim: 1,
+        context_x: &x,
+        context_y: &y,
+        context_mask: None,
+        group_ids: None,
+    };
+    let cond = model.condition(&ctx, Some(2)).expect("condition tiny");
+    assert!(
+        cond.chol_fiber[0] >= 1e-7,
+        "chol_fiber diagonal must be floored at 1e-7, got {:.3e}",
+        cond.chol_fiber[0]
+    );
+    assert!(
+        (cond.log_det_l - cond.chol_fiber[0].ln()).abs() < 1e-12,
+        "log_det_l must match floored chol_fiber"
+    );
+    // Exact Gauss-Legendre integral of exp(log_prob(theta)) over mu +- 8 * sigma must equal 1.0!
+    let sigma = cond.chol_fiber[0] * model.base_tau * model.theta_std[0];
+    let mu = cond.mu_fiber[0] * model.theta_std[0] + model.theta_mean[0];
+    let (u_gl, w_gl) = gauss_legendre(48).expect("gl48");
+    let half = 8.0 * sigma;
+    let integral: f64 = u_gl
+        .iter()
+        .zip(&w_gl)
+        .map(|(&u, &w)| {
+            let th = mu + half * u;
+            cond.log_prob(&[th]).expect("lp").exp() * half * w
+        })
+        .sum();
+    assert!(
+        (integral - 1.0).abs() < 1e-6,
+        "normalized density integral must be 1.000 under tiny diagonal, got {integral:.6}"
+    );
+    let est = cond.sample(4000, &mut rng).expect("sample");
+    let sample_mean: f64 = est.draws.iter().sum::<f64>() / (est.draws.len() as f64);
+    let sample_sd = (est
+        .draws
+        .iter()
+        .map(|v| (v - sample_mean).powi(2))
+        .sum::<f64>()
+        / (est.draws.len() as f64))
+        .sqrt();
+    assert!(
+        (sample_sd - sigma).abs() < 0.08 * sigma,
+        "sample sd {sample_sd:.3e} must match density sd {sigma:.3e}"
+    );
+}

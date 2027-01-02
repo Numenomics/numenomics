@@ -5,7 +5,7 @@
 //! 2. Exact algebraic normalization `Z` and exact Kolmogorov projectivity (`< 1e-14`) across arbitrary
 //!    query subsets by contracting orthonormal Legendre site Gram matrices `M_j`.
 //! 3. Exact ancestral sampling in `O(m r^2 K)` via right-to-left suffix contractions `R_j` and
-//!    Gauss-Legendre 1D CDF inversion.
+//!    exact piecewise-linear uniform-grid CDF inversion.
 //! 4. Strictly gated by a row- & column-permutation-invariant single-valuedness + X-overlap +
 //!    slope-divergence/kurtosis BIC test (`0%` false triggers on smooth unimodal tasks).
 
@@ -95,10 +95,10 @@ pub struct BornRuleFtt {
     gram_mats: Vec<Vec<f64>>,
     /// Suffix contractions `R_j` of shape `(r_j, r_j)` for `j = 0..=m`.
     suffix_r: Vec<Vec<f64>>,
-    gl_u: Vec<f64>,
-    gl_w: Vec<f64>,
-    /// Precomputed Legendre basis at Gauss-Legendre nodes: `(Q, k_deg)`.
-    gl_psi: Vec<Vec<f64>>,
+    /// Uniform CDF grid nodes on `[-1, 1]` for unbiased piecewise-linear exact CDF inversion.
+    cdf_u: Vec<f64>,
+    /// Precomputed Legendre basis at `cdf_u` nodes: `(G, k_deg)`.
+    cdf_psi: Vec<Vec<f64>>,
 }
 
 impl BornRuleFtt {
@@ -164,9 +164,13 @@ impl BornRuleFtt {
         if !(z_norm > 0.0 && z_norm.is_finite()) {
             return Err(invalid("degenerate zero-norm BornRuleFtt"));
         }
-        let q_nodes = (3 * k_deg).max(48);
-        let (gl_u, gl_w) = gauss_legendre(q_nodes)?;
-        let gl_psi: Vec<Vec<f64>> = gl_u
+        // Uniform grid on [-1, 1] with exact piecewise-linear PDF integration & analytic quadratic CDF inversion:
+        // guarantees exact E[U] = 0 for symmetric densities (fixing Gauss-Legendre weight binning bias!).
+        let g_intervals = (6 * k_deg).max(128);
+        let cdf_u: Vec<f64> = (0..=g_intervals)
+            .map(|i| -1.0 + 2.0 * (i as f64) / (g_intervals as f64))
+            .collect();
+        let cdf_psi: Vec<Vec<f64>> = cdf_u
             .iter()
             .map(|&u| orthonormal_legendre(u, k_deg))
             .collect();
@@ -179,9 +183,8 @@ impl BornRuleFtt {
             z_norm,
             gram_mats,
             suffix_r,
-            gl_u,
-            gl_w,
-            gl_psi,
+            cdf_u,
+            cdf_psi,
         })
     }
 
@@ -375,6 +378,9 @@ impl BornRuleFtt {
             if idx >= m {
                 return Err(invalid("subset index out of bounds"));
             }
+            if obs[idx].is_some() {
+                return Err(invalid("duplicate index in subset_marginal_log_prob"));
+            }
             obs[idx] = Some(yv);
         }
 
@@ -436,15 +442,15 @@ impl BornRuleFtt {
         self.subset_marginal_log_prob(&[j], &[y_j])
     }
 
-    /// Exact ancestral sampling in `O(n_draws * m * r^2 * Q)` using deterministic `Substream`.
+    /// Exact unbiased ancestral sampling in `O(n_draws * m * r^2 * G)` via piecewise-linear exact CDF inversion.
     pub fn sample(&self, n_draws: usize, rng: &mut Substream) -> Vec<f64> {
         let m = self.cores.len();
-        let q_len = self.gl_u.len();
+        let g_pts = self.cdf_u.len();
         let k_deg = self.cores[0].k_deg;
+        let h = 2.0 / ((g_pts - 1) as f64);
         let mut out = vec![0.0; n_draws * m];
 
         for s in 0..n_draws {
-            // Defensive uniform floor branch
             if rng.uniform_f64() < self.eps_floor {
                 for j in 0..m {
                     let u = 2.0 * rng.uniform_f64() - 1.0;
@@ -459,10 +465,6 @@ impl BornRuleFtt {
                 let rr = self.cores[j].r_right;
                 let r_next = &self.suffix_r[j + 1];
 
-                // Compute unnormalized 1D conditional density at Gauss-Legendre nodes:
-                // p_j(u_q | u_{<j}) propto (v @ G_j[psi(u_q)]) @ R_{j+1} @ (v @ G_j[psi(u_q)])^T
-                let mut cdf = vec![0.0; q_len];
-                let mut total = 0.0;
                 // Pre-contract v with G_j -> C_j of shape (k_deg, rr)
                 let mut c_mat = vec![0.0; k_deg * rr];
                 for k in 0..k_deg {
@@ -475,9 +477,11 @@ impl BornRuleFtt {
                     }
                 }
 
+                // Evaluate exact unnormalized 1D conditional density p_j(u_q) at uniform grid endpoints
+                let mut pdf = vec![0.0_f64; g_pts];
                 let mut w_vec = vec![0.0; rr];
-                for q in 0..q_len {
-                    let psi = &self.gl_psi[q];
+                for q in 0..g_pts {
+                    let psi = &self.cdf_psi[q];
                     for b in 0..rr {
                         let mut sum = 0.0;
                         for k in 0..k_deg {
@@ -492,30 +496,39 @@ impl BornRuleFtt {
                             quad += wa * r_next[a * rr + b] * w_vec[b];
                         }
                     }
-                    total += quad.max(0.0) * self.gl_w[q];
-                    cdf[q] = total;
+                    pdf[q] = quad.max(0.0);
                 }
+
+                // Exact trapezoidal cumulative integral over [u_k, u_{k+1}] + exact quadratic inverse CDF!
+                let mut cdf = vec![0.0_f64; g_pts];
+                for k in 0..(g_pts - 1) {
+                    cdf[k + 1] = cdf[k] + 0.5 * h * (pdf[k] + pdf[k + 1]);
+                }
+                let total = cdf[g_pts - 1];
 
                 let u_samp = if total > 1e-30 {
                     let target = rng.uniform_f64() * total;
-                    let idx = cdf.partition_point(|&c| c < target).min(q_len - 1);
-                    let lo_u = if idx == 0 { -1.0 } else { self.gl_u[idx - 1] };
-                    let hi_u = self.gl_u[idx];
-                    let lo_c = if idx == 0 { 0.0 } else { cdf[idx - 1] };
-                    let hi_c = cdf[idx];
-                    let frac = if hi_c > lo_c + 1e-30 {
-                        ((target - lo_c) / (hi_c - lo_c)).clamp(0.0, 1.0)
+                    let hi_idx = cdf.partition_point(|&c| c < target).clamp(1, g_pts - 1);
+                    let k = hi_idx - 1;
+                    let rem = (target - cdf[k]).max(0.0);
+                    let p0 = pdf[k];
+                    let p1 = pdf[k + 1];
+                    let dp = p1 - p0;
+                    // Solve integral_0^t (p0 + (dp/h)*x) dx = rem  =>  0.5*(dp/h)*t^2 + p0*t - rem = 0
+                    let t = if dp.abs() <= 1e-12 * (p0 + p1 + 1e-12) {
+                        let denom = f64::midpoint(p0, p1).max(1e-30);
+                        (rem / denom).clamp(0.0, h)
                     } else {
-                        0.5
+                        let disc = (p0 * p0 + 2.0 * (dp / h) * rem).max(0.0);
+                        ((disc.sqrt() - p0) * (h / dp)).clamp(0.0, h)
                     };
-                    lo_u + frac * (hi_u - lo_u)
+                    (self.cdf_u[k] + t).clamp(-1.0, 1.0)
                 } else {
                     2.0 * rng.uniform_f64() - 1.0
                 };
 
                 out[s * m + j] = self.u_to_y(u_samp, j);
 
-                // Update left state vector v <- v @ G_j[psi(u_samp)]
                 let psi_s = orthonormal_legendre(u_samp, k_deg);
                 let mut v_next = vec![0.0; rr];
                 for b in 0..rr {

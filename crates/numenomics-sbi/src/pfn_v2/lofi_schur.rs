@@ -11,9 +11,10 @@
 
 use super::born_ftt::{BornRuleFtt, detect_bimodal_regime_ftt};
 use super::linalg::{
-    Result, cholesky_lower, cholesky_solve_vec, cholesky_strict, dot, gauss_hermite, invalid,
-    invert_lower, logaddexp, logsumexp, normal_logpdf, quantile, sample_chi2, sample_student_t,
-    sigmoid, solve_lower_mat, solve_lower_vec, student_t_logpdf, sym_eigh,
+    Result, cholesky_lower, cholesky_solve_vec, cholesky_strict, dot, gauss_hermite,
+    gauss_legendre, invalid, invert_lower, logaddexp, logsumexp, normal_logpdf, probit, quantile,
+    sample_chi2, sample_student_t, sigmoid, solve_lower_mat, solve_lower_vec, student_t_logpdf,
+    sym_eigh,
 };
 use super::{PosteriorCapability, PredictiveEstimateV2, VisiblePredictiveRequest};
 use crate::SbiError;
@@ -105,10 +106,12 @@ pub struct SchurStudentTLaw {
     evecs: Vec<f64>,
     gh_x: Vec<f64>,
     log_gh_w: Vec<f64>,
+    gl_u: Vec<f64>,
+    gl_w: Vec<f64>,
 }
 
 impl SchurStudentTLaw {
-    fn new(
+    pub(crate) fn new(
         mean: Vec<f64>,
         epistemic_cov: Vec<f64>,
         aleatoric_scale: Vec<f64>,
@@ -126,6 +129,7 @@ impl SchurStudentTLaw {
             .into_iter()
             .map(|w| w.max(1e-300).ln() - half_ln_pi)
             .collect();
+        let (gl_u, gl_w) = gauss_legendre(48)?;
         Ok(Self {
             m,
             mean,
@@ -139,6 +143,8 @@ impl SchurStudentTLaw {
             evecs,
             gh_x,
             log_gh_w,
+            gl_u,
+            gl_w,
         })
     }
 
@@ -345,6 +351,9 @@ impl SchurStudentTLaw {
         let mut rng_lp =
             Substream::new(self.lp_seed, numenomics_core::rng::PhaseDomain::Pilot, 0, 0);
         let n_tot = 2 * (n_lap_half + n_pri_half);
+        // Use exact realized sample-allocation proportions in the mixture denominator (unbiased IS)
+        let w_lap_real = (2 * n_lap_half) as f64 / (n_tot as f64);
+        let w_pri_real = (2 * n_pri_half) as f64 / (n_tot as f64);
         let mut log_w = Vec::with_capacity(n_tot);
         let log_c_1d =
             lgamma(f64::midpoint(df_prop, 1.0)) - lgamma(0.5 * df_prop) - 0.5 * (df_prop * PI).ln();
@@ -364,7 +373,7 @@ impl SchurStudentTLaw {
             }
             let log_q_lap =
                 (r as f64) * log_c_1d - f64::midpoint(df_prop, 1.0) * sum_log1p - log_det_prop_half;
-            let log_q_u = logaddexp(w_lap.ln() + log_q_lap, w_pri.ln() + log_p_u);
+            let log_q_u = logaddexp(w_lap_real.ln() + log_q_lap, w_pri_real.ln() + log_p_u);
 
             let mut log_lik = 0.0;
             for j in 0..m {
@@ -420,28 +429,63 @@ impl SchurStudentTLaw {
         let mut out = Vec::with_capacity(m);
         for j in 0..m {
             let ep_var = self.epistemic_cov[j * m + j].max(0.0);
+            let s_al = self.aleatoric_scale[j].max(1e-12);
             if self.nu_hat >= 40.0 {
-                let sd = (ep_var
-                    + self.aleatoric_scale[j] * self.aleatoric_scale[j]
-                    + 1e-12 * self.y_scale * self.y_scale)
-                    .sqrt();
+                let sd = (ep_var + s_al * s_al + 1e-12 * self.y_scale * self.y_scale).sqrt();
                 out.push(normal_logpdf(y_star[j], self.mean[j], sd));
+            } else if ep_var <= 1e-16 * s_al * s_al {
+                out.push(student_t_logpdf(y_star[j], self.nu_hat, self.mean[j], s_al));
             } else {
-                let s2 = (2.0 * ep_var).sqrt();
-                let terms: Vec<f64> = self
-                    .gh_x
-                    .iter()
-                    .zip(&self.log_gh_w)
-                    .map(|(&gx, &lw)| {
-                        student_t_logpdf(
-                            y_star[j],
-                            self.nu_hat,
-                            self.mean[j] + s2 * gx,
-                            self.aleatoric_scale[j],
-                        ) + lw
-                    })
-                    .collect();
-                out.push(logsumexp(&terms));
+                let ep_sd = ep_var.sqrt();
+                if ep_sd <= 2.0 * s_al {
+                    let s2 = (2.0 * ep_var).sqrt();
+                    let terms: Vec<f64> = self
+                        .gh_x
+                        .iter()
+                        .zip(&self.log_gh_w)
+                        .map(|(&gx, &lw)| {
+                            student_t_logpdf(y_star[j], self.nu_hat, self.mean[j] + s2 * gx, s_al)
+                                + lw
+                        })
+                        .collect();
+                    out.push(logsumexp(&terms));
+                } else {
+                    // Scale-aware composite Gauss-Legendre convolution resolving BOTH the sharp
+                    // Student-t peak around y_star (width s_al) AND the wide Gaussian bulk around mean!
+                    let yj = y_star[j];
+                    let mu = self.mean[j];
+                    let mut knots = [
+                        (mu - 9.0 * ep_sd).min(yj - 30.0 * s_al),
+                        yj - 12.0 * s_al,
+                        yj - 2.0 * s_al,
+                        yj + 2.0 * s_al,
+                        yj + 12.0 * s_al,
+                        mu - 4.0 * ep_sd,
+                        mu + 4.0 * ep_sd,
+                        (mu + 9.0 * ep_sd).max(yj + 30.0 * s_al),
+                    ];
+                    knots.sort_by(f64::total_cmp);
+                    let mut log_terms = Vec::with_capacity(self.gl_u.len() * knots.len());
+                    for win in knots.windows(2) {
+                        let a = win[0];
+                        let b = win[1];
+                        let half = 0.5 * (b - a);
+                        if half <= 1e-14 {
+                            continue;
+                        }
+                        let mid = f64::midpoint(a, b);
+                        let log_half = half.ln();
+                        for (&u, &w) in self.gl_u.iter().zip(&self.gl_w) {
+                            let f = mid + half * u;
+                            let lp = normal_logpdf(f, mu, ep_sd)
+                                + student_t_logpdf(yj, self.nu_hat, f, s_al)
+                                + log_half
+                                + w.ln();
+                            log_terms.push(lp);
+                        }
+                    }
+                    out.push(logsumexp(&log_terms));
+                }
             }
         }
         Ok(out)
@@ -589,8 +633,10 @@ impl RawPredictivePfn {
             return Err(invalid("predictive request array length mismatch"));
         }
 
-        // 1. Check strict BIC multimodal regime-switch gate on complete continuous tasks
+        // 1. Check strict BIC multimodal regime-switch gate on complete continuous tasks within exact-N budget
+        // (keeps large-N VFE path strictly O(N M^2) with zero O(N^2)/O(N^3) preprocessing)
         if !req.binary
+            && n <= self.config.vfe_threshold
             && self.config.enable_bimodal_ftt_gate
             && req.x_ctx_mask.is_none()
             && req.x_query_mask.is_none()
@@ -1748,55 +1794,6 @@ impl RawPredictivePfn {
             rel_q[i] = v.clamp(0.15, 8.0);
         }
         (rel_c, rel_q)
-    }
-}
-
-/// Exact inverse standard normal CDF (Acklam's rational approximation, accuracy `< 1.2e-9`).
-fn probit(p: f64) -> f64 {
-    const A: [f64; 6] = [
-        -3.969_683_028_665_376e1,
-        2.209_460_984_245_205e2,
-        -2.759_285_104_469_687e2,
-        1.383_577_518_672_69e2,
-        -3.066_479_806_614_716e1,
-        2.506_628_277_459_239e0,
-    ];
-    const B: [f64; 5] = [
-        -5.447_609_879_822_406e1,
-        1.615_858_368_580_409e2,
-        -1.556_989_798_598_866e2,
-        6.680_131_188_771_972e1,
-        -1.328_068_155_288_572e1,
-    ];
-    const C: [f64; 6] = [
-        -7.784_894_002_430_293e-3,
-        -3.223_964_580_411_365e-1,
-        -2.400_758_277_161_838e0,
-        -2.549_732_539_343_734e0,
-        4.374_664_141_464_968e0,
-        2.938_163_982_698_783e0,
-    ];
-    const D: [f64; 4] = [
-        7.784_695_709_041_462e-3,
-        3.224_671_290_700_398e-1,
-        2.445_134_137_142_996e0,
-        3.754_408_661_907_416e0,
-    ];
-    let p_low = 0.02425;
-    let p_high = 1.0 - p_low;
-    if p < p_low {
-        let q = (-2.0 * p.ln()).sqrt();
-        (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
-            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
-    } else if p <= p_high {
-        let q = p - 0.5;
-        let r = q * q;
-        (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
-            / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
-    } else {
-        let q = (-2.0 * (1.0 - p).ln()).sqrt();
-        -(((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
-            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
     }
 }
 

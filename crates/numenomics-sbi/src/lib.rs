@@ -78,6 +78,7 @@ pub use pfn_v2::{
     FrozenPfnV2, HeavyTailMeasureOpEncoder, PosteriorCapability, PosteriorEstimateV2,
     PredictiveEstimateV2, PredictiveLawV2, RawPfnConfig, RawPredictivePfn, ScoreNewtonMesaFiber,
     VisiblePosteriorContext, VisiblePredictiveRequest, calibrate_split_conformal_tau,
+    exact_conformal_radius,
 };
 pub use prism::{
     ArBarLomaxConfig, ArBarLomaxHead, ChartMixtureRqs, ChartMixtureRqsConfig, ConditionedPrism,

@@ -9,6 +9,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{self, BufRead, Write};
+use std::sync::Arc;
 use std::time::Instant;
 
 use numenomics_core::rng::{PhaseDomain, Substream};
@@ -93,7 +94,8 @@ enum Request {
         seed: u64,
         #[serde(default)]
         loop_budget: Option<usize>,
-        session_id: String,
+        #[serde(default)]
+        session_id: Option<String>,
     },
     LogProbPosterior {
         session_id: String,
@@ -112,7 +114,8 @@ enum Request {
         x_query_mask: Option<Vec<Vec<f64>>>,
         n_draws: usize,
         seed: u64,
-        session_id: String,
+        #[serde(default)]
+        session_id: Option<String>,
     },
     LogProbPredictive {
         session_id: String,
@@ -123,7 +126,8 @@ enum Request {
 }
 
 struct TrackASession {
-    family_id: String,
+    /// Immutable `Arc` to the exact `FrozenPfnV2` weights that produced this conditioned state.
+    model: Arc<FrozenPfnV2>,
     mu_fiber: Vec<f64>,
     chol_fiber: Vec<f64>,
     log_det_l: f64,
@@ -158,13 +162,24 @@ impl<V> LruMap<V> {
         }
     }
 
-    fn get(&self, key: &str) -> Option<&V> {
+    fn remove(&mut self, key: &str) {
+        if self.entries.remove(key).is_some() {
+            self.order.retain(|k| k != key);
+        }
+    }
+
+    /// True LRU: promotes accessed key to most-recently-used position.
+    fn get_mut_lru(&mut self, key: &str) -> Option<&V> {
+        if self.entries.contains_key(key) {
+            self.order.retain(|k| k != key);
+            self.order.push_back(key.to_string());
+        }
         self.entries.get(key)
     }
 }
 
 struct WorkerState {
-    models: HashMap<String, FrozenPfnV2>,
+    models: HashMap<String, Arc<FrozenPfnV2>>,
     track_a_sessions: LruMap<TrackASession>,
     track_b_sessions: LruMap<PredictiveLawV2>,
     raw_pfn: RawPredictivePfn,
@@ -201,7 +216,7 @@ impl WorkerState {
                 model.validate().map_err(|e| e.to_string())?;
                 let theta_dim = model.theta_dim;
                 let checksum = model.weight_checksum.clone();
-                self.models.insert(family_id.clone(), model);
+                self.models.insert(family_id.clone(), Arc::new(model));
                 Ok(json!({
                     "ok": true,
                     "family_id": family_id,
@@ -264,25 +279,31 @@ impl WorkerState {
 
                 match mode.as_str() {
                     "frozen_flow" => {
-                        let model = self
-                            .models
-                            .get(&family_id)
-                            .ok_or_else(|| format!("no weights loaded for family '{family_id}'"))?;
+                        let model =
+                            self.models.get(&family_id).cloned().ok_or_else(|| {
+                                format!("no weights loaded for family '{family_id}'")
+                            })?;
                         let cond = model
                             .condition(&ctx, loop_budget)
                             .map_err(|e| e.to_string())?;
                         let est = cond.sample(n_draws, &mut rng).map_err(|e| e.to_string())?;
                         let base_tau = model.base_tau;
-                        self.track_a_sessions.insert(
-                            session_id.clone(),
-                            TrackASession {
-                                family_id,
-                                mu_fiber: cond.mu_fiber,
-                                chol_fiber: cond.chol_fiber,
-                                log_det_l: cond.log_det_l,
-                                ctx_vec: cond.ctx_vec,
-                            },
-                        );
+                        if let Some(sid) = session_id.clone() {
+                            let mu_fiber = cond.mu_fiber;
+                            let chol_fiber = cond.chol_fiber;
+                            let log_det_l = cond.log_det_l;
+                            let ctx_vec = cond.ctx_vec;
+                            self.track_a_sessions.insert(
+                                sid,
+                                TrackASession {
+                                    model: Arc::clone(&model),
+                                    mu_fiber,
+                                    chol_fiber,
+                                    log_det_l,
+                                    ctx_vec,
+                                },
+                            );
+                        }
                         let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
                         let loop_res: Option<Vec<Value>> = if est.loop_residuals.is_empty() {
                             None
@@ -308,6 +329,9 @@ impl WorkerState {
                         }))
                     }
                     "martingale" => {
+                        if let Some(sid) = session_id.as_deref() {
+                            self.track_a_sessions.remove(sid);
+                        }
                         let est = self
                             .martingale
                             .sample(&ctx, n_draws, &mut rng)
@@ -331,15 +355,12 @@ impl WorkerState {
             Request::LogProbPosterior { session_id, points } => {
                 let sess = self
                     .track_a_sessions
-                    .get(&session_id)
+                    .get_mut_lru(&session_id)
                     .ok_or_else(|| format!("unknown Track A session_id '{session_id}'"))?;
-                let model = self
-                    .models
-                    .get(&sess.family_id)
-                    .ok_or_else(|| format!("weights missing for family '{}'", sess.family_id))?;
                 let mut lqs = Vec::with_capacity(points.len());
                 for pt in &points {
-                    let lp = model
+                    let lp = sess
+                        .model
                         .log_prob_detached(
                             pt,
                             &sess.mu_fiber,
@@ -402,7 +423,9 @@ impl WorkerState {
                     .raw_pfn
                     .infer(&req_v, n_draws, &mut rng)
                     .map_err(|e| e.to_string())?;
-                self.track_b_sessions.insert(session_id.clone(), law);
+                if let Some(sid) = session_id.clone() {
+                    self.track_b_sessions.insert(sid, law);
+                }
                 let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 let cap_str = match est.capability {
                     PosteriorCapability::NormalizedPosterior => "normalized_posterior",
@@ -428,7 +451,7 @@ impl WorkerState {
             } => {
                 let law = self
                     .track_b_sessions
-                    .get(&session_id)
+                    .get_mut_lru(&session_id)
                     .ok_or_else(|| format!("unknown Track B session_id '{session_id}'"))?;
                 if marginal {
                     let mut rows = Vec::with_capacity(y_points.len());

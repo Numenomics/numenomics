@@ -162,9 +162,11 @@ impl BaggedMartingalePosterior {
             *last = 1.0;
         }
 
-        // 2. Online rank-1 Sherman-Morrison Martingale predictive rollouts + analytic truncation tail
+        // 2. Online rank-1 Sherman-Morrison Martingale predictive rollouts + exact analytic truncation tail:
+        // Since P_T already incorporates the T rollout observations (shrinking by n/(n+T)), the residual
+        // tail covariance from continuing the recurrence T -> inf is sigma^2 * P_T (no double shrinkage!).
         let t_steps = self.config.rollout_steps.min(2 * n).max(12);
-        let tail_scale = ((sigma2 * (eff_n / (eff_n + t_steps as f64))).max(1e-9)).sqrt();
+        let tail_scale = sigma2.max(1e-9).sqrt();
         let mut draws = Vec::with_capacity(n_draws * d);
 
         let mut p_mat = vec![0.0; d * d];

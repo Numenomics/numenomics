@@ -1,7 +1,7 @@
 //! H3+H7 Bounded-Tail Bijective Conditional Flow + Split-Conformal Calibration (`pfn_kernels::conformal_rank`) + `FrozenPfnV2`.
 
 use super::linalg::{
-    LayerNormWeights, LinearWeights, Result, invalid, quantile_sorted, silu, softplus,
+    LayerNormWeights, LinearWeights, Result, invalid, probit, quantile_sorted, silu, softplus,
     solve_lower_vec,
 };
 use super::measure_op::HeavyTailMeasureOpEncoder;
@@ -27,15 +27,45 @@ pub struct CouplingLayer {
 }
 
 impl CouplingLayer {
-    pub fn validate(&self, theta_dim: usize) -> Result<()> {
+    pub fn validate(&self, theta_dim: usize, d_ctx: usize) -> Result<()> {
         if self.mask.len() != theta_dim || self.q_orth.len() != theta_dim * theta_dim {
             return Err(invalid(
                 "coupling layer mask or orthogonal matrix shape mismatch",
             ));
         }
+        for &m in &self.mask {
+            if !((m - 0.0).abs() <= 1e-12 || (m - 1.0).abs() <= 1e-12) {
+                return Err(invalid(
+                    "coupling layer mask must be strictly binary {0, 1}",
+                ));
+            }
+        }
+        for i in 0..theta_dim {
+            for j in 0..=i {
+                let mut dot_ij = 0.0;
+                for k in 0..theta_dim {
+                    dot_ij += self.q_orth[k * theta_dim + i] * self.q_orth[k * theta_dim + j];
+                }
+                let expected = if i == j { 1.0 } else { 0.0 };
+                if !(dot_ij.is_finite() && (dot_ij - expected).abs() <= 1e-4) {
+                    return Err(invalid(
+                        "coupling layer orthogonal matrix failed Q^T Q == I check",
+                    ));
+                }
+            }
+        }
         self.fc0.validate()?;
         self.fc1.validate()?;
         self.fc2.validate()?;
+        if self.fc0.in_dim != theta_dim + d_ctx
+            || self.fc0.out_dim != self.fc1.in_dim
+            || self.fc1.out_dim != self.fc2.in_dim
+            || self.fc2.out_dim != 2 * theta_dim
+        {
+            return Err(invalid(
+                "coupling layer MLP dimensions do not form a valid chain",
+            ));
+        }
         Ok(())
     }
 }
@@ -61,7 +91,7 @@ impl BoundedTailBijectiveFlow {
             ));
         }
         for l in &self.layers {
-            l.validate(self.theta_dim)?;
+            l.validate(self.theta_dim, self.d_ctx)?;
         }
         Ok(())
     }
@@ -165,18 +195,17 @@ impl BoundedTailBijectiveFlow {
     }
 }
 
-/// H7 Exact 1-DOF Split-Conformal Gaussian Base Temperature wired directly to Lean-verified
-/// [`pfn_kernels::conformal_rank`].
+/// Exact exchangeable finite-sample split-conformal radius quantile wired directly to
+/// Lean-verified [`pfn_kernels::conformal_rank`].
 ///
-/// Given held-out calibration base magnitudes `abs_u = {|u_{ij}|}` (length `M = N_cal * d`),
-/// computes the exact exchangeable finite-sample `(1 - alpha)` order statistic via
-/// `pfn_kernels::conformal_rank(M, a_dyadic)` and blends with the 95%-winsorized RMS,
-/// clipped cleanly to `[0.85, 1.45]` (fixing mild overdispersion on large meta-training banks).
-pub fn calibrate_split_conformal_tau(abs_u: &[f64], alpha: f64) -> Result<f64> {
+/// Returns [`SbiError::InsufficientData`] when `conformal_rank(M, a) > M` (unreachable coverage).
+pub fn exact_conformal_radius(abs_u: &[f64], alpha: f64) -> Result<f64> {
     if abs_u.is_empty() {
-        return Ok(1.0);
+        return Err(SbiError::InsufficientData {
+            detail: "empty calibration set for conformal quantile".into(),
+        });
     }
-    if !(0.0 < alpha && alpha < 1.0) {
+    if !(0.0 < alpha && alpha < 1.0 && alpha.is_finite()) {
         return Err(invalid("conformal alpha must lie strictly in (0, 1)"));
     }
     let mut sorted: Vec<f64> = abs_u.iter().copied().map(f64::abs).collect();
@@ -188,17 +217,37 @@ pub fn calibrate_split_conformal_tau(abs_u: &[f64], alpha: f64) -> Result<f64> {
     sorted.sort_by(f64::total_cmp);
 
     let m = sorted.len();
-    // Convert alpha to dyadic numerator in [1, 2^24 - 1] for Anneal/Lean-verified `conformal_rank`!
     let a_dyadic =
-        ((alpha * (crate::pfn::DYADIC_M as f64)).round() as u64).clamp(1, crate::pfn::DYADIC_M - 1);
+        ((alpha * (crate::pfn::DYADIC_M as f64)).floor() as u64).clamp(1, crate::pfn::DYADIC_M - 1);
     let rank_1idx = pfn_kernels::conformal_rank(m as u64, a_dyadic);
     if rank_1idx == 0 {
         return Err(invalid("conformal_rank returned sentinel 0"));
     }
-    let idx = ((rank_1idx as usize).saturating_sub(1)).min(m - 1);
-    let q_conf = sorted[idx];
-    // For alpha = 0.10 (90% two-sided normal interval), Phi^{-1}(0.95) = 1.6448536269514722
-    let z_crit = 1.644_853_626_951_472_2;
+    let rank = rank_1idx as usize;
+    if rank > m {
+        return Err(SbiError::InsufficientData {
+            detail: format!(
+                "conformal coverage 1 - {alpha} requires rank {rank} > {m} calibration samples"
+            ),
+        });
+    }
+    Ok(sorted[rank - 1])
+}
+
+/// Regularized H7 Gaussian base temperature estimator anchored to [`exact_conformal_radius`].
+///
+/// Uses exact `probit(1 - alpha / 2)` for arbitrary `alpha in (0, 1)` and blends with the
+/// 95%-winsorized RMS, clipped to `[0.85, 1.45]`. For unclipped finite-sample distribution-free
+/// coverage guarantees, call [`exact_conformal_radius`] directly.
+pub fn calibrate_split_conformal_tau(abs_u: &[f64], alpha: f64) -> Result<f64> {
+    if abs_u.is_empty() {
+        return Ok(1.0);
+    }
+    let q_conf = exact_conformal_radius(abs_u, alpha)?;
+    let mut sorted: Vec<f64> = abs_u.iter().copied().map(f64::abs).collect();
+    sorted.sort_by(f64::total_cmp);
+    let m = sorted.len();
+    let z_crit = probit(1.0 - 0.5 * alpha).max(1e-6);
     let tau_q = q_conf / z_crit;
 
     let q95 = quantile_sorted(&sorted, 0.95);
@@ -289,16 +338,86 @@ impl FrozenPfnV2 {
         }
         if let Some(m) = &self.mesa {
             m.validate()?;
+            if m.p_dim != self.x_dim {
+                return Err(invalid("mesa.p_dim must match FrozenPfnV2.x_dim"));
+            }
         }
         self.encoder.validate()?;
         self.flow.validate()?;
+        let expected_obs = self.x_dim
+            + self.y_dim
+            + usize::from(self.mesa.is_some())
+            + if self.has_mask { self.x_dim } else { 0 }
+            + usize::from(self.has_group);
+        if self.encoder.obs_dim != expected_obs {
+            return Err(invalid(
+                "encoder.obs_dim does not match context feature layout",
+            ));
+        }
+        if self.encoder.d_ctx != self.flow.d_ctx || self.flow.theta_dim != self.theta_dim {
+            return Err(invalid("encoder/flow dimension mismatch in FrozenPfnV2"));
+        }
         if self.direct_head.is_none() && self.fallback_head.is_none() {
             return Err(invalid(
                 "FrozenPfnV2 requires either direct_head or fallback_head",
             ));
         }
-        if self.ood_mu.len() != 5 || self.ood_sd.len() != 5 {
-            return Err(invalid("FrozenPfnV2 ood_mu/ood_sd must have length 5"));
+        if let Some(dh) = &self.direct_head {
+            if self.mesa.is_none() || self.x_dim != self.theta_dim {
+                return Err(invalid(
+                    "direct_head requires mesa fiber with x_dim == theta_dim",
+                ));
+            }
+            dh.fuse_0.validate()?;
+            dh.fuse_1.validate()?;
+            dh.fuse_ln.validate()?;
+            dh.res_mu_0.validate()?;
+            dh.res_mu_1.validate()?;
+            if dh.fuse_0.in_dim != self.encoder.d_ctx + self.theta_dim
+                || dh.fuse_1.out_dim != self.flow.d_ctx
+                || dh.res_mu_0.in_dim != self.flow.d_ctx
+                || dh.res_mu_1.out_dim != self.theta_dim
+            {
+                return Err(invalid("direct_head layer dimensions mismatch"));
+            }
+        }
+        if let Some(fh) = &self.fallback_head {
+            fh.fuse_0.validate()?;
+            fh.fuse_1.validate()?;
+            fh.fuse_ln.validate()?;
+            fh.precond_0.validate()?;
+            fh.precond_1.validate()?;
+            let mesa_stats = if self.mesa.is_some() {
+                2 * self.x_dim + 1
+            } else {
+                0
+            };
+            let n_tril = self.theta_dim * (self.theta_dim + 1) / 2;
+            if fh.fuse_0.in_dim != self.encoder.d_ctx + mesa_stats
+                || fh.fuse_1.out_dim != self.flow.d_ctx
+                || fh.precond_0.in_dim != self.flow.d_ctx
+                || fh.precond_1.out_dim != self.theta_dim + n_tril
+            {
+                return Err(invalid("fallback_head layer dimensions mismatch"));
+            }
+        }
+        if self.theta_mean.len() != self.theta_dim
+            || self.theta_std.len() != self.theta_dim
+            || !self.theta_mean.iter().all(|v| v.is_finite())
+            || !self.theta_std.iter().all(|&v| v > 0.0 && v.is_finite())
+        {
+            return Err(invalid(
+                "theta_mean/theta_std must be finite with positive scales",
+            ));
+        }
+        if self.ood_mu.len() != 5
+            || self.ood_sd.len() != 5
+            || !self.ood_mu.iter().all(|v| v.is_finite())
+            || !self.ood_sd.iter().all(|&v| v > 0.0 && v.is_finite())
+        {
+            return Err(invalid(
+                "ood_mu/ood_sd must have length 5 with finite positive scales",
+            ));
         }
         Ok(())
     }
@@ -378,7 +497,7 @@ impl FrozenPfnV2 {
         }
         let c_enc = self.encoder.encode(&rows, n, None)?;
 
-        let (mu_fiber, chol_fiber, ctx_vec) =
+        let (mu_fiber, mut chol_fiber, ctx_vec) =
             if let (Some(dh), Some(ms)) = (&self.direct_head, &mesa_state) {
                 let mut fuse_in = Vec::with_capacity(c_enc.len() + self.theta_dim);
                 fuse_in.extend_from_slice(&c_enc);
@@ -458,10 +577,13 @@ impl FrozenPfnV2 {
                 return Err(invalid("inconsistent FrozenPfnV2 head configuration"));
             };
 
+        // Enforce ONE consistent positive diagonal floor across chol_fiber (used identically by sampling, solve, and log_det)
         let d = self.theta_dim;
         let mut log_det_l = 0.0;
         for i in 0..d {
-            log_det_l += chol_fiber[i * d + i].max(1e-7).ln();
+            let diag_clamped = chol_fiber[i * d + i].max(1e-7);
+            chol_fiber[i * d + i] = diag_clamped;
+            log_det_l += diag_clamped.ln();
         }
 
         // Zero-oracle OOD feature vector matching Python `_ood_feature_vec`
