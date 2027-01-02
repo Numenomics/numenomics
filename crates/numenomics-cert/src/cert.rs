@@ -1813,7 +1813,9 @@ pub struct CirculantGpWitness {
     pub whitened_var: VarId,
     /// Physical GP grid dimension `D`.
     pub latent_dim: DimId,
-    /// Fresh static circulant embedding dimension `M >= D` (`Size::Static(M)`).
+    /// Fresh static non-periodic circulant embedding dimension `M` (`Size::Static(M)`),
+    /// satisfying `M >= next_power_of_two(2 * (D - 1))` in 1D (or `M = M1 * M2` with
+    /// `M_k >= next_power_of_two(2 * (N_k - 1))` per axis in 2D).
     pub embed_dim: DimId,
     /// Concrete physical grid extent along axis 1 (`D` for 1D, `N1` for 2D; must be `>= 2`).
     pub grid_n1: u32,

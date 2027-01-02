@@ -1609,7 +1609,7 @@ fn is_data_stage_circulant_inputs(
                     };
                     match col_decl.size {
                         Size::Static(cols) => cols == if is_2d { 2 } else { 1 },
-                        Size::Dynamic(_) => true,
+                        Size::Dynamic(_) => false,
                     }
                 }
                 _ => false,

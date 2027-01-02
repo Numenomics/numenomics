@@ -484,9 +484,12 @@ impl CompiledDensity {
         h
     }
 
-    /// Returns any fail-closed circulant GP fault recorded during the last evaluation
-    /// (`NonPsdEmbedding` when fixed `M` loses PSD at sampled `(alpha, rho)`, or
-    /// `InvalidHyperparams` when `alpha <= 0` or `rho <= 0`).
+    /// Returns any fail-closed circulant GP fault recorded during the last evaluation:
+    /// - `Some(NonPsdEmbedding)` (flag `1`) when fixed `M` loses strict PSD at sampled `(alpha, rho)`;
+    /// - `Some(InvalidHyperparams)` (flag `2`) on finite hyperparameter kernel overflow (e.g. `alpha^2`
+    ///   overflowing `f64::MAX`, mapped to `FaultKind::DomainError`);
+    /// - `None` when `alpha <= 0`, `rho <= 0`, or non-finite inputs record flag `3` (`OutsideSupport`)
+    ///   or when evaluation succeeded cleanly (flag `0`).
     #[must_use]
     pub fn circulant_fault(
         &self,

@@ -2381,6 +2381,19 @@ impl<'a> EvalContext<'a> {
                                     ),
                                 });
                             }
+                            if (x_t.shape.as_slice() != [d] && x_t.shape.as_slice() != [d, 1])
+                                || x_vals.len() != d
+                            {
+                                return Err(Outcome::Fault {
+                                    site,
+                                    kind: FaultKind::DimensionMismatch,
+                                    message: format!(
+                                        "`{CIRCULANT_GP_WHITEN_KERNEL}` 1D inputs X must have shape [{d}] or [{d}, 1] (len {d}), got shape {:?} (len {})",
+                                        x_t.shape,
+                                        x_vals.len()
+                                    ),
+                                });
+                            }
                             if w_vals.len() != m1 {
                                 return Err(Outcome::Fault {
                                     site,
@@ -2409,6 +2422,20 @@ impl<'a> EvalContext<'a> {
                             let mut scratch = emb.make_scratch();
                             emb.forward_into(&w_vals, &mut f_out, &mut scratch);
                         } else {
+                            if x_t.shape.as_slice() != [d, 2]
+                                || d.checked_mul(2) != Some(x_vals.len())
+                            {
+                                return Err(Outcome::Fault {
+                                    site,
+                                    kind: FaultKind::DimensionMismatch,
+                                    message: format!(
+                                        "`{CIRCULANT_GP_WHITEN_KERNEL}` 2D inputs X must have shape [{d}, 2] (len {}), got shape {:?} (len {})",
+                                        d.saturating_mul(2),
+                                        x_t.shape,
+                                        x_vals.len()
+                                    ),
+                                });
+                            }
                             if w_vals.len() != m1.saturating_mul(m2) {
                                 return Err(Outcome::Fault {
                                     site,

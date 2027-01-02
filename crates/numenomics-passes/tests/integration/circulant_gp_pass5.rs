@@ -211,7 +211,7 @@ model lgcp_1d_sampled[N](x: real[N], y: int[N]) {
 
 fn poisson_lgcp_2d_sampled_src() -> &'static str {
     r"
-model lgcp_2d_sampled[N, D](x: real[N, D], y: int[N]) {
+model lgcp_2d_sampled[N, D = 2](x: real[N, D], y: int[N]) {
     beta0 ~ normal(0, 2)
     alpha: positive ~ half_normal(1.0)
     rho: positive ~ half_normal(1.0)
@@ -226,7 +226,7 @@ model lgcp_2d_sampled[N, D](x: real[N, D], y: int[N]) {
 
 fn poisson_lgcp_2d_fixed_src() -> &'static str {
     r"
-model lgcp_2d_fixed[N, D](x: real[N, D], y: int[N]) {
+model lgcp_2d_fixed[N, D = 2](x: real[N, D], y: int[N]) {
     beta0 ~ normal(0, 2)
     K = rbf(x, 0.7, 0.3) + diag(1e-6, N)
     f: real[N] ~ mv_normal(zeros(N), K)
@@ -859,6 +859,134 @@ model lgcp_param_period[N](x: real[N], y: int[N]) {
                 }
             ),
             "RefInterpreter must also return FaultKind::DomainError on alpha^2 overflow, got {ref_out:?}"
+        );
+    }
+}
+
+#[test]
+fn pass5_circulant_r2_rejects_rank2_dynamic_cols_and_1d_flattened_2d_inputs() {
+    use numenomics_model::{Dim, DimId, DimKind, Size};
+    let d = 32usize;
+    // Uniform flattened 2D rows: (0, 1), (2, 3), ..., (62, 63) — flattened 1D spacing is 1.0!
+    let flat_2d_coords: Vec<f64> = (0..(2 * d)).map(|i| i as f64).collect();
+    let ys = vec![2i64; d];
+
+    // 1. Discovery declines dynamic-column `x: real[N, D]` cleanly (never emits uncertifiable rewrite).
+    {
+        let dyn_src = r"
+model lgcp_dyn_cols[N, D](x: real[N, D], y: int[N]) {
+    beta0 ~ normal(0, 2)
+    K = rbf(x, 0.8, 0.25) + diag(1e-6, N)
+    f: real[N] ~ mv_normal(zeros(N), K)
+    plate i in N {
+        observe y[i] ~ poisson_log(beta0 + f[i])
+    }
+}
+";
+        let model = compile_source(dyn_src, &ModuleRegistry::new(), None).expect("compile");
+        let bound = BoundData::new()
+            .with_dim("N", d)
+            .with_dim("D", 2)
+            .with_reals("x", flat_2d_coords.clone())
+            .with_ints("y", ys.clone());
+        let plan = compile_plan_with_data(&model, CompileOptions::default(), &bound)
+            .expect("dynamic column dim D must cleanly decline Pass 5, not abort");
+        assert!(plan.circulant_gp_rewrites.is_empty());
+        assert!(
+            plan.circulant_gp_declines.iter().any(|dec| matches!(
+                dec.reason,
+                CirculantGpDeclineReason::NonBindableExpression { .. }
+            )),
+            "expected NonBindableExpression decline for dynamic-column X"
+        );
+    }
+
+    // 2. Construct a forged 1D plan whose `x` has shape `[32, 2]` with uniform flattened values
+    //    (0,1),(2,3),... — BOTH RefInterpreter AND ReducedPosterior::bind (lowering) MUST reject it!
+    {
+        let h = 1.0 / ((d - 1) as f64);
+        let xs_1d: Vec<f64> = (0..d).map(|i| (i as f64) * h).collect();
+        let valid_bound = BoundData::new()
+            .with_dim("N", d)
+            .with_reals("x", xs_1d)
+            .with_ints("y", ys.clone());
+        let model = compile_source(poisson_lgcp_1d_fixed_src(), &ModuleRegistry::new(), None)
+            .expect("compile");
+        let mut forged_plan =
+            compile_plan_with_data(&model, CompileOptions::default(), &valid_bound).expect("plan");
+        assert_eq!(forged_plan.circulant_gp_rewrites.len(), 1);
+        let cg = &forged_plan.circulant_gp_rewrites[0];
+        let col_dim = DimId(forged_plan.post_constrained.dims.len() as u32);
+        let col_decl = Dim {
+            id: col_dim,
+            name: "D".into(),
+            kind: DimKind::Set,
+            size: Size::Dynamic("D".into()),
+            span: SourceSpan::SYNTHETIC,
+        };
+        forged_plan.post_constrained.dims.push(col_decl);
+        forged_plan.model.dims = forged_plan.post_constrained.dims.clone();
+        let latent_dim = cg.latent_dim;
+        for v in &mut forged_plan.model.vars {
+            if v.name == "x" {
+                v.ty.dims = vec![latent_dim, col_dim];
+            }
+        }
+        for v in &mut forged_plan.post_constrained.data_vars {
+            if v.name == "x" {
+                v.ty.dims = vec![latent_dim, col_dim];
+            }
+        }
+
+        let forged_bound = BoundData::new()
+            .with_dim("N", d)
+            .with_dim("D", 2)
+            .with_reals("x", flat_2d_coords)
+            .with_ints("y", ys);
+
+        // 2a. Certified bind rejects tampered plan at TCB replay.
+        let tcb_bind_err = ReducedPosterior::bind(forged_plan.clone(), &forged_bound)
+            .expect_err("certified bind MUST reject forged [32, 2] 1D plan at TCB replay");
+        assert!(
+            tcb_bind_err.contains("certificate replay failed"),
+            "unexpected certified bind error: {tcb_bind_err}"
+        );
+
+        // 2b. Even if certificate replay is bypassed, runtime lowering (`calls.rs`) MUST
+        //     independently fail closed on `[32, 2]` in the 1D branch!
+        let mut uncertified_forged = forged_plan.clone();
+        uncertified_forged.circulant_gp_rewrites.clear();
+        uncertified_forged.pre_density = uncertified_forged.post_constrained.clone();
+        uncertified_forged.unconstrained = uncertified_forged
+            .post_constrained
+            .clone()
+            .into_unconstrained(uncertified_forged.bijectors.clone());
+        let bind_err = ReducedPosterior::bind(uncertified_forged, &forged_bound).expect_err(
+            "1D circulant lowering MUST reject [32, 2] X even if flattened coords are uniform",
+        );
+        assert!(
+            bind_err.contains("1D inputs X must have shape"),
+            "unexpected bind error: {bind_err}"
+        );
+
+        // RefInterpreter (`eval.rs`) MUST also fail closed with DimensionMismatch!
+        let post_model = density_to_model(&forged_plan.post_constrained, "forged_1d_2col");
+        let ref_data = bound_to_ref_data(&forged_bound);
+        let mut ref_params = ParamEnv::new();
+        ref_params.reals.insert("beta0".into(), vec![0.0]);
+        ref_params
+            .reals
+            .insert(cg.whitened_name.clone(), vec![0.0; cg.embed_m1]);
+        let ref_out = RefInterpreter::new(&post_model).eval_log_density(&ref_data, &ref_params);
+        assert!(
+            matches!(
+                ref_out,
+                Outcome::Fault {
+                    kind: FaultKind::DimensionMismatch,
+                    ..
+                }
+            ),
+            "RefInterpreter 1D branch MUST reject [32, 2] X with DimensionMismatch, got {ref_out:?}"
         );
     }
 }

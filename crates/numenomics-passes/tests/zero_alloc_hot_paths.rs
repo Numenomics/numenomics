@@ -1788,7 +1788,7 @@ model cgp_1d_sampled[N](x: real[N], y: int[N]) {
         (
             "2d_sampled",
             r"
-model cgp_2d_sampled[N, D](x: real[N, D], y: int[N]) {
+model cgp_2d_sampled[N, D = 2](x: real[N, D], y: int[N]) {
     beta0 ~ normal(0, 2)
     alpha: positive ~ half_normal(1.0)
     rho: positive ~ half_normal(1.0)

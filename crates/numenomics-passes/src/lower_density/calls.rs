@@ -382,6 +382,15 @@ impl LowerCtx<'_> {
                         "`{CIRCULANT_GP_WHITEN_KERNEL}` 1D bound grid D={d} does not match witness ({grid_n1}, {grid_n2})"
                     ));
                 }
+                if (x_t.shape.as_slice() != [d] && x_t.shape.as_slice() != [d, 1])
+                    || x_coords.len() != d
+                {
+                    return Err(format!(
+                        "`{CIRCULANT_GP_WHITEN_KERNEL}` 1D inputs X must have shape [{d}] or [{d}, 1] (len {d}), got shape {:?} (len {})",
+                        x_t.shape,
+                        x_coords.len()
+                    ));
+                }
                 let spacing = validate_uniform_grid_1d(&x_coords, cfg.grid_rtol, cfg.grid_atol)
                     .map_err(|e| format!("`{CIRCULANT_GP_WHITEN_KERNEL}`: {e}"))?;
                 if let (Some(ac), Some(rc)) = (alpha_const, rho_const) {
@@ -418,6 +427,14 @@ impl LowerCtx<'_> {
                     )?
                 }
             } else {
+                if x_t.shape.as_slice() != [d, 2] || d.checked_mul(2) != Some(x_coords.len()) {
+                    return Err(format!(
+                        "`{CIRCULANT_GP_WHITEN_KERNEL}` 2D inputs X must have shape [{d}, 2] (len {}), got shape {:?} (len {})",
+                        d.saturating_mul(2),
+                        x_t.shape,
+                        x_coords.len()
+                    ));
+                }
                 let (n1, n2, hx, hy) =
                     detect_uniform_grid_2d_row_major(&x_coords, cfg.grid_rtol, cfg.grid_atol)
                         .map_err(|e| format!("`{CIRCULANT_GP_WHITEN_KERNEL}`: {e}"))?;

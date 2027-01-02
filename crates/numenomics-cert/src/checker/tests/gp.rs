@@ -1927,7 +1927,7 @@ fn circulant_gp_tcb_accepts_valid_and_rejects_mutants() {
         }
         let mut m_post = post.clone();
         m_post.exprs = m_pre.exprs.clone();
-        let mut mw = w;
+        let mut mw = w.clone();
         mw.kernel = GpKernel::Periodic;
         mw.prior_covariance = new_cov;
         mw.period_expr = Some(param_period);
@@ -1935,5 +1935,44 @@ fn circulant_gp_tcb_accepts_valid_and_rejects_mutants() {
             verify_certificate(&m_pre, &m_post, &seal(&m_pre, &m_post, mw)),
             Err(CertError::InvalidCirculantGp(_))
         ));
+    }
+
+    // 14. Rank-2 dynamic-column `x: real[N, D]` (`D` dynamic) MUST be rejected by TCB for 1D witness!
+    {
+        use numenomics_model::{Dim, DimId, DimKind};
+        let mut m_pre = pre.clone();
+        let mut m_post = post.clone();
+        let dyn_col_dim = DimId(99);
+        let dyn_decl = Dim {
+            id: dyn_col_dim,
+            name: "D".into(),
+            kind: DimKind::Set,
+            size: Size::Dynamic("D".into()),
+            span: SourceSpan::SYNTHETIC,
+        };
+        m_pre.dims.push(dyn_decl.clone());
+        m_post.dims.insert(1, dyn_decl);
+        m_pre.data_vars[0].ty.dims = vec![w.latent_dim, dyn_col_dim];
+        m_post.data_vars[0].ty.dims = vec![w.latent_dim, dyn_col_dim];
+        assert!(matches!(
+            verify_certificate(&m_pre, &m_post, &seal(&m_pre, &m_post, w)),
+            Err(CertError::InvalidCirculantGp(_))
+        ));
+    }
+
+    // 15. Malformed 0-arg `MapOp::Exp` MUST NOT be classified positive by TCB!
+    {
+        let mut m_pre = pre;
+        let bad_exp = m_pre.exprs.push(
+            ExprKind::Map {
+                op: MapOp::Exp,
+                args: Vec::new(),
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        assert!(
+            !crate::is_circulant_positive_expr(&m_pre, bad_exp),
+            "0-arg MapOp::Exp must never be classified algebraically positive"
+        );
     }
 }

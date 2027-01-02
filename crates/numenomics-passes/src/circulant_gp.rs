@@ -1301,11 +1301,11 @@ fn resolve_data_inputs<'a>(
             let n_cols = match dv.ty.dims.as_slice() {
                 [d0] if *d0 == latent_dim => 1usize,
                 [d0, d1] if *d0 == latent_dim => {
-                    let (_, cols) = resolve_density_dim(d, *d1, data)?;
-                    if cols != 1 && cols != 2 {
-                        return None;
+                    let col_decl = d.dims.iter().find(|decl| decl.id == *d1)?;
+                    match col_decl.size {
+                        Size::Static(cols) if cols == 1 || cols == 2 => cols,
+                        _ => return None,
                     }
-                    cols
                 }
                 _ => return None,
             };

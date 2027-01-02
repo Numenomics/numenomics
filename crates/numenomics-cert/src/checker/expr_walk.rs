@@ -798,17 +798,19 @@ fn classify_positivity(
         }
         ExprKind::Gather { source, .. } => classify_positivity(d, *source, visited, depth + 1),
         ExprKind::Map { op, args } => match op {
-            MapOp::Exp | MapOp::Softplus | MapOp::Log1pExp | MapOp::Sigmoid => (true, true),
-            MapOp::Expand(_) => args.first().map_or((false, false), |&a| {
-                classify_positivity(d, a, visited, depth + 1)
-            }),
-            MapOp::Square => args.first().map_or((false, false), |&a| {
-                let (pos, _) = classify_positivity(d, a, visited, depth + 1);
+            MapOp::Exp | MapOp::Softplus | MapOp::Log1pExp | MapOp::Sigmoid if args.len() == 1 => {
+                (true, true)
+            }
+            MapOp::Expand(_) if args.len() == 1 => {
+                classify_positivity(d, args[0], visited, depth + 1)
+            }
+            MapOp::Square if args.len() == 1 => {
+                let (pos, _) = classify_positivity(d, args[0], visited, depth + 1);
                 (pos, true)
-            }),
-            MapOp::Abs | MapOp::Relu => (false, true),
-            MapOp::Sqrt | MapOp::Inv => args.first().map_or((false, false), |&a| {
-                let (pos, nonneg) = classify_positivity(d, a, visited, depth + 1);
+            }
+            MapOp::Abs | MapOp::Relu if args.len() == 1 => (false, true),
+            MapOp::Sqrt | MapOp::Inv if args.len() == 1 => {
+                let (pos, nonneg) = classify_positivity(d, args[0], visited, depth + 1);
                 (
                     pos,
                     if matches!(op, MapOp::Sqrt) {
@@ -817,7 +819,7 @@ fn classify_positivity(
                         pos
                     },
                 )
-            }),
+            }
             MapOp::Add if args.len() == 2 => {
                 let (pa, na) = classify_positivity(d, args[0], visited, depth + 1);
                 let (pb, nb) = classify_positivity(d, args[1], visited, depth + 1);
