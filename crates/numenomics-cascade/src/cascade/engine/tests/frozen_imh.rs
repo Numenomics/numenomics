@@ -1419,3 +1419,223 @@ fn frozen_student_imh_skew_t_regression_zero_extra_evals_and_clean_declines() {
         );
     }
 }
+
+#[test]
+fn frozen_student_imh_rejects_symmetric_tied_weight_missed_mode_mixture() {
+    use std::sync::Mutex;
+
+    use crate::cascade::engine::frozen_imh::eval_frozen_imh_pilot;
+    use crate::cascade::plan::BudgetedTarget;
+    use crate::target::FnTarget;
+
+    // Constant-offset missed-mode mixture `pi(x) = 0.5 * q(x) + 0.5 * q_far(x)`: every draw from
+    // the symmetric proposal `q` yields exact constant tied log-weights `lws[i] == ln(0.5)`
+    // (`rel_ess == 1.0`, `imh_accept == 1.0`, tied PSIS `k_hat = +inf`). With
+    // `allow_flat_tied_khat = false`, the symmetric pilot MUST be rejected!
+    let d = 4_usize;
+    let mut chol = vec![0.0_f64; d * d];
+    for i in 0..d {
+        chol[i * d + i] = 1.0;
+    }
+    let q_comp = StudentTComponent::new(vec![0.0; d], chol, 3.0).unwrap();
+    let q_mix = StudentTMixture::new(vec![q_comp], &[1.0]).unwrap();
+    // Pre-record exact `lq` values produced by `eval_frozen_imh_pilot`'s RNG stream so `lp - lq`
+    // is bit-identically `ln(0.5)` (zero 1-ULP `dot(z,z)/w` vs `dot(u,u)` jitter).
+    let mut pre_rng = sampling::stream(42, PhaseDomain::Pilot, 98, StreamTag::Proposal, 0);
+    let mut pre_buf = vec![0.0_f64; d];
+    let exact_lqs: Vec<f64> = (0..96)
+        .map(|_| q_mix.sample_with_log_density_into(&mut pre_rng, &mut pre_buf))
+        .collect();
+    let idx = Mutex::new(0_usize);
+    let lqs_lp = exact_lqs.clone();
+    let missed_mode_target = FnTarget::new(
+        d,
+        move |_x: &[f64]| {
+            let mut k = idx.lock().unwrap();
+            let lq = lqs_lp[*k % lqs_lp.len()];
+            *k += 1;
+            // Exact constant-offset unnormalized log-density (e.g. `log(0.5 q + 0.5 q_far) - ln 0.5`):
+            // `lp - lq == 0.0` bit-identically across all 96 draws -> tied PSIS `k_hat = +inf`.
+            lq
+        },
+        move |_x: &[f64], g: &mut [f64]| {
+            g.fill(0.0);
+            0.0
+        },
+    );
+    let budget = EvalBudget::new(u64::MAX);
+    let guard = BudgetedTarget::new(&missed_mode_target, &budget, u64::MAX, u64::MAX, None);
+    let mut rng = sampling::stream(42, PhaseDomain::Pilot, 98, StreamTag::Proposal, 0);
+    let sym_pilot = eval_frozen_imh_pilot(&q_mix, &guard, &mut rng, false)
+        .expect("pilot should produce metrics");
+    assert!((sym_pilot.rel_ess - 1.0).abs() < 1e-12);
+    assert!((sym_pilot.imh_accept - 1.0).abs() < 1e-12);
+    assert!(
+        !sym_pilot.k_hat.is_finite(),
+        "expected tied-weight infinite k_hat, got {}",
+        sym_pilot.k_hat
+    );
+    assert!(
+        !sym_pilot.admitted,
+        "symmetric missed-mode constant-offset mixture MUST be rejected (no flat-weight bypass)"
+    );
+    // Contrast: with `allow_flat_tied_khat = true` (only enabled for gradient-validated Skew-t),
+    // the flat-weight guard admits the exact-match pilot.
+    let mut rng2 = sampling::stream(42, PhaseDomain::Pilot, 98, StreamTag::Proposal, 0);
+    let validated_pilot = eval_frozen_imh_pilot(&q_mix, &guard, &mut rng2, true)
+        .expect("pilot should produce metrics");
+    assert!(validated_pilot.admitted);
+}
+
+#[test]
+fn frozen_student_imh_skew_t_zero_extra_evals_exact_budget_and_trap_shape_rejects() {
+    use crate::cascade::engine::frozen_imh::try_admit_frozen_student_imh;
+    use crate::cascade::engine::scout::DiscoveredBasin;
+    use crate::target::FnTarget;
+
+    // 1. Near-optimal symmetric 4D Student-t_3: `try_admit_frozen_student_imh` hits the
+    //    `sym_near_optimal` fast path and spends EXACTLY `16 (probe) + 12 (grad gate) + 96 (pilot) = 124`
+    //    evaluations — ZERO Skew-t cubic-fit (33), mid-field grad (16), or 2nd-pilot (96) evals!
+    let d = 4_usize;
+    let nu = 3.0_f64;
+    let sym_t = FnTarget::new(
+        d,
+        move |x: &[f64]| {
+            let r2: f64 = x.iter().map(|v| v * v).sum();
+            -0.5 * (nu + d as f64) * (r2 / nu).ln_1p()
+        },
+        move |x: &[f64], g: &mut [f64]| {
+            let r2: f64 = x.iter().map(|v| v * v).sum();
+            let factor = -(nu + d as f64) / (nu + r2);
+            for (gi, &xi) in g.iter_mut().zip(x) {
+                *gi = factor * xi;
+            }
+            -0.5 * (nu + d as f64) * (r2 / nu).ln_1p()
+        },
+    );
+    let lap_s = (nu / (nu + d as f64)).sqrt();
+    let mut lap_chol = vec![0.0_f64; d * d];
+    for i in 0..d {
+        lap_chol[i * d + i] = lap_s;
+    }
+    let basin = DiscoveredBasin {
+        mode: vec![0.0; d],
+        mode_lp: 0.0,
+        diag_scale: vec![lap_s; d],
+        local_chol: Some(lap_chol),
+        elbo: 0.0,
+        weight: 1.0,
+        hit_count: 1,
+        converged: true,
+    };
+    let budget_sym = EvalBudget::new(u64::MAX);
+    let plan = try_admit_frozen_student_imh(
+        &sym_t,
+        &[basin],
+        None,
+        &budget_sym,
+        u64::MAX,
+        None,
+        42,
+        false,
+    )
+    .expect("symmetric 4D t_3 must be admitted");
+    assert!(!plan.skew_tilted);
+    assert_eq!(
+        budget_sym.used(),
+        124,
+        "expected exactly 124 evals (16 probe + 12 grad gate + 96 sym pilot, 0 Skew-t evals), used {}",
+        budget_sym.used()
+    );
+
+    // 2. High-dimension skewed unimodal (`d = 10 > MAX_SKEW_FIT_DIM = 8`): declines right after
+    //    `probe_affine_radial_score` (`<= 32` evals, zero asymmetry/cubic/pilot evals).
+    let d10 = 10_usize;
+    let alpha = 2.0_f64;
+    let lg10 = FnTarget::new(
+        d10,
+        move |x: &[f64]| x.iter().map(|&xi| alpha * xi - xi.exp()).sum(),
+        move |x: &[f64], g: &mut [f64]| {
+            let mut lp = 0.0;
+            for (gi, &xi) in g.iter_mut().zip(x) {
+                let ex = xi.exp();
+                lp += alpha * xi - ex;
+                *gi = alpha - ex;
+            }
+            lp
+        },
+    );
+    let s10 = 1.0 / alpha.sqrt();
+    let mut chol10 = vec![0.0_f64; d10 * d10];
+    for i in 0..d10 {
+        chol10[i * d10 + i] = s10;
+    }
+    let basin10 = DiscoveredBasin {
+        mode: vec![alpha.ln(); d10],
+        mode_lp: (d10 as f64) * (alpha * alpha.ln() - alpha),
+        diag_scale: vec![s10; d10],
+        local_chol: Some(chol10),
+        elbo: 0.0,
+        weight: 1.0,
+        hit_count: 1,
+        converged: true,
+    };
+    let budget_10 = EvalBudget::new(u64::MAX);
+    assert!(
+        try_admit_frozen_student_imh(
+            &lg10,
+            &[basin10],
+            None,
+            &budget_10,
+            u64::MAX,
+            None,
+            42,
+            false,
+        )
+        .is_none()
+    );
+    assert!(
+        budget_10.used() <= 32,
+        "d=10 > 8 must decline immediately after radial probe (<= 32 evals), used {}",
+        budget_10.used()
+    );
+
+    // 3. Strongly curved 2D Rosenbrock (`b = 25`): rejected cleanly by the tilted mid-field
+    //    gradient-residual shape gate before admitting `FrozenStudentImh`.
+    let b_rosen = 25.0_f64;
+    let rosen2d = FnTarget::new(
+        2,
+        move |x: &[f64]| -0.5 * (x[0] - 1.0).powi(2) - 0.5 * b_rosen * (x[1] - x[0] * x[0]).powi(2),
+        move |x: &[f64], g: &mut [f64]| {
+            let r = x[1] - x[0] * x[0];
+            g[0] = -(x[0] - 1.0) + 2.0 * b_rosen * r * x[0];
+            g[1] = -b_rosen * r;
+            -0.5 * (x[0] - 1.0).powi(2) - 0.5 * b_rosen * r * r
+        },
+    );
+    let rosen_basin = DiscoveredBasin {
+        mode: vec![1.0, 1.0],
+        mode_lp: 0.0,
+        diag_scale: vec![1.0, 0.2],
+        local_chol: Some(vec![1.0, 0.0, 2.0, 0.2]),
+        elbo: 0.0,
+        weight: 1.0,
+        hit_count: 1,
+        converged: true,
+    };
+    let budget_rosen = EvalBudget::new(u64::MAX);
+    assert!(
+        try_admit_frozen_student_imh(
+            &rosen2d,
+            &[rosen_basin],
+            None,
+            &budget_rosen,
+            u64::MAX,
+            None,
+            42,
+            false,
+        )
+        .is_none(),
+        "curved 2D Rosenbrock (b=25) must be declined by Skew-t shape/pilot gates"
+    );
+}

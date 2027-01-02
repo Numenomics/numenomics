@@ -82,15 +82,24 @@ const FROZEN_IMH_SKEW_NEAR_OPT_ACCEPT: f64 = 0.85;
 /// Minimum relative held-out ESS improvement multiplier required to adopt Skew-`t` Edgeworth
 /// over an already-admitted symmetric Student-`t` proposal (`1.05` = +5%).
 const FROZEN_IMH_SKEW_MIN_ESS_GAIN: f64 = 1.05;
+/// Maximum whitened gradient residual `||L^T (grad_pi - grad_q_skew)|| / ||L^T grad_q_skew||`
+/// admitted for tilted Skew-`t` proposals at mid-field shell `r = 1.0` (`<= 0.37` on skewed
+/// log-Gamma / Skew-Normal; `>= 1.02` on funnel / curved banana traps).
+const FROZEN_IMH_SKEW_MIDFIELD_MAX_RES_R1: f64 = 0.75;
+/// Maximum whitened gradient residual admitted for tilted Skew-`t` proposals at mid-field shell
+/// `r = 1.5` (`<= 0.88` on skewed log-Gamma / Skew-Normal; `>= 4.17` on funnel / banana traps).
+const FROZEN_IMH_SKEW_MIDFIELD_MAX_RES_R15: f64 = 1.25;
+/// Maximum gradient evaluations spent by [`passes_skew_midfield_grad_check`] (`2 * min(d, 4) + 8`).
+const FROZEN_IMH_SKEW_MIDFIELD_MAX_EVALS: usize = 16;
 
 /// Held-out pilot diagnostics for a candidate [`StudentTMixture`] proposal.
-struct PilotMetrics {
-    rel_ess: f64,
-    imh_accept: f64,
-    max_lw_excess: f64,
-    k_hat: f64,
-    admitted: bool,
-    all_finite: bool,
+pub(super) struct PilotMetrics {
+    pub(super) rel_ess: f64,
+    pub(super) imh_accept: f64,
+    pub(super) max_lw_excess: f64,
+    pub(super) k_hat: f64,
+    pub(super) admitted: bool,
+    pub(super) all_finite: bool,
 }
 
 /// Compute the exact local inverse-Hessian lower Cholesky factor `L` (`L L^T = (-H)^{-1}`) at
@@ -276,13 +285,107 @@ fn passes_heavy_tail_grad_residual_gate(
     true
 }
 
+/// Mid-field tilted gradient-residual shape check for unimodal Skew-`t` Edgeworth proposals.
+///
+/// Evaluates `||L^T (grad_pi(x) - grad_q(x))|| / ||L^T grad_q(x)||` at `x = center + r * L u`
+/// along `+/- e_k` (`k < min(d, 4)`) and 4 random unit directions at `r = 1.0` (must be
+/// `<= FROZEN_IMH_SKEW_MIDFIELD_MAX_RES_R1`) plus 4 random unit directions at `r = 1.5` (must be
+/// `<= FROZEN_IMH_SKEW_MIDFIELD_MAX_RES_R15`). Costs at most `16` gradient evaluations, charged
+/// cleanly through `guard`, and rejects curved bananas, funnels, and severely non-elliptical traps
+/// before the Skew-`t` pilot runs.
+fn passes_skew_midfield_grad_check(
+    guard: &BudgetedTarget<'_>,
+    tilted_proposal: &StudentTMixture,
+    seed: u64,
+) -> bool {
+    let comp = &tilted_proposal.components()[0];
+    let d = comp.center.len();
+    let center = &comp.center;
+    let chol = &comp.chol;
+
+    let mut rng = sampling::stream(seed, PhaseDomain::Pilot, 91, StreamTag::Proposal, 0);
+    let mut rand_dirs: Vec<Vec<f64>> = Vec::with_capacity(4);
+    for _ in 0..4 {
+        let u = sampling::std_normal_vec(&mut rng, d);
+        let nrm = simd::dot(&u, &u).sqrt();
+        if nrm.is_finite() && nrm > 1e-12 {
+            rand_dirs.push(u.into_iter().map(|v| v / nrm).collect());
+        }
+    }
+
+    let mut grad_pi = vec![0.0_f64; d];
+    let mut valid_pts = 0_usize;
+    let mut check_point = |unit: &[f64], radius: f64, max_res: f64| -> bool {
+        if guard.exhausted() {
+            return false;
+        }
+        let dir = crate::linalg::mul_lower(chol, d, unit);
+        let x: Vec<f64> = center
+            .iter()
+            .zip(dir)
+            .map(|(m, v)| m + radius * v)
+            .collect();
+        let lp_pi = guard.log_density_grad(&x, &mut grad_pi);
+        if guard.exhausted() || !lp_pi.is_finite() || grad_pi.iter().any(|v| !v.is_finite()) {
+            return false;
+        }
+        let (lp_q, grad_q) = tilted_proposal.log_density_grad(&x);
+        if !lp_q.is_finite() || grad_q.iter().any(|v| !v.is_finite()) {
+            return false;
+        }
+        let diff: Vec<f64> = grad_pi.iter().zip(&grad_q).map(|(a, b)| a - b).collect();
+        let lt_diff = crate::linalg::mul_lower_t(chol, d, &diff);
+        let lt_q = crate::linalg::mul_lower_t(chol, d, &grad_q);
+        let num = simd::dot(&lt_diff, &lt_diff).sqrt();
+        let den = simd::dot(&lt_q, &lt_q).sqrt();
+        if !num.is_finite() || !den.is_finite() {
+            return false;
+        }
+        if den <= 1e-12 {
+            return num <= 1e-6;
+        }
+        valid_pts += 1;
+        (num / den) <= max_res
+    };
+
+    let n_axes = d.min(4);
+    for k in 0..n_axes {
+        let idx = (k * d) / n_axes;
+        let mut e_pos = vec![0.0_f64; d];
+        e_pos[idx] = 1.0;
+        if !check_point(&e_pos, 1.0, FROZEN_IMH_SKEW_MIDFIELD_MAX_RES_R1) {
+            return false;
+        }
+        e_pos[idx] = -1.0;
+        if !check_point(&e_pos, 1.0, FROZEN_IMH_SKEW_MIDFIELD_MAX_RES_R1) {
+            return false;
+        }
+    }
+    for unit in &rand_dirs {
+        if !check_point(unit, 1.0, FROZEN_IMH_SKEW_MIDFIELD_MAX_RES_R1) {
+            return false;
+        }
+        if !check_point(unit, 1.5, FROZEN_IMH_SKEW_MIDFIELD_MAX_RES_R15) {
+            return false;
+        }
+    }
+    valid_pts >= 2
+}
+
 /// Evaluate a frozen candidate proposal on `FROZEN_IMH_PILOT_DRAWS` independent draws from
 /// `pilot_rng` under `pilot_guard`.
+///
+/// `allow_flat_tied_khat` MUST be `false` for all symmetric or unvalidated proposals so constant
+/// tied log-weights (e.g. a symmetric proposal covering only one mode of a mixture) are never
+/// bypassed. It may be `true` ONLY for gradient-validated Skew-`t` Edgeworth proposals whose
+/// `O(u^5)` mode-jet match can cluster top weights tightly enough (`max_w_ratio <= 1.5`,
+/// `rel_ess >= 0.95`, `imh_accept >= 0.90`) to trigger a scale-invariant GPD `k_hat` singularity.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn eval_frozen_imh_pilot(
+pub(super) fn eval_frozen_imh_pilot(
     proposal: &StudentTMixture,
     pilot_guard: &BudgetedTarget<'_>,
     pilot_rng: &mut numenomics_core::rng::Substream,
+    allow_flat_tied_khat: bool,
 ) -> Option<PilotMetrics> {
     let d = proposal.components()[0].center.len();
     let mut x_buf = vec![0.0_f64; d];
@@ -332,13 +435,15 @@ fn eval_frozen_imh_pilot(
         FROZEN_IMH_MIN_ACCEPT_MILLI,
         u32::from(pilot_guard.exhausted()),
     ) == 1;
-    // When a proposal matches `pi` to O(u^5) around the mode (e.g. Skew-`t` Edgeworth), the
-    // top tail of `lws` can cluster tightly within a few hundredths of a nat (`max_w_ratio <= 1.5`,
-    // `rel_ess >= 0.95`, `imh_accept >= 0.90`), triggering scale-invariant GPD `k_hat` blowup on
-    // near-constant weights. Guard against rejecting near-exact flat-weight proposals on that
-    // GPD singularity.
-    let flat_near_exact_weights =
-        rel_ess >= 0.95 && imh_accept >= 0.90 && max_w_ratio.is_finite() && max_w_ratio <= 1.5;
+    // Scoped strictly to gradient-validated Skew-`t` Edgeworth proposals (`allow_flat_tied_khat`):
+    // an `O(u^5)` mode-jet match can cluster the top tail of `lws` within a few hundredths of a
+    // nat (`max_w_ratio <= 1.5`, `rel_ess >= 0.95`, `imh_accept >= 0.90`), triggering scale-invariant
+    // GPD `k_hat` blowup on near-constant weights. Never enabled for symmetric proposals.
+    let flat_near_exact_weights = allow_flat_tied_khat
+        && rel_ess >= 0.95
+        && imh_accept >= 0.90
+        && max_w_ratio.is_finite()
+        && max_w_ratio <= 1.5;
     let k_hat_ok = lws.len() < 25
         || flat_near_exact_weights
         || (k_hat.is_finite() && k_hat <= FROZEN_IMH_MAX_PILOT_KHAT);
@@ -584,9 +689,13 @@ pub(super) fn try_admit_frozen_student_imh(
             }
             // Conservative unimodal light-tailed Skew-`t` Edgeworth candidate (`1 <= d <= 8`):
             // require a certified Laplace factor, adequate remaining warmup budget, and an
-            // immediate 4-eval antipodal asymmetry prescreen so symmetric light-tailed targets
-            // (e.g. hyperbolic, high-nu t) decline in 4 scalar evals without fitting a cubic tensor.
-            let skew_eval_need = (2 * d * d + 1 + 2 * FROZEN_IMH_PILOT_DRAWS + 256) as u64;
+            // immediate 6-eval antipodal asymmetry prescreen so symmetric light-tailed targets
+            // (e.g. hyperbolic, high-nu t) decline in 6 scalar evals without fitting a cubic tensor.
+            let skew_eval_need = (2 * d * d
+                + 1
+                + FROZEN_IMH_SKEW_MIDFIELD_MAX_EVALS
+                + 2 * FROZEN_IMH_PILOT_DRAWS
+                + 256) as u64;
             if j == 0
                 && valid.len() == 1
                 && !has_symmetric_orbit
@@ -1021,7 +1130,9 @@ pub(super) fn try_admit_frozen_student_imh(
     }
     let pilot_guard = BudgetedTarget::new(target, budget, warm_stop, u64::MAX, warm_deadline);
     let mut pilot_rng = sampling::stream(seed, PhaseDomain::Pilot, 98, StreamTag::Proposal, 0);
-    let sym_pilot = eval_frozen_imh_pilot(&proposal, &pilot_guard, &mut pilot_rng)?;
+    // Symmetric proposals NEVER use the flat-weight `k_hat` bypass so missed-mode constant-offset
+    // mixtures (`lws == ln c` -> tied PSIS `k_hat = +inf`) are always rejected.
+    let sym_pilot = eval_frozen_imh_pilot(&proposal, &pilot_guard, &mut pilot_rng, false)?;
     pilot_guard.flush();
 
     // Fast path: when symmetric Student-`t` passed the gradient gate and is already near-optimal,
@@ -1052,14 +1163,16 @@ pub(super) fn try_admit_frozen_student_imh(
 
     // 3b. Self-gated Wang–Boyer–Genton 3rd-order Skew-`t` Edgeworth upgrade (`1 <= d <= 8`,
     //     unimodal single component, symmetric pilot NOT already near-optimal). Fit the whitened
-    //     cubic tensor under the warmup budget guard (reusing any tilt already fitted in Step 2b)
-    //     and validate on a strictly held-out fresh pilot split (independent substream 99); adopt
-    //     ONLY if it passes all admission gates and improves held-out `rel_ess` meaningfully (or
-    //     rescues a declined heavy-tail pilot).
-    let fit_cost = if prefitted_skew_proposal.is_some() {
+    //     cubic tensor under the warmup budget guard (reusing any tilt already fitted in Step 2b),
+    //     validate the tilted proposal with a mid-field gradient-residual check when not already
+    //     gradient-validated in Step 2b, and evaluate on a strictly held-out fresh pilot split
+    //     (independent substream 99). Adopt ONLY if it passes all admission gates and improves
+    //     held-out `rel_ess` meaningfully (or rescues a declined heavy-tail pilot).
+    let already_grad_validated = prefitted_skew_proposal.is_some();
+    let fit_cost = if already_grad_validated {
         0
     } else {
-        2 * d * d + 1
+        2 * d * d + 1 + FROZEN_IMH_SKEW_MIDFIELD_MAX_EVALS
     };
     let skew_eval_need = (fit_cost + FROZEN_IMH_PILOT_DRAWS + 128) as u64;
     let skew_eligible = d <= MAX_SKEW_FIT_DIM
@@ -1096,37 +1209,55 @@ pub(super) fn try_admit_frozen_student_imh(
             }
         };
         if let Some(tilted_proposal) = maybe_tilted_proposal {
-            let skew_pilot_guard =
-                BudgetedTarget::new(target, budget, warm_stop, u64::MAX, warm_deadline);
-            let mut skew_rng =
-                sampling::stream(seed, PhaseDomain::Pilot, 99, StreamTag::Proposal, 0);
-            let maybe_skew_pilot =
-                eval_frozen_imh_pilot(&tilted_proposal, &skew_pilot_guard, &mut skew_rng);
-            skew_pilot_guard.flush();
-            if let Some(skew_pilot) = maybe_skew_pilot {
-                let ess_improved = skew_pilot.rel_ess.is_finite()
-                    && skew_pilot.rel_ess > sym_pilot.rel_ess * FROZEN_IMH_SKEW_MIN_ESS_GAIN;
-                let sym_usable = sym_passed_grad_gate && sym_pilot.admitted;
-                let adopt_skew = if light_tail_unimodal_skew {
-                    skew_pilot.admitted && ess_improved
-                } else {
-                    (skew_pilot.admitted || (forced && skew_pilot.all_finite))
-                        && (!sym_usable || ess_improved)
-                };
-                if adopt_skew {
-                    return Some(FrozenImhPlan {
-                        proposal: tilted_proposal,
-                        rescue_chols,
-                        rescue_weights,
-                        fallback_center,
-                        nu_hat,
-                        nu_cons: min_nu_cons,
-                        pilot_rel_ess: skew_pilot.rel_ess,
-                        pilot_imh_accept: skew_pilot.imh_accept,
-                        pilot_max_lw_excess: skew_pilot.max_lw_excess,
-                        pilot_k_hat: skew_pilot.k_hat,
-                        skew_tilted: true,
-                    });
+            let skew_grad_validated = if already_grad_validated {
+                true
+            } else if forced {
+                false
+            } else {
+                let skew_grad_guard =
+                    BudgetedTarget::new(target, budget, warm_stop, u64::MAX, warm_deadline);
+                let ok = passes_skew_midfield_grad_check(&skew_grad_guard, &tilted_proposal, seed);
+                let grad_exhausted = skew_grad_guard.exhausted();
+                skew_grad_guard.flush();
+                ok && !grad_exhausted
+            };
+            if !light_tail_unimodal_skew || skew_grad_validated {
+                let skew_pilot_guard =
+                    BudgetedTarget::new(target, budget, warm_stop, u64::MAX, warm_deadline);
+                let mut skew_rng =
+                    sampling::stream(seed, PhaseDomain::Pilot, 99, StreamTag::Proposal, 0);
+                let maybe_skew_pilot = eval_frozen_imh_pilot(
+                    &tilted_proposal,
+                    &skew_pilot_guard,
+                    &mut skew_rng,
+                    skew_grad_validated,
+                );
+                skew_pilot_guard.flush();
+                if let Some(skew_pilot) = maybe_skew_pilot {
+                    let ess_improved = skew_pilot.rel_ess.is_finite()
+                        && skew_pilot.rel_ess > sym_pilot.rel_ess * FROZEN_IMH_SKEW_MIN_ESS_GAIN;
+                    let sym_usable = sym_passed_grad_gate && sym_pilot.admitted;
+                    let adopt_skew = if light_tail_unimodal_skew {
+                        skew_pilot.admitted && ess_improved
+                    } else {
+                        (skew_pilot.admitted || (forced && skew_pilot.all_finite))
+                            && (!sym_usable || ess_improved)
+                    };
+                    if adopt_skew {
+                        return Some(FrozenImhPlan {
+                            proposal: tilted_proposal,
+                            rescue_chols,
+                            rescue_weights,
+                            fallback_center,
+                            nu_hat,
+                            nu_cons: min_nu_cons,
+                            pilot_rel_ess: skew_pilot.rel_ess,
+                            pilot_imh_accept: skew_pilot.imh_accept,
+                            pilot_max_lw_excess: skew_pilot.max_lw_excess,
+                            pilot_k_hat: skew_pilot.k_hat,
+                            skew_tilted: true,
+                        });
+                    }
                 }
             }
         }

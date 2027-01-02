@@ -880,8 +880,13 @@ pub fn d_log_skew_tilt_dg(delta: f64, g: f64) -> f64 {
 /// Exact `O(1)` rejection-free sign-flip keep probability
 /// `p_keep(g) = 0.5 * (delta + 2 * (1 - delta) * sigmoid(2 / (1 - delta) * g))`
 /// matching `V011CirculantSkewT.lean` (`skewSignFlipKeepProb`).
+///
+/// Returns `f64::NAN` if `delta` is non-finite or outside `[0, 1)`, or if `g` is non-finite.
 #[inline]
 pub fn skew_sign_flip_keep_prob(delta: f64, g: f64) -> f64 {
+    if !delta.is_finite() || !(0.0..1.0).contains(&delta) || !g.is_finite() {
+        return f64::NAN;
+    }
     let one_minus = 1.0 - delta;
     let z = (2.0 / one_minus) * g;
     let raw = 0.5 * delta + one_minus * sigmoid(z);
@@ -919,18 +924,51 @@ pub struct SkewCubicTilt {
 }
 
 impl SkewCubicTilt {
+    /// Overflow-checked number of unique sorted triples `0 <= i <= j <= k < dim`:
+    /// `dim * (dim + 1) * (dim + 2) / 6`, returning `None` on `usize` overflow.
+    #[inline]
+    pub const fn checked_num_packed_triples(dim: usize) -> Option<usize> {
+        let Some(d1) = dim.checked_add(1) else {
+            return None;
+        };
+        let Some(d2) = dim.checked_add(2) else {
+            return None;
+        };
+        let (a, b) = if dim % 2 == 0 {
+            (dim / 2, d1)
+        } else {
+            (dim, d1 / 2)
+        };
+        let Some(ab) = a.checked_mul(b) else {
+            return None;
+        };
+        let (p, q) = if ab % 3 == 0 {
+            (ab / 3, d2)
+        } else {
+            (ab, d2 / 3)
+        };
+        p.checked_mul(q)
+    }
+
     /// Number of unique sorted triples `0 <= i <= j <= k < dim`: `dim * (dim + 1) * (dim + 2) / 6`.
+    ///
+    /// # Panics
+    /// Panics if the count overflows `usize`. Use [`Self::checked_num_packed_triples`] for
+    /// unchecked/untrusted dimensions.
     #[inline]
     pub const fn num_packed_triples(dim: usize) -> usize {
-        dim * (dim + 1) * (dim + 2) / 6
+        match Self::checked_num_packed_triples(dim) {
+            Some(n) => n,
+            None => panic!("skew cubic tilt packed triple count overflow"),
+        }
     }
 
     /// Construct from raw symmetric tensor entries `T_{ijk}` in lexicographic order over
     /// `0 <= i <= j <= k < dim`.
     ///
     /// # Errors
-    /// [`VNextError::InvalidInput`] on `dim == 0`, length mismatch, non-finite entries,
-    /// `delta` outside `[0, 1)`, or `gamma < 0` / non-finite.
+    /// [`VNextError::InvalidInput`] on `dim == 0`, dimension overflow, length mismatch, non-finite
+    /// entries, `delta` outside `[0, 1)`, or `gamma < 0` / non-finite.
     pub fn from_packed_tensor(
         dim: usize,
         packed_t_ijk: &[f64],
@@ -942,7 +980,9 @@ impl SkewCubicTilt {
                 "skew cubic tilt requires dim >= 1".into(),
             ));
         }
-        let expected = Self::num_packed_triples(dim);
+        let expected = Self::checked_num_packed_triples(dim).ok_or_else(|| {
+            VNextError::InvalidInput(format!("skew cubic tilt dim={dim} overflows triple count"))
+        })?;
         if packed_t_ijk.len() != expected {
             return Err(VNextError::InvalidInput(format!(
                 "skew cubic tilt expected {expected} packed triples for dim={dim}, got {}",
@@ -1016,13 +1056,20 @@ impl SkewCubicTilt {
         delta: f64,
         gamma: f64,
     ) -> Result<Self, VNextError> {
-        let d3 = dim.saturating_mul(dim).saturating_mul(dim);
+        let Some(d3) = dim.checked_mul(dim).and_then(|d2| d2.checked_mul(dim)) else {
+            return Err(VNextError::InvalidInput(
+                "skew cubic tilt full tensor dim^3 overflow".into(),
+            ));
+        };
         if dim == 0 || full_t.len() != d3 {
             return Err(VNextError::InvalidInput(
                 "skew cubic tilt full tensor must have length dim^3 with dim >= 1".into(),
             ));
         }
-        let mut packed = Vec::with_capacity(Self::num_packed_triples(dim));
+        let n_packed = Self::checked_num_packed_triples(dim).ok_or_else(|| {
+            VNextError::InvalidInput(format!("skew cubic tilt dim={dim} overflows triple count"))
+        })?;
+        let mut packed = Vec::with_capacity(n_packed);
         let at = |a: usize, b: usize, c: usize| full_t[(a * dim + b) * dim + c];
         for i in 0..dim {
             for j in i..dim {
@@ -1066,11 +1113,18 @@ impl SkewCubicTilt {
     }
 
     /// Recover the symmetric tensor entry `T_{ijk}` for any `0 <= i, j, k < dim`.
+    ///
+    /// # Panics
+    /// Panics if `max(i, j, k) >= self.dim()`.
     pub fn tensor_entry(&self, i: usize, j: usize, k: usize) -> f64 {
         let mut triple = [i, j, k];
         triple.sort_unstable();
         let [a, b, c] = triple;
-        debug_assert!(c < self.dim);
+        assert!(
+            c < self.dim,
+            "tensor_entry index ({i}, {j}, {k}) out of bounds for dim {}",
+            self.dim
+        );
         let d = self.dim;
         let mut idx = 0_usize;
         for ii in 0..d {
@@ -1095,10 +1149,18 @@ impl SkewCubicTilt {
 
     /// Evaluate the homogeneous odd cubic form `c_3(u) = (1/6) sum_{i,j,k} T_{ijk} u_i u_j u_k`
     /// with zero heap allocations.
+    ///
+    /// # Panics
+    /// Panics if `u.len() != self.dim()`.
     #[inline]
     pub fn eval_c3(&self, u: &[f64]) -> f64 {
         let d = self.dim;
-        debug_assert_eq!(u.len(), d);
+        assert_eq!(
+            u.len(),
+            d,
+            "eval_c3 expected slice length {d}, got {}",
+            u.len()
+        );
         let mut idx = 0_usize;
         let mut c3 = 0.0_f64;
         for i in 0..d {
@@ -1135,11 +1197,24 @@ impl SkewCubicTilt {
 
     /// Evaluate `c_3(u)` and write `grad_u c_3(u)` into `grad_c3` in a single pass with zero
     /// heap allocations.
+    ///
+    /// # Panics
+    /// Panics if `u.len() != self.dim()` or `grad_c3.len() != self.dim()`.
     #[inline]
     pub fn eval_c3_and_grad(&self, u: &[f64], grad_c3: &mut [f64]) -> f64 {
         let d = self.dim;
-        debug_assert_eq!(u.len(), d);
-        debug_assert_eq!(grad_c3.len(), d);
+        assert_eq!(
+            u.len(),
+            d,
+            "eval_c3_and_grad expected u.len() == {d}, got {}",
+            u.len()
+        );
+        assert_eq!(
+            grad_c3.len(),
+            d,
+            "eval_c3_and_grad expected grad_c3.len() == {d}, got {}",
+            grad_c3.len()
+        );
         grad_c3.fill(0.0);
         let mut idx = 0_usize;
         let mut c3 = 0.0_f64;
@@ -1185,10 +1260,59 @@ impl SkewCubicTilt {
         c3
     }
 
-    /// Evaluate the damped odd cubic jet `g(u) = c_3(u) / (1 + gamma * ||u||^2)`.
+    /// Evaluate the damped odd cubic jet `g(u) = c_3(u) / (1 + gamma * ||u||^2)`, rescaling by
+    /// `max_i |u_i|` when raw `c_3(u)` or `r2` overflows at extreme radii so `inf / inf = NaN`
+    /// cannot occur.
+    ///
+    /// # Panics
+    /// Panics if `u.len() != self.dim()`.
     #[inline]
     pub fn damped_g(&self, u: &[f64], r2: f64) -> f64 {
-        self.eval_c3(u) / (1.0 + self.gamma * r2)
+        let c3 = self.eval_c3(u);
+        let denom = 1.0 + self.gamma * r2;
+        if c3.is_finite() && denom.is_finite() {
+            return c3 / denom;
+        }
+        self.damped_g_rescaled(u)
+    }
+
+    /// Overflow-safe homogeneous evaluation of `g(u) = c_3(u) / (1 + gamma * ||u||^2)` for
+    /// extreme `||u||` (`u_hat = u / u_max`).
+    fn damped_g_rescaled(&self, u: &[f64]) -> f64 {
+        let u_max = u.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+        if !u_max.is_finite() || u_max == 0.0 {
+            return if u.iter().any(|v| v.is_nan()) {
+                f64::NAN
+            } else {
+                0.0
+            };
+        }
+        let inv_max = 1.0 / u_max;
+        let d = self.dim;
+        let mut u_hat_stack = [0.0_f64; MAX_SKEW_FIT_DIM];
+        let mut u_hat_vec;
+        let u_hat: &mut [f64] = if d <= MAX_SKEW_FIT_DIM {
+            &mut u_hat_stack[..d]
+        } else {
+            u_hat_vec = vec![0.0_f64; d];
+            &mut u_hat_vec
+        };
+        let mut r2_hat = 0.0_f64;
+        for (uh, &ui) in u_hat.iter_mut().zip(u) {
+            let v = ui * inv_max;
+            *uh = v;
+            r2_hat += v * v;
+        }
+        let c3_hat = self.eval_c3(u_hat);
+        if c3_hat == 0.0 {
+            return 0.0;
+        }
+        if self.gamma == 0.0 {
+            let scaled = (c3_hat * u_max) * u_max * u_max;
+            return scaled;
+        }
+        let denom_hat = inv_max * inv_max + self.gamma * r2_hat;
+        (c3_hat / denom_hat) * u_max
     }
 
     /// Evaluate `log skewTilt(delta, g(u))` from precomputed `g`.
@@ -1211,17 +1335,89 @@ impl SkewCubicTilt {
 
     /// Evaluate `log skewTilt(delta, g(u))` and write `grad_u log skewTilt(delta, g(u))` into
     /// `grad_u_out` with zero heap allocations.
+    ///
+    /// Short-circuits to exact zero gradient when `d/dg log_skew_tilt == 0` and uses homogeneous
+    /// rescaling at extreme `||u||` so `0.0 * inf = NaN` cannot occur.
+    ///
+    /// # Panics
+    /// Panics if `u.len() != self.dim()` or `grad_u_out.len() != self.dim()`.
     #[inline]
     pub fn log_tilt_and_grad_u(&self, u: &[f64], r2: f64, grad_u_out: &mut [f64]) -> f64 {
         let c3 = self.eval_c3_and_grad(u, grad_u_out);
         let denom = 1.0 + self.gamma * r2;
-        let inv_denom = 1.0 / denom;
-        let g = c3 * inv_denom;
+        if c3.is_finite() && denom.is_finite() && grad_u_out.iter().all(|v| v.is_finite()) {
+            let inv_denom = 1.0 / denom;
+            let g = c3 * inv_denom;
+            let dlog_dg = d_log_skew_tilt_dg(self.delta, g);
+            if dlog_dg == 0.0 {
+                grad_u_out.fill(0.0);
+                return log_skew_tilt(self.delta, g);
+            }
+            let scale = dlog_dg * inv_denom;
+            let damp_coeff = 2.0 * self.gamma * g;
+            for (go, &ui) in grad_u_out.iter_mut().zip(u) {
+                let val = scale * (*go - damp_coeff * ui);
+                *go = if val.is_finite() { val } else { 0.0 };
+            }
+            return log_skew_tilt(self.delta, g);
+        }
+        self.log_tilt_and_grad_u_rescaled(u, grad_u_out)
+    }
+
+    /// Overflow-safe homogeneous evaluation of `(log_tilt, grad_u log_tilt)` for extreme `||u||`.
+    fn log_tilt_and_grad_u_rescaled(&self, u: &[f64], grad_u_out: &mut [f64]) -> f64 {
+        let u_max = u.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+        if !u_max.is_finite() || u_max == 0.0 {
+            grad_u_out.fill(0.0);
+            return if u.iter().any(|v| v.is_nan()) {
+                f64::NAN
+            } else {
+                0.0
+            };
+        }
+        let inv_max = 1.0 / u_max;
+        let d = self.dim;
+        let mut u_hat_stack = [0.0_f64; MAX_SKEW_FIT_DIM];
+        let mut u_hat_vec;
+        let u_hat: &mut [f64] = if d <= MAX_SKEW_FIT_DIM {
+            &mut u_hat_stack[..d]
+        } else {
+            u_hat_vec = vec![0.0_f64; d];
+            &mut u_hat_vec
+        };
+        let mut r2_hat = 0.0_f64;
+        for (uh, &ui) in u_hat.iter_mut().zip(u) {
+            let v = ui * inv_max;
+            *uh = v;
+            r2_hat += v * v;
+        }
+        let c3_hat = self.eval_c3_and_grad(u_hat, grad_u_out);
+        let denom_hat = inv_max * inv_max + self.gamma * r2_hat;
+        let g = if c3_hat == 0.0 {
+            0.0
+        } else if self.gamma == 0.0 {
+            (c3_hat * u_max) * u_max * u_max
+        } else {
+            (c3_hat / denom_hat) * u_max
+        };
         let dlog_dg = d_log_skew_tilt_dg(self.delta, g);
-        let scale = dlog_dg * inv_denom;
-        let damp_coeff = 2.0 * self.gamma * g;
-        for (go, &ui) in grad_u_out.iter_mut().zip(u) {
-            *go = scale * (*go - damp_coeff * ui);
+        if dlog_dg == 0.0 {
+            grad_u_out.fill(0.0);
+            return log_skew_tilt(self.delta, g);
+        }
+        if self.gamma == 0.0 {
+            let scale = dlog_dg * u_max * u_max;
+            for go in grad_u_out.iter_mut() {
+                *go *= scale;
+            }
+        } else {
+            let inv_denom_hat = 1.0 / denom_hat;
+            let g_hat = c3_hat * inv_denom_hat;
+            let scale = dlog_dg * inv_denom_hat;
+            let damp_coeff = 2.0 * self.gamma * g_hat;
+            for (go, &uh) in grad_u_out.iter_mut().zip(u_hat.iter()) {
+                *go = scale * (*go - damp_coeff * uh);
+            }
         }
         log_skew_tilt(self.delta, g)
     }
@@ -4667,5 +4863,100 @@ mod tests {
         );
         guarded.flush();
         assert!(tiny_budget.used() <= 3);
+    }
+
+    #[test]
+    fn skew_cubic_tilt_public_api_hardening_and_extreme_u_1e150_no_nan() {
+        // 1. `skew_sign_flip_keep_prob` returns NaN instead of panicking on invalid inputs.
+        for &(delta, g) in &[
+            (1.5_f64, 0.0),
+            (-0.1, 0.0),
+            (1.0, 0.0),
+            (f64::NAN, 0.0),
+            (f64::INFINITY, 0.0),
+            (0.08, f64::NAN),
+            (0.08, f64::INFINITY),
+            (0.08, f64::NEG_INFINITY),
+        ] {
+            assert!(
+                skew_sign_flip_keep_prob(delta, g).is_nan(),
+                "expected NaN for delta={delta}, g={g}"
+            );
+        }
+        assert!((skew_sign_flip_keep_prob(0.08, 0.0) - 0.5).abs() < 1e-15);
+
+        // 2. Overflow-checked triple count and constructors never wrap/panic on huge `dim`.
+        assert_eq!(SkewCubicTilt::checked_num_packed_triples(usize::MAX), None);
+        assert_eq!(SkewCubicTilt::checked_num_packed_triples(10_000_000), None);
+        assert_eq!(SkewCubicTilt::checked_num_packed_triples(8), Some(120));
+        assert!(SkewCubicTilt::from_packed_tensor(usize::MAX, &[], 0.08, 0.25).is_err());
+        assert!(SkewCubicTilt::from_full_tensor(usize::MAX, &[], 0.08, 0.25).is_err());
+
+        // 3. Extreme `||u|| = 1e150` (`r2` finite, `c_3` overflows) and `||u|| = 1e200` (`r2` and
+        //    `c_3` both overflow): finite `log_tilt` and exact zero gradient (never `0 * inf = NaN`).
+        let d = 3_usize;
+        let packed = vec![1.5, -0.4, 0.3, 0.6, -0.2, 0.5, 1.5, -0.3, 0.2, -0.8];
+        let tilt = SkewCubicTilt::from_packed_tensor(
+            d,
+            &packed,
+            DEFAULT_SKEW_TILT_DELTA,
+            DEFAULT_SKEW_TILT_GAMMA,
+        )
+        .unwrap();
+        let mut grad = vec![f64::NAN; d];
+        for &mag in &[1e150_f64, 1e200_f64] {
+            for sign in [1.0_f64, -1.0_f64] {
+                let u = [sign * mag, -sign * 0.5 * mag, sign * 0.25 * mag];
+                let r2 = dot(&u, &u);
+                if mag >= 1e200 {
+                    assert!(r2.is_infinite());
+                }
+                let lt = tilt.log_tilt_and_grad_u(&u, r2, &mut grad);
+                let want_lt = if sign > 0.0 {
+                    (2.0 - DEFAULT_SKEW_TILT_DELTA).ln()
+                } else {
+                    DEFAULT_SKEW_TILT_DELTA.ln()
+                };
+                assert!(
+                    lt.is_finite() && (lt - want_lt).abs() < 1e-12,
+                    "mag={mag:e}, sign={sign}: expected lt={want_lt}, got {lt}"
+                );
+                assert_eq!(
+                    grad,
+                    vec![0.0; d],
+                    "mag={mag:e}, sign={sign}: expected exact zero grad"
+                );
+                let lt_only = tilt.log_tilt_at_whitened(&u, r2);
+                assert!(lt_only.is_finite() && (lt_only - want_lt).abs() < 1e-12);
+            }
+        }
+
+        // 4. Zero-contour at `||u|| = 1e150` (`c_3(u) == 0` while `grad c_3 != 0`): still finite!
+        let mut zero_packed = vec![0.0_f64; SkewCubicTilt::num_packed_triples(d)];
+        zero_packed[0] = 6.0; // T_{000} = 6 -> u_0^3
+        zero_packed[6] = 6.0; // T_{111} = 6 -> u_1^3
+        let ztilt = SkewCubicTilt::from_packed_tensor(
+            d,
+            &zero_packed,
+            DEFAULT_SKEW_TILT_DELTA,
+            DEFAULT_SKEW_TILT_GAMMA,
+        )
+        .unwrap();
+        let u_zero = [1e150, -1e150, 0.0];
+        let mut g_zero = vec![f64::NAN; d];
+        let lt_z = ztilt.log_tilt_and_grad_u(&u_zero, dot(&u_zero, &u_zero), &mut g_zero);
+        assert_eq!(lt_z, 0.0);
+        // At `u_hat = [1, -1, 0]`, `r2_hat = 2`, `denom_hat = 0.25 * 2 = 0.5`,
+        // `grad_c3(u_hat) = [3, 3, 0]`, so `grad_u = [6, 6, 0]`.
+        assert!((g_zero[0] - 6.0).abs() < 1e-12);
+        assert!((g_zero[1] - 6.0).abs() < 1e-12);
+        assert_eq!(g_zero[2], 0.0);
+    }
+
+    #[test]
+    #[should_panic(expected = "eval_c3 expected slice length")]
+    fn skew_cubic_tilt_eval_c3_panics_on_wrong_length() {
+        let tilt = SkewCubicTilt::from_packed_tensor(2, &[1.0, 0.0, 0.0, 0.0], 0.08, 0.25).unwrap();
+        let _ = tilt.eval_c3(&[1.0]);
     }
 }
