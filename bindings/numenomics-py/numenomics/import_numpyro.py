@@ -2399,16 +2399,19 @@ class _NumPyroTranslator:
                 if out_dtype.kind == "f":
                     # Exact JAX `max_p` semantics on finite domains: propagate NaN from either
                     # operand (both `>` comparisons are false on NaN, falling into
-                    # `lhs + 0.5 * (rhs - lhs) = NaN`), preserve bit-exact subnormal and
-                    # extreme-magnitude values on ties (`rhs - lhs == 0`), and route exact tie
-                    # gradients `(0.5, 0.5)` matching JAX's `_balanced_cmp`.
+                    # `lhs + (0.5 * rhs - 0.5 * lhs) = NaN`), numerically exact for all finite ties
+                    # including subnormals, overflow-free across all finite opposite-sign extremes
+                    # (even when CSE-hoisted), and exact `(0.5, 0.5)` tie gradients matching JAX.
                     mid = _SymExpr(
                         "add",
                         (
                             lhs_e,
                             _SymExpr(
-                                "mul",
-                                (0.5, _SymExpr("sub", (rhs_e, lhs_e), dims=explicit_dims)),
+                                "sub",
+                                (
+                                    _SymExpr("mul", (0.5, rhs_e), dims=explicit_dims),
+                                    _SymExpr("mul", (0.5, lhs_e), dims=explicit_dims),
+                                ),
                                 dims=explicit_dims,
                             ),
                         ),
@@ -2433,15 +2436,19 @@ class _NumPyroTranslator:
             elif sym_op == "min_elem":
                 if out_dtype.kind == "f":
                     # Exact JAX `min_p` semantics on finite domains: propagate NaN from either
-                    # operand, preserve bit-exact subnormal and extreme-magnitude values on ties
-                    # (`rhs - lhs == 0`), and route exact tie gradients `(0.5, 0.5)` matching JAX.
+                    # operand, numerically exact for all finite ties including subnormals,
+                    # overflow-free across all finite opposite-sign extremes (even when CSE-hoisted),
+                    # and exact `(0.5, 0.5)` tie gradients matching JAX.
                     mid = _SymExpr(
                         "add",
                         (
                             lhs_e,
                             _SymExpr(
-                                "mul",
-                                (0.5, _SymExpr("sub", (rhs_e, lhs_e), dims=explicit_dims)),
+                                "sub",
+                                (
+                                    _SymExpr("mul", (0.5, rhs_e), dims=explicit_dims),
+                                    _SymExpr("mul", (0.5, lhs_e), dims=explicit_dims),
+                                ),
                                 dims=explicit_dims,
                             ),
                         ),

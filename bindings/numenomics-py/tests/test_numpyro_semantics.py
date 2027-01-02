@@ -1130,6 +1130,60 @@ class TestNumPyroV010Semantics(unittest.TestCase):
                         (pr["grad"], g_sg_ref),
                     )
 
+        # R4 P2: CSE-hoisted shared midpoint of `maximum(a, b)` & `minimum(a, b)` must never
+        # overflow on finite opposite-sign extremes (`a = 1e308, b = -1e308`).
+        def _extreme_opp_model():
+            a = numpyro.sample("a", dist.Normal(0.0, 1e308))
+            b = numpyro.sample("b", dist.Normal(0.0, 1e308))
+            numpyro.factor("combo", jnp.maximum(a, b) + 0.25 * jnp.minimum(a, b))
+
+        mb_ext = from_numpyro(_extreme_opp_model)
+        self.assertTrue(mb_ext.check()["ok"])
+        doc_ext = json.loads(
+            ppl_log_density(
+                mb_ext.export_num(),
+                json.dumps(mb_ext.extracted_data),
+                json.dumps({"a": 1e308, "b": -1e308}),
+            )
+        )
+        self.assertEqual(doc_ext["status"], "finite", doc_ext)
+        self.assertTrue(
+            np.isclose(float(doc_ext["log_density"]), 7.5e307, rtol=1e-12, atol=0.0),
+            doc_ext,
+        )
+        if bench is not None:
+            with tempfile.TemporaryDirectory() as td:
+                nf, df, qf = Path(td) / "m.num", Path(td) / "d.json", Path(td) / "q.json"
+                nf.write_text(mb_ext.export_num(), encoding="utf-8")
+                df.write_text(json.dumps({}), encoding="utf-8")
+                qf.write_text(json.dumps([[1e308, -1e308]]), encoding="utf-8")
+                proc = subprocess.run(
+                    [
+                        str(bench),
+                        "--num-model",
+                        str(nf),
+                        "--data",
+                        str(df),
+                        "--regime",
+                        "blackbox",
+                        "--probe-parity",
+                        str(qf),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                pr_ext = json.loads(proc.stdout)["probes"][0]
+            self.assertEqual(pr_ext["status"], "finite", pr_ext)
+            self.assertTrue(
+                np.isclose(float(pr_ext["logp"]) - float(pr_ext["log_jac"]), 7.5e307, rtol=1e-12, atol=0.0),
+                pr_ext,
+            )
+            self.assertTrue(
+                np.allclose(np.asarray(pr_ext["grad"], dtype=float), [1.0, 0.25], rtol=1e-12, atol=1e-12),
+                pr_ext,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
