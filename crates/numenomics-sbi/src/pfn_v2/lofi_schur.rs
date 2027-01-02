@@ -598,13 +598,16 @@ impl RawPredictivePfn {
             return Err(invalid("x_query_mask slice length mismatch"));
         }
 
-        // 1. Check strict BIC multimodal regime-switch gate on complete continuous tasks within exact-N budget
+        // 1. Check strict BIC multimodal regime-switch gate on complete finite continuous tasks within exact-N budget
         // (keeps large-N VFE path strictly O(N M^2) with zero O(N^2)/O(N^3) preprocessing)
         if !req.binary
             && n <= self.config.vfe_threshold
             && self.config.enable_bimodal_ftt_gate
             && req.x_ctx_mask.is_none()
             && req.x_query_mask.is_none()
+            && req.x_ctx.iter().all(|v| v.is_finite())
+            && req.y_ctx.iter().all(|v| v.is_finite())
+            && req.x_query.iter().all(|v| v.is_finite())
             && let Some((ftt, sep_sigma)) = detect_bimodal_regime_ftt(
                 req.x_ctx,
                 req.y_ctx,

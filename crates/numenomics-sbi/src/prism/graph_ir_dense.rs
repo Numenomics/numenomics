@@ -92,12 +92,14 @@ pub enum SupportBoundSpec {
 }
 
 impl SupportBoundSpec {
-    /// Validate finite ordered support parameters.
+    /// Validate finite ordered support parameters with finite interval span.
     #[must_use]
     pub fn is_valid(self) -> bool {
         match self {
             Self::Unbounded => true,
-            Self::Bounded { lo, hi } => lo.is_finite() && hi.is_finite() && hi > lo,
+            Self::Bounded { lo, hi } => {
+                lo.is_finite() && hi.is_finite() && hi > lo && (hi - lo).is_finite()
+            }
             Self::Lower { lo } => lo.is_finite(),
             Self::Upper { hi } => hi.is_finite(),
         }
@@ -1935,11 +1937,16 @@ impl CpuCouplingFlowSnapshot {
                     ),
                 });
             }
-            if blk.n_bins == 0 || !(blk.bound.is_finite() && blk.bound > 0.0) {
+            if blk.n_bins == 0
+                || blk.n_bins > crate::nn::RQS_MAX_BINS
+                || !(blk.bound.is_finite() && blk.bound > 0.0)
+            {
                 return Err(SbiError::InvalidConfig {
                     detail: format!(
-                        "GmmRqs block {i} invalid spline n_bins={} bound={}",
-                        blk.n_bins, blk.bound
+                        "GmmRqs block {i} invalid spline n_bins={} (max={}) bound={}",
+                        blk.n_bins,
+                        crate::nn::RQS_MAX_BINS,
+                        blk.bound
                     ),
                 });
             }
@@ -2237,6 +2244,29 @@ pub struct CpuRqsEnsembleSnapshot {
     pub stack_weights: Vec<f64>,
 }
 
+/// Sample an ensemble member index strictly among positive-weight entries (`w > 0.0`),
+/// using strict `u < cdf` and falling back to the last positive-weight entry so zero-weight
+/// members are never selected even on `u == 0.0` or floating-point rounding boundaries.
+fn pick_positive_weight_member(weights: &[f64], rng: &mut Substream) -> Option<usize> {
+    let w_sum: f64 = weights.iter().copied().filter(|&w| w > 0.0).sum();
+    if !(w_sum > 0.0 && w_sum.is_finite()) {
+        return None;
+    }
+    let last_pos = weights.iter().rposition(|&w| w > 0.0)?;
+    let u = rng.uniform_f64() * w_sum;
+    let mut cdf = 0.0_f64;
+    for (mi, &w) in weights.iter().enumerate() {
+        if w <= 0.0 {
+            continue;
+        }
+        cdf += w;
+        if u < cdf {
+            return Some(mi);
+        }
+    }
+    Some(last_pos)
+}
+
 impl CpuRqsEnsembleSnapshot {
     /// Fail-closed validation of ensemble dimensions, simplex weights, and all member snapshots.
     ///
@@ -2355,17 +2385,8 @@ impl CpuRqsEnsembleSnapshot {
     /// Exact pure-Rust CPU `f64` draw from the stacked `M`-member RQS ensemble.
     #[must_use]
     pub fn sample_u_f64(&self, cond: &[f64], rng: &mut Substream) -> Vec<f64> {
-        let w_sum: f64 = self.stack_weights.iter().sum();
-        let u = rng.uniform_f64() * w_sum;
-        let mut cdf = 0.0_f64;
-        let mut chosen = self.members.len() - 1;
-        for (mi, &w) in self.stack_weights.iter().enumerate() {
-            cdf += w;
-            if u <= cdf {
-                chosen = mi;
-                break;
-            }
-        }
+        let chosen = pick_positive_weight_member(&self.stack_weights, rng)
+            .unwrap_or_else(|| self.members.len().saturating_sub(1));
         self.members[chosen].sample_u_f64(cond, rng)
     }
 }
@@ -2902,7 +2923,7 @@ impl CpuDualCouplingEnsembleSnapshot {
         }
         for (mi, mem) in self.members.iter().enumerate() {
             for (bi, blk) in mem.blocks.iter().enumerate() {
-                if blk.d1 == 0 || blk.d2 == 0 || blk.d1 + blk.d2 != self.dim {
+                if blk.d1 == 0 || blk.d2 == 0 || blk.d1.checked_add(blk.d2) != Some(self.dim) {
                     return Err(SbiError::InvalidConfig {
                         detail: format!(
                             "member {mi} block {bi} split ({}+{}) != dim {}",
@@ -3053,40 +3074,26 @@ impl CpuDualCouplingEnsembleSnapshot {
         cond: &[f64],
         rng: &mut Substream,
     ) -> Result<Vec<f64>, SbiError> {
-        let w_sum: f64 = self.stack_weights.iter().sum();
-        if !(w_sum > 0.0 && w_sum.is_finite()) || self.members.is_empty() {
+        if self.members.is_empty() || self.stack_weights.len() != self.members.len() {
             return Err(SbiError::NumericalFailure {
                 detail: "NUMSBI_NUMERICAL_FAILURE: invalid DualCouplingEnsemble stack_weights"
                     .to_owned(),
             });
         }
-        let u = rng.uniform_f64() * w_sum;
-        let mut cdf = 0.0_f64;
-        let mut chosen = self.members.len() - 1;
-        for (mi, &w) in self.stack_weights.iter().enumerate() {
-            cdf += w;
-            if u <= cdf {
-                chosen = mi;
-                break;
+        let chosen = pick_positive_weight_member(&self.stack_weights, rng).ok_or_else(|| {
+            SbiError::NumericalFailure {
+                detail: "NUMSBI_NUMERICAL_FAILURE: invalid DualCouplingEnsemble stack_weights"
+                    .to_owned(),
             }
-        }
+        })?;
         self.members[chosen].sample_z_checked_f64(cond, self.dim, rng)
     }
 
     /// Exact pure-Rust CPU `f64` draw from the stacked `M`-member ensemble.
     #[must_use]
     pub fn sample_z_f64(&self, cond: &[f64], rng: &mut Substream) -> Vec<f64> {
-        let w_sum: f64 = self.stack_weights.iter().sum();
-        let u = rng.uniform_f64() * w_sum;
-        let mut cdf = 0.0_f64;
-        let mut chosen = self.members.len() - 1;
-        for (mi, &w) in self.stack_weights.iter().enumerate() {
-            cdf += w;
-            if u <= cdf {
-                chosen = mi;
-                break;
-            }
-        }
+        let chosen = pick_positive_weight_member(&self.stack_weights, rng)
+            .unwrap_or_else(|| self.members.len().saturating_sub(1));
         self.members[chosen].sample_z_f64(cond, self.dim, rng)
     }
 
@@ -3913,5 +3920,68 @@ mod tests {
             base_df: None,
         };
         assert!(bad_gmm.validate().is_err());
+
+        // P0 #2 regression: n_bins > RQS_MAX_BINS (17 and usize::MAX) must be rejected before
+        // rqs_params_per_dim or nn.rs fixed-size array indexing.
+        for bad_bins in [crate::nn::RQS_MAX_BINS + 1, usize::MAX] {
+            let bad_rqs = CpuCouplingFlowSnapshot {
+                dim: 2,
+                cond_dim: 2,
+                blocks: vec![CpuCouplingBlockSnapshot {
+                    dim_a: 1,
+                    dim_b: 1,
+                    swap: false,
+                    n_bins: bad_bins,
+                    bound: 5.0,
+                    l0: zero_linear(3, 4),
+                    l1: zero_linear(4, 4),
+                    l2: zero_linear(4, 1),
+                }],
+                base_l0: zero_linear(2, 4),
+                base_l1: zero_linear(4, 2 * (1 + 2 * 2)),
+                n_components: 2,
+                base_df: None,
+            };
+            assert!(
+                bad_rqs.validate().is_err(),
+                "n_bins={bad_bins} must be rejected by CpuCouplingFlowSnapshot::validate"
+            );
+        }
+
+        // P0 #3 regression: d1 + d2 overflow (usize::MAX + 1) must not panic or wrap mod 2^64.
+        let ExportedFlowCore::DualCouplingEnsemble(mut overflow_dual) = post.flow.clone() else {
+            unreachable!()
+        };
+        overflow_dual.members[0].blocks[0].d1 = usize::MAX;
+        overflow_dual.members[0].blocks[0].d2 = 1;
+        assert!(overflow_dual.validate().is_err());
+
+        // P1 #6 regressions: Bounded { -1e308, 1e308 } rejected (infinite span) & zero-weight
+        // ensemble members never sampled.
+        assert!(
+            !SupportBoundSpec::Bounded {
+                lo: -1e308,
+                hi: 1e308
+            }
+            .is_valid()
+        );
+        assert!(
+            SupportBoundSpec::Bounded {
+                lo: -1e100,
+                hi: 1e100
+            }
+            .is_valid()
+        );
+        for _ in 0..64 {
+            assert_eq!(
+                pick_positive_weight_member(&[0.0, 1.0, 0.0], &mut rng),
+                Some(1)
+            );
+            assert_eq!(
+                pick_positive_weight_member(&[0.0, 0.0, 1.0], &mut rng),
+                Some(2)
+            );
+        }
+        assert_eq!(pick_positive_weight_member(&[0.0, 0.0], &mut rng), None);
     }
 }

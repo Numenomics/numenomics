@@ -1181,6 +1181,60 @@ fn cmd_fit(args: &SbiFitArgs) -> Result<String, String> {
     }
 }
 
+fn validate_graph_ir_config_for_verify(
+    ir: &TypedGraphIrArtifact,
+) -> Result<(), numenomics_sbi::SbiError> {
+    let raw: Value = serde_json::from_str(&ir.config_json).map_err(|e| {
+        numenomics_sbi::SbiError::InvalidConfig {
+            detail: format!("NUMSBI_INVALID_GRAPH_IR_CONFIG: invalid config_json: {e}"),
+        }
+    })?;
+    let Some(obj) = raw.as_object() else {
+        return Err(numenomics_sbi::SbiError::InvalidConfig {
+            detail: "NUMSBI_INVALID_GRAPH_IR_CONFIG: config_json must be a JSON object".to_owned(),
+        });
+    };
+    // Structured / TarFlow / SpectralMultiscale snapshots have distinct schemas handled by
+    // their respective decoders; validate header param_dim consistency if present.
+    if obj.contains_key("encoder")
+        || obj.contains_key("tarflow")
+        || obj.contains_key("spectral_multiscale")
+    {
+        if let Some(pd) = obj.get("param_dim").and_then(Value::as_u64)
+            && pd != ir.param_dim as u64
+        {
+            return Err(numenomics_sbi::SbiError::InvalidConfig {
+                detail: format!(
+                    "NUMSBI_INVALID_GRAPH_IR_CONFIG: config param_dim {pd} != header param_dim {}",
+                    ir.param_dim
+                ),
+            });
+        }
+        return Ok(());
+    }
+    // Validate embedded dense GraphIr posterior snapshots strictly during `sbi verify`.
+    let posterior: ExportedDensePosterior = serde_json::from_str(&ir.config_json).map_err(|e| {
+        numenomics_sbi::SbiError::InvalidConfig {
+            detail: format!(
+                "NUMSBI_INVALID_GRAPH_IR_CONFIG: failed to decode ExportedDensePosterior: {e}"
+            ),
+        }
+    })?;
+    if posterior.param_dim != ir.param_dim {
+        return Err(numenomics_sbi::SbiError::InvalidConfig {
+            detail: format!(
+                "NUMSBI_INVALID_GRAPH_IR_CONFIG: config param_dim {} != header param_dim {}",
+                posterior.param_dim, ir.param_dim
+            ),
+        });
+    }
+    posterior
+        .validate()
+        .map_err(|e| numenomics_sbi::SbiError::InvalidConfig {
+            detail: format!("NUMSBI_INVALID_GRAPH_IR_CONFIG: {e}"),
+        })
+}
+
 fn cmd_verify(args: &SbiVerifyArgs) -> Result<String, String> {
     let artifact = match load_artifact_checked(&args.artifact) {
         Ok(a) => a,
@@ -1211,7 +1265,13 @@ fn cmd_verify(args: &SbiVerifyArgs) -> Result<String, String> {
     };
     let p = &artifact.provenance;
     let payload_kind = payload_kind_label(&artifact.payload);
-    match artifact.verify_contract() {
+    let verify_result = artifact.verify_contract().and_then(|()| {
+        if let ArtifactPayloadV1::GraphIr(ir) = &artifact.payload {
+            validate_graph_ir_config_for_verify(ir)?;
+        }
+        Ok(())
+    });
+    match verify_result {
         Ok(()) => {
             if args.json {
                 let doc = json!({
@@ -3440,6 +3500,33 @@ mod tests {
         ]))
         .expect_err("PosteriorSampler GraphIr prior-shift must fail closed");
         assert!(ps_err.contains("NUMSBI_CAPABILITY_VIOLATION"));
+
+        // 7. P1 #5 regression: `sbi verify` must reject corrupted embedded GraphIr config_json
+        // (e.g., invalid support bound span or malformed ExportedDensePosterior).
+        let mut bad_post = posterior;
+        bad_post.bounds[0] = SupportBoundSpec::Bounded {
+            lo: -1e308,
+            hi: 1e308,
+        };
+        let corrupt_art = make_art(
+            ArtifactCapability::NormalizedPosterior,
+            serde_json::to_string(&bad_post).unwrap(),
+        );
+        let corrupt_path = dir.join("corrupt_graph_ir.numsbi.json");
+        fs::write(&corrupt_path, serde_json::to_string(&corrupt_art).unwrap()).unwrap();
+        let corrupt_err = run_cli(&s(&[
+            "sbi",
+            "verify",
+            corrupt_path.to_str().unwrap(),
+            "--json",
+        ]))
+        .expect_err("sbi verify must reject invalid embedded GraphIr posterior");
+        let corrupt_v: Value = serde_json::from_str(&corrupt_err).unwrap();
+        assert_eq!(corrupt_v["status"], json!("REJECTED"));
+        assert_eq!(
+            corrupt_v["errors"][0]["code"],
+            json!("NUMSBI_INVALID_GRAPH_IR_CONFIG")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

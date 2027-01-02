@@ -1,4 +1,4 @@
-//! **Deprecated legacy PFN (`legacy-pfn` feature, scheduled for removal in v0.11).**
+//! **Deprecated legacy PFN (`legacy-pfn` feature, scheduled for removal in v0.12).**
 //! Prefer [`crate::pfn_v2`] (`RawPredictivePfn`, `FrozenPfnV2`, `BaggedMartingalePosterior`).
 //!
 //! A prior-fitted mixture for whole response blocks. Conditioning consumes only

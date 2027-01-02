@@ -55,10 +55,22 @@ impl HeavyTailMeasureOpEncoder {
             return Err(invalid("d_model must be divisible by n_heads"));
         }
         let hd = self.d_model / self.n_heads;
-        if self.seeds.len() != self.n_seeds * self.d_model
+        let seeds_len = self
+            .n_seeds
+            .checked_mul(self.d_model)
+            .ok_or_else(|| invalid("measure-op n_seeds * d_model overflow"))?;
+        let sink_mass_len = self
+            .n_heads
+            .checked_mul(self.n_seeds)
+            .ok_or_else(|| invalid("measure-op n_heads * n_seeds overflow"))?;
+        let sink_val_len = self
+            .n_heads
+            .checked_mul(hd)
+            .ok_or_else(|| invalid("measure-op n_heads * hd overflow"))?;
+        if self.seeds.len() != seeds_len
             || self.raw_nu.len() != self.n_heads
-            || self.sink_log_mass.len() != self.n_heads * self.n_seeds
-            || self.sink_value.len() != self.n_heads * hd
+            || self.sink_log_mass.len() != sink_mass_len
+            || self.sink_value.len() != sink_val_len
             || !self.raw_huber_c.is_finite()
             || !self.seeds.iter().all(|v| v.is_finite())
             || !self.raw_nu.iter().all(|v| v.is_finite())
@@ -86,17 +98,32 @@ impl HeavyTailMeasureOpEncoder {
         }
         self.out_ln.validate()?;
         let quad_dim = if self.use_quad {
-            self.obs_dim * (self.obs_dim + 1) / 2
+            self.obs_dim
+                .checked_add(1)
+                .and_then(|v| self.obs_dim.checked_mul(v))
+                .map(|v| v / 2)
+                .ok_or_else(|| invalid("measure-op quad_dim overflow"))?
         } else {
             0
         };
-        let in_fused = self.n_seeds * self.d_model
-            + 2 * self.d_model
-            + self.obs_dim
-            + self.gram_heads * self.gram_dim * self.gram_dim
-            + quad_dim
-            + 2;
-        let gram_out = self.gram_heads * self.gram_dim;
+        let gram_out = self
+            .gram_heads
+            .checked_mul(self.gram_dim)
+            .ok_or_else(|| invalid("measure-op gram_heads * gram_dim overflow"))?;
+        let gram_sq = gram_out
+            .checked_mul(self.gram_dim)
+            .ok_or_else(|| invalid("measure-op gram_heads * gram_dim^2 overflow"))?;
+        let two_d_model = self
+            .d_model
+            .checked_mul(2)
+            .ok_or_else(|| invalid("measure-op 2 * d_model overflow"))?;
+        let in_fused = seeds_len
+            .checked_add(two_d_model)
+            .and_then(|v| v.checked_add(self.obs_dim))
+            .and_then(|v| v.checked_add(gram_sq))
+            .and_then(|v| v.checked_add(quad_dim))
+            .and_then(|v| v.checked_add(2))
+            .ok_or_else(|| invalid("measure-op in_fused overflow"))?;
         if self.in_proj_0.in_dim != self.obs_dim
             || self.in_proj_0.out_dim != self.d_model
             || self.in_proj_1.in_dim != self.d_model

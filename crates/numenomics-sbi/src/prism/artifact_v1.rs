@@ -19,6 +19,8 @@ pub const NUMSBI_PARITY_FLOOR_NATS: f64 = 1e-3;
 pub const NUMSBI_PARITY_MEDIAN_HARD_CAP_NATS: f64 = 1e-2;
 /// Maximum scaled sample-map discrepancy (`1e-2` = `1%` of scale) for sample-only artifacts.
 pub const NUMSBI_MAX_SAMPLE_MAP_DIFF_REL: f64 = 1e-2;
+/// Hard cap (`5e-2` = `5%`) on maximum relative VJP error in [`GradParityReceipt`].
+pub const NUMSBI_MAX_GRAD_REL_ERR: f64 = 5e-2;
 
 /// Training backend recorded in `.numsbi/v1` provenance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -444,11 +446,17 @@ impl TypedGraphIrArtifact {
             return false;
         }
         if !self.coupling_visits.is_empty() {
+            // Check every visit mask length BEFORE allocating `covered` to prevent OOM abort
+            // on untrusted payloads declaring an arbitrarily huge `param_dim` (e.g. 1e12).
+            if !self
+                .coupling_visits
+                .iter()
+                .all(|v| v.mask.len() == self.param_dim)
+            {
+                return false;
+            }
             let mut covered = vec![false; self.param_dim];
             for visit in &self.coupling_visits {
-                if visit.mask.len() != self.param_dim {
-                    return false;
-                }
                 let has_false = visit.mask.iter().any(|&b| !b);
                 let has_true = visit.mask.iter().any(|&b| b);
                 if !has_false || !has_true {
@@ -619,11 +627,13 @@ pub fn grad_receipt_admissible(backend: TrainBackendKind, rec: &GradParityReceip
     if backend == TrainBackendKind::CpuF64 {
         return true;
     }
-    rec.op_families_checked
+    !rec.driver_build_id.trim().is_empty()
+        && rec.op_families_checked
         && rec.full_batch_checked
         && rec.n_nonfinite == 0
         && rec.max_rel_err.is_finite()
         && rec.max_rel_err >= 0.0
+        && rec.max_rel_err <= NUMSBI_MAX_GRAD_REL_ERR
 }
 
 impl NumsbiArtifactV1 {
@@ -992,12 +1002,57 @@ mod tests {
         );
 
         // Reject malformed non-JSON config_json
-        let mut bad_cfg = valid_graph;
+        let mut bad_cfg = valid_graph.clone();
         bad_cfg.config_json = "not valid json".to_owned();
         assert!(
             NumsbiArtifactV1 {
-                provenance: base_prov,
+                provenance: base_prov.clone(),
                 payload: ArtifactPayloadV1::GraphIr(bad_cfg),
+            }
+            .verify_contract()
+            .is_err()
+        );
+
+        // P0 regression: untrusted huge param_dim with short coupling mask must return false
+        // immediately WITHOUT allocating `vec![false; 1_000_000_000_000]` (OOM repro).
+        let mut oom_graph = valid_graph.clone();
+        oom_graph.param_dim = 1_000_000_000_000;
+        assert!(!oom_graph.validate_tensors());
+        assert!(
+            NumsbiArtifactV1 {
+                provenance: base_prov.clone(),
+                payload: ArtifactPayloadV1::GraphIr(oom_graph),
+            }
+            .verify_contract()
+            .is_err()
+        );
+
+        // P1 regression: grad_receipt_admissible rejects huge max_rel_err (1e100) and empty driver_build_id
+        let mut huge_err_prov = base_prov.clone();
+        huge_err_prov.grad_receipt.max_rel_err = 1e100;
+        assert!(!grad_receipt_admissible(
+            huge_err_prov.backend,
+            &huge_err_prov.grad_receipt
+        ));
+        assert!(
+            NumsbiArtifactV1 {
+                provenance: huge_err_prov,
+                payload: ArtifactPayloadV1::GraphIr(valid_graph.clone()),
+            }
+            .verify_contract()
+            .is_err()
+        );
+
+        let mut empty_drv_prov = base_prov;
+        empty_drv_prov.grad_receipt.driver_build_id = "   ".to_owned();
+        assert!(!grad_receipt_admissible(
+            empty_drv_prov.backend,
+            &empty_drv_prov.grad_receipt
+        ));
+        assert!(
+            NumsbiArtifactV1 {
+                provenance: empty_drv_prov,
+                payload: ArtifactPayloadV1::GraphIr(valid_graph),
             }
             .verify_contract()
             .is_err()

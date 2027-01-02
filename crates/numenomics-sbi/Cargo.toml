@@ -18,7 +18,7 @@ default = ["legacy-pfn"]
 parallel = ["dep:rayon"]
 # Deprecated legacy `DeFinettiEpistemicPFN` module (`pfn`) and `pfn_worker` example.
 # Superseded by `pfn_v2` (`RawPredictivePfn`, `FrozenPfnV2`, `BaggedMartingalePosterior`);
-# scheduled for removal in v0.11. Opt out via `default-features = false`.
+# scheduled for removal in v0.12. Opt out via `default-features = false`.
 legacy-pfn = []
 
 [[example]]

@@ -24,8 +24,8 @@
 //!   predictive inference ([`RawPredictivePfn`]: exact closed-form 48-node Gauss–Legendre
 //!   Inverse-Gamma MVN scale-mixture Schur fiber + QR-canonicalized [`BornRuleFtt`]), and
 //!   training-free [`BaggedMartingalePosterior`].
-//! - `pfn` *(deprecated, gated by `legacy-pfn`, scheduled for removal in v0.11)*: legacy
-//!   `DeFinettiEpistemicPFN` block-predictive mixture retained during `0.10.x` for backward
+//! - `pfn` *(deprecated, gated by `legacy-pfn`, scheduled for removal in v0.12)*: legacy
+//!   `DeFinettiEpistemicPFN` block-predictive mixture retained through `0.11.x` for backward
 //!   compatibility. The MIR/Lean proof boundary in `numenomics-kernels::pfn` remains permanently
 //!   preserved and powers `pfn_v2` conformal calibration.
 //! - [`prism`]: **Prism** amortized & simulation-based inference engine combining exact $C^2$
@@ -48,7 +48,7 @@ pub(crate) mod nn;
     not(test),
     deprecated(
         since = "0.10.1",
-        note = "superseded by `numenomics_sbi::pfn_v2` (`RawPredictivePfn`, `FrozenPfnV2`, `BaggedMartingalePosterior`); scheduled for removal in v0.11"
+        note = "superseded by `numenomics_sbi::pfn_v2` (`RawPredictivePfn`, `FrozenPfnV2`, `BaggedMartingalePosterior`); scheduled for removal in v0.12"
     )
 )]
 pub mod pfn;
