@@ -23,7 +23,8 @@ use burn::prelude::*;
 use burn::tensor::Int;
 use burn::tensor::activation::softplus;
 use numenomics_core::rng::{PhaseDomain, Substream};
-use numenomics_sbi::prism::artifact_v1::ArtifactCapability;
+use numenomics_core::special::{HALF_LN_2PI, log_sum_exp};
+use numenomics_sbi::prism::artifact_v1::{ArtifactCapability, CouplingVisitSpec, NamedTensorBlob};
 use serde::{Deserialize, Serialize};
 
 use crate::conformal_mobius::hard_silu;
@@ -676,6 +677,552 @@ impl BatchedDualCouplingEnsemble {
             .log()
             + lmax;
         lse.reshape([batch])
+    }
+
+    /// Extract exact Burn autodiff gradient of `acts[0].bias` (`[M * D]`) from `grads`
+    /// for training-time parameter VJP parity verification (`GradParityReceipt`).
+    #[must_use]
+    pub fn first_actnorm_bias_grad_f64(&self, grads: &burn::tensor::Gradients) -> Option<Vec<f64>> {
+        let g = self.acts.first()?.bias.grad(grads)?;
+        let vals: Vec<f32> = g.into_data().try_to_vec().ok()?;
+        Some(vals.into_iter().map(f64::from).collect())
+    }
+
+    /// Export backend-free CPU `f64` snapshot of all `M` ensemble members with simplex weights.
+    #[must_use]
+    pub fn to_cpu_snapshot(&self, stack_weights: Vec<f64>) -> CpuDualCouplingEnsembleSnapshot {
+        assert_eq!(
+            stack_weights.len(),
+            self.num_members,
+            "stack_weights length must match num_members"
+        );
+        let depth = self.acts.len();
+        let m = self.num_members;
+        let d = self.dim;
+
+        // Pre-extract per-layer batched tensors onto host once
+        struct LayerHost {
+            ls: Vec<f64>,
+            bias: Vec<f64>,
+            fwd_idx: Vec<usize>,
+            inv_idx: Vec<usize>,
+            d1: usize,
+            d2: usize,
+            net1_fc1: (usize, usize, Vec<f64>, Vec<f64>),
+            net1_fc2: (usize, usize, Vec<f64>, Vec<f64>),
+            net1_out: (usize, usize, Vec<f64>, Vec<f64>),
+            net2_fc1: (usize, usize, Vec<f64>, Vec<f64>),
+            net2_fc2: (usize, usize, Vec<f64>, Vec<f64>),
+            net2_out: (usize, usize, Vec<f64>, Vec<f64>),
+        }
+
+        fn extract_lin3(lin: &BatchedLinear3d) -> (usize, usize, Vec<f64>, Vec<f64>) {
+            let [_, in_f, out_f] = lin.weight.val().dims();
+            let w: Vec<f32> = lin.weight.val().into_data().try_to_vec().unwrap();
+            let b: Vec<f32> = lin.bias.val().into_data().try_to_vec().unwrap();
+            (
+                in_f,
+                out_f,
+                w.into_iter().map(f64::from).collect(),
+                b.into_iter().map(f64::from).collect(),
+            )
+        }
+
+        let mut layers_host = Vec::with_capacity(depth);
+        for l in 0..depth {
+            let ls_f32: Vec<f32> = self.acts[l]
+                .log_scale
+                .val()
+                .clamp(-3.0, 3.0)
+                .into_data()
+                .try_to_vec()
+                .unwrap();
+            let b_f32: Vec<f32> = self.acts[l].bias.val().into_data().try_to_vec().unwrap();
+            let fwd_i64: Vec<i64> = self.perms[l]
+                .fwd_idx
+                .clone()
+                .into_data()
+                .convert::<i64>()
+                .try_to_vec()
+                .unwrap();
+            let inv_i64: Vec<i64> = self.perms[l]
+                .inv_idx
+                .clone()
+                .into_data()
+                .convert::<i64>()
+                .try_to_vec()
+                .unwrap();
+            let cpl = &self.couplings[l];
+            layers_host.push(LayerHost {
+                ls: ls_f32.into_iter().map(f64::from).collect(),
+                bias: b_f32.into_iter().map(f64::from).collect(),
+                fwd_idx: fwd_i64.into_iter().map(|v| v as usize).collect(),
+                inv_idx: inv_i64.into_iter().map(|v| v as usize).collect(),
+                d1: cpl.d1,
+                d2: cpl.d2,
+                net1_fc1: extract_lin3(&cpl.net1.fc1),
+                net1_fc2: extract_lin3(&cpl.net1.fc2),
+                net1_out: extract_lin3(&cpl.net1.out),
+                net2_fc1: extract_lin3(&cpl.net2.fc1),
+                net2_fc2: extract_lin3(&cpl.net2.fc2),
+                net2_out: extract_lin3(&cpl.net2.out),
+            });
+        }
+
+        let slice_lin = |src: &(usize, usize, Vec<f64>, Vec<f64>), mi: usize| -> CpuLinearMember {
+            let (in_f, out_f, w_all, b_all) = src;
+            let w_sz = in_f * out_f;
+            CpuLinearMember {
+                in_dim: *in_f,
+                out_dim: *out_f,
+                weight: w_all[mi * w_sz..(mi + 1) * w_sz].to_vec(),
+                bias: b_all[mi * out_f..(mi + 1) * out_f].to_vec(),
+            }
+        };
+
+        let cond_dim = layers_host[0].net1_fc1.0 - layers_host[0].d1;
+        let mut members = Vec::with_capacity(m);
+        for mi in 0..m {
+            let mut blocks = Vec::with_capacity(depth);
+            for lh in &layers_host {
+                blocks.push(CpuDualCouplingBlockMember {
+                    act_log_scale: lh.ls[mi * d..(mi + 1) * d].to_vec(),
+                    act_bias: lh.bias[mi * d..(mi + 1) * d].to_vec(),
+                    perm_fwd: lh.fwd_idx[mi * d..(mi + 1) * d].to_vec(),
+                    perm_inv: lh.inv_idx[mi * d..(mi + 1) * d].to_vec(),
+                    d1: lh.d1,
+                    d2: lh.d2,
+                    net1: CpuCompactMlpMember {
+                        fc1: slice_lin(&lh.net1_fc1, mi),
+                        fc2: slice_lin(&lh.net1_fc2, mi),
+                        out: slice_lin(&lh.net1_out, mi),
+                    },
+                    net2: CpuCompactMlpMember {
+                        fc1: slice_lin(&lh.net2_fc1, mi),
+                        fc2: slice_lin(&lh.net2_fc2, mi),
+                        out: slice_lin(&lh.net2_out, mi),
+                    },
+                });
+            }
+            members.push(CpuDualCouplingMemberSnapshot { blocks });
+        }
+
+        CpuDualCouplingEnsembleSnapshot {
+            dim: d,
+            cond_dim,
+            stack_weights,
+            members,
+        }
+    }
+}
+
+/// Plain backend-free linear layer snapshot (`y = x W + b`, row-major `[in_dim, out_dim]`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CpuLinearMember {
+    pub in_dim: usize,
+    pub out_dim: usize,
+    pub weight: Vec<f64>,
+    pub bias: Vec<f64>,
+}
+
+impl CpuLinearMember {
+    fn forward_f64(&self, x: &[f64]) -> Vec<f64> {
+        let mut out = self.bias.clone();
+        for (i, &xi) in x.iter().enumerate() {
+            let row = &self.weight[i * self.out_dim..(i + 1) * self.out_dim];
+            for (o, &w) in row.iter().enumerate() {
+                out[o] += xi * w;
+            }
+        }
+        out
+    }
+
+    fn forward_f32(&self, x: &[f32]) -> Vec<f32> {
+        let mut out: Vec<f32> = self.bias.iter().map(|&v| v as f32).collect();
+        for (i, &xi) in x.iter().enumerate() {
+            let row = &self.weight[i * self.out_dim..(i + 1) * self.out_dim];
+            for (o, &w) in row.iter().enumerate() {
+                out[o] += xi * (w as f32);
+            }
+        }
+        out
+    }
+}
+
+/// Plain backend-free two-layer `HardSiLU` MLP snapshot.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CpuCompactMlpMember {
+    pub fc1: CpuLinearMember,
+    pub fc2: CpuLinearMember,
+    pub out: CpuLinearMember,
+}
+
+#[inline]
+fn hard_silu_f64(x: f64) -> f64 {
+    x * (x + 3.0).clamp(0.0, 6.0) / 6.0
+}
+
+#[inline]
+fn hard_silu_f32(x: f32) -> f32 {
+    x * (x + 3.0).clamp(0.0, 6.0) / 6.0
+}
+
+#[inline]
+fn shifted_softplus_arcsinh_f64(raw: f64) -> f64 {
+    let x = raw.clamp(-1.0e18, 1.0e18);
+    let z = x.asinh() + f64::from(SHIFTED_SP_OFFSET);
+    let sp = if z > 0.0 {
+        z + (-z).exp().ln_1p()
+    } else {
+        z.exp().ln_1p()
+    };
+    sp.max(1e-5)
+}
+
+#[inline]
+fn shifted_softplus_arcsinh_f32(raw: f32) -> f32 {
+    let x = raw.clamp(-1.0e18, 1.0e18);
+    let z = x.asinh() + SHIFTED_SP_OFFSET;
+    let sp = if z > 0.0 {
+        z + (-z).exp().ln_1p()
+    } else {
+        z.exp().ln_1p()
+    };
+    sp.max(1e-5)
+}
+
+impl CpuCompactMlpMember {
+    fn forward_f64(&self, x: &[f64]) -> Vec<f64> {
+        let h1: Vec<f64> = self
+            .fc1
+            .forward_f64(x)
+            .into_iter()
+            .map(hard_silu_f64)
+            .collect();
+        let h2: Vec<f64> = self
+            .fc2
+            .forward_f64(&h1)
+            .into_iter()
+            .map(hard_silu_f64)
+            .collect();
+        self.out.forward_f64(&h2)
+    }
+
+    fn forward_f32(&self, x: &[f32]) -> Vec<f32> {
+        let h1: Vec<f32> = self
+            .fc1
+            .forward_f32(x)
+            .into_iter()
+            .map(hard_silu_f32)
+            .collect();
+        let h2: Vec<f32> = self
+            .fc2
+            .forward_f32(&h1)
+            .into_iter()
+            .map(hard_silu_f32)
+            .collect();
+        self.out.forward_f32(&h2)
+    }
+}
+
+/// Plain backend-free ActNorm + Permutation + `DualCoupling` block snapshot for one member.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CpuDualCouplingBlockMember {
+    pub act_log_scale: Vec<f64>,
+    pub act_bias: Vec<f64>,
+    pub perm_fwd: Vec<usize>,
+    pub perm_inv: Vec<usize>,
+    pub d1: usize,
+    pub d2: usize,
+    pub net1: CpuCompactMlpMember,
+    pub net2: CpuCompactMlpMember,
+}
+
+/// One member flow inside [`CpuDualCouplingEnsembleSnapshot`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CpuDualCouplingMemberSnapshot {
+    pub blocks: Vec<CpuDualCouplingBlockMember>,
+}
+
+impl CpuDualCouplingMemberSnapshot {
+    fn log_prob_z_f64(&self, z: &[f64], cond: &[f64]) -> f64 {
+        let d = z.len();
+        let mut h = z.to_vec();
+        let mut ld = 0.0_f64;
+        for blk in &self.blocks {
+            // ActNorm
+            for j in 0..d {
+                let ls = blk.act_log_scale[j].clamp(-3.0, 3.0);
+                h[j] = h[j] * ls.exp() + blk.act_bias[j];
+                ld += ls;
+            }
+            // Permutation
+            let p: Vec<f64> = blk.perm_fwd.iter().map(|&idx| h[idx]).collect();
+            let x1 = &p[..blk.d1];
+            let x2 = &p[blk.d1..];
+
+            let mut in1 = Vec::with_capacity(blk.d1 + cond.len());
+            in1.extend_from_slice(x1);
+            in1.extend_from_slice(cond);
+            let p1 = blk.net1.forward_f64(&in1);
+            let mut z2 = vec![0.0_f64; blk.d2];
+            for j in 0..blk.d2 {
+                let s = shifted_softplus_arcsinh_f64(p1[j]);
+                z2[j] = x2[j] * s + p1[blk.d2 + j];
+                ld += s.ln();
+            }
+
+            let mut in2 = Vec::with_capacity(blk.d2 + cond.len());
+            in2.extend_from_slice(&z2);
+            in2.extend_from_slice(cond);
+            let p2 = blk.net2.forward_f64(&in2);
+            let mut z1 = vec![0.0_f64; blk.d1];
+            for j in 0..blk.d1 {
+                let s = shifted_softplus_arcsinh_f64(p2[j]);
+                z1[j] = x1[j] * s + p2[blk.d1 + j];
+                ld += s.ln();
+            }
+
+            h.clear();
+            h.extend_from_slice(&z1);
+            h.extend_from_slice(&z2);
+        }
+        let quad: f64 = h.iter().map(|&v| v * v).sum();
+        -0.5 * quad - (d as f64) * HALF_LN_2PI + ld
+    }
+
+    fn log_prob_z_cpu_f32(&self, z: &[f32], cond: &[f32]) -> f64 {
+        let d = z.len();
+        let mut h = z.to_vec();
+        let mut ld = 0.0_f32;
+        for blk in &self.blocks {
+            for j in 0..d {
+                let ls = (blk.act_log_scale[j] as f32).clamp(-3.0, 3.0);
+                h[j] = h[j] * ls.exp() + (blk.act_bias[j] as f32);
+                ld += ls;
+            }
+            let p: Vec<f32> = blk.perm_fwd.iter().map(|&idx| h[idx]).collect();
+            let x1 = &p[..blk.d1];
+            let x2 = &p[blk.d1..];
+
+            let mut in1 = Vec::with_capacity(blk.d1 + cond.len());
+            in1.extend_from_slice(x1);
+            in1.extend_from_slice(cond);
+            let p1 = blk.net1.forward_f32(&in1);
+            let mut z2 = vec![0.0_f32; blk.d2];
+            for j in 0..blk.d2 {
+                let s = shifted_softplus_arcsinh_f32(p1[j]);
+                z2[j] = x2[j] * s + p1[blk.d2 + j];
+                ld += s.ln();
+            }
+
+            let mut in2 = Vec::with_capacity(blk.d2 + cond.len());
+            in2.extend_from_slice(&z2);
+            in2.extend_from_slice(cond);
+            let p2 = blk.net2.forward_f32(&in2);
+            let mut z1 = vec![0.0_f32; blk.d1];
+            for j in 0..blk.d1 {
+                let s = shifted_softplus_arcsinh_f32(p2[j]);
+                z1[j] = x1[j] * s + p2[blk.d1 + j];
+                ld += s.ln();
+            }
+
+            h.clear();
+            h.extend_from_slice(&z1);
+            h.extend_from_slice(&z2);
+        }
+        let quad: f32 = h.iter().map(|&v| v * v).sum();
+        f64::from(-0.5 * quad - (d as f32) * (HALF_LN_2PI as f32) + ld)
+    }
+
+    fn sample_z_f64(&self, cond: &[f64], dim: usize, rng: &mut Substream) -> Vec<f64> {
+        let mut h: Vec<f64> = (0..dim).map(|_| rng.normal_f64()).collect();
+        for blk in self.blocks.iter().rev() {
+            let z1 = &h[..blk.d1];
+            let z2 = &h[blk.d1..];
+
+            let mut in2 = Vec::with_capacity(blk.d2 + cond.len());
+            in2.extend_from_slice(z2);
+            in2.extend_from_slice(cond);
+            let p2 = blk.net2.forward_f64(&in2);
+            let mut x1 = vec![0.0_f64; blk.d1];
+            for j in 0..blk.d1 {
+                let s = shifted_softplus_arcsinh_f64(p2[j]);
+                x1[j] = (z1[j] - p2[blk.d1 + j]) / s;
+            }
+
+            let mut in1 = Vec::with_capacity(blk.d1 + cond.len());
+            in1.extend_from_slice(&x1);
+            in1.extend_from_slice(cond);
+            let p1 = blk.net1.forward_f64(&in1);
+            let mut x2 = vec![0.0_f64; blk.d2];
+            for j in 0..blk.d2 {
+                let s = shifted_softplus_arcsinh_f64(p1[j]);
+                x2[j] = (z2[j] - p1[blk.d2 + j]) / s;
+            }
+
+            let mut p = Vec::with_capacity(dim);
+            p.extend_from_slice(&x1);
+            p.extend_from_slice(&x2);
+            let mut unperm: Vec<f64> = blk.perm_inv.iter().map(|&idx| p[idx]).collect();
+            for j in 0..dim {
+                let ls = blk.act_log_scale[j].clamp(-3.0, 3.0);
+                unperm[j] = (unperm[j] - blk.act_bias[j]) * (-ls).exp();
+            }
+            h = unperm;
+        }
+        h
+    }
+}
+
+/// Complete backend-free CPU `f64` snapshot of a stacked `M`-member [`BatchedDualCouplingEnsemble`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CpuDualCouplingEnsembleSnapshot {
+    pub dim: usize,
+    pub cond_dim: usize,
+    pub stack_weights: Vec<f64>,
+    pub members: Vec<CpuDualCouplingMemberSnapshot>,
+}
+
+impl CpuDualCouplingEnsembleSnapshot {
+    /// Exact pure-Rust CPU `f64` stacked mixture `log q(z | cond)`.
+    #[must_use]
+    pub fn log_prob_z_f64(&self, z: &[f64], cond: &[f64]) -> f64 {
+        let w_sum: f64 = self.stack_weights.iter().sum();
+        let terms: Vec<f64> = self
+            .members
+            .iter()
+            .zip(self.stack_weights.iter())
+            .map(|(mem, &w)| {
+                if w == 0.0 {
+                    f64::NEG_INFINITY
+                } else {
+                    (w / w_sum).ln() + mem.log_prob_z_f64(z, cond)
+                }
+            })
+            .collect();
+        log_sum_exp(&terms)
+    }
+
+    /// Intrinsic CPU `f32` stacked mixture `log q(z | cond)` for `ParityEvidence` calibration.
+    #[must_use]
+    pub fn log_prob_z_cpu_f32(&self, z: &[f32], cond: &[f32]) -> f64 {
+        let w_sum: f32 = self.stack_weights.iter().map(|&w| w as f32).sum();
+        let terms: Vec<f32> = self
+            .members
+            .iter()
+            .zip(self.stack_weights.iter())
+            .map(|(mem, &w)| {
+                let wf = w as f32;
+                if wf == 0.0 {
+                    f32::NEG_INFINITY
+                } else {
+                    (wf / w_sum).ln() + (mem.log_prob_z_cpu_f32(z, cond) as f32)
+                }
+            })
+            .collect();
+        let m = terms.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        if !m.is_finite() {
+            return f64::from(m);
+        }
+        let s: f32 = terms.iter().map(|&v| (v - m).exp()).sum();
+        f64::from(m + s.ln())
+    }
+
+    /// Exact pure-Rust CPU `f64` draw from the stacked `M`-member ensemble.
+    #[must_use]
+    pub fn sample_z_f64(&self, cond: &[f64], rng: &mut Substream) -> Vec<f64> {
+        let w_sum: f64 = self.stack_weights.iter().sum();
+        let u = rng.uniform_f64() * w_sum;
+        let mut cdf = 0.0_f64;
+        let mut chosen = self.members.len() - 1;
+        for (mi, &w) in self.stack_weights.iter().enumerate() {
+            cdf += w;
+            if u <= cdf {
+                chosen = mi;
+                break;
+            }
+        }
+        self.members[chosen].sample_z_f64(cond, self.dim, rng)
+    }
+
+    /// Build `SbiDagFlowRef`-compliant bipartite coupling visits covering all `dim` coordinates.
+    #[must_use]
+    pub fn coupling_visits(&self) -> Vec<CouplingVisitSpec> {
+        let d1 = self.dim / 2;
+        let mut mask_b = vec![false; self.dim];
+        for m in &mut mask_b[d1..] {
+            *m = true;
+        }
+        let mut mask_a = vec![false; self.dim];
+        for m in &mut mask_a[..d1] {
+            *m = true;
+        }
+        let make_visit = |mask: Vec<bool>| {
+            let mut edges = Vec::new();
+            for (src, &st) in mask.iter().enumerate() {
+                if !st {
+                    for (dst, &dt) in mask.iter().enumerate() {
+                        if dt {
+                            edges.push((src, dst));
+                        }
+                    }
+                }
+            }
+            CouplingVisitSpec { mask, edges }
+        };
+        let depth = self.members.first().map_or(1, |m| m.blocks.len());
+        let mut visits = Vec::with_capacity(depth * 2);
+        for _ in 0..depth {
+            visits.push(make_visit(mask_b.clone()));
+            visits.push(make_visit(mask_a.clone()));
+        }
+        visits
+    }
+
+    /// Serialize all ensemble weights into backend-agnostic `f64` [`NamedTensorBlob`]s for `.numsbi/v1`.
+    #[must_use]
+    pub fn to_named_tensor_blobs(&self) -> Vec<NamedTensorBlob> {
+        let mut blobs = Vec::new();
+        blobs.push(NamedTensorBlob {
+            name: "ensemble.stack_weights".to_owned(),
+            shape: vec![self.stack_weights.len()],
+            data: self.stack_weights.clone(),
+        });
+        for (mi, mem) in self.members.iter().enumerate() {
+            for (bi, blk) in mem.blocks.iter().enumerate() {
+                blobs.push(NamedTensorBlob {
+                    name: format!("m{mi}.b{bi}.act.log_scale"),
+                    shape: vec![self.dim],
+                    data: blk.act_log_scale.clone(),
+                });
+                blobs.push(NamedTensorBlob {
+                    name: format!("m{mi}.b{bi}.act.bias"),
+                    shape: vec![self.dim],
+                    data: blk.act_bias.clone(),
+                });
+                blobs.push(NamedTensorBlob {
+                    name: format!("m{mi}.b{bi}.perm_fwd"),
+                    shape: vec![self.dim],
+                    data: blk.perm_fwd.iter().map(|&v| v as f64).collect(),
+                });
+                for (nt, net) in [("net1", &blk.net1), ("net2", &blk.net2)] {
+                    for (lt, lin) in [("fc1", &net.fc1), ("fc2", &net.fc2), ("out", &net.out)] {
+                        blobs.push(NamedTensorBlob {
+                            name: format!("m{mi}.b{bi}.{nt}.{lt}.weight"),
+                            shape: vec![lin.in_dim, lin.out_dim],
+                            data: lin.weight.clone(),
+                        });
+                        blobs.push(NamedTensorBlob {
+                            name: format!("m{mi}.b{bi}.{nt}.{lt}.bias"),
+                            shape: vec![lin.out_dim],
+                            data: lin.bias.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        blobs
     }
 }
 
