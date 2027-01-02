@@ -47,12 +47,29 @@ impl ScoreNewtonMesaFiber {
         if self.p_dim == 0 || self.p_dim > 64 {
             return Err(invalid("mesa fiber p_dim must be in 1..=64"));
         }
-        if self.prior_mu.len() != self.p_dim || self.prior_l_raw.len() != self.p_dim * self.p_dim {
-            return Err(invalid("mesa prior parameter dimension mismatch"));
+        if self.prior_mu.len() != self.p_dim
+            || self.prior_l_raw.len() != self.p_dim * self.p_dim
+            || !self.prior_mu.iter().all(|v| v.is_finite())
+            || !self.prior_l_raw.iter().all(|v| v.is_finite())
+            || !self.log_tau_lik.is_finite()
+            || !self.obs_weight_scale.is_finite()
+            || !self.raw_alpha_lin.is_finite()
+            || !self.raw_damping.is_finite()
+        {
+            return Err(invalid(
+                "mesa prior parameter dimension or finiteness mismatch",
+            ));
         }
         self.row_loop_0.validate()?;
         self.row_loop_1.validate()?;
         self.row_loop_2.validate()?;
+        if self.row_loop_0.in_dim != 6
+            || self.row_loop_0.out_dim != self.row_loop_1.in_dim
+            || self.row_loop_1.out_dim != self.row_loop_2.in_dim
+            || self.row_loop_2.out_dim != 2
+        {
+            return Err(invalid("mesa row_loop MLP must map 6 -> h1 -> h2 -> 2"));
+        }
         Ok(())
     }
 

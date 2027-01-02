@@ -343,30 +343,10 @@ pub(crate) fn gauss_legendre(n: usize) -> Result<(Vec<f64>, Vec<f64>)> {
     Ok((nodes, weights))
 }
 
-/// Exact physicist's Gauss-Hermite nodes and weights (`int exp(-x^2) f(x) dx ≈ sum w_k f(x_k)`).
-pub(crate) fn gauss_hermite(n: usize) -> Result<(Vec<f64>, Vec<f64>)> {
-    if n == 0 {
-        return Err(invalid("gauss_hermite order must be >= 1"));
-    }
-    if n == 1 {
-        return Ok((vec![0.0], vec![PI.sqrt()]));
-    }
-    let mut jac = vec![0.0; n * n];
-    for k in 1..n {
-        let beta = (0.5 * (k as f64)).sqrt();
-        jac[(k - 1) * n + k] = beta;
-        jac[k * n + (k - 1)] = beta;
-    }
-    let (nodes, evecs) = sym_eigh(&jac, n)?;
-    let sqrt_pi = PI.sqrt();
-    let weights: Vec<f64> = (0..n).map(|k| sqrt_pi * evecs[k] * evecs[k]).collect();
-    Ok((nodes, weights))
-}
-
 /// Exact 1D Student-t log-pdf.
 #[inline]
 pub(crate) fn student_t_logpdf(x: f64, df: f64, loc: f64, scale: f64) -> f64 {
-    let s = scale.max(1e-12);
+    let s = scale.max(1e-15);
     let z = (x - loc) / s;
     let c = lgamma(f64::midpoint(df, 1.0)) - lgamma(0.5 * df) - 0.5 * (df * PI).ln() - s.ln();
     c - f64::midpoint(df, 1.0) * (z * z / df).ln_1p()
@@ -375,7 +355,7 @@ pub(crate) fn student_t_logpdf(x: f64, df: f64, loc: f64, scale: f64) -> f64 {
 /// Exact 1D Normal log-pdf.
 #[inline]
 pub(crate) fn normal_logpdf(x: f64, loc: f64, scale: f64) -> f64 {
-    let s = scale.max(1e-12);
+    let s = scale.max(1e-15);
     let z = (x - loc) / s;
     -0.5 * ((2.0 * PI).ln() + z * z) - s.ln()
 }

@@ -11,10 +11,9 @@
 
 use super::born_ftt::{BornRuleFtt, detect_bimodal_regime_ftt};
 use super::linalg::{
-    Result, cholesky_lower, cholesky_solve_vec, cholesky_strict, dot, gauss_hermite,
-    gauss_legendre, invalid, invert_lower, logaddexp, logsumexp, normal_logpdf, probit, quantile,
-    sample_chi2, sample_student_t, sigmoid, solve_lower_mat, solve_lower_vec, student_t_logpdf,
-    sym_eigh,
+    Result, cholesky_lower, cholesky_solve_vec, cholesky_strict, dot, gauss_legendre, invalid,
+    invert_lower, logaddexp, logsumexp, normal_logpdf, probit, quantile, sample_chi2,
+    sample_student_t, sigmoid, solve_lower_mat, solve_lower_vec, student_t_logpdf, sym_eigh,
 };
 use super::{PosteriorCapability, PredictiveEstimateV2, VisiblePredictiveRequest};
 use crate::SbiError;
@@ -104,8 +103,10 @@ pub struct SchurStudentTLaw {
     pub lp_seed: u64,
     evals: Vec<f64>,
     evecs: Vec<f64>,
-    gh_x: Vec<f64>,
-    log_gh_w: Vec<f64>,
+    /// Unified Gaussian total covariance & Cholesky factor shared across `sample`,
+    /// `joint_log_prob`, and `marginal_log_prob_all` when `nu_hat >= 40.0`.
+    gauss_cov: Vec<f64>,
+    gauss_chol: Vec<f64>,
     gl_u: Vec<f64>,
     gl_w: Vec<f64>,
 }
@@ -123,12 +124,28 @@ impl SchurStudentTLaw {
         let m = mean.len();
         let (evals_raw, evecs) = sym_eigh(&epistemic_cov, m)?;
         let evals: Vec<f64> = evals_raw.into_iter().map(|v| v.max(0.0)).collect();
-        let (gh_x, gh_w) = gauss_hermite(24)?;
-        let half_ln_pi = 0.5 * PI.ln();
-        let log_gh_w: Vec<f64> = gh_w
-            .into_iter()
-            .map(|w| w.max(1e-300).ln() - half_ln_pi)
-            .collect();
+        let mut gauss_cov = vec![0.0; m * m];
+        let mut gauss_chol = vec![0.0; m * m];
+        if nu_hat >= 40.0 {
+            let mut max_diag = 0.0_f64;
+            for j in 0..m {
+                let d_j =
+                    epistemic_cov[j * m + j].max(0.0) + aleatoric_scale[j] * aleatoric_scale[j];
+                max_diag = max_diag.max(d_j);
+            }
+            let jitter = (1e-12 * max_diag.max(y_scale * y_scale)).max(1e-24);
+            for i in 0..m {
+                for j in 0..m {
+                    let mut s = 0.0;
+                    for k in 0..m {
+                        s += evecs[i * m + k] * evals[k] * evecs[j * m + k];
+                    }
+                    gauss_cov[i * m + j] = s;
+                }
+                gauss_cov[i * m + i] += aleatoric_scale[i] * aleatoric_scale[i] + jitter;
+            }
+            gauss_chol = cholesky_lower(&gauss_cov, m, 1e-24)?;
+        }
         let (gl_u, gl_w) = gauss_legendre(48)?;
         Ok(Self {
             m,
@@ -141,8 +158,8 @@ impl SchurStudentTLaw {
             lp_seed,
             evals,
             evecs,
-            gh_x,
-            log_gh_w,
+            gauss_cov,
+            gauss_chol,
             gl_u,
             gl_w,
         })
@@ -151,8 +168,21 @@ impl SchurStudentTLaw {
     pub fn sample(&self, n_draws: usize, rng: &mut Substream) -> Vec<f64> {
         let m = self.m;
         let mut out = vec![0.0; n_draws * m];
-        let sqrt_ev: Vec<f64> = self.evals.iter().map(|v| v.sqrt()).collect();
         let mut z = vec![0.0; m];
+        if self.nu_hat >= 40.0 {
+            for s in 0..n_draws {
+                rng.fill_normal_f64(&mut z);
+                for j in 0..m {
+                    let mut val = self.mean[j];
+                    for k in 0..=j {
+                        val += self.gauss_chol[j * m + k] * z[k];
+                    }
+                    out[s * m + j] = val;
+                }
+            }
+            return out;
+        }
+        let sqrt_ev: Vec<f64> = self.evals.iter().map(|v| v.sqrt()).collect();
         for s in 0..n_draws {
             rng.fill_normal_f64(&mut z);
             for j in 0..m {
@@ -160,19 +190,17 @@ impl SchurStudentTLaw {
                 for k in 0..m {
                     f_j += self.evecs[j * m + k] * sqrt_ev[k] * z[k];
                 }
-                let eps = if self.nu_hat >= 40.0 {
-                    rng.normal_f64() * self.aleatoric_scale[j]
-                } else {
-                    sample_student_t(self.nu_hat, rng) * self.aleatoric_scale[j]
-                };
+                let eps = sample_student_t(self.nu_hat, rng) * self.aleatoric_scale[j];
                 out[s * m + j] = f_j + eps;
             }
         }
         out
     }
 
-    /// Exact joint log-density via closed-form Gaussian (when `nu >= 40`) OR dual-start MM-EM +
-    /// exact positive-part Student-t Hessian + independent-coordinate product-t defensive IS!
+    /// Joint predictive log-density: exact closed-form MVN (when `nu >= 40`, sharing `gauss_chol`
+    /// identically with `sample` and `marginal_log_prob_all`), or deterministic antithetic
+    /// defensive Student-t Laplace+Prior IS of the Gaussian-epistemic / Student-t-aleatoric
+    /// convolution density (when `nu < 40`).
     pub fn joint_log_prob(&self, y_star: &[f64]) -> Result<f64> {
         let m = self.m;
         if y_star.len() != m {
@@ -182,16 +210,10 @@ impl SchurStudentTLaw {
             });
         }
         if self.nu_hat >= 40.0 {
-            let mut cov = self.epistemic_cov.clone();
-            let jitter = 1e-9 * self.y_scale * self.y_scale;
-            for j in 0..m {
-                cov[j * m + j] += self.aleatoric_scale[j] * self.aleatoric_scale[j] + jitter;
-            }
-            let l = cholesky_lower(&cov, m, 1e-12)?;
             let diff: Vec<f64> = (0..m).map(|j| y_star[j] - self.mean[j]).collect();
-            let sol = solve_lower_vec(&l, m, &diff);
+            let sol = solve_lower_vec(&self.gauss_chol, m, &diff);
             let quad: f64 = sol.iter().map(|v| v * v).sum();
-            let log_det: f64 = (0..m).map(|j| l[j * m + j].ln()).sum();
+            let log_det: f64 = (0..m).map(|j| self.gauss_chol[j * m + j].ln()).sum();
             return Ok(-0.5 * ((m as f64) * (2.0 * PI).ln() + quad) - log_det);
         }
 
@@ -431,61 +453,48 @@ impl SchurStudentTLaw {
             let ep_var = self.epistemic_cov[j * m + j].max(0.0);
             let s_al = self.aleatoric_scale[j].max(1e-12);
             if self.nu_hat >= 40.0 {
-                let sd = (ep_var + s_al * s_al + 1e-12 * self.y_scale * self.y_scale).sqrt();
+                let sd = self.gauss_cov[j * m + j].max(1e-24).sqrt();
                 out.push(normal_logpdf(y_star[j], self.mean[j], sd));
             } else if ep_var <= 1e-16 * s_al * s_al {
                 out.push(student_t_logpdf(y_star[j], self.nu_hat, self.mean[j], s_al));
             } else {
+                // Always use scale-aware composite 48-node Gauss-Legendre resolving BOTH the
+                // Student-t peak around y_star (width s_al) AND the Gaussian bulk around mean
+                // (eliminates GH24 boundary error on heavy tails such as nu=2.2!).
                 let ep_sd = ep_var.sqrt();
-                if ep_sd <= 2.0 * s_al {
-                    let s2 = (2.0 * ep_var).sqrt();
-                    let terms: Vec<f64> = self
-                        .gh_x
-                        .iter()
-                        .zip(&self.log_gh_w)
-                        .map(|(&gx, &lw)| {
-                            student_t_logpdf(y_star[j], self.nu_hat, self.mean[j] + s2 * gx, s_al)
-                                + lw
-                        })
-                        .collect();
-                    out.push(logsumexp(&terms));
-                } else {
-                    // Scale-aware composite Gauss-Legendre convolution resolving BOTH the sharp
-                    // Student-t peak around y_star (width s_al) AND the wide Gaussian bulk around mean!
-                    let yj = y_star[j];
-                    let mu = self.mean[j];
-                    let mut knots = [
-                        (mu - 9.0 * ep_sd).min(yj - 30.0 * s_al),
-                        yj - 12.0 * s_al,
-                        yj - 2.0 * s_al,
-                        yj + 2.0 * s_al,
-                        yj + 12.0 * s_al,
-                        mu - 4.0 * ep_sd,
-                        mu + 4.0 * ep_sd,
-                        (mu + 9.0 * ep_sd).max(yj + 30.0 * s_al),
-                    ];
-                    knots.sort_by(f64::total_cmp);
-                    let mut log_terms = Vec::with_capacity(self.gl_u.len() * knots.len());
-                    for win in knots.windows(2) {
-                        let a = win[0];
-                        let b = win[1];
-                        let half = 0.5 * (b - a);
-                        if half <= 1e-14 {
-                            continue;
-                        }
-                        let mid = f64::midpoint(a, b);
-                        let log_half = half.ln();
-                        for (&u, &w) in self.gl_u.iter().zip(&self.gl_w) {
-                            let f = mid + half * u;
-                            let lp = normal_logpdf(f, mu, ep_sd)
-                                + student_t_logpdf(yj, self.nu_hat, f, s_al)
-                                + log_half
-                                + w.ln();
-                            log_terms.push(lp);
-                        }
+                let yj = y_star[j];
+                let mu = self.mean[j];
+                let mut knots = [
+                    (mu - 9.0 * ep_sd).min(yj - 30.0 * s_al),
+                    yj - 12.0 * s_al,
+                    yj - 2.0 * s_al,
+                    yj + 2.0 * s_al,
+                    yj + 12.0 * s_al,
+                    mu - 4.0 * ep_sd,
+                    mu + 4.0 * ep_sd,
+                    (mu + 9.0 * ep_sd).max(yj + 30.0 * s_al),
+                ];
+                knots.sort_by(f64::total_cmp);
+                let mut log_terms = Vec::with_capacity(self.gl_u.len() * knots.len());
+                for win in knots.windows(2) {
+                    let a = win[0];
+                    let b = win[1];
+                    let half = 0.5 * (b - a);
+                    if half <= 1e-14 {
+                        continue;
                     }
-                    out.push(logsumexp(&log_terms));
+                    let mid = f64::midpoint(a, b);
+                    let log_half = half.ln();
+                    for (&u, &w) in self.gl_u.iter().zip(&self.gl_w) {
+                        let f = mid + half * u;
+                        let lp = normal_logpdf(f, mu, ep_sd)
+                            + student_t_logpdf(yj, self.nu_hat, f, s_al)
+                            + log_half
+                            + w.ln();
+                        log_terms.push(lp);
+                    }
                 }
+                out.push(logsumexp(&log_terms));
             }
         }
         Ok(out)
@@ -631,6 +640,16 @@ impl RawPredictivePfn {
         }
         if req.x_ctx.len() != n * p || req.y_ctx.len() != n || req.x_query.len() != m * p {
             return Err(invalid("predictive request array length mismatch"));
+        }
+        if let Some(mc) = req.x_ctx_mask
+            && mc.len() != n * p
+        {
+            return Err(invalid("x_ctx_mask slice length mismatch"));
+        }
+        if let Some(mq) = req.x_query_mask
+            && mq.len() != m * p
+        {
+            return Err(invalid("x_query_mask slice length mismatch"));
         }
 
         // 1. Check strict BIC multimodal regime-switch gate on complete continuous tasks within exact-N budget

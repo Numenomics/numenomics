@@ -265,6 +265,11 @@ impl WorkerState {
                     }
                     None => None,
                 };
+                if let Some(gs) = &group_ids
+                    && gs.len() != n
+                {
+                    return Err("group_ids length != context_x rows".into());
+                }
                 let ctx = VisiblePosteriorContext {
                     n_context: n,
                     x_dim,
@@ -395,11 +400,23 @@ impl WorkerState {
                     return Err("Track B input dimension mismatch".into());
                 }
                 let mc_flat = match x_ctx_mask {
-                    Some(cm) => Some(flatten_2d(&cm)?.0),
+                    Some(cm) => {
+                        let (mf, mn, mp) = flatten_2d(&cm)?;
+                        if mn != n || mp != p {
+                            return Err("x_ctx_mask shape mismatch".into());
+                        }
+                        Some(mf)
+                    }
                     None => None,
                 };
                 let mq_flat = match x_query_mask {
-                    Some(qm) => Some(flatten_2d(&qm)?.0),
+                    Some(qm) => {
+                        let (mf, mm, mp) = flatten_2d(&qm)?;
+                        if mm != m || mp != p {
+                            return Err("x_query_mask shape mismatch".into());
+                        }
+                        Some(mf)
+                    }
                     None => None,
                 };
                 let req_v = VisiblePredictiveRequest {

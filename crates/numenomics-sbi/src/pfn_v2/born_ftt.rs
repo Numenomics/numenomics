@@ -4,8 +4,8 @@
 //! 1. Non-negativity everywhere via squared TT amplitude `p_U(u) = (1-eps) |Psi(u)|^2 / Z + eps (1/2)^m`.
 //! 2. Exact algebraic normalization `Z` and exact Kolmogorov projectivity (`< 1e-14`) across arbitrary
 //!    query subsets by contracting orthonormal Legendre site Gram matrices `M_j`.
-//! 3. Exact ancestral sampling in `O(m r^2 K)` via right-to-left suffix contractions `R_j` and
-//!    exact piecewise-linear uniform-grid CDF inversion.
+//! 3. Exact ancestral sampling in `O(n_draws * m * k_deg^2)` via right-to-left suffix contractions
+//!    `R_j`, exact `k_deg`-node Gauss-Legendre polynomial CDF integration, and safeguarded Newton-bisection.
 //! 4. Strictly gated by a row- & column-permutation-invariant single-valuedness + X-overlap +
 //!    slope-divergence/kurtosis BIC test (`0%` false triggers on smooth unimodal tasks).
 
@@ -95,10 +95,10 @@ pub struct BornRuleFtt {
     gram_mats: Vec<Vec<f64>>,
     /// Suffix contractions `R_j` of shape `(r_j, r_j)` for `j = 0..=m`.
     suffix_r: Vec<Vec<f64>>,
-    /// Uniform CDF grid nodes on `[-1, 1]` for unbiased piecewise-linear exact CDF inversion.
-    cdf_u: Vec<f64>,
-    /// Precomputed Legendre basis at `cdf_u` nodes: `(G, k_deg)`.
-    cdf_psi: Vec<Vec<f64>>,
+    /// `k_deg`-node Gauss-Legendre nodes/weights on `[-1, 1]`, algebraically exact for integrating
+    /// degree `<= 2 * k_deg - 1` polynomials (covering every Born conditional `deg <= 2 * (k_deg - 1)`).
+    gl_u: Vec<f64>,
+    gl_w: Vec<f64>,
 }
 
 impl BornRuleFtt {
@@ -164,16 +164,9 @@ impl BornRuleFtt {
         if !(z_norm > 0.0 && z_norm.is_finite()) {
             return Err(invalid("degenerate zero-norm BornRuleFtt"));
         }
-        // Uniform grid on [-1, 1] with exact piecewise-linear PDF integration & analytic quadratic CDF inversion:
-        // guarantees exact E[U] = 0 for symmetric densities (fixing Gauss-Legendre weight binning bias!).
-        let g_intervals = (6 * k_deg).max(128);
-        let cdf_u: Vec<f64> = (0..=g_intervals)
-            .map(|i| -1.0 + 2.0 * (i as f64) / (g_intervals as f64))
-            .collect();
-        let cdf_psi: Vec<Vec<f64>> = cdf_u
-            .iter()
-            .map(|&u| orthonormal_legendre(u, k_deg))
-            .collect();
+        // `k_deg`-node Gauss-Legendre integrates all polynomials of degree <= 2*k_deg - 1 exactly,
+        // so the Born conditional polynomial q(u) (degree <= 2*(k_deg - 1)) is integrated to machine precision!
+        let (gl_u, gl_w) = gauss_legendre(k_deg.max(2))?;
 
         Ok(Self {
             cores,
@@ -183,8 +176,8 @@ impl BornRuleFtt {
             z_norm,
             gram_mats,
             suffix_r,
-            cdf_u,
-            cdf_psi,
+            gl_u,
+            gl_w,
         })
     }
 
@@ -442,12 +435,12 @@ impl BornRuleFtt {
         self.subset_marginal_log_prob(&[j], &[y_j])
     }
 
-    /// Exact unbiased ancestral sampling in `O(n_draws * m * r^2 * G)` via piecewise-linear exact CDF inversion.
+    /// Exact unbiased ancestral sampling via exact `k_deg`-node Gauss-Legendre polynomial CDF
+    /// integration (algebraically exact for degree `<= 2*k_deg - 2`) + safeguarded Newton-bisection.
     pub fn sample(&self, n_draws: usize, rng: &mut Substream) -> Vec<f64> {
+        const N_BINS: usize = 16;
         let m = self.cores.len();
-        let g_pts = self.cdf_u.len();
         let k_deg = self.cores[0].k_deg;
-        let h = 2.0 / ((g_pts - 1) as f64);
         let mut out = vec![0.0; n_draws * m];
 
         for s in 0..n_draws {
@@ -477,52 +470,102 @@ impl BornRuleFtt {
                     }
                 }
 
-                // Evaluate exact unnormalized 1D conditional density p_j(u_q) at uniform grid endpoints
-                let mut pdf = vec![0.0_f64; g_pts];
-                let mut w_vec = vec![0.0; rr];
-                for q in 0..g_pts {
-                    let psi = &self.cdf_psi[q];
-                    for b in 0..rr {
-                        let mut sum = 0.0;
-                        for k in 0..k_deg {
-                            sum += psi[k] * c_mat[k * rr + b];
-                        }
-                        w_vec[b] = sum;
-                    }
+                // Exact unnormalized polynomial density q(u) >= 0 (degree <= 2*(k_deg - 1))
+                let eval_q = |u: f64| -> f64 {
+                    let psi = orthonormal_legendre(u, k_deg);
                     let mut quad = 0.0;
-                    for a in 0..rr {
-                        let wa = w_vec[a];
+                    let mut w_vec = [0.0_f64; 8];
+                    if rr <= 8 {
                         for b in 0..rr {
-                            quad += wa * r_next[a * rr + b] * w_vec[b];
+                            let mut sum = 0.0;
+                            for (k, &pk) in psi.iter().enumerate() {
+                                sum += pk * c_mat[k * rr + b];
+                            }
+                            w_vec[b] = sum;
+                        }
+                        for a in 0..rr {
+                            let wa = w_vec[a];
+                            for b in 0..rr {
+                                quad += wa * r_next[a * rr + b] * w_vec[b];
+                            }
+                        }
+                    } else {
+                        let mut w_dyn = vec![0.0; rr];
+                        for b in 0..rr {
+                            let mut sum = 0.0;
+                            for (k, &pk) in psi.iter().enumerate() {
+                                sum += pk * c_mat[k * rr + b];
+                            }
+                            w_dyn[b] = sum;
+                        }
+                        for a in 0..rr {
+                            let wa = w_dyn[a];
+                            for b in 0..rr {
+                                quad += wa * r_next[a * rr + b] * w_dyn[b];
+                            }
                         }
                     }
-                    pdf[q] = quad.max(0.0);
-                }
+                    quad.max(0.0)
+                };
 
-                // Exact trapezoidal cumulative integral over [u_k, u_{k+1}] + exact quadratic inverse CDF!
-                let mut cdf = vec![0.0_f64; g_pts];
-                for k in 0..(g_pts - 1) {
-                    cdf[k + 1] = cdf[k] + 0.5 * h * (pdf[k] + pdf[k + 1]);
+                // Algebraically exact polynomial integral over [a, b] via k_deg-node Gauss-Legendre
+                let integrate_q = |a: f64, b: f64| -> f64 {
+                    let half = 0.5 * (b - a);
+                    if half <= 0.0 {
+                        return 0.0;
+                    }
+                    let mid = f64::midpoint(a, b);
+                    let mut acc = 0.0;
+                    for (&gu, &gw) in self.gl_u.iter().zip(&self.gl_w) {
+                        acc += gw * eval_q(mid + half * gu);
+                    }
+                    (half * acc).max(0.0)
+                };
+
+                // Coarse 16-bin exact CDF partition to bracket the root tightly
+                let mut edges = [0.0_f64; N_BINS + 1];
+                let mut cdf = [0.0_f64; N_BINS + 1];
+                for (i, e) in edges.iter_mut().enumerate() {
+                    *e = -1.0 + 2.0 * (i as f64) / (N_BINS as f64);
                 }
-                let total = cdf[g_pts - 1];
+                for i in 0..N_BINS {
+                    cdf[i + 1] = cdf[i] + integrate_q(edges[i], edges[i + 1]);
+                }
+                let total = cdf[N_BINS];
 
                 let u_samp = if total > 1e-30 {
                     let target = rng.uniform_f64() * total;
-                    let hi_idx = cdf.partition_point(|&c| c < target).clamp(1, g_pts - 1);
-                    let k = hi_idx - 1;
-                    let rem = (target - cdf[k]).max(0.0);
-                    let p0 = pdf[k];
-                    let p1 = pdf[k + 1];
-                    let dp = p1 - p0;
-                    // Solve integral_0^t (p0 + (dp/h)*x) dx = rem  =>  0.5*(dp/h)*t^2 + p0*t - rem = 0
-                    let t = if dp.abs() <= 1e-12 * (p0 + p1 + 1e-12) {
-                        let denom = f64::midpoint(p0, p1).max(1e-30);
-                        (rem / denom).clamp(0.0, h)
-                    } else {
-                        let disc = (p0 * p0 + 2.0 * (dp / h) * rem).max(0.0);
-                        ((disc.sqrt() - p0) * (h / dp)).clamp(0.0, h)
-                    };
-                    (self.cdf_u[k] + t).clamp(-1.0, 1.0)
+                    let hi_idx = cdf.partition_point(|&c| c < target).clamp(1, N_BINS);
+                    let mut lo = edges[hi_idx - 1];
+                    let mut hi = edges[hi_idx];
+                    let mut f_lo = cdf[hi_idx - 1];
+                    let mut x = f64::midpoint(lo, hi);
+                    let tol = 1e-12 * total;
+                    for _ in 0..48 {
+                        let fx = f_lo + integrate_q(lo, x);
+                        let err = fx - target;
+                        if err.abs() <= tol || (hi - lo) <= 1e-12 {
+                            break;
+                        }
+                        if err < 0.0 {
+                            lo = x;
+                            f_lo = fx;
+                        } else {
+                            hi = x;
+                        }
+                        let px = eval_q(x);
+                        let cand = if px > 1e-30 {
+                            x - err / px
+                        } else {
+                            f64::midpoint(lo, hi)
+                        };
+                        x = if cand > lo && cand < hi {
+                            cand
+                        } else {
+                            f64::midpoint(lo, hi)
+                        };
+                    }
+                    x.clamp(-1.0, 1.0)
                 } else {
                     2.0 * rng.uniform_f64() - 1.0
                 };

@@ -41,7 +41,14 @@ pub struct HeavyTailMeasureOpEncoder {
 
 impl HeavyTailMeasureOpEncoder {
     pub fn validate(&self) -> Result<()> {
-        if self.obs_dim == 0 || self.d_model == 0 || self.d_ctx == 0 || self.n_heads == 0 {
+        if self.obs_dim == 0
+            || self.d_model == 0
+            || self.d_ctx == 0
+            || self.n_heads == 0
+            || self.n_seeds == 0
+            || self.gram_heads == 0
+            || self.gram_dim == 0
+        {
             return Err(invalid("measure-op encoder dimensions must be positive"));
         }
         if !self.d_model.is_multiple_of(self.n_heads) {
@@ -52,8 +59,15 @@ impl HeavyTailMeasureOpEncoder {
             || self.raw_nu.len() != self.n_heads
             || self.sink_log_mass.len() != self.n_heads * self.n_seeds
             || self.sink_value.len() != self.n_heads * hd
+            || !self.raw_huber_c.is_finite()
+            || !self.seeds.iter().all(|v| v.is_finite())
+            || !self.raw_nu.iter().all(|v| v.is_finite())
+            || !self.sink_log_mass.iter().all(|v| v.is_finite())
+            || !self.sink_value.iter().all(|v| v.is_finite())
         {
-            return Err(invalid("measure-op attention parameter shape mismatch"));
+            return Err(invalid(
+                "measure-op attention parameter shape or finiteness mismatch",
+            ));
         }
         for lin in [
             &self.in_proj_0,
@@ -71,6 +85,43 @@ impl HeavyTailMeasureOpEncoder {
             lin.validate()?;
         }
         self.out_ln.validate()?;
+        let quad_dim = if self.use_quad {
+            self.obs_dim * (self.obs_dim + 1) / 2
+        } else {
+            0
+        };
+        let in_fused = self.n_seeds * self.d_model
+            + 2 * self.d_model
+            + self.obs_dim
+            + self.gram_heads * self.gram_dim * self.gram_dim
+            + quad_dim
+            + 2;
+        let gram_out = self.gram_heads * self.gram_dim;
+        if self.in_proj_0.in_dim != self.obs_dim
+            || self.in_proj_0.out_dim != self.d_model
+            || self.in_proj_1.in_dim != self.d_model
+            || self.in_proj_1.out_dim != self.d_model
+            || self.in_proj_2.in_dim != self.d_model
+            || self.in_proj_2.out_dim != self.d_model
+            || self.q_proj.in_dim != self.d_model
+            || self.q_proj.out_dim != self.d_model
+            || self.k_proj.in_dim != self.d_model
+            || self.k_proj.out_dim != self.d_model
+            || self.v_proj.in_dim != self.d_model
+            || self.v_proj.out_dim != self.d_model
+            || self.out_attn.in_dim != self.d_model
+            || self.out_attn.out_dim != self.d_model
+            || self.gram_k.in_dim != self.d_model
+            || self.gram_k.out_dim != gram_out
+            || self.gram_v.in_dim != self.d_model
+            || self.gram_v.out_dim != gram_out
+            || self.out_proj_0.in_dim != in_fused
+            || self.out_proj_0.out_dim != self.out_proj_1.in_dim
+            || self.out_proj_1.out_dim != self.d_ctx
+            || self.out_ln.weight.len() != self.d_ctx
+        {
+            return Err(invalid("measure-op encoder layer dimension chain mismatch"));
+        }
         Ok(())
     }
 

@@ -4,7 +4,9 @@
 //! truncation tail (Fong–Holmes–Walker martingale posterior). Verified in Sprint 2 as the
 //! strongest zero-training Track A solver under 10% extreme OOD outliers (`ES=0.739, Cov90=0.90`).
 
-use super::linalg::{Result, cholesky_lower, cholesky_solve_vec, dot, invalid, quantile, sigmoid};
+use super::linalg::{
+    Result, cholesky_lower, cholesky_solve_vec, dot, invalid, quantile, sigmoid, sym_eigh,
+};
 use super::{PosteriorCapability, PosteriorEstimateV2, VisiblePosteriorContext};
 use numenomics_core::rng::Substream;
 
@@ -62,6 +64,19 @@ impl BaggedMartingalePosterior {
             return Err(invalid(
                 "empty context or zero draws for martingale posterior",
             ));
+        }
+        if ctx.context_x.len() != n * d || ctx.context_y.len() != n {
+            return Err(invalid("martingale context_x/context_y length mismatch"));
+        }
+        if let Some(cm) = ctx.context_mask
+            && cm.len() != n * d
+        {
+            return Err(invalid("martingale context_mask length mismatch"));
+        }
+        if let Some(gs) = ctx.group_ids
+            && gs.len() != n
+        {
+            return Err(invalid("martingale group_ids length mismatch"));
         }
 
         if Self::is_binary_y(ctx.context_y) {
@@ -131,13 +146,55 @@ impl BaggedMartingalePosterior {
             .collect();
         let w_sum: f64 = weights.iter().sum::<f64>().max(1.0);
         let eff_n = w_sum.max(1.0);
-        let sigma2 = (resids
+        let dof = (eff_n - (d as f64).min(0.5 * eff_n)).max(1.0);
+        let bessel_scale = (eff_n / dof).sqrt();
+        let emp_var = (resids
             .iter()
             .zip(&weights)
             .map(|(&r, &wi)| wi * r * r)
             .sum::<f64>()
-            / (eff_n - (d as f64).min(0.5 * eff_n)).max(1.0))
-        .max(1e-6);
+            / w_sum)
+            .max(1e-6);
+        let sigma2 = (bessel_scale * bessel_scale * emp_var).max(1e-6);
+
+        // Compute orthogonal projector Pi_X onto rowspan(X) so unidentifiable zero-column directions
+        // in ker(X) stay invariant under the recurrence (zero tail variance in ker(X)!).
+        let mut s_design = vec![0.0; d * d];
+        for i in 0..n {
+            let wi = weights[i];
+            let row = &x[i * d..(i + 1) * d];
+            for a in 0..d {
+                let wxa = wi * row[a];
+                for b in 0..=a {
+                    s_design[a * d + b] += wxa * row[b];
+                }
+            }
+        }
+        for a in 0..d {
+            for b in 0..a {
+                s_design[b * d + a] = s_design[a * d + b];
+            }
+        }
+        let (s_evals, s_evecs) = sym_eigh(&s_design, d)?;
+        let max_s_ev = s_evals.iter().copied().fold(0.0_f64, f64::max);
+        let mut pi_x = vec![0.0; d * d];
+        if max_s_ev > 1e-18 {
+            let thresh = 1e-12 * max_s_ev;
+            for k in 0..d {
+                if s_evals[k] > thresh {
+                    for a in 0..d {
+                        let va = s_evecs[a * d + k];
+                        for b in 0..=a {
+                            let val = va * s_evecs[b * d + k];
+                            pi_x[a * d + b] += val;
+                            if a != b {
+                                pi_x[b * d + a] += val;
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         let chol_g = cholesky_lower(&gram, d, 1e-8)?;
         let mut p0 = vec![0.0; d * d];
@@ -162,16 +219,20 @@ impl BaggedMartingalePosterior {
             *last = 1.0;
         }
 
-        // 2. Online rank-1 Sherman-Morrison Martingale predictive rollouts + exact analytic truncation tail:
-        // Since P_T already incorporates the T rollout observations (shrinking by n/(n+T)), the residual
-        // tail covariance from continuing the recurrence T -> inf is sigma^2 * P_T (no double shrinkage!).
+        // 2. Online rank-1 Sherman-Morrison Martingale predictive rollouts + EXACT telescoping tail:
+        // Drawing predictive innovation with variance sigma^2 * (1 + x^T P_t x) gives
+        // Cov(Delta w_t | D_t, x) = sigma^2 * (P_t - P_{t+1}), so continuing t = T -> inf yields
+        // exact residual covariance sigma^2 * (P_T - P_inf) = sigma^2 * (Pi_X P_T Pi_X),
+        // with exact 0 variance on ker(X) (e.g., all-zero feature columns) and exact T-invariance!
         let t_steps = self.config.rollout_steps.min(2 * n).max(12);
-        let tail_scale = sigma2.max(1e-9).sqrt();
+        let tail_scale = sigma2.sqrt();
         let mut draws = Vec::with_capacity(n_draws * d);
 
         let mut p_mat = vec![0.0; d * d];
         let mut w_cur = vec![0.0; d];
         let mut px = vec![0.0; d];
+        let mut tmp = vec![0.0; d * d];
+        let mut p_proj = vec![0.0; d * d];
 
         for _ in 0..n_draws {
             p_mat.copy_from_slice(&p0);
@@ -183,12 +244,6 @@ impl BaggedMartingalePosterior {
                 let idx_x = cdf.partition_point(|&c| c < u_x).min(n - 1);
                 let x_new = &x[idx_x * d..(idx_x + 1) * d];
 
-                // Predictive mean + nonparametric empirical residual draw (antithetic sign)
-                let u_r = rng.uniform_f64();
-                let idx_r = cdf.partition_point(|&c| c < u_r).min(n - 1);
-                let sign = if rng.uniform_f64() < 0.5 { 1.0 } else { -1.0 };
-                let y_new = dot(x_new, &w_cur) + sign * resids[idx_r];
-
                 // Rank-1 Sherman-Morrison update: P <- P - (P x)(P x)^T / (1 + x^T P x)
                 for a in 0..d {
                     let mut s = 0.0;
@@ -198,7 +253,13 @@ impl BaggedMartingalePosterior {
                     px[a] = s;
                 }
                 let denom = (1.0 + dot(x_new, &px)).max(1e-8);
-                let innov = y_new - dot(x_new, &w_cur);
+
+                // Predictive mean + nonparametric empirical residual scaled by sqrt(1 + h) for exact
+                // telescoping covariance Cov(Delta w_t) = sigma^2 * (P_t - P_{t+1})
+                let u_r = rng.uniform_f64();
+                let idx_r = cdf.partition_point(|&c| c < u_r).min(n - 1);
+                let sign = if rng.uniform_f64() < 0.5 { 1.0 } else { -1.0 };
+                let innov = sign * bessel_scale * resids[idx_r] * denom.sqrt();
                 let gain = innov / denom;
                 for a in 0..d {
                     w_cur[a] += px[a] * gain;
@@ -209,14 +270,36 @@ impl BaggedMartingalePosterior {
                 }
             }
 
-            // Analytic truncation tail correcting finite rollout T < infinity: N(w_T, tail_scale^2 * P_T)
-            let chol_p = cholesky_lower(&p_mat, d, 1e-10)?;
+            // Exact projected analytic tail: N(w_T, sigma^2 * Pi_X P_T Pi_X) via eigendecomposition
+            // (zero variance on ker(X), no artificial Cholesky jitter in unidentifiable directions!)
+            for a in 0..d {
+                for b in 0..d {
+                    let mut s = 0.0;
+                    for k in 0..d {
+                        s += pi_x[a * d + k] * p_mat[k * d + b];
+                    }
+                    tmp[a * d + b] = s;
+                }
+            }
+            for a in 0..d {
+                for b in 0..=a {
+                    let mut s = 0.0;
+                    for k in 0..d {
+                        s += tmp[a * d + k] * pi_x[k * d + b];
+                    }
+                    p_proj[a * d + b] = s;
+                    p_proj[b * d + a] = s;
+                }
+            }
+            let (ev_p, vec_p) = sym_eigh(&p_proj, d)?;
             let mut z = vec![0.0; d];
             rng.fill_normal_f64(&mut z);
             for a in 0..d {
                 let mut delta = 0.0;
-                for b in 0..=a {
-                    delta += chol_p[a * d + b] * z[b];
+                for k in 0..d {
+                    if ev_p[k] > 0.0 {
+                        delta += vec_p[a * d + k] * ev_p[k].sqrt() * z[k];
+                    }
                 }
                 draws.push(w_cur[a] + tail_scale * delta);
             }

@@ -41,6 +41,7 @@ mod tests;
 pub use bijective_flow::{
     BoundedTailBijectiveFlow, ConditionedPfnV2, CouplingLayer, DirectMesaHead, FROZEN_SCHEMA_V2,
     FallbackPrecondHead, FrozenPfnV2, calibrate_split_conformal_tau, exact_conformal_radius,
+    exact_conformal_radius_dyadic,
 };
 pub use born_ftt::{BornRuleFtt, FttCore, detect_bimodal_regime_ftt};
 pub use linalg::{LayerNormWeights, LinearWeights};

@@ -34,25 +34,43 @@ impl CouplingLayer {
             ));
         }
         for &m in &self.mask {
-            if !((m - 0.0).abs() <= 1e-12 || (m - 1.0).abs() <= 1e-12) {
+            let bits = m.to_bits();
+            if bits != 0.0_f64.to_bits()
+                && bits != (-0.0_f64).to_bits()
+                && bits != 1.0_f64.to_bits()
+            {
                 return Err(invalid(
-                    "coupling layer mask must be strictly binary {0, 1}",
+                    "coupling layer mask must be strictly binary {0.0, 1.0}",
                 ));
             }
         }
+        // Enforce Frobenius & trace orthogonality ||Q^T Q - I||_F <= 1e-5 and |tr(Q^T Q) - d| <= 1e-5
+        // so |log|det Q|| <= 5e-6 independent of dimension d (rejects c * I scaling at any d!).
+        let mut frob_sq = 0.0;
+        let mut trace_err = 0.0;
         for i in 0..theta_dim {
             for j in 0..=i {
                 let mut dot_ij = 0.0;
                 for k in 0..theta_dim {
                     dot_ij += self.q_orth[k * theta_dim + i] * self.q_orth[k * theta_dim + j];
                 }
+                if !dot_ij.is_finite() {
+                    return Err(invalid("non-finite entry in coupling layer Q"));
+                }
                 let expected = if i == j { 1.0 } else { 0.0 };
-                if !(dot_ij.is_finite() && (dot_ij - expected).abs() <= 1e-4) {
-                    return Err(invalid(
-                        "coupling layer orthogonal matrix failed Q^T Q == I check",
-                    ));
+                let diff = dot_ij - expected;
+                if i == j {
+                    trace_err += diff;
+                    frob_sq += diff * diff;
+                } else {
+                    frob_sq += 2.0 * diff * diff;
                 }
             }
+        }
+        if frob_sq.sqrt() > 1e-5 || trace_err.abs() > 1e-5 {
+            return Err(invalid(
+                "coupling layer orthogonal matrix failed strict ||Q^T Q - I||_F / trace check",
+            ));
         }
         self.fc0.validate()?;
         self.fc1.validate()?;
@@ -195,10 +213,50 @@ impl BoundedTailBijectiveFlow {
     }
 }
 
-/// Exact exchangeable finite-sample split-conformal radius quantile wired directly to
-/// Lean-verified [`pfn_kernels::conformal_rank`].
+/// Exact exchangeable finite-sample split-conformal radius quantile for an exact dyadic
+/// miscoverage level `alpha = a_dyadic / 2^24` (`0 < a_dyadic < 2^24`), wired directly to
+/// Lean/Anneal-verified [`pfn_kernels::conformal_rank`].
 ///
-/// Returns [`SbiError::InsufficientData`] when `conformal_rank(M, a) > M` (unreachable coverage).
+/// Returns [`SbiError::InsufficientData`] when `conformal_rank(M, a_dyadic) > M`.
+pub fn exact_conformal_radius_dyadic(abs_u: &[f64], a_dyadic: u64) -> Result<f64> {
+    if abs_u.is_empty() {
+        return Err(SbiError::InsufficientData {
+            detail: "empty calibration set for conformal quantile".into(),
+        });
+    }
+    if a_dyadic == 0 || a_dyadic >= crate::pfn::DYADIC_M {
+        return Err(invalid("dyadic alpha numerator must lie in 1..2^24"));
+    }
+    let mut sorted: Vec<f64> = abs_u.iter().copied().map(f64::abs).collect();
+    if !sorted.iter().all(|v| v.is_finite()) {
+        return Err(SbiError::NumericalFailure {
+            detail: "non-finite calibration coordinates".into(),
+        });
+    }
+    sorted.sort_by(f64::total_cmp);
+
+    let m = sorted.len();
+    let rank_1idx = pfn_kernels::conformal_rank(m as u64, a_dyadic);
+    if rank_1idx == 0 {
+        return Err(invalid("conformal_rank returned sentinel 0"));
+    }
+    let rank = rank_1idx as usize;
+    if rank > m {
+        return Err(SbiError::InsufficientData {
+            detail: format!(
+                "dyadic conformal level {a_dyadic}/2^24 requires rank {rank} > {m} calibration samples"
+            ),
+        });
+    }
+    Ok(sorted[rank - 1])
+}
+
+/// Exact exchangeable finite-sample split-conformal radius quantile `s_{(ceil((M+1)(1-alpha)))}`
+/// for arbitrary floating-point `alpha in (0, 1)` without 24-bit dyadic rounding distortion.
+///
+/// Returns [`SbiError::InsufficientData`] when `ceil((M + 1) * (1 - alpha)) > M` (including
+/// ultra-small `alpha`, which is never silently clamped upward). For exact dyadic `a / 2^24`
+/// wired to Lean-verified [`pfn_kernels::conformal_rank`], see [`exact_conformal_radius_dyadic`].
 pub fn exact_conformal_radius(abs_u: &[f64], alpha: f64) -> Result<f64> {
     if abs_u.is_empty() {
         return Err(SbiError::InsufficientData {
@@ -217,14 +275,8 @@ pub fn exact_conformal_radius(abs_u: &[f64], alpha: f64) -> Result<f64> {
     sorted.sort_by(f64::total_cmp);
 
     let m = sorted.len();
-    let a_dyadic =
-        ((alpha * (crate::pfn::DYADIC_M as f64)).floor() as u64).clamp(1, crate::pfn::DYADIC_M - 1);
-    let rank_1idx = pfn_kernels::conformal_rank(m as u64, a_dyadic);
-    if rank_1idx == 0 {
-        return Err(invalid("conformal_rank returned sentinel 0"));
-    }
-    let rank = rank_1idx as usize;
-    if rank > m {
+    let rank = (((m + 1) as f64) * (1.0 - alpha)).ceil() as usize;
+    if rank == 0 || rank > m {
         return Err(SbiError::InsufficientData {
             detail: format!(
                 "conformal coverage 1 - {alpha} requires rank {rank} > {m} calibration samples"
@@ -374,8 +426,11 @@ impl FrozenPfnV2 {
             dh.res_mu_0.validate()?;
             dh.res_mu_1.validate()?;
             if dh.fuse_0.in_dim != self.encoder.d_ctx + self.theta_dim
+                || dh.fuse_0.out_dim != dh.fuse_1.in_dim
                 || dh.fuse_1.out_dim != self.flow.d_ctx
+                || dh.fuse_ln.weight.len() != self.flow.d_ctx
                 || dh.res_mu_0.in_dim != self.flow.d_ctx
+                || dh.res_mu_0.out_dim != dh.res_mu_1.in_dim
                 || dh.res_mu_1.out_dim != self.theta_dim
             {
                 return Err(invalid("direct_head layer dimensions mismatch"));
@@ -394,8 +449,11 @@ impl FrozenPfnV2 {
             };
             let n_tril = self.theta_dim * (self.theta_dim + 1) / 2;
             if fh.fuse_0.in_dim != self.encoder.d_ctx + mesa_stats
+                || fh.fuse_0.out_dim != fh.fuse_1.in_dim
                 || fh.fuse_1.out_dim != self.flow.d_ctx
+                || fh.fuse_ln.weight.len() != self.flow.d_ctx
                 || fh.precond_0.in_dim != self.flow.d_ctx
+                || fh.precond_0.out_dim != fh.precond_1.in_dim
                 || fh.precond_1.out_dim != self.theta_dim + n_tril
             {
                 return Err(invalid("fallback_head layer dimensions mismatch"));
@@ -432,6 +490,22 @@ impl FrozenPfnV2 {
             return Err(invalid("context dimensions do not match FrozenPfnV2"));
         }
         let n = ctx.n_context;
+        if n == 0 {
+            return Err(invalid("empty context for FrozenPfnV2::condition"));
+        }
+        if ctx.context_x.len() != n * self.x_dim || ctx.context_y.len() != n * self.y_dim {
+            return Err(invalid("context_x or context_y slice length mismatch"));
+        }
+        if let Some(cm) = ctx.context_mask
+            && cm.len() != n * self.x_dim
+        {
+            return Err(invalid("context_mask slice length mismatch"));
+        }
+        if let Some(gs) = ctx.group_ids
+            && gs.len() != n
+        {
+            return Err(invalid("group_ids slice length mismatch"));
+        }
         let loops = loop_budget.unwrap_or(self.default_loops).max(1);
 
         let mesa_state = if let Some(mesa) = &self.mesa {
