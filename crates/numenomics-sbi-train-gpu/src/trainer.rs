@@ -35,6 +35,9 @@ pub use numenomics_sbi::prism::graph_ir_dense::{
     CpuRqsEnsembleSnapshot, ExportedDensePosterior, ExportedFlowCore, ExportedStage0,
     SupportBoundSpec, support_forward_vec, support_inverse_vec,
 };
+pub use numenomics_sbi::prism::graph_ir_structured::{
+    ExportedStructuredEncoder, ExportedStructuredPosterior,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::arch_router::{
@@ -42,15 +45,13 @@ use crate::arch_router::{
     GpuSbiRoutingRequest, select_gpu_sbi_architecture,
 };
 use crate::batched_ensemble::{
-    BatchedDualCouplingConfig, BatchedDualCouplingEnsemble, CpuDualCouplingEnsembleSnapshot,
-    IsotropicRmsScaler, fit_log_score_stacking_weights_f64, shifted_softplus_arcsinh_burn,
+    BatchedDualCouplingConfig, BatchedDualCouplingEnsemble, IsotropicRmsScaler,
+    fit_log_score_stacking_weights_f64, shifted_softplus_arcsinh_burn,
 };
 use crate::gmm_coupling::{BatchedRqsCouplingEnsemble, CpuCouplingFlowF32Ext, GmmCouplingConfig};
 use crate::parity::{build_grad_parity_receipt, build_log_density_parity_evidence};
 use crate::rqs::rqs_forward_burn;
-use crate::set_transformer::CpuSetTransformerSnapshot;
-use crate::spectral_seq::CpuSpectralSequenceSnapshot;
-use crate::stage0_transport::{Stage0MarginalTransport, Stage0RidgeTransport};
+use crate::stage0_transport::Stage0RidgeTransport;
 use crate::tarflow::{CpuTarFlowSnapshot, TarFlowCausalTransformer, TarFlowConfig};
 
 /// JSON-serializable training (and optional held-out test) bank for `fit_and_export` / `numsbi-train`.
@@ -241,169 +242,18 @@ impl ExportedDensePosteriorExt for ExportedDensePosterior {
     }
 }
 
-/// Backend-free CPU `f64` structured observation encoder inside [`ExportedStructuredPosterior`].
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ExportedStructuredEncoder {
-    SetTransformer(CpuSetTransformerSnapshot),
-    SpectralSequence(CpuSpectralSequenceSnapshot),
-}
-
-impl ExportedStructuredEncoder {
-    /// Output embedding dimension conditioned into the downstream flow core.
-    #[must_use]
-    pub fn embed_dim(&self) -> usize {
-        match self {
-            Self::SetTransformer(enc) => enc.embed_dim,
-            Self::SpectralSequence(enc) => enc.embed_dim,
-        }
-    }
-
-    /// Fail-closed structural and finiteness validation.
-    ///
-    /// # Errors
-    /// Returns [`SbiError`] if encoder dimensions or parameters are invalid.
-    pub fn validate(&self, obs_dim: usize) -> Result<(), SbiError> {
-        match self {
-            Self::SetTransformer(enc) => enc.validate(obs_dim),
-            Self::SpectralSequence(enc) => enc.validate(obs_dim),
-        }
-    }
-
-    /// Pure-Rust CPU `f64` forward pass over scaled structured observation rows.
-    #[must_use]
-    pub fn forward_f64(&self, scaled_rows: &[Vec<f64>]) -> Vec<f64> {
-        match self {
-            Self::SetTransformer(enc) => enc.forward_f64(scaled_rows),
-            Self::SpectralSequence(enc) => enc.forward_f64(scaled_rows),
-        }
-    }
-}
-
-/// Complete backend-free CPU `f64` structured (`ExchangeableSet` / `Sequence1D`) posterior snapshot
-/// embedded inside `.numsbi/v1` `GraphIr`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ExportedStructuredPosterior {
-    pub param_dim: usize,
-    pub obs_dim: usize,
-    pub bounds: Vec<SupportBoundSpec>,
-    pub scaler: IsotropicRmsScaler,
-    pub stage0: Stage0MarginalTransport,
-    pub encoder: ExportedStructuredEncoder,
-    pub flow: ExportedFlowCore,
-}
-
-fn pick_positive_weight_member(weights: &[f64], rng: &mut Substream) -> Result<usize, SbiError> {
-    let w_sum: f64 = weights.iter().copied().filter(|&w| w > 0.0).sum();
-    if !(w_sum > 0.0 && w_sum.is_finite()) {
-        return Err(SbiError::InvalidConfig {
-            detail: "ensemble stack_weights must have finite positive sum".to_owned(),
-        });
-    }
-    let u = rng.uniform_f64() * w_sum;
-    let mut cdf = 0.0_f64;
-    let mut chosen =
-        weights
-            .iter()
-            .rposition(|&w| w > 0.0)
-            .ok_or_else(|| SbiError::InvalidConfig {
-                detail: "no positive stack weight available".to_owned(),
-            })?;
-    for (mi, &w) in weights.iter().enumerate() {
-        if w <= 0.0 {
-            continue;
-        }
-        cdf += w;
-        if u < cdf {
-            chosen = mi;
-            break;
-        }
-    }
-    Ok(chosen)
-}
-
-impl ExportedStructuredPosterior {
-    /// Fail-closed structural, SPD, encoder, and flow validation for untrusted serialized snapshots.
-    ///
-    /// # Errors
-    /// Returns [`SbiError`] if any dimension, bound, scaler, Stage-0, encoder, or flow field is invalid.
-    pub fn validate(&self) -> Result<(), SbiError> {
-        if self.param_dim == 0 || self.obs_dim == 0 {
-            return Err(SbiError::InvalidConfig {
-                detail: format!(
-                    "ExportedStructuredPosterior requires param_dim/obs_dim >= 1 (got {}/{})",
-                    self.param_dim, self.obs_dim
-                ),
-            });
-        }
-        if self.bounds.len() != self.param_dim {
-            return Err(SbiError::DimensionMismatch {
-                expected: self.param_dim,
-                actual: self.bounds.len(),
-            });
-        }
-        for (j, &b) in self.bounds.iter().enumerate() {
-            if !b.is_valid() {
-                return Err(SbiError::InvalidConfig {
-                    detail: format!("invalid support bound at coord {j}: {b:?}"),
-                });
-            }
-        }
-        if self.scaler.mean.len() != self.obs_dim || self.scaler.scale.len() != self.obs_dim {
-            return Err(SbiError::InvalidConfig {
-                detail: format!(
-                    "scaler length mismatch: mean={} scale={} expected obs_dim={}",
-                    self.scaler.mean.len(),
-                    self.scaler.scale.len(),
-                    self.obs_dim
-                ),
-            });
-        }
-        if !self.scaler.mean.iter().all(|v| v.is_finite())
-            || !self.scaler.scale.iter().all(|&s| s.is_finite() && s > 0.0)
-        {
-            return Err(SbiError::InvalidConfig {
-                detail: "scaler mean/scale must be finite with scale > 0".to_owned(),
-            });
-        }
-        self.stage0.validate(self.param_dim)?;
-        self.encoder.validate(self.obs_dim)?;
-        let cond_dim = self.encoder.embed_dim();
-        match &self.flow {
-            ExportedFlowCore::GmmRqs(snap) => {
-                if snap.dim != self.param_dim || snap.cond_dim != cond_dim {
-                    return Err(SbiError::InvalidConfig {
-                        detail: format!(
-                            "GmmRqs dims ({}, {}) != ({}, {})",
-                            snap.dim, snap.cond_dim, self.param_dim, cond_dim
-                        ),
-                    });
-                }
-                snap.validate()?;
-            }
-            ExportedFlowCore::GmmRqsEnsemble(ens) => {
-                ens.validate(self.param_dim, cond_dim)?;
-            }
-            ExportedFlowCore::DualCouplingEnsemble(snap) => {
-                if snap.dim != self.param_dim || snap.cond_dim != cond_dim {
-                    return Err(SbiError::InvalidConfig {
-                        detail: format!(
-                            "DualCouplingEnsemble dims ({}, {}) != ({}, {})",
-                            snap.dim, snap.cond_dim, self.param_dim, cond_dim
-                        ),
-                    });
-                }
-                snap.validate()?;
-            }
-        }
-        Ok(())
-    }
-
+/// Convenience extension for decoding a validated [`ExportedStructuredPosterior`] directly from
+/// a `.numsbi/v1` `GraphIr` artifact.
+pub trait ExportedStructuredPosteriorExt: Sized {
     /// Reconstruct and validate a pure-Rust CPU `f64` structured posterior from `.numsbi/v1`.
     ///
     /// # Errors
     /// Returns [`SbiError`] if the payload is not a valid structured `GraphIr` snapshot.
-    pub fn from_numsbi_artifact(artifact: &NumsbiArtifactV1) -> Result<Self, SbiError> {
+    fn from_numsbi_artifact(artifact: &NumsbiArtifactV1) -> Result<Self, SbiError>;
+}
+
+impl ExportedStructuredPosteriorExt for ExportedStructuredPosterior {
+    fn from_numsbi_artifact(artifact: &NumsbiArtifactV1) -> Result<Self, SbiError> {
         match &artifact.payload {
             ArtifactPayloadV1::GraphIr(ir) => {
                 let post = serde_json::from_str::<Self>(&ir.config_json).map_err(|e| {
@@ -427,119 +277,9 @@ impl ExportedStructuredPosterior {
             }),
         }
     }
-
-    fn encode_structured_f64(&self, obs_rows: &[Vec<f64>]) -> Result<Vec<f64>, SbiError> {
-        if obs_rows.is_empty() {
-            return Err(SbiError::InvalidConfig {
-                detail: "structured observation cannot be empty".to_owned(),
-            });
-        }
-        let mut scaled = Vec::with_capacity(obs_rows.len());
-        for (row_idx, row) in obs_rows.iter().enumerate() {
-            if row.len() != self.obs_dim {
-                return Err(SbiError::InvalidConfig {
-                    detail: format!(
-                        "structured observation row {row_idx} length mismatch: expected {}, got {}",
-                        self.obs_dim,
-                        row.len()
-                    ),
-                });
-            }
-            if !row.iter().all(|v| v.is_finite()) {
-                return Err(SbiError::NumericalFailure {
-                    detail: format!("non-finite entry in structured observation row {row_idx}"),
-                });
-            }
-            scaled.push(self.scaler.transform_row(row));
-        }
-        let ctx = self.encoder.forward_f64(&scaled);
-        if !ctx.iter().all(|v| v.is_finite()) {
-            return Err(SbiError::NumericalFailure {
-                detail: "non-finite structured encoder embedding".to_owned(),
-            });
-        }
-        Ok(ctx)
-    }
-
-    /// Exact pure-Rust CPU `f64` normalized `log q(theta | obs_rows)` for `ExchangeableSet` / `Sequence1D`.
-    /// Returns `-inf` on invalid lengths, non-finite inputs, numerical overflow, or out-of-support `theta`.
-    #[must_use]
-    pub fn log_prob_structured_f64(&self, theta: &[f64], obs_rows: &[Vec<f64>]) -> f64 {
-        if self.validate().is_err() || theta.len() != self.param_dim {
-            return f64::NEG_INFINITY;
-        }
-        let Ok(ctx) = self.encode_structured_f64(obs_rows) else {
-            return f64::NEG_INFINITY;
-        };
-        let Some((u, ld_sup)) = support_forward_vec(&self.bounds, theta, false) else {
-            return f64::NEG_INFINITY;
-        };
-        let Ok((z, ld_stage0)) = self.stage0.whiten_f64(&u) else {
-            return f64::NEG_INFINITY;
-        };
-        let lp_z = match &self.flow {
-            ExportedFlowCore::GmmRqs(snap) => snap.log_prob_u_f64(&z, &ctx),
-            ExportedFlowCore::GmmRqsEnsemble(ens) => ens.log_prob_u_f64(&z, &ctx),
-            ExportedFlowCore::DualCouplingEnsemble(snap) => snap.log_prob_z_f64(&z, &ctx),
-        };
-        let total = lp_z + ld_stage0 + ld_sup;
-        if total.is_finite() {
-            total
-        } else {
-            f64::NEG_INFINITY
-        }
-    }
-
-    /// Exact pure-Rust CPU `f64` posterior sampling `theta ~ q(theta | obs_rows)` for structured modalities.
-    ///
-    /// # Errors
-    /// Returns [`SbiError`] if snapshot validation fails, `obs_rows` is malformed/non-finite,
-    /// or sampling encounters numerical failure.
-    pub fn sample_structured_f64(
-        &self,
-        obs_rows: &[Vec<f64>],
-        n_draws: usize,
-        rng: &mut Substream,
-    ) -> Result<Vec<Vec<f64>>, SbiError> {
-        self.validate()?;
-        let ctx = self.encode_structured_f64(obs_rows)?;
-        let mut draws = Vec::with_capacity(n_draws);
-        for _ in 0..n_draws {
-            let z = match &self.flow {
-                ExportedFlowCore::GmmRqs(snap) => snap.sample_u_f64(&ctx, rng),
-                ExportedFlowCore::GmmRqsEnsemble(ens) => {
-                    let chosen = pick_positive_weight_member(&ens.stack_weights, rng)?;
-                    ens.members[chosen].sample_u_f64(&ctx, rng)
-                }
-                ExportedFlowCore::DualCouplingEnsemble(snap) => {
-                    let chosen = pick_positive_weight_member(&snap.stack_weights, rng)?;
-                    let single = CpuDualCouplingEnsembleSnapshot {
-                        dim: snap.dim,
-                        cond_dim: snap.cond_dim,
-                        stack_weights: vec![1.0],
-                        members: vec![snap.members[chosen].clone()],
-                    };
-                    single.sample_z_f64(&ctx, rng)
-                }
-            };
-            if !z.iter().all(|v| v.is_finite()) {
-                return Err(SbiError::NumericalFailure {
-                    detail: "non-finite latent sample in ExportedStructuredPosterior".to_owned(),
-                });
-            }
-            let (u, _) = self.stage0.unwhiten_f64(&z)?;
-            let th = support_inverse_vec(&self.bounds, &u);
-            if !th.iter().all(|v| v.is_finite()) {
-                return Err(SbiError::NumericalFailure {
-                    detail: "non-finite parameter draw in ExportedStructuredPosterior".to_owned(),
-                });
-            }
-            draws.push(th);
-        }
-        Ok(draws)
-    }
 }
 
+<<<<<<< HEAD
 /// Complete backend-free CPU `f64` high-dimensional `TarFlow` posterior snapshot embedded inside
 /// `.numsbi/v1` `GraphIr`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -738,11 +478,13 @@ impl ExportedPosterior {
             )))
         } else if raw.get("encoder").is_some() {
             Ok(Self::Structured(Box::new(
-                ExportedStructuredPosterior::from_numsbi_artifact(artifact)?,
+                <ExportedStructuredPosterior as ExportedStructuredPosteriorExt>::from_numsbi_artifact(artifact)?,
             )))
         } else {
             Ok(Self::Dense(Box::new(
-                ExportedDensePosterior::from_numsbi_artifact(artifact)?,
+                <ExportedDensePosterior as ExportedDensePosteriorExt>::from_numsbi_artifact(
+                    artifact,
+                )?,
             )))
         }
     }
@@ -2791,6 +2533,7 @@ mod tests {
         let lp = post.log_prob_structured_f64(th0, obs0);
         assert!(lp.is_finite(), "reloaded seq log_q must be finite: {lp}");
         // Positive-weight member selection never picks zero-weight member
+        use numenomics_sbi::prism::graph_ir_structured::pick_positive_weight_member;
         let mut rng = Substream::new(11, PhaseDomain::Pilot, 0x5A45_524F, 0);
         for _ in 0..32 {
             assert_eq!(

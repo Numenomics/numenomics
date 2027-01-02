@@ -31,11 +31,12 @@ use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_core::stats::quantile_sorted;
 use numenomics_sbi::SbiError;
 use numenomics_sbi::prism::{
-    ArtifactCapability, ArtifactPayloadV1, EscalationInputs, ExportedDensePosterior, GpuArchTier,
-    GradParityReceipt, ModelComparisonConfig, ModelComparisonVerdict, NUMSBI_SCHEMA_V1,
-    NumsbiArtifactV1, NumsbiProvenanceV1, ObservationSchema, ParamSupport, ParityEvidence, Prism,
-    PrismArtifact, PrismConfig, PrismModelComparison, SbiEscalationPolicyV1, SbiNonFmPolicyV1,
-    TrainBackendKind, TrainPrecisionMode, TypedGraphIrArtifact, decide_escalation_route,
+    ArtifactCapability, ArtifactPayloadV1, EscalationInputs, ExportedDensePosterior,
+    ExportedStructuredPosterior, GpuArchTier, GradParityReceipt, ModelComparisonConfig,
+    ModelComparisonVerdict, NUMSBI_SCHEMA_V1, NumsbiArtifactV1, NumsbiProvenanceV1,
+    ObservationSchema, ParamSupport, ParityEvidence, Prism, PrismArtifact, PrismConfig,
+    PrismModelComparison, SbiEscalationPolicyV1, SbiNonFmPolicyV1, TrainBackendKind,
+    TrainPrecisionMode, TypedGraphIrArtifact, decide_escalation_route,
     prior_shift_resample_from_log_ratios, support_forward_vec, verify_escalation_policy,
     verify_non_fm_policy,
 };
@@ -854,9 +855,13 @@ fn payload_kind_label(payload: &ArtifactPayloadV1) -> &'static str {
 
 enum LoadedPosterior<'a> {
     Prism(&'a PrismArtifact),
-    GraphIr {
+    GraphIrDense {
         ir: &'a TypedGraphIrArtifact,
         posterior: Box<ExportedDensePosterior>,
+    },
+    GraphIrStructured {
+        ir: &'a TypedGraphIrArtifact,
+        posterior: Box<ExportedStructuredPosterior>,
     },
 }
 
@@ -867,27 +872,58 @@ fn load_verified_posterior(artifact: &NumsbiArtifactV1) -> Result<LoadedPosterio
     match &artifact.payload {
         ArtifactPayloadV1::Prism(prism) => Ok(LoadedPosterior::Prism(prism)),
         ArtifactPayloadV1::GraphIr(ir) => {
-            let posterior: ExportedDensePosterior =
-                serde_json::from_str(&ir.config_json).map_err(|e| {
-                    format!(
-                        "NUMSBI_UNSUPPORTED_PAYLOAD: failed to decode dense GraphIr snapshot from `config_json`: {e}"
-                    )
-                })?;
-            if posterior.param_dim != ir.param_dim {
-                return Err(format!(
-                    "NUMSBI_UNSUPPORTED_PAYLOAD: GraphIr config param_dim {} does not match header param_dim {}",
-                    posterior.param_dim, ir.param_dim
-                ));
+            let raw: Value = serde_json::from_str(&ir.config_json).map_err(|e| {
+                format!("NUMSBI_UNSUPPORTED_PAYLOAD: failed to parse GraphIr `config_json`: {e}")
+            })?;
+            if raw.get("encoder").is_some() {
+                let posterior: ExportedStructuredPosterior =
+                    serde_json::from_str(&ir.config_json).map_err(|e| {
+                        format!(
+                            "NUMSBI_UNSUPPORTED_PAYLOAD: failed to decode structured GraphIr snapshot from `config_json`: {e}"
+                        )
+                    })?;
+                if posterior.param_dim != ir.param_dim {
+                    return Err(format!(
+                        "NUMSBI_UNSUPPORTED_PAYLOAD: GraphIr config param_dim {} does not match header param_dim {}",
+                        posterior.param_dim, ir.param_dim
+                    ));
+                }
+                posterior
+                    .validate()
+                    .map_err(|e| format!("invalid structured GraphIr posterior snapshot: {e}"))?;
+                Ok(LoadedPosterior::GraphIrStructured {
+                    ir,
+                    posterior: Box::new(posterior),
+                })
+            } else {
+                let posterior: ExportedDensePosterior =
+                    serde_json::from_str(&ir.config_json).map_err(|e| {
+                        format!(
+                            "NUMSBI_UNSUPPORTED_PAYLOAD: failed to decode dense GraphIr snapshot from `config_json`: {e}"
+                        )
+                    })?;
+                if posterior.param_dim != ir.param_dim {
+                    return Err(format!(
+                        "NUMSBI_UNSUPPORTED_PAYLOAD: GraphIr config param_dim {} does not match header param_dim {}",
+                        posterior.param_dim, ir.param_dim
+                    ));
+                }
+                posterior
+                    .validate()
+                    .map_err(|e| format!("invalid GraphIr posterior snapshot: {e}"))?;
+                Ok(LoadedPosterior::GraphIrDense {
+                    ir,
+                    posterior: Box::new(posterior),
+                })
             }
-            posterior
-                .validate()
-                .map_err(|e| format!("invalid GraphIr posterior snapshot: {e}"))?;
-            Ok(LoadedPosterior::GraphIr {
-                ir,
-                posterior: Box::new(posterior),
-            })
         }
     }
+}
+
+fn ragged_flat_to_rows(flat: &[f64], n_items: usize, width: usize) -> Vec<Vec<f64>> {
+    (0..n_items)
+        .map(|i| flat[i * width..(i + 1) * width].to_vec())
+        .collect()
 }
 
 fn parse_obs_for_schema(obs_val: &Value, schema: &ObservationSchema) -> Result<ParsedObs, String> {
@@ -1522,32 +1558,64 @@ fn cmd_sample(args: &SbiSampleArgs) -> Result<String, String> {
     let obs_val = read_json_file(&args.obs, "observation")?;
     let mut rng = Substream::new(args.seed, PhaseDomain::Production, 0x5342_4901, 0);
 
-    let (param_dim, payload_kind, ood_score, is_ood, prism_cond, graph_obs) = match loaded {
-        LoadedPosterior::Prism(prism) => {
-            let obs = parse_obs_for_schema(&obs_val, prism.schema())?;
-            let cond = condition_prism(prism, &obs)?;
-            let ood = cond.ood_score();
-            let flag = cond.is_ood();
-            (
-                prism.dim(),
-                "Prism",
-                Some(ood),
-                Some(flag),
-                Some(cond),
-                None,
-            )
-        }
-        LoadedPosterior::GraphIr { posterior, .. } => {
-            let schema = ObservationSchema::DenseVector {
-                dim: posterior.obs_dim,
-            };
-            let ParsedObs::Dense(y_vec) = parse_obs_for_schema(&obs_val, &schema)? else {
-                unreachable!("dense schema always yields ParsedObs::Dense");
-            };
-            let d = posterior.param_dim;
-            (d, "GraphIr", None, None, None, Some((posterior, y_vec)))
-        }
-    };
+    let (param_dim, payload_kind, ood_score, is_ood, prism_cond, graph_dense, graph_structured) =
+        match loaded {
+            LoadedPosterior::Prism(prism) => {
+                let obs = parse_obs_for_schema(&obs_val, prism.schema())?;
+                let cond = condition_prism(prism, &obs)?;
+                let ood = cond.ood_score();
+                let flag = cond.is_ood();
+                (
+                    prism.dim(),
+                    "Prism",
+                    Some(ood),
+                    Some(flag),
+                    Some(cond),
+                    None,
+                    None,
+                )
+            }
+            LoadedPosterior::GraphIrDense { posterior, .. } => {
+                let schema = ObservationSchema::DenseVector {
+                    dim: posterior.obs_dim,
+                };
+                let ParsedObs::Dense(y_vec) = parse_obs_for_schema(&obs_val, &schema)? else {
+                    unreachable!("dense schema always yields ParsedObs::Dense");
+                };
+                let d = posterior.param_dim;
+                (
+                    d,
+                    "GraphIr",
+                    None,
+                    None,
+                    None,
+                    Some((posterior, y_vec)),
+                    None,
+                )
+            }
+            LoadedPosterior::GraphIrStructured { posterior, .. } => {
+                let schema = posterior.observation_schema();
+                let ParsedObs::Ragged { flat, n_items } = parse_obs_for_schema(&obs_val, &schema)?
+                else {
+                    unreachable!("structured schema always yields ParsedObs::Ragged");
+                };
+                let rows = ragged_flat_to_rows(&flat, n_items, posterior.obs_dim);
+                // Validate encoding eagerly so prior-shift fails closed on malformed obs
+                let _ = posterior
+                    .encode_structured_f64(&rows)
+                    .map_err(|e| format!("GraphIr structured encoding failed: {e}"))?;
+                let d = posterior.param_dim;
+                (
+                    d,
+                    "GraphIr",
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some((posterior, rows)),
+                )
+            }
+        };
 
     if let Some(ps_path) = &args.prior_shift {
         if capability != ArtifactCapability::NormalizedPosterior {
@@ -1651,7 +1719,7 @@ fn cmd_sample(args: &SbiSampleArgs) -> Result<String, String> {
             .map_err(|e| format!("Prism sampling failed: {e}"))?;
         let opt_lqs = (capability == ArtifactCapability::NormalizedPosterior).then_some(log_qs);
         (draws, opt_lqs)
-    } else if let Some((posterior, y_vec)) = graph_obs {
+    } else if let Some((posterior, y_vec)) = graph_dense {
         let draws = posterior
             .sample_theta_f64(&y_vec, args.draws, &mut rng)
             .map_err(|e| format!("GraphIr sampling failed: {e}"))?;
@@ -1673,8 +1741,30 @@ fn cmd_sample(args: &SbiSampleArgs) -> Result<String, String> {
             None
         };
         (draws, opt_lqs)
+    } else if let Some((posterior, obs_rows)) = graph_structured {
+        let draws = posterior
+            .sample_structured_f64(&obs_rows, args.draws, &mut rng)
+            .map_err(|e| format!("GraphIr structured sampling failed: {e}"))?;
+        let opt_lqs = if capability == ArtifactCapability::NormalizedPosterior {
+            let mut lqs = Vec::with_capacity(draws.len());
+            for d in &draws {
+                let lp = posterior
+                    .log_prob_structured_checked_f64(d, &obs_rows)
+                    .map_err(|e| format!("GraphIr structured draw log_prob failed: {e}"))?;
+                if !lp.is_finite() {
+                    return Err(format!(
+                        "NUMSBI_NUMERICAL_FAILURE: non-finite log_q ({lp}) on sampled draw"
+                    ));
+                }
+                lqs.push(lp);
+            }
+            Some(lqs)
+        } else {
+            None
+        };
+        (draws, opt_lqs)
     } else {
-        unreachable!("either prism_cond or graph_obs is set");
+        unreachable!("one of prism_cond, graph_dense, or graph_structured is set");
     };
 
     if let Some(out_path) = &args.out {
@@ -1838,7 +1928,7 @@ fn cmd_log_prob(args: &SbiLogProbArgs) -> Result<String, String> {
                 Ok(out)
             }
         }
-        LoadedPosterior::GraphIr { posterior, .. } => {
+        LoadedPosterior::GraphIrDense { posterior, .. } => {
             let schema = ObservationSchema::DenseVector {
                 dim: posterior.obs_dim,
             };
@@ -1896,6 +1986,56 @@ fn cmd_log_prob(args: &SbiLogProbArgs) -> Result<String, String> {
                 let _ = writeln!(
                     out,
                     "Evaluated log-prob for {n_q} query point(s) (payload=GraphIr, saturation_count=0, out_of_support={out_of_support_count})"
+                );
+                for (i, &lp) in lps.iter().enumerate() {
+                    let _ = writeln!(out, "  [{i}] log_q={lp:.6}");
+                }
+                Ok(out)
+            }
+        }
+        LoadedPosterior::GraphIrStructured { posterior, .. } => {
+            let schema = posterior.observation_schema();
+            let ParsedObs::Ragged { flat, n_items } = parse_obs_for_schema(&obs_val, &schema)?
+            else {
+                unreachable!("structured schema always yields ParsedObs::Ragged");
+            };
+            let obs_rows = ragged_flat_to_rows(&flat, n_items, posterior.obs_dim);
+            let d = posterior.param_dim;
+            let (flat_thetas, n_q) = parse_theta_queries(&theta_val, d)?;
+            let out_of_support_count = posterior
+                .check_no_support_saturation(&flat_thetas, n_q)
+                .map_err(|e| e.to_string())?;
+
+            let mut lps = Vec::with_capacity(n_q);
+            for i in 0..n_q {
+                let th = &flat_thetas[i * d..(i + 1) * d];
+                let lp = posterior
+                    .log_prob_structured_checked_f64(th, &obs_rows)
+                    .map_err(|e| format!("GraphIr structured log_prob failed at query {i}: {e}"))?;
+                lps.push(lp);
+            }
+
+            if args.json {
+                let lp_json: Vec<Value> = lps.iter().map(|&v| json_ext_f64(v)).collect();
+                let doc = json!({
+                    "ok": true,
+                    "payload_kind": "GraphIr",
+                    "capability": "NormalizedPosterior",
+                    "n_queries": n_q,
+                    "saturation_count": 0,
+                    "out_of_support_count": out_of_support_count,
+                    "log_probs": lp_json,
+                    "in_conformal_hpd": Value::Null,
+                    "ood_score": Value::Null,
+                    "is_ood": Value::Null,
+                });
+                serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())
+            } else {
+                let mut out = String::new();
+                let _ = writeln!(
+                    out,
+                    "Evaluated log-prob for {n_q} query point(s) (payload=GraphIr, encoder={}, saturation_count=0, out_of_support={out_of_support_count})",
+                    posterior.encoder_kind_label()
                 );
                 for (i, &lp) in lps.iter().enumerate() {
                     let _ = writeln!(out, "  [{i}] log_q={lp:.6}");
@@ -2188,7 +2328,7 @@ fn cmd_diagnose(args: &SbiDiagnoseArgs) -> Result<String, String> {
                 Ok(out)
             }
         }
-        LoadedPosterior::GraphIr { ir, posterior } => {
+        LoadedPosterior::GraphIrDense { ir, posterior } => {
             let obs_info = if let Some(obs_path) = &args.obs {
                 let obs_val = read_json_file(obs_path, "observation")?;
                 let schema = ObservationSchema::DenseVector {
@@ -2254,6 +2394,84 @@ fn cmd_diagnose(args: &SbiDiagnoseArgs) -> Result<String, String> {
                 );
                 if let Some(ld) = obs_info {
                     let _ = writeln!(out, "  observation: stage0_log_det_whiten={ld:.4}");
+                }
+                Ok(out)
+            }
+        }
+        LoadedPosterior::GraphIrStructured { ir, posterior } => {
+            let obs_schema = posterior.observation_schema();
+            let obs_info = if let Some(obs_path) = &args.obs {
+                let obs_val = read_json_file(obs_path, "observation")?;
+                let ParsedObs::Ragged { flat, n_items } =
+                    parse_obs_for_schema(&obs_val, &obs_schema)?
+                else {
+                    unreachable!("structured schema always yields ParsedObs::Ragged");
+                };
+                let rows = ragged_flat_to_rows(&flat, n_items, posterior.obs_dim);
+                let _ = posterior
+                    .encode_structured_f64(&rows)
+                    .map_err(|e| format!("GraphIr structured encoding failed: {e}"))?;
+                Some((n_items, posterior.stage0.log_det_whiten))
+            } else {
+                None
+            };
+
+            if args.json {
+                let doc = json!({
+                    "ok": true,
+                    "payload_kind": "GraphIr",
+                    "schema": p.schema,
+                    "artifact_id": p.artifact_id,
+                    "model_id": p.model_id,
+                    "capability": p.capability,
+                    "backend": p.backend,
+                    "arch": p.arch,
+                    "precision": p.precision,
+                    "topology": ir.topology,
+                    "observation_schema": format!("{obs_schema:?}"),
+                    "encoder_kind": posterior.encoder_kind_label(),
+                    "embed_dim": posterior.encoder.embed_dim(),
+                    "param_dim": posterior.param_dim,
+                    "obs_dim": posterior.obs_dim,
+                    "flow_kind": posterior.flow_kind_label(),
+                    "n_members": posterior.n_members(),
+                    "stack_weights": posterior.stack_weights(),
+                    "scaler_used_isotropic": posterior.scaler.used_isotropic,
+                    "scaler_max_to_median_std_ratio": json_ext_f64(posterior.scaler.max_to_median_std_ratio),
+                    "n_tensors": ir.tensors.len(),
+                    "parity_evidence": p.parity_evidence,
+                    "grad_receipt": p.grad_receipt,
+                    "observation": obs_info.map(|(n_items, ld)| json!({
+                        "n_items": n_items,
+                        "stage0_log_det_whiten": json_ext_f64(ld),
+                        "ood_score": Value::Null,
+                        "is_ood": Value::Null,
+                    })),
+                });
+                serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())
+            } else {
+                let mut out = String::new();
+                let _ = writeln!(
+                    out,
+                    "GraphIr Structured SBI Diagnostics: {} (model={}, capability={:?}, backend={:?}, topology={:?})",
+                    p.artifact_id, p.model_id, p.capability, p.backend, ir.topology
+                );
+                let _ = writeln!(
+                    out,
+                    "  param_dim={} | obs_dim={} | encoder={} (embed_dim={}) | flow_kind={} | n_members={} | n_tensors={}",
+                    posterior.param_dim,
+                    posterior.obs_dim,
+                    posterior.encoder_kind_label(),
+                    posterior.encoder.embed_dim(),
+                    posterior.flow_kind_label(),
+                    posterior.n_members(),
+                    ir.tensors.len()
+                );
+                if let Some((n_items, ld)) = obs_info {
+                    let _ = writeln!(
+                        out,
+                        "  observation: n_items={n_items} | stage0_log_det_whiten={ld:.4}"
+                    );
                 }
                 Ok(out)
             }
@@ -3218,6 +3436,341 @@ mod tests {
         ]))
         .expect_err("PosteriorSampler GraphIr prior-shift must fail closed");
         assert!(ps_err.contains("NUMSBI_CAPABILITY_VIOLATION"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines, clippy::similar_names)]
+    fn sbi_cli_graph_ir_structured_set_and_sequence_roundtrip_and_guards() {
+        use numenomics_sbi::prism::{
+            CouplingVisitSpec, CpuCompactMlpMember, CpuDualCouplingBlockMember,
+            CpuDualCouplingEnsembleSnapshot, CpuDualCouplingMemberSnapshot, CpuLinearMember,
+            CpuSeqConv1d, CpuSeqLinear, CpuSetLinear, CpuSetTransformerSnapshot,
+            CpuSpectralSequenceSnapshot, ExportedFlowCore, ExportedStructuredEncoder,
+            ExportedStructuredPosterior, GraphTopologyKind, IsotropicRmsScaler, NamedTensorBlob,
+            Stage0MarginalTransport, SupportBoundSpec,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "numenomics_cli_sbi_graph_ir_structured_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let zero_lin = |in_dim: usize, out_dim: usize| CpuLinearMember {
+            in_dim,
+            out_dim,
+            weight: vec![0.0; in_dim * out_dim],
+            bias: vec![0.0; out_dim],
+        };
+        let zero_set_lin = |in_dim: usize, out_dim: usize| CpuSetLinear {
+            in_dim,
+            out_dim,
+            weight: vec![0.0; in_dim * out_dim],
+            bias: vec![0.0; out_dim],
+        };
+        let zero_seq_lin = |in_dim: usize, out_dim: usize| CpuSeqLinear {
+            in_dim,
+            out_dim,
+            weight: vec![0.0; in_dim * out_dim],
+            bias: vec![0.0; out_dim],
+        };
+
+        let blk = CpuDualCouplingBlockMember {
+            act_log_scale: vec![0.0, 0.0],
+            act_bias: vec![0.0, 0.0],
+            perm_fwd: vec![1, 0],
+            perm_inv: vec![1, 0],
+            d1: 1,
+            d2: 1,
+            net1: CpuCompactMlpMember {
+                fc1: zero_lin(5, 4),
+                fc2: zero_lin(4, 4),
+                out: zero_lin(4, 2),
+            },
+            net2: CpuCompactMlpMember {
+                fc1: zero_lin(5, 4),
+                fc2: zero_lin(4, 4),
+                out: zero_lin(4, 2),
+            },
+        };
+        let flow = ExportedFlowCore::DualCouplingEnsemble(CpuDualCouplingEnsembleSnapshot {
+            dim: 2,
+            cond_dim: 4,
+            stack_weights: vec![1.0],
+            members: vec![CpuDualCouplingMemberSnapshot {
+                blocks: vec![blk],
+                mobius: None,
+                low_rank_base: None,
+            }],
+        });
+
+        let make_art = |cap: ArtifactCapability, post: &ExportedStructuredPosterior| {
+            let parity = match cap {
+                ArtifactCapability::NormalizedPosterior => ParityEvidence::LogDensity {
+                    n_probe: 64,
+                    n_nonfinite: 0,
+                    median_nats: 1e-4,
+                    p90_nats: 2e-4,
+                    max_nats: 4e-4,
+                    cpu32_median_nats: 1e-4,
+                    cpu32_p90_nats: 2e-4,
+                },
+                ArtifactCapability::PosteriorSampler => ParityEvidence::SampleMap {
+                    n_probe: 64,
+                    n_nonfinite: 0,
+                    max_scaled_diff: 1e-3,
+                },
+            };
+            NumsbiArtifactV1 {
+                provenance: NumsbiProvenanceV1 {
+                    schema: NUMSBI_SCHEMA_V1.to_owned(),
+                    artifact_id: "cli-structured-graph-ir".to_owned(),
+                    model_id: "demo-structured-2d".to_owned(),
+                    simulator_version: "v1".to_owned(),
+                    backend: TrainBackendKind::BurnWgpuVulkan,
+                    arch: GpuArchTier::NvidiaSm120Blackwell,
+                    precision: TrainPrecisionMode::NativeF32,
+                    burn_ge_023: false,
+                    cuda_tf32_opt_out: false,
+                    shared_autotune_cache: false,
+                    capability: cap,
+                    support_charts_fitted_in_f64: true,
+                    calibration_computed_in_f64: true,
+                    parity_evidence: parity,
+                    grad_receipt: GradParityReceipt {
+                        driver_build_id: "burn-0.22.1-wgpu".to_owned(),
+                        op_families_checked: true,
+                        full_batch_checked: true,
+                        n_nonfinite: 0,
+                        max_rel_err: 1e-4,
+                    },
+                },
+                payload: ArtifactPayloadV1::GraphIr(TypedGraphIrArtifact {
+                    topology: GraphTopologyKind::GmmCouplingFlow,
+                    param_dim: 2,
+                    causal_edges: Vec::new(),
+                    coupling_visits: vec![
+                        CouplingVisitSpec {
+                            mask: vec![false, true],
+                            edges: vec![(0, 1)],
+                        },
+                        CouplingVisitSpec {
+                            mask: vec![true, false],
+                            edges: vec![(1, 0)],
+                        },
+                    ],
+                    required_inversion_depth: 2,
+                    inversion_depth_executed: 2,
+                    config_json: serde_json::to_string(post).unwrap(),
+                    tensors: vec![NamedTensorBlob {
+                        name: "ensemble.stack_weights".to_owned(),
+                        shape: vec![1],
+                        data: vec![1.0],
+                    }],
+                }),
+            }
+        };
+
+        let scaler = IsotropicRmsScaler {
+            mean: vec![0.0, 0.0],
+            scale: vec![1.0, 1.0],
+            used_isotropic: true,
+            max_to_median_std_ratio: 1.0,
+        };
+        let stage0 = Stage0MarginalTransport {
+            param_dim: 2,
+            mean_u: vec![0.0, 0.0],
+            chol_lower: vec![1.0, 0.0, 0.0, 1.0],
+            log_det_whiten: 0.0,
+        };
+        let bounds = vec![
+            SupportBoundSpec::Bounded { lo: 0.0, hi: 1.0 },
+            SupportBoundSpec::Unbounded,
+        ];
+
+        let set_post = ExportedStructuredPosterior {
+            param_dim: 2,
+            obs_dim: 2,
+            bounds: bounds.clone(),
+            scaler: scaler.clone(),
+            stage0: stage0.clone(),
+            encoder: ExportedStructuredEncoder::SetTransformer(CpuSetTransformerSnapshot {
+                item_dim: 2,
+                embed_dim: 4,
+                hidden_dim: 4,
+                n_pma_heads: 2,
+                use_goat_sink: true,
+                use_reliability_logit: true,
+                phi0: zero_set_lin(2, 4),
+                phi1: zero_set_lin(4, 4),
+                sab_blocks: Vec::new(),
+                pma_keys: zero_set_lin(4, 2),
+                reliability_gate: zero_set_lin(4, 2),
+                goat_sink_logits: vec![0.0, 0.0],
+                v_norm_gain: vec![1.0; 4],
+                rho0: zero_set_lin(26, 4),
+                rho1: zero_set_lin(4, 4),
+            }),
+            flow: flow.clone(),
+        };
+
+        let spectral_post = ExportedStructuredPosterior {
+            param_dim: 2,
+            obs_dim: 2,
+            bounds,
+            scaler,
+            stage0,
+            encoder: ExportedStructuredEncoder::SpectralSequence(CpuSpectralSequenceSnapshot {
+                input_channels: 2,
+                d_model: 4,
+                n_heads: 2,
+                window_half: 2,
+                n_sinks: 1,
+                n_freq_bins: 3,
+                embed_dim: 4,
+                use_fnse_lags: true,
+                conv0: CpuSeqConv1d {
+                    in_ch: 6,
+                    out_ch: 4,
+                    kernel_size: 3,
+                    weight: vec![0.0; 4 * 6 * 3],
+                    bias: vec![0.0; 4],
+                },
+                conv1: CpuSeqConv1d {
+                    in_ch: 4,
+                    out_ch: 4,
+                    kernel_size: 3,
+                    weight: vec![0.0; 4 * 4 * 3],
+                    bias: vec![0.0; 4],
+                },
+                sink_tokens: vec![0.0; 4],
+                q_proj: zero_seq_lin(4, 4),
+                k_proj: zero_seq_lin(4, 4),
+                v_proj: zero_seq_lin(4, 4),
+                out_proj: zero_seq_lin(4, 4),
+                rho0: zero_seq_lin(32, 4),
+                rho1: zero_seq_lin(4, 4),
+            }),
+            flow,
+        };
+
+        let obs_path = dir.join("obs_ragged.json");
+        fs::write(
+            &obs_path,
+            r#"{"y": [[0.1, -0.2], [0.4, 0.3], [-0.5, 0.7]]}"#,
+        )
+        .unwrap();
+        let theta_path = dir.join("theta.json");
+        fs::write(&theta_path, r#"{"theta": [[0.5, 0.0], [-0.2, 0.0]]}"#).unwrap();
+
+        for (label, post, expected_enc) in [
+            ("set", &set_post, "SetTransformer"),
+            ("seq", &spectral_post, "SpectralSequence"),
+        ] {
+            let art_path = dir.join(format!("{label}.numsbi.json"));
+            fs::write(
+                &art_path,
+                serde_json::to_string_pretty(&make_art(
+                    ArtifactCapability::NormalizedPosterior,
+                    post,
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+
+            let samp = run_cli(&s(&[
+                "sbi",
+                "sample",
+                art_path.to_str().unwrap(),
+                "--obs",
+                obs_path.to_str().unwrap(),
+                "--draws",
+                "8",
+                "--seed",
+                "7",
+                "--json",
+            ]))
+            .expect("structured GraphIr sample should succeed");
+            let sv: Value = serde_json::from_str(&samp).unwrap();
+            assert_eq!(sv["payload_kind"], "GraphIr");
+            assert_eq!(sv["draws"].as_array().unwrap().len(), 8);
+            assert_eq!(sv["log_qs"].as_array().unwrap().len(), 8);
+
+            let lp = run_cli(&s(&[
+                "sbi",
+                "log-prob",
+                art_path.to_str().unwrap(),
+                "--obs",
+                obs_path.to_str().unwrap(),
+                "--theta",
+                theta_path.to_str().unwrap(),
+                "--json",
+            ]))
+            .expect("structured GraphIr log-prob should succeed");
+            let lpv: Value = serde_json::from_str(&lp).unwrap();
+            assert_eq!(lpv["payload_kind"], "GraphIr");
+            assert_eq!(lpv["out_of_support_count"], 1);
+            assert!(lpv["log_probs"][0].as_f64().unwrap().is_finite());
+            assert_eq!(lpv["log_probs"][1], "-inf");
+
+            let diag = run_cli(&s(&[
+                "sbi",
+                "diagnose",
+                art_path.to_str().unwrap(),
+                "--obs",
+                obs_path.to_str().unwrap(),
+                "--json",
+            ]))
+            .expect("structured GraphIr diagnose should succeed");
+            let dv: Value = serde_json::from_str(&diag).unwrap();
+            assert_eq!(dv["payload_kind"], "GraphIr");
+            assert_eq!(dv["encoder_kind"], expected_enc);
+            assert_eq!(dv["observation"]["n_items"], 3);
+        }
+
+        // Saturation guard fails closed with NUMSBI_SUPPORT_SATURATION
+        let set_path = dir.join("set.numsbi.json");
+        let sat_path = dir.join("sat_theta.json");
+        fs::write(&sat_path, r#"{"theta": [[1e-300, 0.0]]}"#).unwrap();
+        let sat_err = run_cli(&s(&[
+            "sbi",
+            "log-prob",
+            set_path.to_str().unwrap(),
+            "--obs",
+            obs_path.to_str().unwrap(),
+            "--theta",
+            sat_path.to_str().unwrap(),
+            "--json",
+        ]))
+        .expect_err("saturated structured GraphIr query must fail closed");
+        assert!(sat_err.contains("NUMSBI_SUPPORT_SATURATION"));
+
+        // PosteriorSampler rejects log-prob
+        let sampler_path = dir.join("set_sampler.numsbi.json");
+        fs::write(
+            &sampler_path,
+            serde_json::to_string_pretty(&make_art(
+                ArtifactCapability::PosteriorSampler,
+                &set_post,
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let cap_err = run_cli(&s(&[
+            "sbi",
+            "log-prob",
+            sampler_path.to_str().unwrap(),
+            "--obs",
+            obs_path.to_str().unwrap(),
+            "--theta",
+            theta_path.to_str().unwrap(),
+            "--json",
+        ]))
+        .expect_err("PosteriorSampler structured GraphIr log-prob must fail closed");
+        assert!(cap_err.contains("NUMSBI_CAPABILITY_VIOLATION"));
 
         let _ = fs::remove_dir_all(&dir);
     }
