@@ -45,6 +45,12 @@ path = "src/bin/numenomics-worker.rs"
 [[bin]]
 name = "num_bench"
 path = "src/bin/num_bench.rs"
+test = false
+
+[[bin]]
+name = "stan_bench"
+path = "src/bin/stan_bench.rs"
+test = false
 
 [dev-dependencies]
 rayon.workspace = true

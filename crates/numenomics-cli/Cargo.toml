@@ -16,6 +16,7 @@ readme.workspace = true
 [[bin]]
 name = "numenomics"
 path = "src/main.rs"
+test = false
 
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/v{ version }/numenomics-v{ version }-{ target }.tar.gz"
