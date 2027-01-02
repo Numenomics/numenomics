@@ -324,6 +324,283 @@ pub fn erfcx(x: f64) -> f64 {
     }
 }
 
+/// Exponentially scaled modified Bessel function of the first kind `ive(n, x) = exp(-|x|) * I_n(x)`
+/// for non-negative integer order `nu` and `x >= 0`.
+fn bessel_ive_pos(nu: u32, x: f64) -> f64 {
+    if x == 0.0 {
+        return if nu == 0 { 1.0 } else { 0.0 };
+    }
+    if !x.is_finite() {
+        return if x > 0.0 { 0.0 } else { f64::NAN };
+    }
+    let nf = f64::from(nu);
+    if x > 80.0_f64.max(2.5 * nf * nf) {
+        let inv_8x = (8.0 * x).recip();
+        let four_n2 = 4.0 * nf * nf;
+        let mut term = 1.0_f64;
+        let mut total = 1.0_f64;
+        let mut prev = f64::INFINITY;
+        for k in 1_u32..=60 {
+            let kf = f64::from(k);
+            let odd = 2.0 * kf - 1.0;
+            term *= -(four_n2 - odd * odd) * inv_8x / kf;
+            let at = term.abs();
+            if at > prev {
+                break;
+            }
+            total += term;
+            prev = at;
+            if at <= total.abs() * 1e-16 {
+                break;
+            }
+        }
+        return total / (2.0 * PI * x).sqrt();
+    }
+    if x <= 20.0 || x < 0.7 * nf {
+        let half_x = 0.5 * x;
+        let log_half_x = half_x.ln();
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let k_peak = (0.5 * ((nf * nf + x * x).sqrt() - nf)).max(0.0) as u32;
+        let kpf = f64::from(k_peak);
+        let log_peak =
+            -x + (nf + 2.0 * kpf) * log_half_x - lgamma(kpf + 1.0) - lgamma(nf + kpf + 1.0);
+        if log_peak < -745.0 {
+            return 0.0;
+        }
+        let half_sq = half_x * half_x;
+        let mut sum = 1.0_f64;
+        let mut term = 1.0_f64;
+        let mut k = k_peak;
+        for _ in 0..500 {
+            k += 1;
+            let kf = f64::from(k);
+            term *= half_sq / (kf * (nf + kf));
+            sum += term;
+            if term <= sum * 1e-16 {
+                break;
+            }
+        }
+        term = 1.0;
+        k = k_peak;
+        while k > 0 {
+            let kf = f64::from(k);
+            term *= (kf * (nf + kf)) / half_sq;
+            k -= 1;
+            sum += term;
+            if term <= sum * 1e-16 {
+                break;
+            }
+        }
+        return log_peak.exp() * sum;
+    }
+    // Miller backward recurrence normalized via `ive(0, x) + 2 * sum_{k>=1} ive(k, x) = 1`.
+    let base = nf.max(x.ceil());
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let m_start = (base + (80.0 * base).sqrt().ceil()) as u32 + 40;
+    let inv_x2 = 2.0 / x;
+    let mut y_next = 0.0_f64;
+    let mut y_curr = 1.0_f64;
+    let mut y_n = 0.0_f64;
+    let mut norm_sum = 0.0_f64;
+    for k in (1..=m_start).rev() {
+        if k == nu {
+            y_n = y_curr;
+        }
+        norm_sum += 2.0 * y_curr;
+        let y_prev = f64::from(k) * inv_x2 * y_curr + y_next;
+        y_next = y_curr;
+        y_curr = y_prev;
+        if y_curr > 1e100 {
+            const SCALE: f64 = 1e-100;
+            y_curr *= SCALE;
+            y_next *= SCALE;
+            y_n *= SCALE;
+            norm_sum *= SCALE;
+        }
+    }
+    if nu == 0 {
+        y_n = y_curr;
+    }
+    norm_sum += y_curr;
+    y_n / norm_sum
+}
+
+/// Computes `(ive(nu, x), ive'(nu, x), ive''(nu, x))` for `nu >= 0` and `x >= 0`.
+#[allow(clippy::too_many_lines)]
+fn bessel_ive_derivs_pos(nu: u32, x: f64) -> (f64, f64, f64) {
+    if x == 0.0 {
+        let f0 = if nu == 0 { 1.0 } else { 0.0 };
+        let fp = match nu {
+            0 => -1.0,
+            1 => 0.5,
+            _ => 0.0,
+        };
+        let fpp = match nu {
+            0 => 1.5,
+            1 => -1.0,
+            2 => 0.25,
+            _ => 0.0,
+        };
+        return (f0, fp, fpp);
+    }
+    if !x.is_finite() {
+        return if x > 0.0 {
+            (0.0, 0.0, 0.0)
+        } else {
+            (f64::NAN, f64::NAN, f64::NAN)
+        };
+    }
+    let nf = f64::from(nu);
+    let np2 = f64::from(nu + 2);
+    if x > 80.0_f64.max(2.5 * np2 * np2) {
+        let inv_8x = (8.0 * x).recip();
+        let inv_x = x.recip();
+        let four_n2 = 4.0 * nf * nf;
+        let mut c = 1.0_f64;
+        let mut s0 = 1.0_f64;
+        let mut s1 = 0.5_f64;
+        let mut s2 = 0.75_f64;
+        let mut prev = f64::INFINITY;
+        for k in 1_u32..=60 {
+            let kf = f64::from(k);
+            let odd = 2.0 * kf - 1.0;
+            c *= -(four_n2 - odd * odd) * inv_8x / kf;
+            let ac = c.abs();
+            if ac > prev {
+                break;
+            }
+            let kp = kf + 0.5;
+            s0 += c;
+            s1 += kp * c;
+            s2 += kp * (kp + 1.0) * c;
+            prev = ac;
+            if ac <= 1e-16 {
+                break;
+            }
+        }
+        let pref = (2.0 * PI * x).sqrt().recip();
+        return (pref * s0, -pref * inv_x * s1, pref * inv_x * inv_x * s2);
+    }
+    let (fm2, fm1, f0, fp1, fp2) = if x <= 20.0 || x < 0.7 * np2 {
+        (
+            bessel_ive_pos(nu.abs_diff(2), x),
+            bessel_ive_pos(nu.abs_diff(1), x),
+            bessel_ive_pos(nu, x),
+            bessel_ive_pos(nu + 1, x),
+            bessel_ive_pos(nu + 2, x),
+        )
+    } else {
+        // Single Miller backward pass captures all five neighbor orders `|nu-2|..=nu+2`.
+        let max_ord = nu + 2;
+        let base = f64::from(max_ord).max(x.ceil());
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let m_start = (base + (80.0 * base).sqrt().ceil()) as u32 + 40;
+        let inv_x2 = 2.0 / x;
+        let nm2 = nu.abs_diff(2);
+        let nm1 = nu.abs_diff(1);
+        let np1 = nu + 1;
+        let np2_u = nu + 2;
+        let mut y_next = 0.0_f64;
+        let mut y_curr = 1.0_f64;
+        let mut vals = [0.0_f64; 5];
+        let mut norm_sum = 0.0_f64;
+        for k in (1..=m_start).rev() {
+            if k == nm2 {
+                vals[0] = y_curr;
+            }
+            if k == nm1 {
+                vals[1] = y_curr;
+            }
+            if k == nu {
+                vals[2] = y_curr;
+            }
+            if k == np1 {
+                vals[3] = y_curr;
+            }
+            if k == np2_u {
+                vals[4] = y_curr;
+            }
+            norm_sum += 2.0 * y_curr;
+            let y_prev = f64::from(k) * inv_x2 * y_curr + y_next;
+            y_next = y_curr;
+            y_curr = y_prev;
+            if y_curr > 1e100 {
+                const SCALE: f64 = 1e-100;
+                y_curr *= SCALE;
+                y_next *= SCALE;
+                for v in &mut vals {
+                    *v *= SCALE;
+                }
+                norm_sum *= SCALE;
+            }
+        }
+        if nm2 == 0 {
+            vals[0] = y_curr;
+        }
+        if nm1 == 0 {
+            vals[1] = y_curr;
+        }
+        if nu == 0 {
+            vals[2] = y_curr;
+        }
+        norm_sum += y_curr;
+        let inv_norm = norm_sum.recip();
+        (
+            vals[0] * inv_norm,
+            vals[1] * inv_norm,
+            vals[2] * inv_norm,
+            vals[3] * inv_norm,
+            vals[4] * inv_norm,
+        )
+    };
+    let fp = f64::midpoint(fm1, fp1) - f0;
+    let fpp = 0.25 * fm2 - fm1 + 1.5 * f0 - fp1 + 0.25 * fp2;
+    (f0, fp, fpp)
+}
+
+/// Exponentially scaled modified Bessel function of the first kind `ive(n, x) = exp(-|x|) * I_n(x)`
+/// for integer order `n`.
+#[inline]
+#[must_use]
+pub fn bessel_ive_int(n: i32, x: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
+    let nu = n.unsigned_abs();
+    let v = bessel_ive_pos(nu, x.abs());
+    if x < 0.0 && (nu & 1) == 1 { -v } else { v }
+}
+
+/// Returns `(ive(n, x), ive'(n, x), ive''(n, x))` for integer order `n`.
+#[inline]
+#[must_use]
+pub fn bessel_ive_int_derivs(n: i32, x: f64) -> (f64, f64, f64) {
+    if x.is_nan() {
+        return (f64::NAN, f64::NAN, f64::NAN);
+    }
+    let nu = n.unsigned_abs();
+    if x >= 0.0 {
+        bessel_ive_derivs_pos(nu, x)
+    } else {
+        let (f0, fp, fpp) = bessel_ive_derivs_pos(nu, -x);
+        let s = if (nu & 1) == 1 { -1.0 } else { 1.0 };
+        (s * f0, -s * fp, s * fpp)
+    }
+}
+
+/// Exponentially scaled modified Bessel function `ive(v, x) = exp(-|x|) * I_v(x)` for integer `v`.
+/// Returns `NaN` when `v` is not a finite integer in `[-10_000, 10_000]`.
+#[inline]
+#[must_use]
+pub fn bessel_ive(v: f64, x: f64) -> f64 {
+    if !v.is_finite() || v.fract() != 0.0 || v.abs() > 10_000.0 {
+        return f64::NAN;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let n = v as i32;
+    bessel_ive_int(n, x)
+}
+
 /// Standard normal distribution function `Phi(x) = erfc(-x / sqrt(2)) / 2`.
 ///
 /// Error below `16 eps` down to the smallest normal result, near `x = -37.5`. A rounded

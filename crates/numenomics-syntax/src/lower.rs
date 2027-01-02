@@ -119,6 +119,7 @@ pub(crate) fn is_builtin_expr_fn_name(name: &str) -> bool {
             | "Phi_approx"
             | "erfcx"
             | "log_bessel_i0"
+            | "bessel_ive"
             | "cauchit_inv"
             | "cloglog_inv"
             | "tan_half_inv"
@@ -2595,6 +2596,9 @@ impl<'a> Lowerer<'a> {
         }
         if name == "hypot" {
             return self.lower_nary_map(name, MapOp::Hypot, args, span, scope);
+        }
+        if name == "bessel_ive" {
+            return self.lower_nary_map(name, MapOp::BesselIve, args, span, scope);
         }
 
         // Unary pointwise math primitives

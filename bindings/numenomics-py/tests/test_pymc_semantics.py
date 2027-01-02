@@ -1469,6 +1469,217 @@ class TestPotentialParetoAndOps(ModelTestCase):
             pm.Potential("p_i8", z * pt.sqrt(pt.as_tensor_variable(np.int8(2))))
         self.num(m_implicit_i8)
 
+    @unittest.skipIf(pm is None, "pymc is not installed")
+    def test_pytensor_scan_single_multi_carry_reverse_nit_sot_and_hmm_parity(self) -> None:
+        import pytensor
+
+        bench = self._find_num_bench()
+
+        # 1. Single-carry + multi-carry + go_backwards=True + nit_sot exact logp/grad parity
+        xs_np = np.array([0.4, -1.1, 0.7, 0.2], dtype=np.float64)
+
+        def build_scan_suite(constrained: bool) -> Any:
+            kw: dict[str, Any] = {"default_transform": None} if constrained else {}
+            with pm.Model(coords={"D": range(2)}) as m:
+                s0 = pm.Normal("s0", 0.0, 1.0, **kw)
+                v0 = pm.Normal("v0", 0.0, 1.0, dims="D", **kw)
+                phi = pm.Normal("phi", 0.0, 1.0, **kw)
+                xs_t = pt.as_tensor_variable(xs_np)
+
+                # Single carry + non_sequences
+                s_seq, _ = pytensor.scan(
+                    fn=lambda x, c, p: p * c + x,
+                    sequences=[xs_t],
+                    outputs_info=[s0],
+                    non_sequences=[phi],
+                )
+                # Multi-carry (scalar + vector) + nit_sot + go_backwards=True
+                (ms_seq, mv_seq, y_seq), _ = pytensor.scan(
+                    fn=lambda x, s, v, p: (
+                        0.6 * s + x,
+                        0.8 * v + p * s + x,
+                        s - pt.sum(v),
+                    ),
+                    sequences=[xs_t],
+                    outputs_info=[s0, v0, None],
+                    non_sequences=[phi],
+                    go_backwards=True,
+                )
+                pm.Potential(
+                    "scan_ll",
+                    -0.25
+                    * (
+                        s_seq[-1] ** 2
+                        + pt.sum(s_seq**2)
+                        + ms_seq[-1] ** 2
+                        + pt.sum(mv_seq[-1] ** 2)
+                        + pt.sum(y_seq**2)
+                    ),
+                )
+            return m
+
+        m_sc = build_scan_suite(False)
+        m_sc_ref = build_scan_suite(True)
+        b_sc = from_pymc(m_sc, name="pymc_scan_suite")
+        self.assertTrue(b_sc.check()["ok"])
+        aud_sc = b_sc.audit(b_sc.extracted_data)
+        self.assertTrue(aud_sc["passed"] and aud_sc["grad_passed"], aud_sc)
+        if bench is not None:
+            s0_v, v0_v, phi_v = 0.35, np.array([0.6, -0.45]), 0.72
+            pt_d = {"s0": s0_v, "v0": v0_v, "phi": phi_v}
+            lp_ref = float(m_sc_ref.compile_logp(jacobian=False)(pt_d))
+            g_ref = np.asarray(m_sc_ref.compile_dlogp(jacobian=False)(pt_d), dtype=float).reshape(-1)
+            lp_num, g_num = self._probe_num_bench(bench, b_sc, [s0_v, *v0_v.tolist(), phi_v])
+            self.assertAlmostEqual(lp_num, lp_ref, places=11)
+            self.assertTrue(np.allclose(g_num, g_ref, rtol=1e-11, atol=1e-11), (g_num, g_ref))
+
+        # 2. Semi-supervised HMM forward scan (`pytensor.scan` + `Dirichlet` + `logsumexp(axis=0)`)
+        K, V = 3, 4
+        sup_cats = np.array([0, 1, 2, 1, 0], dtype=np.int64)
+        sup_words = np.array([1, 2, 0, 3, 1], dtype=np.int64)
+        unsup_words = np.array([2, 0, 3, 1, 2, 0], dtype=np.int64)
+        log_pi0 = -float(np.log(K))
+        with pm.Model() as m_hmm:
+            T_mat = pm.Dirichlet("transition_prob", a=np.ones((K, K)))
+            E_mat = pm.Dirichlet("emission_prob", a=np.full((K, V), 0.5))
+            pm.Categorical("sup_trans", p=T_mat[sup_cats[:-1]], observed=sup_cats[1:])
+            pm.Categorical("sup_emit", p=E_mat[sup_cats], observed=sup_words)
+            logT, logE = pt.log(T_mat), pt.log(E_mat)
+            init_alpha = log_pi0 + logE[:, unsup_words[0]]
+            alphas, _ = pytensor.scan(
+                fn=lambda w_t, prev_a, lT, lE: lE[:, w_t] + pm.math.logsumexp(prev_a[:, None] + lT, axis=0),
+                sequences=[pt.as_tensor_variable(unsup_words[1:])],
+                outputs_info=[init_alpha],
+                non_sequences=[logT, logE],
+            )
+            pm.Potential("unsup_forward", pm.math.logsumexp(alphas[-1]))
+        b_hmm = from_pymc(m_hmm, name="pymc_hmm")
+        self.assertTrue(b_hmm.check()["ok"])
+        aud_hmm = b_hmm.audit(b_hmm.extracted_data)
+        self.assertTrue(aud_hmm["passed"] and aud_hmm["grad_passed"], aud_hmm)
+        # Verify exact constrained log-density against PyMC using ppl_log_density
+        with pm.Model() as m_hmm_ref:
+            T_r = pm.Dirichlet("transition_prob", a=np.ones((K, K)), default_transform=None)
+            E_r = pm.Dirichlet("emission_prob", a=np.full((K, V), 0.5), default_transform=None)
+            pm.Categorical("sup_trans", p=T_r[sup_cats[:-1]], observed=sup_cats[1:])
+            pm.Categorical("sup_emit", p=E_r[sup_cats], observed=sup_words)
+            logT_r, logE_r = pt.log(T_r), pt.log(E_r)
+            init_r = log_pi0 + logE_r[:, unsup_words[0]]
+            alphas_r, _ = pytensor.scan(
+                fn=lambda w_t, prev_a, lT, lE: lE[:, w_t] + pm.math.logsumexp(prev_a[:, None] + lT, axis=0),
+                sequences=[pt.as_tensor_variable(unsup_words[1:])],
+                outputs_info=[init_r],
+                non_sequences=[logT_r, logE_r],
+            )
+            pm.Potential("unsup_forward", pm.math.logsumexp(alphas_r[-1]))
+        T_pt = np.array([[0.6, 0.25, 0.15], [0.2, 0.5, 0.3], [0.1, 0.3, 0.6]])
+        E_pt = np.array(
+            [[0.4, 0.3, 0.2, 0.1], [0.15, 0.35, 0.25, 0.25], [0.2, 0.1, 0.5, 0.2]]
+        )
+        lp_hmm_ref = float(
+            m_hmm_ref.compile_logp(jacobian=False)({"transition_prob": T_pt, "emission_prob": E_pt})
+        )
+        from numenomics import ppl_log_density
+
+        hmm_doc = json.loads(
+            ppl_log_density(
+                b_hmm.export_num(),
+                json.dumps(b_hmm.extracted_data),
+                json.dumps({"transition_prob": T_pt.tolist(), "emission_prob": E_pt.tolist()}),
+            )
+        )
+        self.assertEqual(hmm_doc["status"], "finite", hmm_doc)
+        self.assertAlmostEqual(float(hmm_doc["log_density"]), lp_hmm_ref, places=11)
+
+    @unittest.skipIf(pm is None, "pymc is not installed")
+    def test_hsgp_hsgp_periodic_bessel_ive_and_concat_parity(self) -> None:
+        bench = self._find_num_bench()
+        x_col = np.linspace(-1.0, 1.0, 12, dtype=np.float64)[:, None]
+        y_obs = np.sin(2.0 * np.pi * x_col[:, 0]) * 0.5 + 0.1
+        dow = np.arange(12, dtype=np.int64) % 7
+        m_tr, m_per = 5, 5
+
+        def build_hsgp(constrained: bool) -> Any:
+            kw: dict[str, Any] = {"default_transform": None} if constrained else {}
+            with pm.Model(
+                coords={
+                    "N": range(12),
+                    "M_tr": range(m_tr),
+                    "M_per": range(m_per),
+                    "M_sin": range(m_per - 1),
+                    "Dow": range(6),
+                }
+            ) as m:
+                amp_tr = pm.HalfNormal("amp_tr", sigma=1.0, **kw)
+                ls_tr = pm.LogNormal("ls_tr", mu=0.0, sigma=0.5, **kw)
+                gp_tr = pm.gp.HSGP(m=[m_tr], c=1.5, cov_func=amp_tr * pm.gp.cov.ExpQuad(1, ls=ls_tr))
+                phi_tr, sqrt_psd_tr = gp_tr.prior_linearized(X=x_col)
+                b_tr = pm.Normal("b_tr", 0.0, 1.0, dims="M_tr", **kw)
+                f_tr = pt.dot(phi_tr, sqrt_psd_tr * b_tr)
+
+                amp_yr = pm.HalfNormal("amp_yr", sigma=1.0, **kw)
+                ls_yr = pm.LogNormal("ls_yr", mu=0.5, sigma=0.5, **kw)
+                gp_yr = pm.gp.HSGPPeriodic(
+                    m=m_per, scale=amp_yr, cov_func=pm.gp.cov.Periodic(1, period=1.0, ls=ls_yr)
+                )
+                (phi_cos, phi_sin), psd_yr = gp_yr.prior_linearized(X=x_col)
+                b_cos = pm.Normal("b_cos", 0.0, 1.0, dims="M_per", **kw)
+                b_sin = pm.Normal("b_sin", 0.0, 1.0, dims="M_sin", **kw)
+                f_yr = pt.dot(phi_cos, psd_yr * b_cos) + pt.dot(phi_sin[:, 1:], psd_yr[1:] * b_sin)
+
+                b_dow_nm = pm.Normal("b_dow_nm", 0.0, 1.0, dims="Dow", **kw)
+                b_dow = pt.concatenate([pt.zeros(1), b_dow_nm])
+                sigma = pm.HalfNormal("sigma", sigma=0.5, **kw)
+                pm.Normal("y", mu=f_tr + f_yr + b_dow[dow], sigma=sigma, observed=y_obs, dims="N")
+            return m
+
+        m_gp = build_hsgp(False)
+        m_gp_ref = build_hsgp(True)
+        b_gp = from_pymc(m_gp, name="hsgp_periodic_test")
+        src = b_gp.export_num()
+        self.assertIn("bessel_ive(", src)
+        self.assertTrue(b_gp.check()["ok"])
+        aud_gp = b_gp.audit(b_gp.extracted_data)
+        self.assertTrue(aud_gp["passed"] and aud_gp["grad_passed"], aud_gp)
+        if bench is not None:
+            th = {
+                "amp_tr": 0.7,
+                "ls_tr": 0.85,
+                "b_tr": np.array([0.2, -0.3, 0.4, -0.1, 0.25]),
+                "amp_yr": 0.6,
+                "ls_yr": 1.35,
+                "b_cos": np.array([0.1, -0.2, 0.3, -0.15, 0.05]),
+                "b_sin": np.array([-0.25, 0.15, -0.05, 0.3]),
+                "b_dow_nm": np.array([0.1, -0.1, 0.2, -0.2, 0.05, -0.05]),
+                "sigma": 0.4,
+            }
+            lp_ref = float(m_gp_ref.compile_logp(jacobian=False)(th))
+            g_ref = np.asarray(m_gp_ref.compile_dlogp(jacobian=False)(th), dtype=float).reshape(-1)
+            q = [
+                float(np.log(th["amp_tr"])),
+                float(np.log(th["ls_tr"])),
+                *th["b_tr"].tolist(),
+                float(np.log(th["amp_yr"])),
+                float(np.log(th["ls_yr"])),
+                *th["b_cos"].tolist(),
+                *th["b_sin"].tolist(),
+                *th["b_dow_nm"].tolist(),
+                float(np.log(th["sigma"])),
+            ]
+            lp_num, g_unc = self._probe_num_bench(bench, b_gp, q)
+            g_num = np.asarray(g_unc, dtype=float)
+            pos_indices = {
+                0: th["amp_tr"],
+                1: th["ls_tr"],
+                7: th["amp_yr"],
+                8: th["ls_yr"],
+                len(g_num) - 1: th["sigma"],
+            }
+            for idx_p, val_p in pos_indices.items():
+                g_num[idx_p] = (g_num[idx_p] - 1.0) / val_p
+            self.assertAlmostEqual(lp_num, lp_ref, places=11)
+            self.assertTrue(np.allclose(g_num, g_ref, rtol=1e-11, atol=1e-11), (g_num, g_ref))
+
 
 if __name__ == "__main__":
     unittest.main()

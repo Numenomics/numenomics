@@ -80,6 +80,9 @@ pub trait Real:
     /// Integer power.
     #[must_use]
     fn powi(&self, n: i32) -> Self;
+    /// Exponentially scaled modified Bessel function `exp(-|x|) * I_n(x)` for integer order `n`.
+    #[must_use]
+    fn bessel_ive(&self, n: i32) -> Self;
     /// Stable `ln(1 + e^x)`.
     #[must_use]
     fn softplus(&self) -> Self;
@@ -389,6 +392,10 @@ impl Real for f64 {
     #[inline]
     fn powi(&self, n: i32) -> Self {
         f64::powi(*self, n)
+    }
+    #[inline]
+    fn bessel_ive(&self, n: i32) -> Self {
+        special::bessel_ive_int(n, *self)
     }
     #[inline]
     fn softplus(&self) -> Self {
@@ -779,6 +786,31 @@ impl<T: Real> Real for Jet2<T> {
     fn lgamma(&self) -> Self {
         self.chain(self.v.lgamma(), self.v.polygamma(0), self.v.polygamma(1))
     }
+    fn bessel_ive(&self, n: i32) -> Self {
+        if !T::is_enclosure() {
+            let (f0, fp, fpp) = special::bessel_ive_int_derivs(n, self.v.value());
+            return self.chain(T::cst(f0), T::cst(fp), T::cst(fpp));
+        }
+        let nu = n.unsigned_abs();
+        let f0 = self.v.bessel_ive(n);
+        let fm1 = self.v.bessel_ive(nu.abs_diff(1).cast_signed());
+        let fp1 = self.v.bessel_ive((nu + 1).cast_signed());
+        let fm2 = self.v.bessel_ive(nu.abs_diff(2).cast_signed());
+        let fp2 = self.v.bessel_ive((nu + 2).cast_signed());
+        let fp = if self.v.lower() >= 0.0 {
+            (fm1.clone() + fp1.clone()).scale(0.5) - f0.clone()
+        } else {
+            // General sign: enclose derivative conservatively via `[-1, 1]` when crossing 0.
+            let pos_d = (fm1.clone() + fp1.clone()).scale(0.5) - f0.clone();
+            if self.v.upper() <= 0.0 {
+                -pos_d
+            } else {
+                T::cst(f64::NAN)
+            }
+        };
+        let fpp = (fm2 + fp2).scale(0.25) - fm1 - fp1 + f0.scale(1.5);
+        self.chain(f0, fp, fpp)
+    }
     fn polygamma(&self, n: u32) -> Self {
         self.chain(
             self.v.polygamma(n),
@@ -1121,6 +1153,25 @@ impl<T: Real> Real for Dual<T> {
     }
     fn lgamma(&self) -> Self {
         self.chain(self.v.lgamma(), self.v.polygamma(0))
+    }
+    fn bessel_ive(&self, n: i32) -> Self {
+        if !T::is_enclosure() {
+            let (f0, fp, _) = special::bessel_ive_int_derivs(n, self.v.value());
+            return self.chain(T::cst(f0), T::cst(fp));
+        }
+        let nu = n.unsigned_abs();
+        let f0 = self.v.bessel_ive(n);
+        let fm1 = self.v.bessel_ive(nu.abs_diff(1).cast_signed());
+        let fp1 = self.v.bessel_ive((nu + 1).cast_signed());
+        let pos_d = (fm1 + fp1).scale(0.5) - f0.clone();
+        let fp = if self.v.lower() >= 0.0 {
+            pos_d
+        } else if self.v.upper() <= 0.0 {
+            -pos_d
+        } else {
+            T::cst(f64::NAN)
+        };
+        self.chain(f0, fp)
     }
     fn polygamma(&self, n: u32) -> Self {
         self.chain(self.v.polygamma(n), self.v.polygamma(n + 1))

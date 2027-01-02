@@ -427,9 +427,16 @@ _BINARY_OPS: dict[str, Any] = {
     "ge": lambda a, b: Expr(f"({a.render()} >= {b.render()})"),
     "and": lambda a, b: Expr(f"({a.render()} && {b.render()})"),
     "or": lambda a, b: Expr(f"({a.render()} || {b.render()})"),
+    "bessel_ive": lambda a, b: Expr(f"bessel_ive({a.render()}, {b.render()})"),
 }
 
-_BINARY_ALIASES = {"truediv": "div", "true_div": "div", "power": "pow", "neq": "ne"}
+_BINARY_ALIASES = {
+    "truediv": "div",
+    "true_div": "div",
+    "power": "pow",
+    "neq": "ne",
+    "ive": "bessel_ive",
+}
 
 # PyMC / PyTensor name -> `.num` function
 _UNARY_FNS: dict[str, str] = {
@@ -550,11 +557,30 @@ _CONSTANT_FNS: dict[str, Any] = {
     "softplus": _constant_softplus,
     "erfcx": _constant_erfcx,
 }
+def _constant_bessel_ive(v: float, x: float) -> float:
+    try:
+        from scipy.special import ive
+
+        return float(ive(v, x))
+    except Exception:
+        return math.nan
+
+
 _CONSTANT_OPS: dict[str, Any] = {
     **_BINARY_OPS,
     "neg": lambda a: -a,
     "div": _constant_div,
     "pow": _constant_pow,
+    "eq": lambda a, b: a == b,
+    "ne": lambda a, b: a != b,
+    "lt": lambda a, b: a < b,
+    "le": lambda a, b: a <= b,
+    "gt": lambda a, b: a > b,
+    "ge": lambda a, b: a >= b,
+    "and": lambda a, b: bool(a) and bool(b),
+    "or": lambda a, b: bool(a) or bool(b),
+    "bessel_ive": _constant_bessel_ive,
+    "select": lambda c, t, f: t if c else f,
     **_CONSTANT_FNS,
 }
 
@@ -588,8 +614,37 @@ def _refs(node: Any) -> Iterator[str]:
     if isinstance(node, PyMcExpr):
         if node.op == "ref":
             yield str(node.name)
+            return
+        if node.op == "scan":
+            # (seq_dim, t_var, carry_var, init_expr, body_expr, collect_all)
+            yield from _refs(node.args[3])
+            yield from _refs(node.args[4])
+            return
         for arg in node.args:
             yield from _refs(arg)
+
+
+def _pymc_cse_key(node: Any) -> Any:
+    """Hashable structural key for `PyMcExpr` trees (safe across all Python versions)."""
+    if isinstance(node, PyMcExpr):
+        return (
+            "PyMcExpr",
+            node.op,
+            node.name,
+            node.dims,
+            tuple(_pymc_cse_key(a) for a in node.args),
+        )
+    if isinstance(node, slice):
+        return ("slice", node.start, node.stop, node.step)
+    if isinstance(node, tuple):
+        return ("tuple", tuple(_pymc_cse_key(a) for a in node))
+    if isinstance(node, list):
+        return ("list", tuple(_pymc_cse_key(a) for a in node))
+    if isinstance(node, Expr):
+        return ("Expr", node.render())
+    if isinstance(node, float):
+        return ("float", repr(node))
+    return (type(node).__name__, node)
 
 
 def _constant_data(node: Any) -> Any | None:
@@ -882,10 +937,23 @@ class _PyMcTranslator:
         self._lifted_const_arrays: dict[str, Any] = {}
         self._current_target_dims: tuple[str, ...] = ()
         self._synth_dim_counter = 0
+        self._synth_dims: set[str] = set()
+        self._dim_aliases: dict[str, str] = {}
+        self._pure_const_cache: dict[int, Any] = {}
         self._slice_dims: dict[tuple[str, int], str] = {}
+        self._slice_index_data: dict[tuple[str, str, int, int], str] = {}
+        self._repeat_plate_dims: dict[tuple[str, int], str] = {}
+        self._repeat_plate_aliases: dict[str, tuple[str, str]] = {}
         self._stack_dims: set[str] = set()
         self._synth_stack_dims: set[str] = set()
+        self._concat_dims: set[str] = set()
         self._lkj_contracted_axes: dict[tuple[str, int], str] = {}
+        self._scan_env: dict[int, Any] = {}
+        self._scan_origin_ref: dict[int, str] = {}
+        self._scan_counter = 0
+        self._scan_var_dims: dict[str, tuple[str, ...]] = {}
+        self._hoist_counter = 0
+        self._hoisted_map: dict[Any, PyMcExpr] = {}
 
     def _num_ident(self, raw_name: str) -> str:
         """Return a valid `.num` identifier for `raw_name`, keeping valid names unchanged."""
@@ -998,9 +1066,136 @@ class _PyMcTranslator:
             candidate = f"{clean}_{self._synth_dim_counter}"
         self.coords[candidate] = range(int(size))
         self._num_ident(candidate)
+        self._synth_dims.add(candidate)
         if seq:
             self.seq_dims.add(candidate)
         return candidate
+
+    def _resolve_dim(self, dim: str) -> str:
+        cur = dim
+        while cur in self._dim_aliases:
+            cur = self._dim_aliases[cur]
+        return cur
+
+    def _resolve_dims(self, dims: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple(self._resolve_dim(d) for d in dims)
+
+    def _try_unify_dims(self, d1: str, d2: str) -> str | None:
+        """Unify two dims if identical or if at least one is synthetic and sizes match."""
+        r1 = self._resolve_dim(d1)
+        r2 = self._resolve_dim(d2)
+        if r1 == r2:
+            return r1
+        s1, s2 = self._coord_size(r1), self._coord_size(r2)
+        if s1 is None or s2 is None or s1 != s2:
+            return None
+        # Never merge two distinct user-declared coordinate dims!
+        if r1 not in self._synth_dims and r2 not in self._synth_dims:
+            return None
+        if r1 not in self._synth_dims:
+            self._dim_aliases[r2] = r1
+            if r2 in self.seq_dims:
+                self.seq_dims.add(r1)
+            return r1
+        if r2 not in self._synth_dims:
+            self._dim_aliases[r1] = r2
+            if r1 in self.seq_dims:
+                self.seq_dims.add(r2)
+            return r2
+        self._dim_aliases[r2] = r1
+        if r2 in self.seq_dims:
+            self.seq_dims.add(r1)
+        return r1
+
+    def _is_pure_const_pytensor(self, var: Any) -> bool:
+        """True iff `var` is a PyTensor `Apply` graph depending solely on exact float64/int/bool constants."""
+        if getattr(var, "owner", None) is None:
+            return False
+        if id(var) in self._scan_env:
+            return False
+        name = getattr(var, "name", None)
+        if name is not None and self.registry.get(name) is var:
+            return False
+        _SAFE_DTYPES = frozenset(
+            {
+                "float64",
+                "int64",
+                "int32",
+                "int16",
+                "int8",
+                "uint64",
+                "uint32",
+                "uint16",
+                "uint8",
+                "bool",
+            }
+        )
+        stack = [var]
+        seen: set[int] = set()
+        found_leaf = False
+        while stack:
+            cur = stack.pop()
+            cid = id(cur)
+            if cid in seen:
+                continue
+            seen.add(cid)
+            if cid in self._scan_env:
+                return False
+            cname = getattr(cur, "name", None)
+            if cname is not None and self.registry.get(cname) is cur:
+                return False
+            dt = str(getattr(cur, "dtype", ""))
+            if dt and dt not in _SAFE_DTYPES:
+                return False
+            owner = getattr(cur, "owner", None)
+            if owner is None:
+                if _constant_data(cur) is None:
+                    return False
+                found_leaf = True
+            else:
+                op_cls = type(owner.op).__name__.lower()
+                if "random" in op_cls or op_cls in ("scan", "sharedvariable"):
+                    return False
+                # Do not silently fold narrowing casts (e.g. float64 -> int64).
+                if op_cls == "elemwise" and type(owner.op.scalar_op).__name__.lower() == "cast":
+                    import numpy as np
+
+                    if not np.can_cast(
+                        np.dtype(owner.inputs[0].dtype), np.dtype(cur.dtype), "safe"
+                    ):
+                        return False
+                stack.extend(owner.inputs)
+        return found_leaf
+
+    def _eval_pure_const_pytensor(self, var: Any) -> Any | None:
+        """Evaluate a pure-constant PyTensor `Apply` graph to a concrete NumPy array (cached)."""
+        vid = id(var)
+        if vid in self._pure_const_cache:
+            return self._pure_const_cache[vid]
+        if not self._is_pure_const_pytensor(var):
+            self._pure_const_cache[vid] = None
+            return None
+        try:
+            import numpy as np
+            import pytensor
+
+            fn = pytensor.function([], var, mode="FAST_COMPILE")
+            val = np.asarray(fn())
+            if val.dtype.kind == "f" and not bool(np.all(np.isfinite(val))):
+                self._pure_const_cache[vid] = None
+                return None
+            self._pure_const_cache[vid] = val
+            return val
+        except Exception:
+            self._pure_const_cache[vid] = None
+            return None
+
+    def _eval_const_array(self, var: Any) -> Any | None:
+        """Return concrete NumPy scalar/array for a constant or pure-constant PyTensor subgraph."""
+        cdata = _constant_data(var)
+        if cdata is not None:
+            return cdata
+        return self._eval_pure_const_pytensor(var)
 
     def _slice_dim_for(self, base_dim: str, length: int) -> str:
         """Return (or create) the `seq` dim representing a contiguous slice of `base_dim`."""
@@ -1128,11 +1323,29 @@ class _PyMcTranslator:
                     if mult != 1:
                         expr = _call("mul", mult, expr)
             self.pot_exprs.append((pot_name, expr, explicit_deps))
+        self._canonicalize_dims()
         self._prune_unused_slice_dims()
         self._infer_index_types()
+        self._prepare_pre_emission()
+        self._canonicalize_dims()
+
+        # Drop merged alias dims and unused virtual concat/stack dims from emitted declarations.
+        used_in_decls: set[str] = set()
+        for d_tuple in self.dims.values():
+            for d in d_tuple:
+                used_in_decls.add(self._resolve_dim(d))
+        for idx_target in self.index_of.values():
+            used_in_decls.add(self._resolve_dim(idx_target))
+        for site in self.sites.values():
+            for d in site.dims:
+                used_in_decls.add(self._resolve_dim(d))
 
         dim_sizes_out: dict[str, int] = {}
         for dim in self.coords:
+            if dim in self._dim_aliases:
+                continue
+            if dim in self._concat_dims and dim not in used_in_decls:
+                continue
             num_dim = self._num_ident(dim)
             (self.out.dim_seq if dim in self.seq_dims else self.out.dim_set)(num_dim)
             sz = self._coord_size(dim)
@@ -1140,8 +1353,8 @@ class _PyMcTranslator:
                 dim_sizes_out[num_dim] = int(sz)
         for name, ty in self.data_types.items():
             if name in self.index_of:
-                ty = Index(self._num_ident(self.index_of[name]))
-            num_dims = tuple(self._num_ident(d) for d in self.dims[name])
+                ty = Index(self._num_ident(self._resolve_dim(self.index_of[name])))
+            num_dims = tuple(self._num_ident(self._resolve_dim(d)) for d in self.dims[name])
             self.out.data(self._num_ident(name), ty[num_dims] if num_dims else ty)
 
         # Populate extracted concrete data for live PyMC/Bambi execution
@@ -1200,7 +1413,9 @@ class _PyMcTranslator:
                     if self._contains_raw_expr(det_expr) and not undefined.isdisjoint(free_names):
                         continue
                     if undefined.isdisjoint(_refs(det_expr)):
-                        self.out.bind(self._num_ident(name), self._render(det_expr, ()))
+                        det_h = self._hoist_and_emit_shared(det_expr)
+                        self.det_exprs[name] = det_h
+                        self.out.bind(self._num_ident(name), self._render(det_h, ()))
                         binds.remove(name)
                         undefined.discard(name)
                         progressed = True
@@ -1218,7 +1433,9 @@ class _PyMcTranslator:
         for pot_name, pot_expr, pot_deps in self.pot_exprs:
             self._emit_potential(pot_name, pot_expr, explicit_deps=pot_deps)
         for name in emits:
-            self.out.emit(self._num_ident(name), self._render(self.det_exprs[name], ()))
+            emit_h = self._hoist_and_emit_shared(self.det_exprs[name])
+            self.det_exprs[name] = emit_h
+            self.out.emit(self._num_ident(name), self._render(emit_h, ()))
 
     # ---------------------------------------------------------- registration
 
@@ -1453,6 +1670,8 @@ class _PyMcTranslator:
             if node.op in ("data", "rv", "deterministic", "ref"):
                 return self._ref(str(node.name))
             return self._normalize_op(node)
+        if id(node) in self._scan_env:
+            return self._scan_env[id(node)]
         lifted = self._try_lift_tensor_constant(node)
         if lifted is not None:
             return lifted
@@ -1535,6 +1754,10 @@ class _PyMcTranslator:
             return tree
         if op == "switch" and len(args) == 3:
             return _call("select", *args)
+        if op == "maximum" and len(args) == 2:
+            return _call("select", _call("ge", args[0], args[1]), args[0], args[1])
+        if op == "minimum" and len(args) == 2:
+            return _call("select", _call("le", args[0], args[1]), args[0], args[1])
         if op in _BINARY_OPS and len(args) == 2:
             return _call(op, *args)
         if op in ("matmul", "dot") and len(args) == 2:
@@ -1694,9 +1917,33 @@ class _PyMcTranslator:
                 mean_node = self._try_normalize_mean(var, inputs[0], inputs[1])
                 if mean_node is not None:
                     return self._in_dtype(var, mean_node)
+            # Pure-constant HSGP elemwise graph (e.g. Switch(Gt(ARange(20), 0), 2, 1))
+            if self._is_pure_const_pytensor(var) and var.ndim >= 1:
+                cval = self._eval_pure_const_pytensor(var)
+                if cval is not None:
+                    folded_c = self._try_lift_const_array(cval, var)
+                    if folded_c is not None:
+                        return folded_c
             args = self._normalize_elemwise_inputs(inputs)
-            node = self._apply(scalar, args, var)
             aligned = self._align([(i, self._dims_of(a)) for i, a in zip(inputs, args)])
+            # Re-read dims after `_align` may have unified synthetic dims!
+            var_ndim = int(getattr(var, "ndim", 0))
+            has_repeated = len(set(aligned)) != len(aligned)
+            wrapped_args: list[Any] = []
+            used_axis_map = False
+            for inp, arg in zip(inputs, args):
+                ad = self._dims_of(arg)
+                ax_map = _axis_names(inp, ad)
+                if ax_map and len(aligned) == var_ndim:
+                    pos_tuple = tuple(ax + var_ndim for ax in sorted(ax_map))
+                    is_trailing = pos_tuple == tuple(range(var_ndim - len(pos_tuple), var_ndim))
+                    if has_repeated or not is_trailing:
+                        arg = PyMcExpr("axis_map", (arg, pos_tuple, var_ndim))
+                        used_axis_map = True
+                wrapped_args.append(arg)
+            node = self._apply(scalar, wrapped_args, var)
+            if (used_axis_map or has_repeated) and isinstance(node, PyMcExpr):
+                node = PyMcExpr(node.op, node.args, name=node.name, dims=aligned)
             if aligned != self._dims_of(node):
                 raise NotImplementedError(f"cannot translate the broadcast to dims {aligned}")
             names = _axis_names(var, aligned)  # raises if a constant array adds an unnamed axis
@@ -1705,6 +1952,13 @@ class _PyMcTranslator:
                     if i.type.shape[axis] == 1 and var.type.shape[axis] != 1:
                         raise NotImplementedError(f"cannot broadcast dim {names[axis]!r} of size 1")
             return self._in_dtype(var, node)
+        if cls == "ive":
+            args = self._normalize_elemwise_inputs(inputs)
+            aligned = self._align([(i, self._dims_of(a)) for i, a in zip(inputs, args)])
+            node = self._apply("bessel_ive", args, var)
+            return self._in_dtype(var, node)
+        if cls == "scan":
+            return self._normalize_scan(var, want_final_only=False)
         if cls == "softmax":
             axis = op.axis
             axes = tuple(range(var.ndim)) if axis is None else axis
@@ -1733,9 +1987,19 @@ class _PyMcTranslator:
             stacked = self._try_normalize_stack(op, inputs, var)
             if stacked is not None:
                 return stacked
+            concat_node = self._try_normalize_concat(op, inputs, var)
+            if concat_node is not None:
+                return concat_node
             raise NotImplementedError(f"unsupported PyMC expression node: {op} in {var!r}")
         if cls in ("subtensor", "advancedsubtensor"):
             return self._normalize_subtensor(op, inputs, cls)
+        # Pure-constant tensor construction graphs (e.g. PyMC HSGP `Alloc`, `ARange`, `Reshape`).
+        if cls in ("alloc", "arange", "reshape", "makevector", "shape"):
+            cval = self._eval_pure_const_pytensor(var)
+            if cval is not None:
+                folded_c = self._try_lift_const_array(cval, var)
+                if folded_c is not None:
+                    return folded_c
         raise NotImplementedError(f"unsupported PyMC expression node: {op} in {var!r}")
 
     def _try_transposed_dot(self, var: Any) -> PyMcExpr | None:
@@ -1926,8 +2190,752 @@ class _PyMcTranslator:
         self._stack_dims.add(stack_dim)
         return PyMcExpr("stack", (axis, *items), dims=(stack_dim,))
 
+    def _try_lift_const_array(self, cval: Any, var: Any) -> Any | None:
+        """Fold a concrete constant array into a Python scalar (if uniform) or lifted data ref."""
+        if _is_scalar(cval) or getattr(cval, "ndim", 0) == 0:
+            return cval.item() if hasattr(cval, "item") else cval
+        flat = cval.reshape(-1).tolist()
+        if not flat:
+            return None
+        if all(v == flat[0] for v in flat[1:]):
+            return flat[0]
+        shape = tuple(int(s) for s in cval.shape)
+        non_unit = tuple(s for s in shape if s != 1)
+        if not non_unit:
+            return flat[0]
+        target_dims: tuple[str, ...] | None = None
+        if len(non_unit) == 1:
+            size = non_unit[0]
+            matches = [d for d in self._current_target_dims if self._coord_size(d) == size]
+            if len(matches) == 1:
+                target_dims = (matches[0],)
+            else:
+                target_dims = (self._synth_dim(size, f"c_{size}"),)
+        elif (
+            len(non_unit) == len(self._current_target_dims)
+            and tuple(self._coord_size(d) for d in self._current_target_dims) == non_unit
+        ):
+            target_dims = self._current_target_dims
+        else:
+            target_dims = tuple(
+                self._synth_dim(sz, f"c_{sz}_{ax}") for ax, sz in enumerate(non_unit)
+            )
+        lifted_arr = cval if shape == non_unit else cval.reshape(non_unit)
+        kind = getattr(getattr(cval, "dtype", None), "kind", "")
+        is_int = kind in ("i", "u") or (
+            not kind and all(isinstance(v, int) and not isinstance(v, bool) for v in flat)
+        )
+        raw_name = getattr(var, "name", None)
+        hint = raw_name if isinstance(raw_name, str) and raw_name else "const"
+        return self._lift_const_data(lifted_arr, target_dims, is_int=is_int, hint=hint)
+
+    def _try_normalize_concat(self, op: Any, inputs: list[Any], var: Any) -> PyMcExpr | None:
+        """Normalize axis-0 PyTensor `Join` (`pt.concatenate([...], axis=0)`)."""
+        if hasattr(op, "axis"):
+            axis = int(op.axis)
+            pieces = inputs
+        else:
+            axis_val = _constant_data(inputs[0])
+            if axis_val is None:
+                return None
+            axis = int(axis_val)
+            pieces = inputs[1:]
+        if not (1 <= len(pieces) <= 16):
+            return None
+        axis = axis % var.ndim
+        if axis != 0:
+            return None
+        part_sizes: list[int] = []
+        part_nodes: list[Any] = []
+        non_cat_dims: list[str | None] = [None] * (var.ndim - 1)
+        for piece in pieces:
+            p_shape = self._static_shape(piece)
+            if p_shape is None:
+                # Try pure-constant evaluation or known dim size
+                pc = self._eval_const_array(piece)
+                if pc is not None and hasattr(pc, "shape") and len(pc.shape) == var.ndim:
+                    p_shape = tuple(int(s) for s in pc.shape)
+            p_node = self._normalize(piece)
+            p_dims = self._dims_of(p_node)
+            if p_shape is None:
+                if len(p_dims) == var.ndim:
+                    sz0 = self._coord_size(p_dims[0])
+                    if sz0 is None:
+                        return None
+                    part_sizes.append(int(sz0))
+                else:
+                    return None
+            else:
+                part_sizes.append(int(p_shape[0]))
+            if len(p_dims) == var.ndim:
+                for ax_i in range(1, var.ndim):
+                    d_i = p_dims[ax_i]
+                    if non_cat_dims[ax_i - 1] is None:
+                        non_cat_dims[ax_i - 1] = d_i
+                    else:
+                        u = self._try_unify_dims(non_cat_dims[ax_i - 1], d_i)
+                        if u is None:
+                            return None
+                        non_cat_dims[ax_i - 1] = u
+            elif len(p_dims) == var.ndim - 1 and part_sizes[-1] == 1:
+                for ax_i in range(var.ndim - 1):
+                    d_i = p_dims[ax_i]
+                    if non_cat_dims[ax_i] is None:
+                        non_cat_dims[ax_i] = d_i
+                    else:
+                        u = self._try_unify_dims(non_cat_dims[ax_i], d_i)
+                        if u is None:
+                            return None
+                        non_cat_dims[ax_i] = u
+            elif len(p_dims) != 0:
+                return None
+            part_nodes.append(p_node)
+        total_len = sum(part_sizes)
+        if total_len <= 0:
+            return None
+        cat_dim = self._synth_dim(total_len, f"cat_{total_len}", seq=True)
+        self._concat_dims.add(cat_dim)
+        return PyMcExpr("concat", (0, tuple(part_sizes), *part_nodes), dims=(cat_dim,))
+
+    def _subst_pymc_expr(self, expr: Any, mapping: dict[tuple[str, str], Any]) -> Any:
+        """Substitute `scan_carry` / `scan_idx` / `ref` nodes inside a normalized PyMcExpr tree."""
+        if not isinstance(expr, PyMcExpr):
+            return expr
+        if expr.op in ("scan_carry", "scan_idx", "ref") and expr.name is not None:
+            key = (expr.op, str(expr.name))
+            if key in mapping:
+                return mapping[key]
+            return expr
+        if expr.op == "scan":
+            seq_d, t_v, c_v, init_e, body_e, coll = expr.args
+            new_init = self._subst_pymc_expr(init_e, mapping)
+            inner_map = {
+                k: v
+                for k, v in mapping.items()
+                if k not in {("scan_idx", str(t_v)), ("scan_carry", str(c_v))}
+            }
+            new_body = self._subst_pymc_expr(body_e, inner_map)
+            return PyMcExpr("scan", (seq_d, t_v, c_v, new_init, new_body, coll), dims=expr.dims)
+        if expr.op == "concat":
+            dim, sizes, *parts = expr.args
+            return PyMcExpr(
+                "concat",
+                (dim, sizes, *(self._subst_pymc_expr(p, mapping) for p in parts)),
+                dims=expr.dims,
+            )
+        if expr.op == "stack":
+            axis, *parts = expr.args
+            return PyMcExpr(
+                "stack",
+                (axis, *(self._subst_pymc_expr(p, mapping) for p in parts)),
+                dims=expr.dims,
+            )
+        if expr.op == "axis_map":
+            inner_e, positions, out_rank = expr.args
+            return PyMcExpr(
+                "axis_map",
+                (self._subst_pymc_expr(inner_e, mapping), positions, out_rank),
+                dims=expr.dims,
+            )
+        if expr.op == "log_sum_exp_axes":
+            inner_e, axes = expr.args
+            return PyMcExpr(
+                "log_sum_exp_axes",
+                (self._subst_pymc_expr(inner_e, mapping), axes),
+                dims=expr.dims,
+            )
+        return PyMcExpr(
+            expr.op,
+            tuple(self._subst_pymc_expr(a, mapping) for a in expr.args),
+            name=expr.name,
+            dims=expr.dims,
+        )
+
+    def _pack_carry_exprs(
+        self,
+        exprs: list[Any],
+        shapes: list[tuple[int, ...]],
+        dims_list: list[tuple[str, ...]],
+        pack_dim: str,
+    ) -> PyMcExpr:
+        """Pack multiple scalar/1D carry expressions into one 1D vector over `pack_dim`."""
+        self.seq_dims.add(pack_dim)
+        self._scan_counter += 1
+        p_var = self._num_ident(f"sp_{self._scan_counter}")
+        p_idx = PyMcExpr("scan_idx", name=p_var, dims=(pack_dim,))
+        offsets: list[int] = []
+        sizes: list[int] = []
+        acc = 0
+        for sh in shapes:
+            sz = 1
+            for s in sh:
+                sz *= int(s)
+            offsets.append(acc)
+            sizes.append(sz)
+            acc += sz
+        pieces: list[Any] = []
+        for j, (e, sh, dims, off, sz) in enumerate(zip(exprs, shapes, dims_list, offsets, sizes)):
+            if len(sh) == 0:
+                pieces.append(e)
+            elif len(sh) == 1:
+                self.seq_dims.add(dims[0])
+                if j == 0:
+                    local_i: Any = _call("select", _call("lt", p_idx, sz), p_idx, 0)
+                elif j == len(exprs) - 1:
+                    local_i = _call("select", _call("lt", p_idx, off), 0, _call("sub", p_idx, off))
+                else:
+                    in_rng = _call("and", _call("ge", p_idx, off), _call("lt", p_idx, off + sz))
+                    local_i = _call("select", in_rng, _call("sub", p_idx, off), 0)
+                pieces.append(self._index(e, [local_i]))
+            else:
+                raise NotImplementedError(
+                    f"multi-carry pytensor.scan element with rank-{len(sh)} shape {sh} is not supported"
+                )
+        body = pieces[-1]
+        for j in range(len(pieces) - 2, -1, -1):
+            bound = offsets[j] + sizes[j]
+            body = _call("select", _call("lt", p_idx, bound), pieces[j], body)
+        return PyMcExpr("scan", (pack_dim, p_var, "_", 0.0, body, True), dims=(pack_dim,))
+
+    def _unpack_carry_expr(
+        self,
+        packed_expr: Any,
+        offset: int,
+        shape: tuple[int, ...],
+        dims: tuple[str, ...],
+        pack_dim: str,
+    ) -> Any:
+        """Unpack one scalar or 1D carry element starting at `offset` from `packed_expr`."""
+        self.seq_dims.add(pack_dim)
+        if len(shape) == 0:
+            return self._index(packed_expr, [offset])
+        if len(shape) == 1:
+            d0 = dims[0]
+            self.seq_dims.add(d0)
+            self._scan_counter += 1
+            k_var = self._num_ident(f"uk_{self._scan_counter}")
+            k_idx = PyMcExpr("scan_idx", name=k_var, dims=(d0,))
+            idx_e = _call("add", k_idx, offset)
+            elem = self._index(packed_expr, [idx_e])
+            return PyMcExpr("scan", (d0, k_var, "_", 0.0, elem, True), dims=(d0,))
+        raise NotImplementedError(
+            f"multi-carry pytensor.scan element with rank-{len(shape)} shape {shape} is not supported"
+        )
+
+    @staticmethod
+    def _unwrap_scan_sit_sot_init(sit_sot_var: Any) -> Any:
+        """Recover `init_carry` from PyTensor's `SetSubtensor{:1}(AllocEmpty(...), ExpandDims{0}(init))`."""
+        owner = getattr(sit_sot_var, "owner", None)
+        if owner is None:
+            raise NotImplementedError("cannot extract initial carry from pytensor.scan sit_sot input")
+        op_cls = type(owner.op).__name__.lower()
+        if op_cls not in ("incsubtensor", "setsubtensor") or not getattr(
+            owner.op, "set_instead_of_inc", True
+        ):
+            raise NotImplementedError(
+                f"unsupported pytensor.scan sit_sot buffer op {type(owner.op).__name__!r}"
+            )
+        init_expanded = owner.inputs[1]
+        ds_in = _apply_of(init_expanded, "DimShuffle")
+        if ds_in is not None and tuple(init_expanded.owner.op.new_order)[:1] == ("x",):
+            rest = list(init_expanded.owner.op.new_order)[1:]
+            if rest == list(range(ds_in[0].ndim)):
+                return ds_in[0]
+        return _strip_new_axes(init_expanded)
+
+    def _unwrap_scan_seq_var(self, seq_var: Any, n_steps: int) -> tuple[Any, bool]:
+        """Unwrap PyTensor's `Subtensor{:n_steps}(Subtensor{0:}(raw_seq))` (and optional `[::-1]`)."""
+        cur = seq_var
+        is_reversed = False
+        while getattr(cur, "owner", None) is not None and type(cur.owner.op).__name__.lower() == "subtensor":
+            op = cur.owner.op
+            idx_list = getattr(op, "idx_list", ())
+            if len(idx_list) != 1 or not isinstance(idx_list[0], slice):
+                break
+            sl = idx_list[0]
+            next_i = 1
+            def _tb(slot: Any) -> Any:
+                nonlocal next_i
+                if slot is None:
+                    return None
+                if isinstance(slot, int):
+                    return cur.owner.inputs[1 + slot]
+                val = cur.owner.inputs[next_i]
+                next_i += 1
+                return val
+            st_v = _tb(sl.start)
+            sp_v = _tb(sl.stop)
+            step_v = _tb(sl.step)
+            st_c = None if st_v is None else self._eval_const_array(st_v)
+            sp_c = None if sp_v is None else self._eval_const_array(sp_v)
+            step_c = None if step_v is None else self._eval_const_array(step_v)
+            base_shape = self._static_shape(cur.owner.inputs[0])
+            if step_c is not None and int(step_c) == -1 and st_c is None and sp_c is None:
+                is_reversed = not is_reversed
+                cur = cur.owner.inputs[0]
+                continue
+            if step_c is not None and int(step_c) != 1:
+                raise NotImplementedError(
+                    f"pytensor.scan sequence with non-unit slice step {int(step_c)} is not supported"
+                )
+            if (st_c is None or int(st_c) == 0) and (
+                sp_c is None or (base_shape is not None and int(sp_c) == base_shape[0]) or int(sp_c) == n_steps
+            ):
+                cur = cur.owner.inputs[0]
+                continue
+            break
+        return cur, is_reversed
+
+    def _normalize_scan(
+        self,
+        scan_out_var: Any,
+        *,
+        want_final_only: bool,
+        dropped_init_row: bool = False,
+    ) -> Any:
+        """Normalize a PyTensor `Scan` output node into `.num` `scan` / `scan_all`."""
+        owner = scan_out_var.owner
+        scan_op = owner.op
+        info = scan_op.info
+        inputs = list(owner.inputs)
+
+        # ---- Strict fail-closed checks on unsupported Scan modes
+        if getattr(info, "as_while", False):
+            raise NotImplementedError(
+                "pytensor.scan with `until` conditional termination (while_loop) is not supported"
+            )
+        if info.mit_mot_in_slices or info.mit_mot_out_slices or info.mit_sot_in_slices:
+            raise NotImplementedError(
+                "pytensor.scan with multi-step taps (mit_mot / mit_sot) is not supported"
+            )
+        if any(tuple(taps) != (-1,) for taps in info.sit_sot_in_slices):
+            raise NotImplementedError(
+                f"pytensor.scan sit_sot taps {info.sit_sot_in_slices!r} are not supported "
+                "(only single-step tap (-1,) is supported)"
+            )
+        has_shared_updates = (
+            getattr(info, "n_untraced_sit_sot", 0)
+            if hasattr(info, "n_untraced_sit_sot")
+            else getattr(info, "n_shared_outs", 0)
+        )
+        if has_shared_updates or getattr(scan_op, "destroy_map", None):
+            raise NotImplementedError(
+                "pytensor.scan with shared-variable updates or in-place mutations is not supported"
+            )
+
+        n_steps_val = self._eval_const_array(inputs[0])
+        if n_steps_val is None or getattr(n_steps_val, "ndim", 0) != 0:
+            raise NotImplementedError(
+                "pytensor.scan requires a static positive integer n_steps"
+            )
+        n_steps = int(n_steps_val.item() if hasattr(n_steps_val, "item") else n_steps_val)
+        if n_steps <= 0:
+            raise NotImplementedError(
+                f"pytensor.scan requires n_steps > 0, got {n_steps}"
+            )
+
+        n_seqs = int(info.n_seqs)
+        n_sit_sot = len(info.sit_sot_in_slices)
+        n_nit_sot = int(info.n_nit_sot)
+        n_non_seqs = int(info.n_non_seqs)
+
+        cursor = 1
+        outer_seqs = inputs[cursor : cursor + n_seqs]
+        cursor += n_seqs
+        outer_sit_sots = inputs[cursor : cursor + n_sit_sot]
+        cursor += n_sit_sot
+        _outer_nit_lens = inputs[cursor : cursor + n_nit_sot]
+        cursor += n_nit_sot
+        outer_non_seqs = inputs[cursor : cursor + n_non_seqs]
+
+        out_idx = owner.outputs.index(scan_out_var)
+        if out_idx < n_sit_sot and not dropped_init_row and not want_final_only:
+            raise NotImplementedError(
+                "raw un-sliced pytensor.scan sit_sot output (including t=0 row) is not supported; "
+                "use the return value of pytensor.scan() directly"
+            )
+
+        # Resolve/create sequence dim `seq_dim` of size `n_steps`.
+        seq_dim: str | None = None
+        norm_seqs: list[tuple[Any, bool, str | None]] = []
+        for s_var in outer_seqs:
+            raw_seq, is_rev = self._unwrap_scan_seq_var(s_var, n_steps)
+            s_cval = self._eval_const_array(raw_seq)
+            if s_cval is not None and getattr(s_cval, "ndim", 0) >= 1:
+                if int(s_cval.shape[0]) != n_steps:
+                    raise NotImplementedError(
+                        f"pytensor.scan sequence length {s_cval.shape[0]} != n_steps {n_steps}"
+                    )
+                if seq_dim is None:
+                    seq_dim = self._synth_dim(n_steps, f"scan_{n_steps}", seq=True)
+                rem_dims = tuple(
+                    self._synth_dim(int(sz), f"seq_d{ax}")
+                    for ax, sz in enumerate(s_cval.shape[1:])
+                )
+                is_int = getattr(getattr(s_cval, "dtype", None), "kind", "") in ("i", "u")
+                s_ref = self._lift_const_data(
+                    s_cval, (seq_dim, *rem_dims), is_int=is_int, hint="seq"
+                )
+                norm_seqs.append((s_ref, is_rev, str(s_ref.name)))
+            else:
+                s_node = self._normalize(raw_seq)
+                s_dims = self._dims_of(s_node)
+                if not s_dims:
+                    raise NotImplementedError(
+                        "pytensor.scan sequence input has no named leading dimension"
+                    )
+                d0 = s_dims[0]
+                if self._coord_size(d0) != n_steps:
+                    raise NotImplementedError(
+                        f"pytensor.scan sequence dim {d0!r} (size {self._coord_size(d0)}) != n_steps {n_steps}"
+                    )
+                if seq_dim is None:
+                    seq_dim = d0
+                else:
+                    u = self._try_unify_dims(seq_dim, d0)
+                    if u is not None:
+                        seq_dim = u
+                    else:
+                        self.seq_dims.add(d0)
+                origin_ref = str(s_node.name) if _is_op(s_node, "ref") else None
+                norm_seqs.append((s_node, is_rev, origin_ref))
+
+        if seq_dim is None:
+            seq_dim = self._synth_dim(n_steps, f"scan_{n_steps}", seq=True)
+        self.seq_dims.add(seq_dim)
+
+        self._scan_counter += 1
+        t_var = self._num_ident(f"t_{self._scan_counter}")
+        t_idx = PyMcExpr("scan_idx", name=t_var, dims=(seq_dim,))
+
+        # Normalize outer non_seqs and initial carries BEFORE entering inner scan scope!
+        norm_non_seqs = [self._normalize(ns) for ns in outer_non_seqs]
+        init_carries: list[Any] = []
+        carry_dims_list: list[tuple[str, ...]] = []
+        carry_shapes: list[tuple[int, ...]] = []
+        carry_vars: list[str] = []
+        for ci, ss_var in enumerate(outer_sit_sots):
+            init_var = self._unwrap_scan_sit_sot_init(ss_var)
+            init_expr = self._normalize(init_var)
+            c_dims = self._dims_of(init_expr)
+            c_shape = tuple(int(self._coord_size(d)) for d in c_dims)
+            if init_var.ndim != len(c_dims):
+                raise NotImplementedError(
+                    f"pytensor.scan initial carry[{ci}] has unnamed axes (ndim={init_var.ndim}, dims={c_dims})"
+                )
+            init_carries.append(init_expr)
+            carry_dims_list.append(c_dims)
+            carry_shapes.append(c_shape)
+            self._scan_counter += 1
+            c_var = self._num_ident(f"c_{self._scan_counter}")
+            carry_vars.append(c_var)
+            self._scan_var_dims[c_var] = c_dims
+
+        # Populate inner scan scope and normalize every inner output!
+        inner_inputs = list(scan_op.inner_inputs)
+        inner_outputs = list(scan_op.inner_outputs)
+        prev_scan_env = dict(self._scan_env)
+        prev_origin_ref = dict(self._scan_origin_ref)
+        try:
+            for s_in, (s_node, is_rev, origin_ref) in zip(inner_inputs[:n_seqs], norm_seqs):
+                s_dims = self._dims_of(s_node)
+                d0 = s_dims[0]
+                if is_rev:
+                    self.seq_dims.add(d0)
+                    idx_e: Any = _call("sub", n_steps - 1, t_idx)
+                elif self._resolve_dim(d0) != self._resolve_dim(seq_dim):
+                    self.seq_dims.add(d0)
+                    idx_e = _call("add", t_idx, 0)
+                else:
+                    idx_e = t_idx
+                elem_e = self._index(s_node, [idx_e, *([_FULL_SLICE] * (len(s_dims) - 1))])
+                self._scan_env[id(s_in)] = elem_e
+                if origin_ref is not None:
+                    self._scan_origin_ref[id(s_in)] = origin_ref
+
+            for c_in, c_var, c_dims in zip(
+                inner_inputs[n_seqs : n_seqs + n_sit_sot], carry_vars, carry_dims_list
+            ):
+                self._scan_env[id(c_in)] = PyMcExpr("scan_carry", name=c_var, dims=c_dims)
+
+            for ns_in, ns_node in zip(inner_inputs[n_seqs + n_sit_sot :], norm_non_seqs):
+                self._scan_env[id(ns_in)] = ns_node
+
+            inner_carry_outs = [self._normalize(o) for o in inner_outputs[:n_sit_sot]]
+            inner_nit_outs = [self._normalize(o) for o in inner_outputs[n_sit_sot:]]
+        finally:
+            self._scan_env = prev_scan_env
+            self._scan_origin_ref = prev_origin_ref
+
+        # Validate carry dim compatibility and unify synthetic dims between init and body!
+        for ci, (c_dims, co_expr, co_var) in enumerate(
+            zip(carry_dims_list, inner_carry_outs, inner_outputs[:n_sit_sot])
+        ):
+            co_dims = self._dims_of(co_expr)
+            if len(co_dims) != len(c_dims):
+                raise NotImplementedError(
+                    f"pytensor.scan carry[{ci}] rank changed from {c_dims} to {co_dims}"
+                )
+            for ax, (d_in, d_out) in enumerate(zip(c_dims, co_dims)):
+                u = self._try_unify_dims(d_in, d_out)
+                if u is None:
+                    raise NotImplementedError(
+                        f"pytensor.scan carry[{ci}] axis {ax} dim mismatch: {d_in!r} vs {d_out!r}"
+                    )
+            new_cd = self._resolve_dims(c_dims)
+            carry_dims_list[ci] = new_cd
+            self._scan_var_dims[carry_vars[ci]] = new_cd
+            if new_cd and _is_scalar(co_expr):
+                inner_carry_outs[ci] = _call("mul", co_expr, PyMcExpr("ones", dims=new_cd))
+
+        # ---- Case 0: pure nit_sot (no carries)
+        if n_sit_sot == 0:
+            nit_idx = out_idx
+            y_expr = inner_nit_outs[nit_idx]
+            y_dims = self._dims_of(y_expr)
+            z_init: Any = PyMcExpr("zeros", dims=y_dims) if y_dims else 0.0
+            scan_all_e = PyMcExpr(
+                "scan", (seq_dim, t_var, "_", z_init, y_expr, True), dims=(seq_dim, *y_dims)
+            )
+            if want_final_only:
+                return self._index(scan_all_e, [n_steps - 1, *([_FULL_SLICE] * len(y_dims))])
+            return scan_all_e
+
+        # ---- Case 1: single carry (`n_sit_sot == 1`)
+        if n_sit_sot == 1:
+            c_dims = carry_dims_list[0]
+            c_var = carry_vars[0]
+            if out_idx == 0:
+                if want_final_only:
+                    return PyMcExpr(
+                        "scan",
+                        (seq_dim, t_var, c_var, init_carries[0], inner_carry_outs[0], False),
+                        dims=c_dims,
+                    )
+                return PyMcExpr(
+                    "scan",
+                    (seq_dim, t_var, c_var, init_carries[0], inner_carry_outs[0], True),
+                    dims=(seq_dim, *c_dims),
+                )
+            # nit_sot output depending on single carry
+            all_c = PyMcExpr(
+                "scan",
+                (seq_dim, t_var, c_var, init_carries[0], inner_carry_outs[0], True),
+                dims=(seq_dim, *c_dims),
+            )
+            self._scan_counter += 1
+            t_var_y = self._num_ident(f"ty_{self._scan_counter}")
+            t_idx_y = PyMcExpr("scan_idx", name=t_var_y, dims=(seq_dim,))
+            prev_t = _call("select", _call("eq", t_idx_y, 0), 0, _call("sub", t_idx_y, 1))
+            prev_c = _call(
+                "select",
+                _call("eq", t_idx_y, 0),
+                init_carries[0],
+                self._index(all_c, [prev_t, *([_FULL_SLICE] * len(c_dims))]),
+            )
+            y_expr = self._subst_pymc_expr(
+                inner_nit_outs[out_idx - 1],
+                {("scan_carry", c_var): prev_c, ("scan_idx", t_var): t_idx_y},
+            )
+            y_dims = self._dims_of(y_expr)
+            z_init = PyMcExpr("zeros", dims=y_dims) if y_dims else 0.0
+            y_all = PyMcExpr(
+                "scan", (seq_dim, t_var_y, "_", z_init, y_expr, True), dims=(seq_dim, *y_dims)
+            )
+            if want_final_only:
+                return self._index(y_all, [n_steps - 1, *([_FULL_SLICE] * len(y_dims))])
+            return y_all
+
+        # ---- Case 2: multi-element carry (`n_sit_sot >= 2`) via 1D CarryPack
+        for ci, sh in enumerate(carry_shapes):
+            if len(sh) > 1:
+                raise NotImplementedError(
+                    f"multi-carry pytensor.scan carry[{ci}] with rank-{len(sh)} shape {sh} is not supported"
+                )
+        total_pack = sum(1 if not sh else int(sh[0]) for sh in carry_shapes)
+        pack_dim = self._synth_dim(total_pack, f"carry_pack_{total_pack}", seq=True)
+        init_packed = self._pack_carry_exprs(init_carries, carry_shapes, carry_dims_list, pack_dim)
+        self._scan_counter += 1
+        pack_var = self._num_ident(f"cp_{self._scan_counter}")
+        self._scan_var_dims[pack_var] = (pack_dim,)
+        pack_ref = PyMcExpr("scan_carry", name=pack_var, dims=(pack_dim,))
+
+        unpack_map: dict[tuple[str, str], Any] = {}
+        offsets_c: list[int] = []
+        off = 0
+        for c_var, sh, cd in zip(carry_vars, carry_shapes, carry_dims_list):
+            offsets_c.append(off)
+            unpack_map[("scan_carry", c_var)] = self._unpack_carry_expr(
+                pack_ref, off, sh, cd, pack_dim
+            )
+            off += 1 if not sh else int(sh[0])
+        subst_outs = [self._subst_pymc_expr(co, unpack_map) for co in inner_carry_outs]
+        body_packed = self._pack_carry_exprs(subst_outs, carry_shapes, carry_dims_list, pack_dim)
+
+        if out_idx < n_sit_sot and want_final_only:
+            final_packed = PyMcExpr(
+                "scan",
+                (seq_dim, t_var, pack_var, init_packed, body_packed, False),
+                dims=(pack_dim,),
+            )
+            return self._unpack_carry_expr(
+                final_packed, offsets_c[out_idx], carry_shapes[out_idx], carry_dims_list[out_idx], pack_dim
+            )
+
+        all_packed = PyMcExpr(
+            "scan",
+            (seq_dim, t_var, pack_var, init_packed, body_packed, True),
+            dims=(seq_dim, pack_dim),
+        )
+        if out_idx < n_sit_sot:
+            c_off = offsets_c[out_idx]
+            sh = carry_shapes[out_idx]
+            cd = carry_dims_list[out_idx]
+            self._scan_counter += 1
+            t_var_u = self._num_ident(f"tu_{self._scan_counter}")
+            t_idx_u = PyMcExpr("scan_idx", name=t_var_u, dims=(seq_dim,))
+            if len(sh) == 0:
+                u_at_t: Any = self._index(all_packed, [t_idx_u, c_off])
+            else:
+                d0 = cd[0]
+                self.seq_dims.add(d0)
+                self._scan_counter += 1
+                k_var = self._num_ident(f"uk_{self._scan_counter}")
+                k_idx = PyMcExpr("scan_idx", name=k_var, dims=(d0,))
+                row_e = self._index(all_packed, [t_idx_u, _call("add", k_idx, c_off)])
+                u_at_t = PyMcExpr("scan", (d0, k_var, "_", 0.0, row_e, True), dims=(d0,))
+            z_init = PyMcExpr("zeros", dims=cd) if cd else 0.0
+            return PyMcExpr(
+                "scan", (seq_dim, t_var_u, "_", z_init, u_at_t, True), dims=(seq_dim, *cd)
+            )
+        self._scan_counter += 1
+        t_var_y = self._num_ident(f"ty_{self._scan_counter}")
+        t_idx_y = PyMcExpr("scan_idx", name=t_var_y, dims=(seq_dim,))
+        prev_t = _call("select", _call("eq", t_idx_y, 0), 0, _call("sub", t_idx_y, 1))
+        ys_map: dict[tuple[str, str], Any] = {("scan_idx", t_var): t_idx_y}
+        for c_var, init_c, c_off, sh, cd in zip(
+            carry_vars, init_carries, offsets_c, carry_shapes, carry_dims_list
+        ):
+            if len(sh) == 0:
+                prev_el: Any = _call(
+                    "select",
+                    _call("eq", t_idx_y, 0),
+                    init_c,
+                    self._index(all_packed, [prev_t, c_off]),
+                )
+            else:
+                d0 = cd[0]
+                self.seq_dims.add(d0)
+                self._scan_counter += 1
+                k_var = self._num_ident(f"uk_{self._scan_counter}")
+                k_idx = PyMcExpr("scan_idx", name=k_var, dims=(d0,))
+                row_e = self._index(all_packed, [prev_t, _call("add", k_idx, c_off)])
+                prev_vec = PyMcExpr("scan", (d0, k_var, "_", 0.0, row_e, True), dims=(d0,))
+                prev_el = _call("select", _call("eq", t_idx_y, 0), init_c, prev_vec)
+            ys_map[("scan_carry", c_var)] = prev_el
+        y_expr = self._subst_pymc_expr(inner_nit_outs[out_idx - n_sit_sot], ys_map)
+        y_dims = self._dims_of(y_expr)
+        z_init = PyMcExpr("zeros", dims=y_dims) if y_dims else 0.0
+        y_all = PyMcExpr(
+            "scan", (seq_dim, t_var_y, "_", z_init, y_expr, True), dims=(seq_dim, *y_dims)
+        )
+        if want_final_only:
+            return self._index(y_all, [n_steps - 1, *([_FULL_SLICE] * len(y_dims))])
+        return y_all
+
+    def _try_normalize_scan_subtensor(self, op: Any, inputs: list[Any], cls: str) -> Any | None:
+        """Intercept `pytensor.scan` wrapper slices: `Scan[1:]`, `Scan[1:][-1]`, and `Scan[k]`."""
+        if cls != "subtensor":
+            return None
+        idx_list = getattr(op, "idx_list", ())
+        if len(idx_list) != 1:
+            return None
+        entry = idx_list[0]
+        base_var = inputs[0]
+
+        def _take_single(slot: Any, arr_inputs: list[Any], pos_cursor: list[int]) -> Any:
+            if slot is None:
+                return None
+            if isinstance(slot, int):
+                return arr_inputs[1 + slot]
+            val = arr_inputs[pos_cursor[0]]
+            pos_cursor[0] += 1
+            return val
+
+        # Pattern 1: `Subtensor{start=1:}(Scan.out)` -> `scan_all` (all `n_steps` outputs)
+        if isinstance(entry, slice) and getattr(base_var, "owner", None) is not None and type(base_var.owner.op).__name__.lower() == "scan":
+            cur = [1]
+            st_v = _take_single(entry.start, inputs, cur)
+            sp_v = _take_single(entry.stop, inputs, cur)
+            step_v = _take_single(entry.step, inputs, cur)
+            st_c = None if st_v is None else self._eval_const_array(st_v)
+            sp_c = None if sp_v is None else self._eval_const_array(sp_v)
+            step_c = None if step_v is None else self._eval_const_array(step_v)
+            if st_c is not None and int(st_c) == 1 and sp_c is None and (step_c is None or int(step_c) == 1):
+                return self._normalize_scan(base_var, want_final_only=False, dropped_init_row=True)
+            return None
+
+        # Pattern 2: `Subtensor{i=-1}(Subtensor{start=1:}(Scan.out))` -> `scan` (final carry!)
+        if not isinstance(entry, slice):
+            idx_var = inputs[1 + entry] if isinstance(entry, int) else inputs[1]
+            idx_c = self._eval_const_array(idx_var)
+            if idx_c is not None and getattr(idx_c, "ndim", 0) == 0:
+                idx_i = int(idx_c.item() if hasattr(idx_c, "item") else idx_c)
+                # Check if `base_var` is `Subtensor{start=1:}(Scan.out)`
+                if (
+                    getattr(base_var, "owner", None) is not None
+                    and type(base_var.owner.op).__name__.lower() == "subtensor"
+                    and len(getattr(base_var.owner.op, "idx_list", ())) == 1
+                    and isinstance(base_var.owner.op.idx_list[0], slice)
+                ):
+                    inner_scan = base_var.owner.inputs[0]
+                    if (
+                        getattr(inner_scan, "owner", None) is not None
+                        and type(inner_scan.owner.op).__name__.lower() == "scan"
+                    ):
+                        sl = base_var.owner.op.idx_list[0]
+                        cur2 = [1]
+                        st_v = _take_single(sl.start, base_var.owner.inputs, cur2)
+                        sp_v = _take_single(sl.stop, base_var.owner.inputs, cur2)
+                        step_v = _take_single(sl.step, base_var.owner.inputs, cur2)
+                        st_c = None if st_v is None else self._eval_const_array(st_v)
+                        sp_c = None if sp_v is None else self._eval_const_array(sp_v)
+                        step_c = None if step_v is None else self._eval_const_array(step_v)
+                        if st_c is not None and int(st_c) == 1 and sp_c is None and (step_c is None or int(step_c) == 1):
+                            if idx_i == -1:
+                                return self._normalize_scan(
+                                    inner_scan, want_final_only=True, dropped_init_row=True
+                                )
+                            scan_all_e = self._normalize_scan(
+                                inner_scan, want_final_only=False, dropped_init_row=True
+                            )
+                            s_dims = self._dims_of(scan_all_e)
+                            n_sz = self._coord_size(s_dims[0])
+                            if n_sz is not None and idx_i < 0:
+                                idx_i += n_sz
+                            if n_sz is not None and not (0 <= idx_i < n_sz):
+                                raise IndexError(f"scan index {idx_i} out of bounds for length {n_sz}")
+                            self.seq_dims.add(s_dims[0])
+                            return self._index(scan_all_e, [idx_i])
+                # Check if `base_var` is `Scan.out` directly (e.g. `nit_sot` output indexed by `-1`)
+                if (
+                    getattr(base_var, "owner", None) is not None
+                    and type(base_var.owner.op).__name__.lower() == "scan"
+                ):
+                    scan_op = base_var.owner.op
+                    n_sit = len(scan_op.info.sit_sot_in_slices)
+                    oi = base_var.owner.outputs.index(base_var)
+                    if oi >= n_sit and idx_i == -1:
+                        return self._normalize_scan(base_var, want_final_only=True, dropped_init_row=True)
+                    if oi < n_sit and idx_i == -1:
+                        return self._normalize_scan(base_var, want_final_only=True, dropped_init_row=True)
+        return None
+
     def _normalize_subtensor(self, op: Any, inputs: list[Any], cls: str) -> Any:
         """Normalize PyTensor `Subtensor` / `AdvancedSubtensor`, including contiguous slices."""
+        scan_hit = self._try_normalize_scan_subtensor(op, inputs, cls)
+        if scan_hit is not None:
+            return scan_hit
         idx_list = getattr(op, "idx_list", None)
         if idx_list is None:
             idx_list = tuple(range(len(inputs) - 1))
@@ -1972,7 +2980,7 @@ class _PyMcTranslator:
                     )
                 start_i = 0
                 if start_v is not None:
-                    sc = _constant_data(start_v)
+                    sc = self._eval_const_array(start_v)
                     if sc is None:
                         raise NotImplementedError("cannot translate symbolic slice start")
                     start_i = int(sc)
@@ -1980,7 +2988,7 @@ class _PyMcTranslator:
                         start_i += dim_size
                 stop_i = dim_size
                 if stop_v is not None:
-                    ec = _constant_data(stop_v)
+                    ec = self._eval_const_array(stop_v)
                     if ec is None:
                         raise NotImplementedError("cannot translate symbolic slice stop")
                     stop_i = int(ec)
@@ -2010,6 +3018,31 @@ class _PyMcTranslator:
                 elem = bambi_idx
                 arrays.append(pos)
             else:
+                # If `idx_var` is a scan sequence element (wrapped in `ScalarFromTensor`), bind its backing array as `index[target_dim]`.
+                unwrapped_idx = idx_var
+                while getattr(unwrapped_idx, "owner", None) is not None and type(unwrapped_idx.owner.op).__name__.lower() in _IDENTITY_OPS:
+                    unwrapped_idx = unwrapped_idx.owner.inputs[0]
+                origin_ref = self._scan_origin_ref.get(id(unwrapped_idx))
+                if origin_ref is not None and pos < len(base_dims):
+                    target_dim = base_dims[pos]
+                    t_size = self._coord_size(target_dim)
+                    arr = self._lifted_const_arrays.get(origin_ref)
+                    if arr is not None and t_size is not None:
+                        flat = arr.reshape(-1).tolist()
+                        if any(int(v) < 0 or int(v) >= t_size for v in flat):
+                            raise IndexError(
+                                f"scan index array {origin_ref!r} out of bounds for dim {target_dim!r} (size {t_size})"
+                            )
+                    prev_idx_dim = self.index_of.get(origin_ref)
+                    if prev_idx_dim is None:
+                        self.index_of[origin_ref] = target_dim
+                    else:
+                        u = self._try_unify_dims(prev_idx_dim, target_dim)
+                        if u is None:
+                            raise ValueError(
+                                f"data {origin_ref!r} indexes both {prev_idx_dim!r} and {target_dim!r}"
+                            )
+                        self.index_of[origin_ref] = u
                 elem = self._index_elem(idx_var)
                 self._require_named_axes(idx_var, elem)
                 if cls == "advancedsubtensor":
@@ -2108,7 +3141,9 @@ class _PyMcTranslator:
         if obs_dim is None:
             return None
         ref = self._lift_const_data(cdata, (obs_dim,), is_int=True, hint="idx")
-        self.index_of[str(ref.name)] = target_dim
+        # For virtual `concat` axes, keep the index data as plain `Int` so `< bound` / `- offset` work!
+        if not (_is_op(base, "concat") and pos == int(base.args[0])):
+            self.index_of[str(ref.name)] = target_dim
         return ref
 
     def _try_bambi_design_dot(self, dot_var: Any, removed: set[int]) -> Any | None:
@@ -2116,7 +3151,7 @@ class _PyMcTranslator:
         if removed not in ({-1}, set()):
             return None
         lhs, rhs = dot_var.owner.inputs
-        x_const = _constant_data(lhs)
+        x_const = self._eval_const_array(lhs)
         if x_const is None or getattr(x_const, "ndim", 0) != 2:
             return None
         if removed == set() and getattr(rhs, "ndim", 0) != 1:
@@ -2128,11 +3163,8 @@ class _PyMcTranslator:
         )
         synth_obs_dim: str | None = None
         if obs_dim is None:
-            if not self._current_target_dims:
-                synth_obs_dim = self._synth_dim(n_rows, f"obs_{n_rows}")
-                obs_dim = synth_obs_dim
-            else:
-                return None
+            synth_obs_dim = self._synth_dim(n_rows, f"obs_{n_rows}")
+            obs_dim = synth_obs_dim
         # Unwrap outer ExpandDims{axis=1} on rhs
         rhs_inner = _strip_new_axes(rhs)
         # Collect 1D pieces (either a single scalar/1D var, `Join(axis=0, ...)`, or `MakeVector(...)`)
@@ -2280,22 +3312,29 @@ class _PyMcTranslator:
             )
         return node
 
-    @staticmethod
-    def _align(operands: list[tuple[Any, tuple[str, ...]]]) -> tuple[str, ...]:
+    def _align(self, operands: list[tuple[Any, tuple[str, ...]]]) -> tuple[str, ...]:
         """Named dims of the broadcast of PyTensor `operands`, given each one's own dims.
 
-        PyTensor aligns axes by position from the right, and `.num` by name. Raises
-        where the two disagree.
+        PyTensor aligns axes by position from the right, and `.num` by name. Unifies
+        synthetic dims of matching size; raises when two distinct user dims disagree.
         """
         names: dict[int, str] = {}
         for var, dims in operands:
             for axis, dim in _axis_names(var, dims).items():
-                if names.setdefault(axis, dim) != dim:
-                    raise NotImplementedError(
-                        f"PyMC broadcasts dim {dim!r} against dim {names[axis]!r}; "
-                        "`.num` aligns dims by name"
-                    )
-        return tuple(names[axis] for axis in sorted(names))
+                r_dim = self._resolve_dim(dim)
+                if axis not in names:
+                    names[axis] = r_dim
+                else:
+                    existing = self._resolve_dim(names[axis])
+                    if existing != r_dim:
+                        u = self._try_unify_dims(existing, r_dim)
+                        if u is None:
+                            raise NotImplementedError(
+                                f"PyMC broadcasts dim {dim!r} against dim {names[axis]!r}; "
+                                "`.num` aligns dims by name"
+                            )
+                        names[axis] = u
+        return tuple(self._resolve_dim(names[axis]) for axis in sorted(names))
 
     def _normalize_reduce(self, op: Any, arg: Any, reduce_name: str) -> Any:
         """Lower PyTensor reductions (`Sum`, `Mean`, `LogSumExp`, `Prod`, `Max`, `Min`)."""
@@ -2323,6 +3362,17 @@ class _PyMcTranslator:
         if provisional_dim is not None and provisional_dim not in self._dims_of(node):
             self.coords.pop(provisional_dim, None)
 
+        # Reducing `prod` solely over unnamed size-1 axes is the identity (e.g. `Prod(shape=(1,))` in HSGP).
+        node_dims = self._dims_of(node)
+        axis_map = _axis_names(arg, node_dims)
+        neg_axes = [a - arg.ndim for a in norm_axes]
+        arg_shape = getattr(getattr(arg, "type", None), "shape", None)
+        if reduce_name == "prod" and all(
+            na not in axis_map and arg_shape is not None and arg_shape[na] == 1
+            for na in neg_axes
+        ):
+            return node
+
         # Preserve row-wise inner-product fusion `(a * b).sum(axis=-1)` -> `dot(a, b)`.
         if reduce_name == "sum" and norm_axes == (arg.ndim - 1,) and _is_op(node, "mul"):
             lhs, rhs = node.args
@@ -2331,14 +3381,20 @@ class _PyMcTranslator:
                 self._require_last_axis(arg, node)
                 return self._product("dot", lhs, rhs)
 
-        node_dims = self._dims_of(node)
-        axis_map = _axis_names(arg, node_dims)
-        neg_axes = [a - arg.ndim for a in norm_axes]
         if any(na not in axis_map for na in neg_axes):
             raise NotImplementedError("cannot translate a reduction over an unnamed axis")
         red_dims = tuple(axis_map[na] for na in neg_axes)
         if not red_dims:
             return node
+        if reduce_name == "log_sum_exp" and (
+            len(red_dims) < len(node_dims)
+            or self._contains_op(node, {"axis_map"}, stop_at_scan=True)
+            or self._has_trailing_partial_index(node)
+            or any(node_dims.count(d) > red_dims.count(d) for d in set(red_dims))
+        ):
+            ordered_axes = sorted(axis_map)
+            pos_axes = tuple(ordered_axes.index(na) for na in neg_axes)
+            return PyMcExpr("log_sum_exp_axes", (node, pos_axes))
         # Reject ambiguous partial reductions over one copy of a repeated dim.
         for d in set(red_dims):
             if node_dims.count(d) > red_dims.count(d):
@@ -2354,24 +3410,49 @@ class _PyMcTranslator:
     def _dims_of(self, node: Any) -> tuple[str, ...]:
         if not isinstance(node, PyMcExpr):
             return ()
+        if node.op == "scan_idx":
+            return ()
+        if node.op == "scan_carry":
+            return self._resolve_dims(self._scan_var_dims.get(str(node.name), node.dims))
+        if node.op == "scan":
+            return self._resolve_dims(node.dims)
+        if node.op == "axis_map":
+            return self._dims_of(node.args[0])
+        if node.op == "log_sum_exp_axes":
+            in_d = self._dims_of(node.args[0])
+            red_set = {int(a) for a in node.args[1]}
+            return tuple(d for i, d in enumerate(in_d) if i not in red_set)
         if node.op == "ref":
-            return self.dims[str(node.name)]
+            return self._resolve_dims(self.dims[str(node.name)])
         if node.op in ("zeros", "ones"):
-            return node.dims
+            return self._resolve_dims(node.dims)
         if node.op == "diag":
             if node.dims:
-                return node.dims * 2
+                return self._resolve_dims(node.dims) * 2
             arg_dims = self._dims_of(node.args[0])
             return (*arg_dims, *arg_dims[-1:])
         if node.op == "slice_axis":
             base, pos, _, _ = node.args
             base_dims = list(self._dims_of(base))
-            base_dims[int(pos)] = node.dims[0]
+            base_dims[int(pos)] = self._resolve_dim(node.dims[0])
             return tuple(base_dims)
+        if node.op == "concat":
+            dim = int(node.args[0])
+            cat_dim = self._resolve_dim(node.dims[0])
+            part_sizes = node.args[1]
+            parts = node.args[2:]
+            for sz, p in zip(part_sizes, parts):
+                pd = self._dims_of(p)
+                if sz > 1 and len(pd) >= 1:
+                    out_d = list(pd)
+                    out_d[dim] = cat_dim
+                    return tuple(out_d)
+            best_non_cat = max((self._dims_of(p) for p in parts), key=len, default=())
+            return (cat_dim, *best_non_cat)
         if node.op == "stack":
             axis = int(node.args[0])
             item_dims = self._dims_of(node.args[1])
-            return (*item_dims[:axis], node.dims[0], *item_dims[axis:])
+            return (*item_dims[:axis], self._resolve_dim(node.dims[0]), *item_dims[axis:])
         if node.op == "row_matmul":
             lhs, rhs = node.args
             ld, rd = self._dims_of(lhs), self._dims_of(rhs)
@@ -2379,7 +3460,8 @@ class _PyMcTranslator:
         if node.op in ("sum", "mean", "prod", "max", "min", "log_sum_exp"):
             if not node.dims:
                 return ()
-            return tuple(d for d in self._dims_of(node.args[0]) if d not in node.dims)
+            red = {self._resolve_dim(d) for d in node.dims}
+            return tuple(d for d in self._dims_of(node.args[0]) if d not in red)
         if node.op == "index":
             base, *elems = node.args
             out: list[str] = []
@@ -2389,10 +3471,12 @@ class _PyMcTranslator:
                 new = (dim,) if elem == _FULL_SLICE else self._dims_of(elem)
                 out += [d for d in new if elem == _FULL_SLICE or d not in out]
             return tuple(out)
-        dims = [self._dims_of(a) for a in node.args]
         if node.op == "matmul":
-            ld, rd = dims
+            ld, rd = self._dims_of(node.args[0]), self._dims_of(node.args[1])
             return (*ld[:-1], *rd[:-2], *(rd[-1:] if len(rd) > 1 else ()))
+        if node.dims:
+            return self._resolve_dims(node.dims)
+        dims = [self._dims_of(a) for a in node.args]
         if node.op == "dot":
             dims = [d[:-1] for d in dims]
         longest = max(dims, key=len, default=())
@@ -2439,22 +3523,35 @@ class _PyMcTranslator:
             node = trees.pop()
             if not isinstance(node, PyMcExpr):
                 continue
+            if node.op == "scan":
+                trees.append(node.args[3])
+                trees.append(node.args[4])
+                continue
             trees += node.args
             if node.op != "index":
                 continue
             base, *elems = node.args
-            for dim, elem in zip(self._dims_of(base), elems):
+            for pos, (dim, elem) in enumerate(zip(self._dims_of(base), elems)):
+                r_dim = self._resolve_dim(dim)
                 if _is_scalar(elem):
-                    size = self._coord_size(dim)
+                    size = self._coord_size(r_dim)
                     if size is not None and elem >= size:
-                        raise IndexError(f"index {elem} is out of bounds for dim {dim!r}")
-                    self.seq_dims.add(dim)
+                        raise IndexError(f"index {elem} is out of bounds for dim {r_dim!r}")
+                    self.seq_dims.add(r_dim)
                 elif _is_op(elem, "ref") and elem.name in self.data_types:
-                    if self.index_of.setdefault(elem.name, dim) != dim:
-                        raise ValueError(
-                            f"data {elem.name!r} indexes both {self.index_of[elem.name]!r} "
-                            f"and {dim!r}"
-                        )
+                    # Keep concat-axis index data as plain `Int` for `< bound` / `- offset`.
+                    if _is_op(base, "concat") and pos == int(base.args[0]):
+                        continue
+                    prev = self.index_of.get(elem.name)
+                    if prev is None:
+                        self.index_of[elem.name] = r_dim
+                    else:
+                        u = self._try_unify_dims(prev, r_dim)
+                        if u is None:
+                            raise ValueError(
+                                f"data {elem.name!r} indexes both {prev!r} and {r_dim!r}"
+                            )
+                        self.index_of[elem.name] = u
 
     # ------------------------------------------------------------ rendering
 
@@ -2464,20 +3561,45 @@ class _PyMcTranslator:
             return node
         if _is_scalar(node):
             return literal(node)
+        if node.op == "scan_idx":
+            return Expr(str(node.name))
+        if node.op == "scan_carry":
+            return self._render_indexed(
+                Expr(str(node.name)), self._dims_of(node), [], plates
+            )
+        if node.op == "scan":
+            return self._render_scan(node, [], plates)
+        if node.op == "log_sum_exp_axes":
+            return self._render_log_sum_exp_axes(node.args[0], node.args[1], plates)
+        if node.op == "axis_map":
+            inner_e, positions, out_rank = node.args
+            if len(plates) >= int(out_rank):
+                base_off = len(plates) - int(out_rank)
+                outer_p = plates[:base_off]
+                axis_p = plates[base_off:]
+                mapped_plates = (*outer_p, *(axis_p[int(p)] for p in positions))
+                return self._render(inner_e, mapped_plates)
+            return self._render(inner_e, plates)
         if node.op == "ref":
             return self._render_indexed(
                 Expr(self._num_ident(node.name)), self._dims_of(node), [], plates
             )
         if node.op == "slice_axis":
             return self._render_slice(node, [], plates)
+        if node.op == "concat":
+            return self._render_concat(node, [], plates)
         if node.op == "row_matmul":
             return self._render_row_matmul(node, [], plates)
         if node.op == "stack":
             raise NotImplementedError("cannot translate `stack` outside a summed or indexed context")
         if node.op == "index":
             base, *elems = node.args
+            if _is_op(base, "scan"):
+                return self._render_scan(base, elems, plates)
             if _is_op(base, "slice_axis"):
                 return self._render_slice(base, elems, plates)
+            if _is_op(base, "concat"):
+                return self._render_concat(base, elems, plates)
             if _is_op(base, "row_matmul"):
                 return self._render_row_matmul(base, elems, plates)
             if _is_op(base, "stack"):
@@ -2496,11 +3618,11 @@ class _PyMcTranslator:
         if node.op in ("sum", "mean", "prod", "max", "min", "log_sum_exp"):
             inner_node = node.args[0]
             node_dims = self._dims_of(inner_node)
-            red_dims = node.dims if node.dims else node_dims
+            red_dims = self._resolve_dims(node.dims) if node.dims else node_dims
             inner_plates = tuple(p for p in plates if p[1] not in red_dims)
             inner = self._render(inner_node, inner_plates)
             if node.dims:
-                dim_args = ", ".join(self._num_ident(d) for d in node.dims)
+                dim_args = ", ".join(self._num_ident(d) for d in red_dims)
                 return Expr(f"{node.op}({inner.render()}, {dim_args})")
             return Expr(f"{node.op}({inner.render()})")
         if node.op == "select":
@@ -2512,7 +3634,7 @@ class _PyMcTranslator:
                 t = t * ones(*(self._num_ident(d) for d in out_dims))
             return select(c, t, f)
         if node.op in ("zeros", "ones"):
-            rest = [d for d in node.dims if d not in {dim for _, dim in plates}]
+            rest = [d for d in self._resolve_dims(node.dims) if d not in {dim for _, dim in plates}]
             if not rest:
                 return Expr("0" if node.op == "zeros" else "1")
             return (zeros if node.op == "zeros" else ones)(
@@ -2526,7 +3648,9 @@ class _PyMcTranslator:
         if node.op == "diag":
             arg = node.args[0]
             if node.dims:
-                return diag(self._render(arg, plates), self._num_ident(node.dims[0]))
+                return diag(
+                    self._render(arg, plates), self._num_ident(self._resolve_dim(node.dims[0]))
+                )
             return diag(self._render_along(arg, -1, plates))
         if node.op in ("matmul", "dot"):
             return self._render_product(node, plates)
@@ -2536,6 +3660,301 @@ class _PyMcTranslator:
             inner = self._render(node.args[0], plates)
         return Expr(f"{node.op}({inner.render()})")
 
+    def _get_loop_dim_for(self, dim: str, active_dims: set[str]) -> str:
+        """Return `dim` if not active in enclosing plates/scans, else a fresh companion `seq` dim."""
+        d_res = self._resolve_dim(dim)
+        if d_res not in active_dims:
+            self.seq_dims.add(d_res)
+            return d_res
+        cnt = 2
+        while True:
+            key = (d_res, cnt)
+            alias_dim = self._repeat_plate_dims.get(key)
+            if alias_dim is None:
+                sz = self._coord_size(d_res)
+                if sz is None:
+                    raise NotImplementedError(
+                        f"cannot create companion loop dim for unsized dim {d_res!r}"
+                    )
+                alias_dim = self._synth_dim(int(sz), f"{d_res}_r{cnt}", seq=True)
+                idx_name = self._num_ident(f"id_{d_res}_{alias_dim}")
+                self.dims[idx_name] = (alias_dim,)
+                self.index_of[idx_name] = d_res
+                self.data_types[idx_name] = Int
+                self.extracted_data[idx_name] = list(range(int(sz)))
+                self._repeat_plate_dims[key] = alias_dim
+                self._repeat_plate_aliases[alias_dim] = (d_res, idx_name)
+            if alias_dim not in active_dims:
+                self.seq_dims.add(alias_dim)
+                return alias_dim
+            cnt += 1
+
+    def _pop_plate_for_dim(
+        self,
+        free_plates: list[tuple[str, str]],
+        target_dim: str,
+        *,
+        for_arith: bool = False,
+    ) -> Expr | None:
+        """Consume the first free plate matching `target_dim` (direct or repeat alias) in positional order."""
+        r_target = self._resolve_dim(target_dim)
+        for p in free_plates:
+            p_dim = self._resolve_dim(p[1])
+            if p_dim == r_target:
+                free_plates.remove(p)
+                return Expr(p[0])
+            alias = self._repeat_plate_aliases.get(p_dim)
+            if alias is not None and self._resolve_dim(alias[0]) == r_target:
+                free_plates.remove(p)
+                return Expr(p[0]) if for_arith else Expr(f"{self._num_ident(alias[1])}[{p[0]}]")
+        return None
+
+    def _needs_scan_all_materialization(self, expr: Any, target_dims: tuple[str, ...]) -> bool:
+        if not target_dims:
+            return False
+        if len(set(target_dims)) != len(target_dims):
+            return True
+        if self._contains_op(
+            expr,
+            {
+                "axis_map",
+                "concat",
+                "row_matmul",
+                "stack",
+                "log_sum_exp_axes",
+                "slice_axis",
+            },
+            stop_at_scan=True,
+        ):
+            return True
+        return self._has_trailing_partial_index(expr)
+
+    def _render_vectorized(
+        self, expr: Any, target_dims: tuple[str, ...], plates: _Plates
+    ) -> Expr:
+        """Render `expr` with free dims `target_dims`, wrapping in `scan_all` if needed."""
+        t_dims = self._resolve_dims(target_dims)
+        if not t_dims or not self._needs_scan_all_materialization(expr, t_dims):
+            return self._render(expr, plates)
+        active_dims = {self._resolve_dim(d) for _, d in plates}
+        loop_plates: list[tuple[str, str]] = []
+        taken = set(self.used_num_names) | set(self.coords) | set(self.dims) | {v for v, _ in plates}
+        for d in t_dims:
+            loop_d = self._get_loop_dim_for(d, active_dims)
+            active_dims.add(loop_d)
+            v = next(
+                c for c in ("k", "j", "i", "m", "n", *(f"s{n}" for n in range(len(taken) + 2)))
+                if c not in taken
+            )
+            taken.add(v)
+            loop_plates.append((v, loop_d))
+        body_e = self._render(expr, (*plates, *loop_plates))
+        for idx in range(len(loop_plates) - 1, -1, -1):
+            v, loop_d = loop_plates[idx]
+            rem_dims = tuple(self._num_ident(ld) for _, ld in loop_plates[idx + 1 :])
+            init_e = zeros(*rem_dims) if rem_dims else Expr("0.0")
+            body_e = Expr(
+                f"scan_all {v} in {self._num_ident(loop_d)} init {init_e.render()} with |_| {{ {body_e.render()} }}"
+            )
+        return body_e
+
+    def _render_scan(self, node: PyMcExpr, elems: list[Any], plates: _Plates) -> Expr:
+        seq_dim, t_var, carry_var, init_expr, body_expr, collect_all = node.args
+        r_seq = self._resolve_dim(seq_dim)
+        out_dims = self._dims_of(node)
+        carry_dims = out_dims[1:] if collect_all else out_dims
+
+        active_dims = {self._resolve_dim(d) for _, d in plates}
+        loop_seq = self._get_loop_dim_for(r_seq, active_dims)
+
+        outer_for_init = tuple(p for p in plates if self._resolve_dim(p[1]) not in set(out_dims))
+        init_e = self._render_vectorized(init_expr, carry_dims, outer_for_init)
+        body_plates = (*outer_for_init, (str(t_var), loop_seq))
+        body_e = self._render_vectorized(body_expr, carry_dims, body_plates)
+        kw = "scan_all" if collect_all else "scan"
+        scan_e = Expr(
+            f"{kw} {t_var} in {self._num_ident(loop_seq)} init {init_e.render()} with |{carry_var}| {{ {body_e.render()} }}"
+        )
+        actual_out_dims = (loop_seq, *carry_dims) if collect_all else carry_dims
+        if elems or any(self._resolve_dim(p[1]) in actual_out_dims for p in plates):
+            return self._render_indexed(scan_e, actual_out_dims, elems, plates)
+        return scan_e
+
+    def _render_log_sum_exp_axes(
+        self, inner: Any, lse_axes: tuple[int, ...], plates: _Plates
+    ) -> Expr:
+        in_dims = self._dims_of(inner)
+        red_ax_set = {int(a) for a in lse_axes}
+        red_dims = tuple(in_dims[a] for a in sorted(red_ax_set))
+        rem_dims = tuple(d for i, d in enumerate(in_dims) if i not in red_ax_set)
+        plate_dim_set = {self._resolve_dim(d) for _, d in plates}
+
+        direct_ok = (
+            len(set(in_dims)) == len(in_dims)
+            and all(d not in plate_dim_set for d in red_dims)
+            and not self._contains_op(
+                inner,
+                {
+                    "axis_map",
+                    "concat",
+                    "row_matmul",
+                    "slice_axis",
+                    "stack",
+                    "log_sum_exp_axes",
+                },
+                stop_at_scan=True,
+            )
+            and not self._has_trailing_partial_index(inner)
+        )
+        if direct_ok:
+            inner_e = self._render(
+                inner, tuple(p for p in plates if self._resolve_dim(p[1]) not in red_dims)
+            )
+            if not rem_dims:
+                return Expr(f"log_sum_exp({inner_e.render()})")
+            dim_args = ", ".join(self._num_ident(d) for d in red_dims)
+            return Expr(f"log_sum_exp({inner_e.render()}, {dim_args})")
+
+        free_plates = list(plates)
+        active_dims = {self._resolve_dim(d) for _, d in plates}
+        taken = set(self.used_num_names) | set(self.coords) | set(self.dims) | {v for v, _ in plates}
+        axis_plates: list[tuple[str, str] | None] = [None] * len(in_dims)
+        red_loop_plates: list[tuple[str, str]] = []
+
+        for ax, d in enumerate(in_dims):
+            if ax in red_ax_set:
+                continue
+            matched = next((p for p in free_plates if self._resolve_dim(p[1]) == d), None)
+            if matched is None:
+                matched = next(
+                    (
+                        p
+                        for p in free_plates
+                        if self._resolve_dim(p[1]) in self._repeat_plate_aliases
+                        and self._resolve_dim(self._repeat_plate_aliases[self._resolve_dim(p[1])][0]) == d
+                    ),
+                    None,
+                )
+            if matched is None:
+                raise NotImplementedError(
+                    f"logsumexp over axis {lse_axes} with unplated remaining dim {d!r} is not supported"
+                )
+            free_plates.remove(matched)
+            axis_plates[ax] = matched
+
+        for ax in sorted(red_ax_set):
+            d = in_dims[ax]
+            loop_d = self._get_loop_dim_for(d, active_dims)
+            active_dims.add(loop_d)
+            v = next(
+                c for c in ("r", "q", "k", "j", "i", *(f"r{n}" for n in range(len(taken) + 2)))
+                if c not in taken
+            )
+            taken.add(v)
+            axis_plates[ax] = (v, loop_d)
+            red_loop_plates.append((v, loop_d))
+
+        full_plates = (*free_plates, *(p for p in axis_plates if p is not None))
+        elem_e = self._render(inner, full_plates)
+        for idx in range(len(red_loop_plates) - 1, -1, -1):
+            v, loop_d = red_loop_plates[idx]
+            rem_loop_dims = tuple(self._num_ident(ld) for _, ld in red_loop_plates[idx + 1 :])
+            init_e = zeros(*rem_loop_dims) if rem_loop_dims else Expr("0.0")
+            elem_e = Expr(
+                f"scan_all {v} in {self._num_ident(loop_d)} init {init_e.render()} with |_| {{ {elem_e.render()} }}"
+            )
+        return Expr(f"log_sum_exp({elem_e.render()})")
+
+    def _render_concat(self, node: PyMcExpr, elems: list[Any], plates: _Plates) -> Expr:
+        """Render axis-0 `concat` at a static scalar, plate variable, or integer data index."""
+        dim = int(node.args[0])
+        part_sizes: tuple[int, ...] = tuple(int(s) for s in node.args[1])
+        parts = list(node.args[2:])
+        cat_dim = self._resolve_dim(node.dims[0])
+        node_dims = self._dims_of(node)
+        if dim != 0:
+            raise NotImplementedError(f"pt.concatenate along axis {dim} is not supported")
+        elem0 = elems[0] if len(elems) > 0 else _FULL_SLICE
+        rest_elems = list(elems[1:])
+        rem_plates = list(plates)
+        if elem0 == _FULL_SLICE:
+            idx_popped = self._pop_plate_for_dim(rem_plates, cat_dim, for_arith=True)
+            if idx_popped is None:
+                raise NotImplementedError(
+                    "cannot translate `pt.concatenate` outside an indexed or plated context"
+                )
+            idx_e: Expr = idx_popped
+        elif _is_scalar(elem0):
+            ci = int(elem0)
+            off = 0
+            for sz, part in zip(part_sizes, parts):
+                if ci < off + sz:
+                    local_i = ci - off
+                    p_dims = self._dims_of(part)
+                    if sz == 1 and len(p_dims) == len(node_dims) - 1:
+                        return self._render(
+                            self._index(part, rest_elems)
+                            if any(e != _FULL_SLICE for e in rest_elems)
+                            else part,
+                            tuple(rem_plates),
+                        )
+                    return self._render(
+                        self._index(part, [local_i, *rest_elems]),
+                        tuple(rem_plates),
+                    )
+                off += sz
+            raise IndexError(
+                f"index {ci} out of bounds for concatenated axis of size {sum(part_sizes)}"
+            )
+        else:
+            idx_e = self._render(elem0, plates)
+
+        offsets: list[int] = []
+        acc_off = 0
+        for sz in part_sizes:
+            offsets.append(acc_off)
+            acc_off += sz
+
+        piece_exprs: list[Expr] = []
+        for j, (off_j, sz_j, part) in enumerate(zip(offsets, part_sizes, parts)):
+            p_dims = self._dims_of(part)
+            if sz_j == 1 and len(p_dims) == len(node_dims) - 1:
+                if any(e != _FULL_SLICE for e in rest_elems):
+                    p_expr = self._render(
+                        self._index(part, rest_elems), tuple(rem_plates)
+                    )
+                else:
+                    p_expr = self._render(part, tuple(rem_plates))
+            else:
+                if sz_j == 1:
+                    local_idx: Any = literal(0)
+                elif len(parts) == 1:
+                    local_idx = idx_e
+                elif j == 0:
+                    local_idx = select(Expr(f"({idx_e.render()} < {sz_j})"), idx_e, literal(0))
+                elif j == len(parts) - 1:
+                    local_idx = select(
+                        Expr(f"({idx_e.render()} < {off_j})"),
+                        literal(0),
+                        idx_e - literal(off_j),
+                    )
+                else:
+                    in_rng = Expr(
+                        f"(({idx_e.render()} >= {off_j}) && ({idx_e.render()} < {off_j + sz_j}))"
+                    )
+                    local_idx = select(in_rng, idx_e - literal(off_j), literal(0))
+                p_expr = self._render(
+                    self._index(part, [local_idx, *rest_elems]),
+                    tuple(rem_plates),
+                )
+            piece_exprs.append(p_expr)
+
+        res = piece_exprs[-1]
+        for j in range(len(parts) - 2, -1, -1):
+            bound = offsets[j] + part_sizes[j]
+            res = select(Expr(f"({idx_e.render()} < {bound})"), piece_exprs[j], res)
+        return res
+
     def _render_slice(self, node: PyMcExpr, elems: list[Any], plates: _Plates) -> Expr:
         """Render a `slice_axis` node inside enclosing plates over its slice dim(s)."""
         cur: Any = node
@@ -2543,7 +3962,7 @@ class _PyMcTranslator:
         while _is_op(cur, "slice_axis"):
             base, pos, start, _ = cur.args
             pos_i = int(pos)
-            slice_dim = cur.dims[0]
+            slice_dim = self._resolve_dim(cur.dims[0])
             if pos_i in slice_map:
                 outer_dim, outer_start = slice_map[pos_i]
                 slice_map[pos_i] = (outer_dim, outer_start + int(start))
@@ -2560,13 +3979,12 @@ class _PyMcTranslator:
             if pos in slice_map:
                 slice_dim, start = slice_map[pos]
                 if elem == _FULL_SLICE:
-                    found = [p for p in free_plates if p[1] == slice_dim]
-                    if not found:
+                    idx_expr_opt = self._pop_plate_for_dim(free_plates, slice_dim, for_arith=True)
+                    if idx_expr_opt is None:
                         raise NotImplementedError(
                             f"cannot translate partial slice on {dim!r} outside a plated or summed context"
                         )
-                    free_plates.remove(found[0])
-                    idx_expr: Expr = Expr(found[0][0])
+                    idx_expr = idx_expr_opt
                     # `.num` requires an integer expression (not a bare plate index of a different dim)
                     # when indexing `seq` dim `dim` from inside a plate over `slice_dim`.
                     elem_out: Any = (
@@ -2580,12 +3998,11 @@ class _PyMcTranslator:
                     idx_expr = self._render(elem, plates)
                     elem_out = idx_expr if start == 0 else (idx_expr + literal(start))
             elif elem == _FULL_SLICE:
-                found = [p for p in free_plates if p[1] == dim]
-                if not found:
+                popped = self._pop_plate_for_dim(free_plates, dim)
+                if popped is None:
                     skipped = True
                     continue
-                free_plates.remove(found[0])
-                elem_out = Expr(found[0][0])
+                elem_out = popped
             else:
                 elem_out = self._render(elem, plates)
             if skipped:
@@ -2641,11 +4058,11 @@ class _PyMcTranslator:
         if not dims:
             return self._render(node, plates)
         dim = dims[axis]
-        if dims.count(dim) == 1 or all(d != dim for _, d in plates):
-            return self._render(node, tuple(p for p in plates if p[1] != dim))
+        if dims.count(dim) == 1 or all(self._resolve_dim(d) != dim for _, d in plates):
+            return self._render(node, tuple(p for p in plates if self._resolve_dim(p[1]) != dim))
         if _is_op(node, "ref") and axis == -1:
             # Square matrix: only the leading axis belongs to the plate.
-            return self._render_indexed(Expr(str(node.name)), dims[:-1], [], plates)
+            return self._render_indexed(Expr(self._num_ident(str(node.name))), dims[:-1], [], plates)
         raise NotImplementedError(f"cannot tell the two {dim!r} axes of an expression apart")
 
     def _render_indexed(
@@ -2658,14 +4075,11 @@ class _PyMcTranslator:
         for pos, dim in enumerate(dims):
             elem = elems[pos] if pos < len(elems) else _FULL_SLICE
             if elem == _FULL_SLICE:
-                found = [p for p in free_plates if p[1] == dim]
-                if len(found) > dims.count(dim) - dims[:pos].count(dim):
-                    raise NotImplementedError(f"cannot tell the two {dim!r} plates apart")
-                if not found:
+                popped = self._pop_plate_for_dim(free_plates, dim)
+                if popped is None:
                     skipped = True
                     continue
-                free_plates.remove(found[0])
-                elem_out: Any = Expr(found[0][0])
+                elem_out: Any = popped
             else:
                 elem_out = self._render(elem, plates)
             if skipped:
@@ -2936,6 +4350,16 @@ class _PyMcTranslator:
             return node
         if not isinstance(node, PyMcExpr):
             return None
+        if node.op in (
+            "scan",
+            "scan_idx",
+            "scan_carry",
+            "concat",
+            "stack",
+            "axis_map",
+            "log_sum_exp_axes",
+        ):
+            return None
         if node.op == "ref":
             return self._constant(self.det_exprs.get(str(node.name)))
         if node.op in ("zeros", "ones"):
@@ -3048,6 +4472,7 @@ class _PyMcTranslator:
         if site.family.num == "lkj_corr_chol":
             self._emit_lkj(site)
             return
+        self._hoist_site_exprs(site)
         batch, event = self._split_dims(site)
         plates = self._plates_for(batch)
         support = self._support(site, event, plates)
@@ -3060,6 +4485,7 @@ class _PyMcTranslator:
             self.out.rv(self._num_ident(site.name), dist, support=support, index=index or None)
 
     def _emit_observed(self, site: _Site) -> None:
+        self._hoist_site_exprs(site)
         batch, event = self._split_dims(site)
         plates = self._plates_for(batch)
         data_name = self.alias[site.name]
@@ -3143,12 +4569,511 @@ class _PyMcTranslator:
         return tuple(ordered_free)
 
     @staticmethod
-    def _contains_op(node: Any, ops: set[str]) -> bool:
+    def _contains_op(node: Any, ops: set[str], *, stop_at_scan: bool = False) -> bool:
         if not isinstance(node, PyMcExpr):
             return False
         if node.op in ops:
             return True
-        return any(_PyMcTranslator._contains_op(a, ops) for a in node.args)
+        if stop_at_scan and node.op == "scan":
+            return False
+        return any(
+            _PyMcTranslator._contains_op(a, ops, stop_at_scan=stop_at_scan) for a in node.args
+        )
+
+    @staticmethod
+    def _has_trailing_partial_index(node: Any) -> bool:
+        """True if `node` contains `index(base, elems)` outside a `scan` skipping an earlier dim."""
+        if not isinstance(node, PyMcExpr):
+            return False
+        if node.op == "scan":
+            return False
+        if node.op == "index":
+            _, *elems = node.args
+            seen_slice = False
+            for e in elems:
+                if e == _FULL_SLICE:
+                    seen_slice = True
+                elif seen_slice:
+                    return True
+        return any(_PyMcTranslator._has_trailing_partial_index(a) for a in node.args)
+
+    def _canonicalize_dims(self) -> None:
+        """Resolve all `_dim_aliases` across dims, index_of, seq_dims, sites, and scan vars."""
+        for vname in list(self.dims):
+            self.dims[vname] = self._resolve_dims(self.dims[vname])
+        for dname in list(self.index_of):
+            self.index_of[dname] = self._resolve_dim(self.index_of[dname])
+        self.seq_dims = {self._resolve_dim(d) for d in self.seq_dims}
+        self._stack_dims = {self._resolve_dim(d) for d in self._stack_dims}
+        self._concat_dims = {self._resolve_dim(d) for d in self._concat_dims}
+        for s_var in list(self._scan_var_dims):
+            self._scan_var_dims[s_var] = self._resolve_dims(self._scan_var_dims[s_var])
+        for site in self.sites.values():
+            site.dims = self._resolve_dims(site.dims)
+
+    def _get_or_create_slice_index_data(
+        self, base_dim: str, s_dim: str, st: int, lim: int
+    ) -> str:
+        b_res = self._resolve_dim(base_dim)
+        s_res = self._resolve_dim(s_dim)
+        key = (b_res, s_res, int(st), int(lim))
+        existing = self._slice_index_data.get(key)
+        if existing is not None:
+            return existing
+        raw = f"sidx_{b_res}_{st}_{lim}"
+        idx_name = self._num_ident(raw)
+        while idx_name in self.dims:
+            self._lifted_const_counter += 1
+            idx_name = self._num_ident(f"{raw}_{self._lifted_const_counter}")
+        self.dims[idx_name] = (s_res,)
+        self.index_of[idx_name] = b_res
+        self.data_types[idx_name] = Int
+        self.extracted_data[idx_name] = list(range(int(st), int(lim)))
+        self._slice_index_data[key] = idx_name
+        return idx_name
+
+    def _materialize_unplated_slices(self, expr: Any, plate_dims: set[str]) -> Any:
+        """Convert unplated `slice_axis` on bindable bases into static `index[Base][Slice]` lookups."""
+        if not isinstance(expr, PyMcExpr):
+            return expr
+        if expr.op == "slice_axis":
+            base, pos, st, lim = expr.args
+            pos_i, st_i, lim_i = int(pos), int(st), int(lim)
+            if not expr.dims:
+                return PyMcExpr(
+                    "slice_axis",
+                    (self._materialize_unplated_slices(base, plate_dims), pos_i, st_i, lim_i),
+                    dims=(),
+                )
+            s_dim = self._resolve_dim(expr.dims[0])
+            if s_dim in plate_dims:
+                return PyMcExpr(
+                    "slice_axis",
+                    (self._materialize_unplated_slices(base, plate_dims), pos_i, st_i, lim_i),
+                    dims=(s_dim,),
+                )
+            if (
+                pos_i != 0
+                or _is_op(base, "concat")
+                or _is_op(base, "stack")
+                or _is_op(base, "row_matmul")
+                or (_is_op(base, "index") and _is_op(base.args[0], "concat"))
+            ):
+                return PyMcExpr(
+                    "slice_axis",
+                    (self._materialize_unplated_slices(base, plate_dims), pos_i, st_i, lim_i),
+                    dims=(s_dim,),
+                )
+            new_base = self._materialize_unplated_slices(base, set())
+            base_dims = self._dims_of(new_base)
+            if not base_dims:
+                return PyMcExpr("slice_axis", (new_base, pos_i, st_i, lim_i), dims=(s_dim,))
+            idx_name = self._get_or_create_slice_index_data(base_dims[0], s_dim, st_i, lim_i)
+            return PyMcExpr("index", (new_base, PyMcExpr("ref", name=idx_name)))
+        if expr.op == "index":
+            base, *elems = expr.args
+            base_dims = self._dims_of(base)
+            for pos, e in enumerate(elems):
+                if e != _FULL_SLICE and _is_scalar(e) and pos < len(base_dims):
+                    self.seq_dims.add(base_dims[pos])
+            if _is_op(base, "slice_axis"):
+                extra_s = {self._resolve_dim(base.dims[0])} if base.dims else set()
+                new_base = self._materialize_unplated_slices(base, plate_dims | extra_s)
+                new_elems = [self._materialize_unplated_slices(e, plate_dims) for e in elems]
+                return PyMcExpr("index", (new_base, *new_elems))
+            new_base = self._materialize_unplated_slices(base, set())
+            new_elems = [self._materialize_unplated_slices(e, plate_dims) for e in elems]
+            return PyMcExpr("index", (new_base, *new_elems))
+        if expr.op in ("sum", "mean", "prod", "max", "min", "log_sum_exp", "softmax"):
+            inner_plates = set(plate_dims)
+            if expr.op == "softmax":
+                d = self._dims_of(expr.args[0])
+                if d:
+                    inner_plates.discard(d[-1])
+            elif expr.dims:
+                for rd in expr.dims:
+                    inner_plates.discard(self._resolve_dim(rd))
+            else:
+                inner_plates.clear()
+            return PyMcExpr(
+                expr.op,
+                (self._materialize_unplated_slices(expr.args[0], inner_plates),),
+                dims=expr.dims,
+            )
+        if expr.op in ("matmul", "dot"):
+            lhs, rhs = expr.args
+            ld, rd = self._dims_of(lhs), self._dims_of(rhs)
+            l_plates = plate_dims - ({ld[-1]} if ld else set())
+            r_plates = plate_dims - set(rd)
+            return PyMcExpr(
+                expr.op,
+                (
+                    self._materialize_unplated_slices(lhs, l_plates),
+                    self._materialize_unplated_slices(rhs, r_plates),
+                ),
+                dims=expr.dims,
+            )
+        if expr.op == "scan":
+            seq_d, t_v, c_v, init_e, body_e, coll = expr.args
+            r_seq = self._resolve_dim(seq_d)
+            new_init = self._materialize_unplated_slices(init_e, set())
+            new_body = self._materialize_unplated_slices(body_e, {r_seq})
+            return PyMcExpr("scan", (seq_d, t_v, c_v, new_init, new_body, coll), dims=expr.dims)
+        if expr.op == "log_sum_exp_axes":
+            inner_e, lse_axes = expr.args
+            in_d = self._dims_of(inner_e)
+            red_set = {int(a) for a in lse_axes}
+            inner_plates = set(plate_dims) | {in_d[a] for a in red_set if a < len(in_d)}
+            return PyMcExpr(
+                "log_sum_exp_axes",
+                (self._materialize_unplated_slices(inner_e, inner_plates), lse_axes),
+                dims=expr.dims,
+            )
+        if expr.op == "concat":
+            dim, sizes, *parts = expr.args
+            return PyMcExpr(
+                "concat",
+                (dim, sizes, *(self._materialize_unplated_slices(p, plate_dims) for p in parts)),
+                dims=expr.dims,
+            )
+        if expr.op == "stack":
+            axis, *parts = expr.args
+            return PyMcExpr(
+                "stack",
+                (axis, *(self._materialize_unplated_slices(p, plate_dims) for p in parts)),
+                dims=expr.dims,
+            )
+        if expr.op == "axis_map":
+            inner_e, positions, out_rank = expr.args
+            return PyMcExpr(
+                "axis_map",
+                (self._materialize_unplated_slices(inner_e, plate_dims), positions, out_rank),
+                dims=expr.dims,
+            )
+        return PyMcExpr(
+            expr.op,
+            tuple(self._materialize_unplated_slices(a, plate_dims) for a in expr.args),
+            name=expr.name,
+            dims=expr.dims,
+        )
+
+    def _collect_seq_dims_for_expr(self, expr: Any, plate_dims: set[str]) -> None:
+        """Mark all base/plate dims requiring `seq` and pre-register repeat companion dims."""
+        if not isinstance(expr, PyMcExpr):
+            return
+        if expr.op == "scan":
+            seq_d, t_v, c_v, init_e, body_e, coll = expr.args
+            r_seq = self._resolve_dim(seq_d)
+            out_dims = self._dims_of(expr)
+            carry_dims = out_dims[1:] if coll else out_dims
+            eff_plates = set() if not self._has_free_scan_vars(expr) else set(plate_dims)
+            loop_seq = self._get_loop_dim_for(r_seq, eff_plates)
+            self.seq_dims.add(loop_seq)
+            outer_for_init = eff_plates - set(out_dims)
+            self._precollect_vectorized(init_e, carry_dims, outer_for_init)
+            self._precollect_vectorized(body_e, carry_dims, outer_for_init | {loop_seq})
+            return
+        if expr.op == "log_sum_exp_axes":
+            inner_e, lse_axes = expr.args
+            in_dims = self._dims_of(inner_e)
+            red_ax_set = {int(a) for a in lse_axes}
+            red_dims = tuple(in_dims[a] for a in sorted(red_ax_set))
+            direct_ok = (
+                len(set(in_dims)) == len(in_dims)
+                and all(d not in plate_dims for d in red_dims)
+                and not self._contains_op(
+                    inner_e,
+                    {
+                        "axis_map",
+                        "concat",
+                        "row_matmul",
+                        "slice_axis",
+                        "stack",
+                        "log_sum_exp_axes",
+                    },
+                    stop_at_scan=True,
+                )
+                and not self._has_trailing_partial_index(inner_e)
+            )
+            if direct_ok:
+                self._collect_seq_dims_for_expr(inner_e, plate_dims - set(red_dims))
+            else:
+                active = set(plate_dims)
+                for ax in sorted(red_ax_set):
+                    loop_d = self._get_loop_dim_for(in_dims[ax], active)
+                    active.add(loop_d)
+                self._collect_seq_dims_for_expr(inner_e, active)
+            return
+        if expr.op == "slice_axis":
+            cur_s: Any = expr
+            layers: list[tuple[int, str | None, int]] = []
+            while _is_op(cur_s, "slice_axis"):
+                inner_base, pos, st, _ = cur_s.args
+                s_dim = self._resolve_dim(cur_s.dims[0]) if cur_s.dims else None
+                layers.append((int(pos), s_dim, int(st)))
+                cur_s = inner_base
+            base_dims = self._dims_of(cur_s)
+            for pos_i, s_dim, st_i in layers:
+                if pos_i < len(base_dims):
+                    b_dim = base_dims[pos_i]
+                    if s_dim is None or not (st_i == 0 and s_dim == b_dim):
+                        self.seq_dims.add(b_dim)
+                        if s_dim is not None and s_dim in plate_dims:
+                            self.seq_dims.add(s_dim)
+            self._collect_seq_dims_for_expr(cur_s, plate_dims)
+            return
+        if expr.op == "concat":
+            dim, part_sizes, *parts = expr.args
+            cat_dim = self._resolve_dim(expr.dims[0])
+            if cat_dim in plate_dims:
+                self.seq_dims.add(cat_dim)
+            for sz, p in zip(part_sizes, parts):
+                pd = self._dims_of(p)
+                if sz > 1 and pd:
+                    self.seq_dims.add(pd[0])
+                elif sz == 1 and pd and len(pd) == len(self._dims_of(expr)):
+                    self.seq_dims.add(pd[0])
+                self._collect_seq_dims_for_expr(p, plate_dims)
+            return
+        if expr.op == "index":
+            base, *elems = expr.args
+            base_dims = self._dims_of(base)
+            for pos, e in enumerate(elems):
+                if e != _FULL_SLICE and _is_scalar(e) and pos < len(base_dims):
+                    self.seq_dims.add(base_dims[pos])
+            self._collect_seq_dims_for_expr(base, plate_dims)
+            for e in elems:
+                self._collect_seq_dims_for_expr(e, plate_dims)
+            return
+        for a in expr.args:
+            self._collect_seq_dims_for_expr(a, plate_dims)
+
+    def _precollect_vectorized(
+        self, expr: Any, target_dims: tuple[str, ...], active_plates: set[str]
+    ) -> None:
+        t_dims = self._resolve_dims(target_dims)
+        if t_dims and self._needs_scan_all_materialization(expr, t_dims):
+            active = set(active_plates)
+            for d in t_dims:
+                loop_d = self._get_loop_dim_for(d, active)
+                active.add(loop_d)
+            self._collect_seq_dims_for_expr(expr, active)
+        else:
+            self._collect_seq_dims_for_expr(expr, active_plates)
+
+    def _prepare_pre_emission(self) -> None:
+        """Materialize unplated slices and pre-collect `seq` / companion dims before declarations."""
+        for name in list(self.det_exprs):
+            e = self._materialize_unplated_slices(self.det_exprs[name], set())
+            self._collect_seq_dims_for_expr(e, set())
+            self.det_exprs[name] = e
+        for site in self.sites.values():
+            batch, _ = self._split_dims(site)
+            p_set = set(batch)
+            for k in list(site.params):
+                if k == "sd_dist":
+                    continue
+                e = self._materialize_unplated_slices(site.params[k], p_set)
+                self._collect_seq_dims_for_expr(e, p_set)
+                site.params[k] = e
+            if site.trunc is not None:
+                new_trunc = []
+                for b in site.trunc:
+                    if b is None:
+                        new_trunc.append(None)
+                    else:
+                        be = self._materialize_unplated_slices(b, p_set)
+                        self._collect_seq_dims_for_expr(be, p_set)
+                        new_trunc.append(be)
+                site.trunc = tuple(new_trunc)
+            if site.weight is not None:
+                we = self._materialize_unplated_slices(site.weight, p_set)
+                self._collect_seq_dims_for_expr(we, p_set)
+                site.weight = we
+        new_pots: list[tuple[str, Any, tuple[str, ...] | None]] = []
+        for pot_name, pot_expr, pot_deps in self.pot_exprs:
+            body, unwrapped = self._unwrap_plated_sum(pot_expr)
+            p_dims = set(self._dims_of(body)) - self._stack_dims if unwrapped or self._dims_of(body) else set()
+            if unwrapped:
+                mat_body = self._materialize_unplated_slices(body, p_dims)
+                self._collect_seq_dims_for_expr(mat_body, p_dims)
+                pe: Any = PyMcExpr("sum", (mat_body,), dims=())
+            else:
+                pe = self._materialize_unplated_slices(pot_expr, p_dims)
+                self._collect_seq_dims_for_expr(pe, p_dims)
+            new_pots.append((pot_name, pe, pot_deps))
+        self.pot_exprs = new_pots
+
+    @staticmethod
+    def _has_free_scan_vars(expr: Any, bound: frozenset[str] = frozenset()) -> bool:
+        """True iff `expr` references a `scan_idx` or `scan_carry` not bound inside `expr`."""
+        if not isinstance(expr, PyMcExpr):
+            return False
+        if expr.op in ("scan_carry", "scan_idx"):
+            return str(expr.name) not in bound
+        if expr.op == "scan":
+            _, t_v, c_v, init_e, body_e, _ = expr.args
+            if _PyMcTranslator._has_free_scan_vars(init_e, bound):
+                return True
+            inner_bound = bound | {str(t_v)} | ({str(c_v)} if str(c_v) != "_" else set())
+            return _PyMcTranslator._has_free_scan_vars(body_e, inner_bound)
+        return any(_PyMcTranslator._has_free_scan_vars(a, bound) for a in expr.args)
+
+    def _is_top_level_bindable(self, expr: Any) -> bool:
+        """True iff `expr` can be cleanly bound via top-level `tmp = <expr>` in `.num`."""
+        if not isinstance(expr, PyMcExpr):
+            return False
+        if expr.op in ("ref", "zeros", "ones"):
+            return False
+        if self._has_free_scan_vars(expr):
+            return False
+        if self._contains_op(
+            expr,
+            {
+                "slice_axis",
+                "concat",
+                "stack",
+                "row_matmul",
+                "axis_map",
+                "log_sum_exp_axes",
+            },
+            stop_at_scan=True,
+        ):
+            return False
+        if self._has_trailing_partial_index(expr):
+            return False
+        dims = self._dims_of(expr)
+        if any(d in self._stack_dims or d in self._concat_dims or d not in self.coords for d in dims):
+            return False
+        return True
+
+    def _hoist_and_emit_shared(self, expr: Any) -> Any:
+        """Hoist non-ref bases of `index`/`concat` and shared non-trivial subexpressions."""
+        hoisted_map = self._hoisted_map
+        counts: dict[Any, int] = {}
+        force_hoist: set[Any] = set()
+        order: list[tuple[Any, PyMcExpr]] = []
+
+        def _visit(node: Any) -> None:
+            if not isinstance(node, PyMcExpr):
+                return
+            key = _pymc_cse_key(node)
+            if key in hoisted_map:
+                return
+            if key in counts:
+                counts[key] += 1
+                return
+            if node.op == "scan":
+                _visit(node.args[3])
+                _visit(node.args[4])
+            elif node.op == "index":
+                base, *elems = node.args
+                if isinstance(base, PyMcExpr) and base.op != "ref" and self._is_top_level_bindable(base):
+                    force_hoist.add(_pymc_cse_key(base))
+                _visit(base)
+                for e in elems:
+                    _visit(e)
+            elif node.op == "concat":
+                _, part_sizes, *parts = node.args
+                node_rank = len(self._dims_of(node))
+                for sz, p in zip(part_sizes, parts):
+                    if (
+                        isinstance(p, PyMcExpr)
+                        and p.op != "ref"
+                        and (sz > 1 or len(self._dims_of(p)) == node_rank)
+                        and self._is_top_level_bindable(p)
+                    ):
+                        force_hoist.add(_pymc_cse_key(p))
+                    _visit(p)
+            else:
+                for a in node.args:
+                    _visit(a)
+            counts[key] = 1
+            order.append((key, node))
+
+        _visit(expr)
+
+        def _rewrite(node: Any) -> Any:
+            if not isinstance(node, PyMcExpr):
+                return node
+            key = _pymc_cse_key(node)
+            if key in hoisted_map:
+                return hoisted_map[key]
+            if node.op == "scan":
+                seq_d, t_v, c_v, init_e, body_e, coll = node.args
+                return PyMcExpr(
+                    "scan", (seq_d, t_v, c_v, _rewrite(init_e), _rewrite(body_e), coll), dims=node.dims
+                )
+            if node.op == "log_sum_exp_axes":
+                inner_e, axes = node.args
+                return PyMcExpr("log_sum_exp_axes", (_rewrite(inner_e), axes), dims=node.dims)
+            if node.op == "concat":
+                dim, sizes, *parts = node.args
+                return PyMcExpr("concat", (dim, sizes, *(_rewrite(p) for p in parts)), dims=node.dims)
+            if node.op == "stack":
+                axis, *parts = node.args
+                return PyMcExpr("stack", (axis, *(_rewrite(p) for p in parts)), dims=node.dims)
+            if node.op == "axis_map":
+                inner_e, positions, out_rank = node.args
+                return PyMcExpr("axis_map", (_rewrite(inner_e), positions, out_rank), dims=node.dims)
+            return PyMcExpr(
+                node.op,
+                tuple(_rewrite(a) for a in node.args),
+                name=node.name,
+                dims=node.dims,
+            )
+
+        for key, node in order:
+            if key in hoisted_map:
+                continue
+            should_hoist = key in force_hoist or (
+                counts.get(key, 0) >= 2
+                and node.op not in ("neg",)
+                and self._is_top_level_bindable(node)
+            )
+            if not should_hoist:
+                continue
+            rewritten = _rewrite(node)
+            self._hoist_counter += 1
+            raw = f"h_{self._hoist_counter}"
+            while raw in self.dims or raw in self.used_num_names or raw in self.coords:
+                self._hoist_counter += 1
+                raw = f"h_{self._hoist_counter}"
+            tmp_name = self._num_ident(raw)
+            self.dims[tmp_name] = self._dims_of(rewritten)
+            self.det_exprs[tmp_name] = rewritten
+            self.out.bind(tmp_name, self._render(rewritten, ()))
+            hoisted_map[key] = PyMcExpr("ref", name=tmp_name)
+
+        return _rewrite(expr)
+
+    def _hoist_site_exprs(self, site: _Site) -> None:
+        """Hoist subexpressions of a site's params/trunc/weight while preserving `_LINKS` upgrades."""
+        link_info = _LINKS.get(site.family.num)
+        link_param = site.family.params[link_info[1]] if link_info is not None else None
+        for k, val in list(site.params.items()):
+            if k == "sd_dist":
+                continue
+            if (
+                link_info is not None
+                and k == link_param
+                and _is_op(val, link_info[0])
+                and len(val.args) == 1
+            ):
+                site.params[k] = PyMcExpr(
+                    val.op,
+                    (self._hoist_and_emit_shared(val.args[0]),),
+                    name=val.name,
+                    dims=val.dims,
+                )
+            else:
+                site.params[k] = self._hoist_and_emit_shared(val)
+        if site.trunc is not None:
+            site.trunc = tuple(
+                None if b is None else self._hoist_and_emit_shared(b) for b in site.trunc
+            )
+        if site.weight is not None:
+            site.weight = self._hoist_and_emit_shared(site.weight)
 
     def _substitute_dim_index(self, node: Any, target_dim: str, idx: int) -> Any:
         """Specialize `node` along `target_dim` to static literal index `idx`."""
@@ -3230,7 +5155,22 @@ class _PyMcTranslator:
         """Unwrap a total `sum` (optionally wrapped in scalar `neg`/`mul`/`div`) that needs plating."""
         if _is_op(node, "sum") and not node.dims:
             inner = node.args[0]
-            if self._contains_op(inner, {"slice_axis", "stack", "erfcx", "select"}):
+            if (
+                self._contains_op(
+                    inner,
+                    {
+                        "slice_axis",
+                        "concat",
+                        "stack",
+                        "axis_map",
+                        "log_sum_exp_axes",
+                        "erfcx",
+                        "select",
+                    },
+                    stop_at_scan=True,
+                )
+                or self._has_trailing_partial_index(inner)
+            ):
                 return inner, True
             return node, False
         if _is_op(node, "neg"):
@@ -3264,6 +5204,7 @@ class _PyMcTranslator:
     ) -> None:
         """Emit a PyMC `pm.Potential` as `.num` `potential(<scope>) += <expr>`."""
         scope = self._free_param_scope(pot_name, expr, explicit_deps=explicit_deps)
+        expr = self._hoist_and_emit_shared(expr)
         expr = self._hoist_repeated_matmuls(expr)
         body, unwrapped_sum = self._unwrap_plated_sum(expr)
         body_dims = self._dims_of(body)
@@ -3329,7 +5270,7 @@ class _PyMcTranslator:
             return site.dims, ()
         if len(site.dims) >= rank:
             batch, event = site.dims[:-rank], site.dims[-rank:]
-            if set(batch) & set(event):
+            if rank >= 2 and (set(batch) & set(event)):
                 raise NotImplementedError(f"{site.name!r} repeats a dim: {site.dims}")
             return batch, event
         for param in site.params.values():
@@ -3390,7 +5331,12 @@ class _PyMcTranslator:
                     raise ValueError(
                         f"{site.name!r}: the matrix of `{num}` has dims {dims}, not {event * 2}"
                     )
-                rendered.append(self._render(matrix, plates))
+                mat_plates = (
+                    tuple(p for p in plates if self._resolve_dim(p[1]) not in event)
+                    if dims and len(dims) == 2
+                    else plates
+                )
+                rendered.append(self._render(matrix, mat_plates))
         elif num in ("categorical", "categorical_logit"):
             self._vector_dim(args[0], f"{site.name!r}: the probability vector of a `Categorical`")
             self._check_dims(site.name, args[0], site.dims, event_rank=1)
@@ -3410,12 +5356,13 @@ class _PyMcTranslator:
 
     def _vector(self, node: Any, dim: str, plates: _Plates) -> Expr:
         """Render a vector parameter over `dim`. PyMC broadcasts scalars, `.num` does not."""
-        rendered = self._render(node, plates)
         if isinstance(node, Expr) or self._dims_of(node)[-1:] == (dim,):
-            return rendered
+            return self._render_along(node, -1, plates)
+        rendered = self._render(node, plates)
+        num_dim = self._num_ident(dim)
         if _is_scalar(node) and node in (0, 1):
-            return (ones if node else zeros)(dim)
-        return rendered * ones(dim)
+            return (ones if node else zeros)(num_dim)
+        return rendered * ones(num_dim)
 
 
 # PyTensor ops that return their first input unchanged

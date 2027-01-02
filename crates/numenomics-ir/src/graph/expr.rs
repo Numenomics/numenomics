@@ -56,6 +56,8 @@ pub enum UnOp {
     Lgamma,
     /// `x^n`.
     PowI(i32),
+    /// Exponentially scaled modified Bessel function `exp(-|x|) * I_n(x)` for integer order `n`.
+    BesselIve(i32),
     /// Branchless positive-finite domain witness: `0.0` iff `x > 0 && x.is_finite()`, else `NaN`.
     AssertPosFinite,
 }
@@ -504,6 +506,7 @@ pub(crate) fn apply_un<T: Real>(op: UnOp, x: &T) -> T {
         UnOp::NormalLccdf => x.normal_lccdf(),
         UnOp::Lgamma => x.lgamma(),
         UnOp::PowI(n) => x.powi(n),
+        UnOp::BesselIve(n) => x.bessel_ive(n),
         UnOp::AssertPosFinite => x.assert_pos_finite(),
     }
 }
@@ -591,6 +594,7 @@ pub(crate) fn un_derivative(op: UnOp, va: f64, vi: f64) -> f64 {
             }
         }
         UnOp::Lgamma => numenomics_core::special::digamma(va),
+        UnOp::BesselIve(n) => numenomics_core::special::bessel_ive_int_derivs(n, va).1,
     }
 }
 

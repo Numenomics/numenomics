@@ -2166,6 +2166,121 @@ pub fn erfcx_fn(x: f64) -> f64 {
     }
 }
 
+/// Exponentially scaled modified Bessel function of the first kind `ive(v, x) = exp(-|x|) * I_v(x)`
+/// for finite integer order `v` (`|v| <= 10_000`).
+///
+/// Uses an independent log-anchored positive Taylor series for small/moderate `|x|`,
+/// Miller's backward recurrence for intermediate `|x|`, and Hankel's asymptotic series
+/// for large `|x|`.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn bessel_ive(v: f64, x: f64) -> f64 {
+    if !v.is_finite() || v.fract() != 0.0 || v.abs() > 10_000.0 || x.is_nan() {
+        return f64::NAN;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let n = v as i32;
+    let nu = n.unsigned_abs();
+    let ax = x.abs();
+    let val = if ax == 0.0 {
+        if nu == 0 { 1.0 } else { 0.0 }
+    } else if !ax.is_finite() {
+        0.0
+    } else {
+        let nf = f64::from(nu);
+        if ax > 80.0_f64.max(2.5 * nf * nf) {
+            let inv_8x = (8.0 * ax).recip();
+            let four_n2 = 4.0 * nf * nf;
+            let mut term = 1.0_f64;
+            let mut total = 1.0_f64;
+            let mut prev = f64::INFINITY;
+            for k in 1_u32..=60 {
+                let kf = f64::from(k);
+                let odd = 2.0 * kf - 1.0;
+                term *= -(four_n2 - odd * odd) * inv_8x / kf;
+                let at = term.abs();
+                if at > prev {
+                    break;
+                }
+                total += term;
+                prev = at;
+                if at <= total.abs() * 1e-16 {
+                    break;
+                }
+            }
+            total / (2.0 * PI * ax).sqrt()
+        } else if ax <= 20.0 || ax < 0.7 * nf {
+            let half_x = 0.5 * ax;
+            let log_half_x = half_x.ln();
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let k_peak = (0.5 * ((nf * nf + ax * ax).sqrt() - nf)).max(0.0) as u32;
+            let kpf = f64::from(k_peak);
+            let log_peak =
+                -ax + (nf + 2.0 * kpf) * log_half_x - lgamma(kpf + 1.0) - lgamma(nf + kpf + 1.0);
+            if log_peak < -745.0 {
+                0.0
+            } else {
+                let half_sq = half_x * half_x;
+                let mut sum = 1.0_f64;
+                let mut term = 1.0_f64;
+                let mut k = k_peak;
+                for _ in 0..500 {
+                    k += 1;
+                    let kf = f64::from(k);
+                    term *= half_sq / (kf * (nf + kf));
+                    sum += term;
+                    if term <= sum * 1e-16 {
+                        break;
+                    }
+                }
+                term = 1.0;
+                k = k_peak;
+                while k > 0 {
+                    let kf = f64::from(k);
+                    term *= (kf * (nf + kf)) / half_sq;
+                    k -= 1;
+                    sum += term;
+                    if term <= sum * 1e-16 {
+                        break;
+                    }
+                }
+                log_peak.exp() * sum
+            }
+        } else {
+            let base = nf.max(ax.ceil());
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let m_start = (base + (80.0 * base).sqrt().ceil()) as u32 + 40;
+            let inv_x2 = 2.0 / ax;
+            let mut y_next = 0.0_f64;
+            let mut y_curr = 1.0_f64;
+            let mut y_n = 0.0_f64;
+            let mut norm_sum = 0.0_f64;
+            for k in (1..=m_start).rev() {
+                if k == nu {
+                    y_n = y_curr;
+                }
+                norm_sum += 2.0 * y_curr;
+                let y_prev = f64::from(k) * inv_x2 * y_curr + y_next;
+                y_next = y_curr;
+                y_curr = y_prev;
+                if y_curr > 1e100 {
+                    const SCALE: f64 = 1e-100;
+                    y_curr *= SCALE;
+                    y_next *= SCALE;
+                    y_n *= SCALE;
+                    norm_sum *= SCALE;
+                }
+            }
+            if nu == 0 {
+                y_n = y_curr;
+            }
+            norm_sum += y_curr;
+            y_n / norm_sum
+        }
+    };
+    if x < 0.0 && (nu & 1) == 1 { -val } else { val }
+}
+
 /// Natural log of the modified Bessel function of the first kind `ln I₀(x)`.
 ///
 /// Uses the positive-term Taylor series for `|x| <= 20` (zero cancellation) and

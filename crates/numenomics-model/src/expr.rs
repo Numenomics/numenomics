@@ -165,6 +165,8 @@ pub enum MapOp {
     Floor,
     /// Piecewise-constant integer ceiling `ceil(x)`.
     Ceil,
+    /// Exponentially scaled modified Bessel function of the first kind `exp(-|x|) * I_v(x)`.
+    BesselIve,
 }
 
 impl MapOp {
@@ -217,7 +219,8 @@ impl MapOp {
             | Self::Or
             | Self::LogAddExp
             | Self::LogDiffExp
-            | Self::Hypot => 2,
+            | Self::Hypot
+            | Self::BesselIve => 2,
             Self::Select | Self::LogMix => 3,
         }
     }
@@ -276,6 +279,7 @@ impl MapOp {
             Self::Hypot => 45,
             Self::Floor => 46,
             Self::Ceil => 47,
+            Self::BesselIve => 48,
         };
         enc.write_tag(tag);
     }

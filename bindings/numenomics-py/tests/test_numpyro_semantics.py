@@ -858,6 +858,97 @@ class TestNumPyroV010Semantics(unittest.TestCase):
 
         _assert_no_raw_slice(key)
 
+    def test_scan_single_multi_carry_reverse_xs_none_and_hmm_parity(self) -> None:
+        # 1. Single-carry AR(1) scan with closure-captured params + stacked ys
+        xs = jnp.array([0.5, -1.2, 0.8, 0.3], dtype=jnp.float64)
+
+        def ar1_scan(xs_in):
+            z0 = numpyro.sample("z0", dist.Normal(0.0, 1.0))
+            phi = numpyro.sample("phi", dist.Normal(0.0, 1.0))
+
+            def step(c, x):
+                nxt = phi * c + x
+                return nxt, nxt * 0.5
+
+            zf, ys = jax.lax.scan(step, z0, xs_in)
+            numpyro.factor("ll", -0.5 * (zf**2 + jnp.sum(ys**2)))
+
+        self.assert_parity(
+            ar1_scan,
+            (xs,),
+            {},
+            [{"z0": 0.4, "phi": 0.7}, {"z0": -0.9, "phi": -0.35}],
+        )
+
+        # 2. Multi-element carry (scalar + 1D vector) + reverse=True + xs=None
+        def multi_carry_rev(xs_in):
+            s0 = numpyro.sample("s0", dist.Normal(0.0, 1.0))
+            v0 = numpyro.sample("v0", dist.Normal(jnp.zeros(2), 1.0))
+
+            def step(carry, x):
+                s, v = carry
+                ns = 0.6 * s + x
+                nv = 0.8 * v + ns * jnp.array([1.0, -0.5])
+                return (ns, nv), ns + jnp.sum(nv)
+
+            (sf, vf), ys = jax.lax.scan(step, (s0, v0), xs_in, reverse=True)
+            s_none, _ = jax.lax.scan(lambda c, _: (c * 0.7 + 0.25, None), sf, None, length=3)
+            numpyro.factor("ll", -0.25 * (s_none**2 + jnp.sum(vf**2) + jnp.sum(ys**2)))
+
+        self.assert_parity(
+            multi_carry_rev,
+            (xs,),
+            {},
+            [
+                {"s0": 0.3, "v0": [0.5, -0.4]},
+                {"s0": -1.1, "v0": [-0.2, 0.9]},
+            ],
+        )
+
+        # 3. Semi-supervised HMM forward scan (Dirichlet + Categorical + lax.scan + logsumexp(axis=0))
+        K, V = 3, 4
+        sup_cats = jnp.array([0, 1, 2, 1, 0], dtype=jnp.int64)
+        sup_words = jnp.array([1, 2, 0, 3, 1], dtype=jnp.int64)
+        unsup_words = jnp.array([2, 0, 3, 1, 2, 0], dtype=jnp.int64)
+        log_pi0 = -math.log(float(K))
+
+        def hmm_model():
+            T = numpyro.sample("T", dist.Dirichlet(jnp.ones((K, K))))
+            E = numpyro.sample("E", dist.Dirichlet(jnp.full((K, V), 0.5)))
+            with numpyro.plate("sup_t", len(sup_cats) - 1):
+                numpyro.sample("sup_trans", dist.Categorical(probs=T[sup_cats[:-1]]), obs=sup_cats[1:])
+            with numpyro.plate("sup_e", len(sup_cats)):
+                numpyro.sample("sup_emit", dist.Categorical(probs=E[sup_cats]), obs=sup_words)
+            logT = jnp.log(T)
+            logE = jnp.log(E)
+            init_alpha = log_pi0 + logE[:, unsup_words[0]]
+
+            def _fwd(prev_alpha, w_t):
+                nxt = logE[:, w_t] + jax.scipy.special.logsumexp(prev_alpha[:, None] + logT, axis=0)
+                return nxt, None
+
+            final_alpha, _ = jax.lax.scan(_fwd, init_alpha, unsup_words[1:])
+            numpyro.factor("unsup_forward", jax.scipy.special.logsumexp(final_alpha))
+
+        mb_hmm = from_numpyro(hmm_model)
+        aud = mb_hmm.audit(mb_hmm.extracted_data)
+        self.assertTrue(aud["passed"] and aud["grad_passed"], aud)
+        self.assert_parity(
+            hmm_model,
+            (),
+            {},
+            [
+                {
+                    "T": [[0.6, 0.25, 0.15], [0.2, 0.5, 0.3], [0.1, 0.3, 0.6]],
+                    "E": [
+                        [0.4, 0.3, 0.2, 0.1],
+                        [0.15, 0.35, 0.25, 0.25],
+                        [0.2, 0.1, 0.5, 0.2],
+                    ],
+                }
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

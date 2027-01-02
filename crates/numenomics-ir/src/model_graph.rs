@@ -586,6 +586,13 @@ impl RangeBound {
             UnOp::PowI(n) if n < 0 && n % 2 == 0 => Self::open(0.0, f64::INFINITY),
             UnOp::AssertPosFinite => Self::point(0.0),
             UnOp::Log1pSq => Self::nonneg_unbounded(),
+            UnOp::BesselIve(n) => {
+                if self.lo >= 0.0 || (n.unsigned_abs() & 1) == 0 {
+                    Self::closed(0.0, 1.0)
+                } else {
+                    Self::closed(-1.0, 1.0)
+                }
+            }
             UnOp::Ln
             | UnOp::Ln1p
             | UnOp::Expm1

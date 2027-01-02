@@ -893,3 +893,60 @@ fn pareto_logp_and_support_contract() {
         Outcome::OutsideSupport
     );
 }
+
+#[test]
+fn bessel_ive_roundtrip_and_ref_eval() {
+    use numenomics_ref::math::bessel_ive;
+
+    let src = r"
+model hsgp_periodic_psd[M](j: int[M], c: real[M]) {
+    ell: positive ~ log_normal(0.0, 1.0)
+    psd = c * bessel_ive(j, 1.0 / (4.0 * square(ell)))
+    potential(ell) += sum(psd)
+}
+";
+    let model = check_roundtrip_and_compile(src, "hsgp_periodic_psd");
+    let interp = RefInterpreter::new(&model);
+
+    let data = DataEnv {
+        dim_sizes: BTreeMap::from([("M".into(), 4)]),
+        reals: BTreeMap::from([("c".into(), vec![1.0, 2.0, 2.0, 2.0])]),
+        ints: BTreeMap::from([("j".into(), vec![0, 1, 2, 3])]),
+    };
+    let ell = 1.25_f64;
+    let params = ParamEnv {
+        reals: BTreeMap::from([("ell".into(), vec![ell])]),
+        discrete: BTreeMap::new(),
+    };
+    let actual = expect_finite(interp.eval_log_density(&data, &params), "hsgp_periodic_psd");
+    let z = 1.0 / (4.0 * ell * ell);
+    let prior = -0.5 * (2.0 * PI).ln() - ell.ln() - 0.5 * ell.ln().powi(2);
+    let expected = prior
+        + bessel_ive(0.0, z)
+        + 2.0 * (bessel_ive(1.0, z) + bessel_ive(2.0, z) + bessel_ive(3.0, z));
+    assert_close(actual, expected, 1e-13, "hsgp_periodic_psd eval");
+
+    // Fundamental identities: ive(0, x) = exp(log_bessel_i0(x) - |x|), ive(n, 0) = delta_{n,0}, parity
+    for &x in &[0.0_f64, 0.25, 2.5, 18.0, 80.0] {
+        assert_close(
+            bessel_ive(0.0, x),
+            (log_bessel_i0(x) - x.abs()).exp(),
+            1e-13,
+            "ive(0, x) vs log_bessel_i0",
+        );
+    }
+    assert_close(bessel_ive(0.0, 0.0), 1.0, 1e-15, "ive(0, 0)");
+    assert_close(bessel_ive(3.0, 0.0), 0.0, 1e-15, "ive(3, 0)");
+    assert_close(
+        bessel_ive(2.0, -3.5),
+        bessel_ive(2.0, 3.5),
+        1e-14,
+        "even parity",
+    );
+    assert_close(
+        bessel_ive(3.0, -3.5),
+        -bessel_ive(3.0, 3.5),
+        1e-14,
+        "odd parity",
+    );
+}

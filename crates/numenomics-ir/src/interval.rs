@@ -546,6 +546,30 @@ impl Real for Interval {
     fn lgamma(&self) -> Self {
         self.lgamma_enclosure()
     }
+    fn bessel_ive(&self, n: i32) -> Self {
+        let nu = n.unsigned_abs();
+        if self.lo >= 0.0 {
+            let (flo, dlo, _) = special::bessel_ive_int_derivs(n, self.lo);
+            let (fhi, dhi, _) = special::bessel_ive_int_derivs(n, self.hi);
+            if nu == 0 || (dlo <= 0.0 && dhi <= 0.0) {
+                let lo = special_down(fhi).max(0.0);
+                let hi = special_up(flo).min(1.0);
+                return Self::sanitize(lo, hi);
+            }
+            if dlo >= 0.0 && dhi >= 0.0 {
+                let lo = special_down(flo).max(0.0);
+                let hi = special_up(fhi).min(1.0);
+                return Self::sanitize(lo, hi);
+            }
+            let lo = special_down(flo.min(fhi)).max(0.0);
+            return Self::sanitize(lo, 1.0);
+        }
+        if (nu & 1) == 0 {
+            Self::sanitize(0.0, 1.0)
+        } else {
+            Self::sanitize(-1.0, 1.0)
+        }
+    }
     fn polygamma(&self, n: u32) -> Self {
         self.polygamma_enclosure(n)
     }

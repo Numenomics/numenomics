@@ -1635,6 +1635,19 @@ impl FgLowerCtx<'_> {
                 }),
                 MapOp::LogAddExp => fg_bin(elems[0].clone(), elems[1].clone(), Expr::log_add_exp),
                 MapOp::LogDiffExp => fg_bin(elems[0].clone(), elems[1].clone(), Expr::log_diff_exp),
+                MapOp::BesselIve => {
+                    if let Some(cv) = elems[0].as_const()
+                        && cv.is_finite()
+                        && cv.fract() == 0.0
+                        && cv.abs() <= 10_000.0
+                    {
+                        #[allow(clippy::cast_possible_truncation)]
+                        let n = cv as i32;
+                        fg_un(elems[1].clone(), |x| x.apply(UnOp::BesselIve(n)))
+                    } else {
+                        opaque_of(&elems)
+                    }
+                }
                 MapOp::Not => {
                     if let Some(c) = elems[0].as_const() {
                         FgVal::Pure(Expr::c(if c == 0.0 { 1.0 } else { 0.0 }))
@@ -3903,6 +3916,15 @@ impl FgLowerCtx<'_> {
                     }
                     MapOp::LogAddExp => elems[0].clone().log_add_exp(elems[1].clone()),
                     MapOp::LogDiffExp => elems[0].clone().log_diff_exp(elems[1].clone()),
+                    MapOp::BesselIve => {
+                        let cv = elems[0].as_const()?;
+                        if !cv.is_finite() || cv.fract() != 0.0 || cv.abs() > 10_000.0 {
+                            return None;
+                        }
+                        #[allow(clippy::cast_possible_truncation)]
+                        let n = cv as i32;
+                        elems[1].clone().apply(UnOp::BesselIve(n))
+                    }
                     _ => return None,
                 }
             }

@@ -813,6 +813,10 @@ fn un_derivs_1_2(op: UnOp, va: f64, vi: f64) -> (f64, f64) {
             (r, d2)
         }
         UnOp::Lgamma => (va.polygamma(0), va.polygamma(1)),
+        UnOp::BesselIve(n) => {
+            let (_, fp, fpp) = numenomics_core::special::bessel_ive_int_derivs(n, va);
+            (fp, fpp)
+        }
         UnOp::AssertPosFinite => {
             if va > 0.0 && va.is_finite() {
                 (0.0, 0.0)
