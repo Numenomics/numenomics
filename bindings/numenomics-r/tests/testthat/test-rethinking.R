@@ -407,6 +407,230 @@ test_that(".numfit_to_stan_draws_array converts 0-based 1D and 2D row-major numf
   expect_equal(parsed$par_dims$sigma, integer(0L))
 })
 
+test_that(".numfit_to_stan_draws_array handles constrained matrices, chol_cov[D], and matrix emits", {
+  # M_pos: lower(0)[2, 3] (row-major: [[11,12,13],[21,22,23]])
+  # M_int: interval(0, 1)[2, 2] (row-major: [[0.1,0.2],[0.3,0.4]])
+  # L_cov: chol_cov[2] -> 2x2 (row-major: [[1,0],[0.5,2]])
+  # M_gq: untyped `emit M_gq = ...` whose 2x3 shape is recovered from Stan `@model`
+  row1 <- c(
+    11, 12, 13, 21, 22, 23,
+    0.1, 0.2, 0.3, 0.4,
+    1.0, 0.0, 0.5, 2.0,
+    101, 102, 103, 201, 202, 203
+  )
+  fake_draws <- rbind(row1, row1 + 1, row1 + 2, row1 + 3)
+  fake_fit <- structure(
+    list(
+      schema_version = "numfit/v1",
+      num_source = paste(
+        "model m[R = 2, C = 3, D = 2]() {",
+        "    M_pos: lower(0)[R, C] ~ normal(0, 1)",
+        "    M_int: interval(0, 1)[D, D] ~ normal(0, 1)",
+        "    L_cov: chol_cov[D] ~ normal(0, 1)",
+        "    emit M_gq = M_pos",
+        "}",
+        sep = "\n"
+      ),
+      dim_sizes = list(R = 2L, C = 3L, D = 2L),
+      param_names = c(
+        paste0("M_pos[", 0:5, "]"),
+        paste0("M_int[", 0:3, "]"),
+        paste0("L_cov[", 0:3, "]"),
+        paste0("M_gq[", 0:5, "]")
+      ),
+      draws = fake_draws,
+      chains = 2L,
+      draws_per_chain = 2L
+    ),
+    class = "numfit"
+  )
+  stan_code <- "
+  parameters {
+    matrix<lower=0>[2, 3] M_pos;
+    matrix<lower=0, upper=1>[2, 2] M_int;
+    cholesky_factor_cov[2] L_cov;
+  }
+  generated quantities {
+    matrix<lower=0>[2, 3] M_gq = M_pos;
+  }
+  "
+
+  arr <- numenomics:::.numfit_to_stan_draws_array(fake_fit, stan_code = stan_code)
+  expect_equal(
+    posterior::variables(arr),
+    c(
+      "M_pos[1,1]", "M_pos[2,1]", "M_pos[1,2]", "M_pos[2,2]", "M_pos[1,3]", "M_pos[2,3]",
+      "M_int[1,1]", "M_int[2,1]", "M_int[1,2]", "M_int[2,2]",
+      "L_cov[1,1]", "L_cov[2,1]", "L_cov[1,2]", "L_cov[2,2]",
+      "M_gq[1,1]", "M_gq[2,1]", "M_gq[1,2]", "M_gq[2,2]", "M_gq[1,3]", "M_gq[2,3]"
+    )
+  )
+  expect_equal(as.numeric(arr[1L, 1L, "M_pos[1,2]"]), 12)
+  expect_equal(as.numeric(arr[1L, 1L, "M_pos[2,1]"]), 21)
+  expect_equal(as.numeric(arr[1L, 1L, "M_int[2,1]"]), 0.3)
+  expect_equal(as.numeric(arr[1L, 1L, "L_cov[2,1]"]), 0.5)
+  expect_equal(as.numeric(arr[1L, 1L, "L_cov[1,2]"]), 0.0)
+  expect_equal(as.numeric(arr[1L, 1L, "M_gq[1,3]"]), 103)
+  expect_equal(as.numeric(arr[1L, 1L, "M_gq[2,2]"]), 202)
+
+  parsed <- numenomics:::.parse_stan_par_dims(posterior::variables(arr))
+  expect_equal(parsed$par_dims$M_pos, c(2L, 3L))
+  expect_equal(parsed$par_dims$M_int, c(2L, 2L))
+  expect_equal(parsed$par_dims$L_cov, c(2L, 2L))
+  expect_equal(parsed$par_dims$M_gq, c(2L, 3L))
+})
+
+test_that("numenomics_ulam_fit end-to-end preserves constrained matrix and matrix GQ column-major indexing", {
+  mat_stan <- "
+  data {
+    matrix[2, 3] Y;
+  }
+  parameters {
+    matrix<lower=0>[2, 3] M;
+  }
+  model {
+    for (r in 1:2) {
+      for (c in 1:3) {
+        M[r, c] ~ normal(2, 1);
+        Y[r, c] ~ normal(M[r, c], 0.5);
+      }
+    }
+  }
+  generated quantities {
+    matrix[2, 3] M_sq = M .* M;
+  }
+  "
+  Y_mat <- matrix(c(1.0, 4.0, 2.0, 5.0, 3.0, 6.0), nrow = 2L, ncol = 3L)
+  fit <- numenomics_ulam_fit(
+    list(model = mat_stan, data = list(Y = Y_mat)),
+    chains = 2L,
+    iter = 200L,
+    warmup = 100L,
+    seed = 42
+  )
+  csf <- attr(fit, "cstanfit")
+  vars <- posterior::variables(csf$draws())
+  expected_m <- c("M[1,1]", "M[2,1]", "M[1,2]", "M[2,2]", "M[1,3]", "M[2,3]")
+  expected_msq <- c("M_sq[1,1]", "M_sq[2,1]", "M_sq[1,2]", "M_sq[2,2]", "M_sq[1,3]", "M_sq[2,3]")
+  expect_equal(vars[vars %in% expected_m], expected_m)
+  expect_equal(vars[vars %in% expected_msq], expected_msq)
+
+  # Verify row/col orientation is not transposed: Y[2, 1] = 4.0 > Y[1, 2] = 2.0
+  expect_gt(fit$coef[["M[2,1]"]], fit$coef[["M[1,2]"]])
+  # Verify GQ matrix element identity on draw 1
+  dmat <- posterior::as_draws_matrix(csf$draws())
+  expect_equal(
+    as.numeric(dmat[1L, expected_msq]),
+    as.numeric(dmat[1L, expected_m])^2,
+    tolerance = 1e-8
+  )
+})
+
+test_that("numenomics_ulam_fit rejects warmup > iter unconditionally and handles target_ess_mode/topology consistently", {
+  set.seed(21)
+  weight <- seq(-1, 1, length.out = 40L)
+  height <- 170 + 2 * weight + rnorm(40L, 0, 1)
+  shell <- list(model = ulam_linreg_stan, data = list(height = height, weight = weight))
+
+  # `warmup > iter` must always error, even when `target_ess` is provided
+  expect_error(
+    numenomics_ulam_fit(shell, chains = 2L, iter = 100L, warmup = 150L),
+    "warmup.*<=.*iter"
+  )
+  expect_error(
+    numenomics_ulam_fit(shell, chains = 2L, iter = 100L, warmup = 150L, target_ess = 400L),
+    "warmup.*<=.*iter"
+  )
+
+  # `warmup == iter` is allowed when any target_ess option is set (`target_ess`, `target_ess_mode`, or `topology`)
+  fit_te_eq <- numenomics_ulam_fit(
+    shell,
+    chains = 2L,
+    iter = 100L,
+    warmup = 100L,
+    seed = 42,
+    target_ess = 200L
+  )
+  expect_true(is.list(attr(fit_te_eq, "numenomics_fit")$target_ess_receipt))
+
+  fit_mode_only <- numenomics_ulam_fit(
+    shell,
+    chains = 2L,
+    iter = 100L,
+    warmup = 100L,
+    seed = 42,
+    target_ess_mode = "bounded-geometric"
+  )
+  expect_true(is.list(attr(fit_mode_only, "numenomics_fit")$target_ess_receipt))
+
+  fit_topo_only <- numenomics_ulam_fit(
+    shell,
+    chains = 2L,
+    iter = 100L,
+    warmup = 100L,
+    seed = 42,
+    topology = "single-chain"
+  )
+  expect_true(is.list(attr(fit_topo_only, "numenomics_fit")$target_ess_receipt))
+
+  # BridgeStan fallback must NOT silently drop `target_ess_mode` or `topology`
+  local_mocked_bindings(
+    import_stan = function(...) stop("simulated unsupported Stan construct"),
+    numenomics_compile_stan = function(...) stop("must not enter BridgeStan fallback"),
+    .package = "numenomics"
+  )
+  local_mocked_bindings(
+    requireNamespace = function(package, ...) {
+      if (identical(package, "bridgestan")) return(TRUE)
+      base::requireNamespace(package, ...)
+    },
+    .package = "base"
+  )
+  expect_error(
+    numenomics_ulam_fit(
+      shell,
+      chains = 2L,
+      iter = 200L,
+      warmup = 100L,
+      target_ess_mode = "bounded-geometric"
+    ),
+    "simulated unsupported Stan construct"
+  )
+  expect_error(
+    numenomics_ulam_fit(
+      shell,
+      chains = 2L,
+      iter = 200L,
+      warmup = 100L,
+      topology = "single-chain"
+    ),
+    "simulated unsupported Stan construct"
+  )
+})
+
+test_that(".ulam_prepare_num_data validates static codomain bounds and binds derived dimensions", {
+  # Static codomain upper bound check
+  num_static <- "model m[D_3 = 3, D_4 = 4](cid: index[D_3][D_4], y: real[D_4]) {\n  a: real[D_3] ~ normal(0, 1)\n}\n"
+  expect_error(
+    numenomics:::.ulam_prepare_num_data(
+      list(cid = c(1L, 2L, 4L, 1L), y = rnorm(4)),
+      num_static
+    ),
+    "exceeding static dimension"
+  )
+
+  # Derived dimension note binding (`N - 1` -> `N_minus_1`)
+  num_derived <- "model m[N, N_minus_1](y: real[N]) {\n  dx: real[N_minus_1] ~ normal(0, 1)\n}\n"
+  warn_notes <- c("Size `N - 1` is emitted as its own dimension `N_minus_1`; bind `N_minus_1` to that value.")
+  prepared <- numenomics:::.ulam_prepare_num_data(
+    list(N = 10L, y = rnorm(10)),
+    num_derived,
+    warnings = warn_notes
+  )
+  expect_equal(prepared$dims$N, 10L)
+  expect_equal(prepared$dims$N_minus_1, 9L)
+})
+
 test_that("numenomics_ulam end-to-end integration works with live rethinking generics", {
   skip_if_not_installed("rethinking")
 

@@ -216,8 +216,17 @@ numenomics_ulam_fit <- function(
   }
   warmup_int <- as.integer(warmup_num)
 
+  has_target_ess <- !is.null(target_ess) || !is.null(target_ess_mode) || !is.null(topology)
+
+  if (warmup_int > iter_int) {
+    stop(
+      "'warmup' (", warmup_int, ") must be <= 'iter' (", iter_int, ").",
+      call. = FALSE
+    )
+  }
+
   draws_per_chain <- as.integer(iter_int - warmup_int)
-  if (is.null(target_ess) && draws_per_chain < 2L) {
+  if (!has_target_ess && draws_per_chain < 2L) {
     stop(
       "Numenomics requires at least 2 post-warmup draws per chain ",
       "(got iter - warmup = ", draws_per_chain, ").",
@@ -228,9 +237,6 @@ numenomics_ulam_fit <- function(
     te_num <- suppressWarnings(as.numeric(target_ess)[1L])
     if (is.na(te_num) || !is.finite(te_num) || te_num < 1 || te_num != floor(te_num)) {
       stop("'target_ess' must be a finite positive integer.", call. = FALSE)
-    }
-    if (draws_per_chain < 0L) {
-      draws_per_chain <- 0L
     }
   }
 
@@ -265,7 +271,8 @@ numenomics_ulam_fit <- function(
     num_data <- .ulam_prepare_num_data(
       stan_data = stan_data,
       num_source = imported$num_source,
-      model_name = imported$model_name %||% model_name
+      model_name = imported$model_name %||% model_name,
+      warnings = imported$warnings
     )
     fit <- sample_num(
       imported,
@@ -280,14 +287,18 @@ numenomics_ulam_fit <- function(
       topology = topology
     )
     numenomics_fit <- fit
-    draws_arr <- .numfit_to_stan_draws_array(fit, stan_code = model_code)
+    draws_arr <- .numfit_to_stan_draws_array(
+      fit,
+      stan_code = model_code,
+      stan_data = stan_data
+    )
     actual_draws_per_chain <- as.integer(dim(draws_arr)[[1L]])
     actual_chains <- as.integer(dim(draws_arr)[[2L]])
     actual_warmup <- as.integer(fit$warmup %||% 0L)
     diagnostics <- .numfit_to_stanfit_diagnostics(fit)
   } else if (
     identical(mode_str, "cascade") &&
-      is.null(target_ess) &&
+      !has_target_ess &&
       requireNamespace("bridgestan", quietly = TRUE)
   ) {
     backend_used <- "bridgestan"
@@ -510,12 +521,56 @@ numenomics_ulam_fit <- function(
   "ulam_model"
 }
 
+# Safely evaluate a simple integer arithmetic dimension expression (only
+# identifiers in `known_dims`, integer literals, parentheses, `+`, `-`, `*`).
+.ulam_eval_dim_expr <- function(expr_str, known_dims) {
+  parsed <- tryCatch(parse(text = expr_str), error = function(e) NULL)
+  if (is.null(parsed) || length(parsed) != 1L) {
+    return(NULL)
+  }
+  eval_node <- function(node) {
+    if (is.numeric(node) && length(node) == 1L && is.finite(node) && node == floor(node)) {
+      return(as.integer(node))
+    }
+    if (is.name(node)) {
+      nm <- as.character(node)
+      if (nm %in% names(known_dims)) {
+        return(as.integer(known_dims[[nm]]))
+      }
+      return(NULL)
+    }
+    if (is.call(node)) {
+      op <- as.character(node[[1L]])
+      if (identical(op, "(") && length(node) == 2L) {
+        return(eval_node(node[[2L]]))
+      }
+      if (identical(op, "-") && length(node) == 2L) {
+        v <- eval_node(node[[2L]])
+        return(if (is.null(v)) NULL else -v)
+      }
+      if (identical(op, "+") && length(node) == 2L) {
+        return(eval_node(node[[2L]]))
+      }
+      if (op %in% c("+", "-", "*") && length(node) == 3L) {
+        lhs <- eval_node(node[[2L]])
+        rhs <- eval_node(node[[3L]])
+        if (is.null(lhs) || is.null(rhs)) return(NULL)
+        return(switch(op, "+" = lhs + rhs, "-" = lhs - rhs, "*" = lhs * rhs))
+      }
+    }
+    NULL
+  }
+  val <- eval_node(parsed[[1L]])
+  if (is.null(val) || is.na(val) || val < 0L) NULL else as.integer(val)
+}
+
 # Coerce a Stan / `rethinking::ulam` data list to `.num`-compatible data.
 # Reuses `.num_extract_model_header_r()` / `.num_parse_var_spec_r()` (from
 # `tabular.R`) and `.prepare_stan_json_element()` (from `stan_compile.R`) to
 # bind dynamic dimensions into `$dims`, shift 1-based Stan `index[...]`
-# variables to 0-based `.num` indices, and drop unused extraneous data columns.
-.ulam_prepare_num_data <- function(stan_data, num_source, model_name = NULL) {
+# variables to 0-based `.num` indices, bind linear derived dimensions from
+# `stan-import` notes, and drop unused extraneous data columns.
+.ulam_prepare_num_data <- function(stan_data, num_source, model_name = NULL, warnings = NULL) {
   cleaned <- gsub("//[^\n]*", "", num_source)
   hdr <- .num_extract_model_header_r(cleaned, model_name = model_name)
 
@@ -596,6 +651,16 @@ numenomics_ulam_fit <- function(
           call. = FALSE
         )
       }
+      if (!is.null(v$codomain) && (v$codomain %in% names(static_dims)) && length(raw_val) > 0L) {
+        max_allowed <- static_dims[[v$codomain]]
+        if (max(raw_val) > max_allowed) {
+          stop(
+            "Stan index variable '", vn, "' has value ", max(raw_val),
+            " exceeding static dimension '", v$codomain, "' = ", max_allowed, ".",
+            call. = FALSE
+          )
+        }
+      }
       orig_dim <- dim(raw_val)
       shifted <- as.integer(raw_val) - 1L
       if (!is.null(orig_dim)) {
@@ -638,39 +703,233 @@ numenomics_ulam_fit <- function(
     data_out[[vn]] <- elem
   }
 
+  # Bind any derived dimensions emitted by `stan-import` (e.g., `N - 1` -> `N_minus_1`).
+  if (!is.null(warnings) && length(warnings) > 0L && length(dynamic_dims) > 0L) {
+    known_dims <- static_dims
+    for (nm in names(dims_out)) known_dims[[nm]] <- dims_out[[nm]]
+    for (nm in names(stan_data)) {
+      v <- stan_data[[nm]]
+      if (!(nm %in% names(known_dims)) && is.numeric(v) && length(v) == 1L && is.finite(v) && v == floor(v)) {
+        known_dims[[nm]] <- as.integer(v)
+      }
+    }
+    note_pat <- "^Size `([^`]+)` is emitted as its own dimension `([A-Za-z_][A-Za-z0-9_]*)`;"
+    for (w in as.character(warnings)) {
+      m <- regmatches(w, regexec(note_pat, w, perl = TRUE))[[1L]]
+      if (length(m) >= 3L) {
+        expr_str <- m[[2L]]
+        dname <- m[[3L]]
+        if ((dname %in% dynamic_dims) && is.null(dims_out[[dname]])) {
+          val <- .ulam_eval_dim_expr(expr_str, known_dims)
+          if (!is.null(val)) {
+            dims_out[[dname]] <- val
+            known_dims[[dname]] <- val
+          }
+        }
+      }
+    }
+  }
+
   if (length(dims_out) > 0L) {
     data_out$dims <- dims_out
   }
   data_out
 }
 
-# Extract multi-dimensional variable shapes from `.num` source and `dim_sizes`
-.num_extract_var_shapes <- function(num_source, dim_sizes = list()) {
-  if (!is.character(num_source) || length(num_source) != 1L || !nzchar(num_source)) {
+# Extract multi-dimensional variable shapes from Stan `parameters`,
+# `transformed parameters`, and `generated quantities` blocks as a fallback
+# for untyped `.num` `emit` / deterministic matrix quantities.
+.stan_extract_var_shapes <- function(stan_code, resolved_dims = list()) {
+  if (!is.character(stan_code) || length(stan_code) != 1L || !nzchar(stan_code)) {
     return(list())
   }
-  cleaned <- gsub("//[^\n]*", "", num_source)
-  hdr <- tryCatch(.num_extract_model_header_r(cleaned), error = function(e) NULL)
-  if (is.null(hdr)) {
-    return(list())
+  # Strip `/* ... */` (including multi-line) and `// ...` comments cleanly.
+  cleaned <- gsub("(?s)/\\*.*?\\*/", "", stan_code, perl = TRUE)
+  cleaned <- gsub("//[^\n]*", "", cleaned, perl = TRUE)
+
+  strip_initializer <- function(s) {
+    ch_vec <- strsplit(s, "", fixed = TRUE)[[1L]]
+    adepth <- 0L
+    bdepth <- 0L
+    pdepth <- 0L
+    for (i in seq_along(ch_vec)) {
+      c_i <- ch_vec[[i]]
+      if (identical(c_i, "<")) {
+        adepth <- adepth + 1L
+      } else if (identical(c_i, ">")) {
+        adepth <- max(0L, adepth - 1L)
+      } else if (identical(c_i, "[")) {
+        bdepth <- bdepth + 1L
+      } else if (identical(c_i, "]")) {
+        bdepth <- max(0L, bdepth - 1L)
+      } else if (identical(c_i, "(")) {
+        pdepth <- pdepth + 1L
+      } else if (identical(c_i, ")")) {
+        pdepth <- max(0L, pdepth - 1L)
+      } else if (identical(c_i, "=") && adepth == 0L && bdepth == 0L && pdepth == 0L) {
+        return(trimws(substr(s, 1L, i - 1L)))
+      }
+    }
+    trimws(s)
   }
 
+  resolve_toks <- function(tok_str) {
+    toks <- .num_split_top_commas(tok_str)
+    if (length(toks) == 0L) return(NULL)
+    out <- integer(length(toks))
+    for (i in seq_along(toks)) {
+      val <- .ulam_eval_dim_expr(toks[[i]], resolved_dims)
+      if (is.null(val) || val < 1L) return(NULL)
+      out[[i]] <- val
+    }
+    out
+  }
+
+  # Extract top-level block bodies for `parameters`, `transformed parameters`, `generated quantities`.
+  block_pat <- "\\b(parameters|transformed\\s+parameters|generated\\s+quantities)\\s*\\{"
+  starts <- gregexpr(block_pat, cleaned, perl = TRUE)[[1L]]
+  if (length(starts) == 1L && starts[[1L]] == -1L) {
+    return(list())
+  }
+  mlens <- attr(starts, "match.length")
+  nc <- nchar(cleaned)
+  shapes <- list()
+
+  for (k in seq_along(starts)) {
+    pos <- starts[[k]] + mlens[[k]]
+    depth <- 1L
+    body_start <- pos
+    while (pos <= nc && depth > 0L) {
+      ch <- substr(cleaned, pos, pos)
+      if (identical(ch, "{")) {
+        depth <- depth + 1L
+      } else if (identical(ch, "}")) {
+        depth <- depth - 1L
+      }
+      pos <- pos + 1L
+    }
+    if (depth != 0L) next
+    block_body <- substr(cleaned, body_start, pos - 2L)
+
+    # Scan only top-level declarations (brace depth 0 inside the block).
+    chars <- strsplit(block_body, "", fixed = TRUE)[[1L]]
+    bdepth <- 0L
+    stmt_start <- 1L
+    stmts <- character(0L)
+    for (ci in seq_along(chars)) {
+      ch <- chars[[ci]]
+      if (identical(ch, "{")) {
+        bdepth <- bdepth + 1L
+      } else if (identical(ch, "}")) {
+        bdepth <- max(0L, bdepth - 1L)
+      } else if (identical(ch, ";") && bdepth == 0L) {
+        seg <- trimws(substr(block_body, stmt_start, ci - 1L))
+        if (nzchar(seg)) stmts <- c(stmts, seg)
+        stmt_start <- ci + 1L
+      }
+    }
+
+    for (st in stmts) {
+      # Strip initializer `= ...` outside `<...>` / `[...]` / `(...)` so constraints
+      # like `matrix<lower=0>[R, C] M` remain intact.
+      decl <- strip_initializer(st)
+      if (!nzchar(decl)) next
+
+      # Optional leading Stan 2.26+ `array[d1, d2, ...]` prefix.
+      arr_dims <- integer(0L)
+      am <- regmatches(decl, regexec("^array\\s*\\[([^\\]]+)\\]\\s*(.+)$", decl, perl = TRUE))[[1L]]
+      if (length(am) >= 3L) {
+        ad <- resolve_toks(am[[2L]])
+        if (is.null(ad)) next
+        arr_dims <- ad
+        decl <- trimws(am[[3L]])
+      }
+
+      # Match `<base>(<constraint>)?([type_dims])? <name>([legacy_arr_dims])?`
+      dm <- regmatches(
+        decl,
+        regexec(
+          "^([A-Za-z_][A-Za-z0-9_]*)\\s*(?:<[^>]*>)?\\s*(?:\\[([^\\]]+)\\])?\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(?:\\[([^\\]]+)\\])?$",
+          decl,
+          perl = TRUE
+        )
+      )[[1L]]
+      if (length(dm) < 4L) next
+
+      btype <- dm[[2L]]
+      tdim_str <- trimws(dm[[3L]])
+      vname <- dm[[4L]]
+      legacy_str <- trimws(dm[[5L]])
+
+      legacy_dims <- integer(0L)
+      if (nzchar(legacy_str)) {
+        ld <- resolve_toks(legacy_str)
+        if (is.null(ld)) next
+        legacy_dims <- ld
+      }
+
+      type_dims <- integer(0L)
+      if (btype %in% c("matrix", "cholesky_factor_cov")) {
+        if (!nzchar(tdim_str)) next
+        td <- resolve_toks(tdim_str)
+        if (is.null(td)) next
+        if (identical(btype, "cholesky_factor_cov") && length(td) == 1L) {
+          type_dims <- c(td[[1L]], td[[1L]])
+        } else {
+          type_dims <- td
+        }
+      } else if (btype %in% c("corr_matrix", "cov_matrix", "cholesky_factor_corr")) {
+        if (!nzchar(tdim_str)) next
+        td <- resolve_toks(tdim_str)
+        if (is.null(td) || length(td) != 1L) next
+        type_dims <- c(td[[1L]], td[[1L]])
+      } else if (btype %in% c("vector", "row_vector", "simplex", "ordered", "positive_ordered", "unit_vector")) {
+        if (!nzchar(tdim_str)) next
+        td <- resolve_toks(tdim_str)
+        if (is.null(td)) next
+        type_dims <- td
+      } else if (!(btype %in% c("real", "int"))) {
+        next
+      }
+
+      full_dims <- c(arr_dims, legacy_dims, type_dims)
+      if (length(full_dims) >= 2L) {
+        shapes[[vname]] <- full_dims
+      }
+    }
+  }
+
+  shapes
+}
+
+# Extract multi-dimensional variable shapes from `.num` source, `dim_sizes`,
+# and (as fallback for untyped `emit` / deterministic matrices) Stan `@model`.
+.num_extract_var_shapes <- function(num_source, dim_sizes = list(), stan_code = NULL, stan_data = NULL) {
   resolved_dims <- list()
-  for (entry in .num_split_top_commas(hdr$dim_block)) {
-    sz <- NULL
-    if (grepl("=", entry, fixed = TRUE)) {
-      sp <- strsplit(entry, "=", fixed = TRUE)[[1L]]
-      entry <- trimws(sp[[1L]])
-      sz <- suppressWarnings(as.integer(trimws(sp[[2L]])))
-    }
-    if (grepl(":", entry, fixed = TRUE)) {
-      entry <- trimws(strsplit(entry, ":", fixed = TRUE)[[1L]][[1L]])
-    }
-    if (startsWith(entry, "seq ")) {
-      entry <- trimws(substr(entry, 5L, nchar(entry)))
-    }
-    if (nzchar(entry) && !is.null(sz) && !is.na(sz)) {
-      resolved_dims[[entry]] <- sz
+  cleaned <- NULL
+  hdr <- NULL
+  if (is.character(num_source) && length(num_source) == 1L && nzchar(num_source)) {
+    cleaned <- gsub("//[^\n]*", "", num_source)
+    hdr <- tryCatch(.num_extract_model_header_r(cleaned), error = function(e) NULL)
+  }
+
+  if (!is.null(hdr)) {
+    for (entry in .num_split_top_commas(hdr$dim_block)) {
+      sz <- NULL
+      if (grepl("=", entry, fixed = TRUE)) {
+        sp <- strsplit(entry, "=", fixed = TRUE)[[1L]]
+        entry <- trimws(sp[[1L]])
+        sz <- suppressWarnings(as.integer(trimws(sp[[2L]])))
+      }
+      if (grepl(":", entry, fixed = TRUE)) {
+        entry <- trimws(strsplit(entry, ":", fixed = TRUE)[[1L]][[1L]])
+      }
+      if (startsWith(entry, "seq ")) {
+        entry <- trimws(substr(entry, 5L, nchar(entry)))
+      }
+      if (nzchar(entry) && !is.null(sz) && !is.na(sz)) {
+        resolved_dims[[entry]] <- sz
+      }
     }
   }
   if (is.list(dim_sizes)) {
@@ -679,27 +938,66 @@ numenomics_ulam_fit <- function(
       if (!is.na(val)) resolved_dims[[nm]] <- val
     }
   }
+  if (is.list(stan_data)) {
+    for (nm in names(stan_data)) {
+      v <- stan_data[[nm]]
+      if (!(nm %in% names(resolved_dims)) && is.numeric(v) && length(v) == 1L && is.finite(v) && v == floor(v)) {
+        resolved_dims[[nm]] <- as.integer(v)
+      }
+    }
+  }
 
   resolve_dim_vec <- function(dim_tokens) {
     out <- integer(length(dim_tokens))
     for (i in seq_along(dim_tokens)) {
-      tok <- trimws(dim_tokens[[i]])
-      if (tok %in% names(resolved_dims)) {
-        out[[i]] <- as.integer(resolved_dims[[tok]])
-      } else {
-        num <- suppressWarnings(as.integer(tok))
-        if (is.na(num)) return(NULL)
-        out[[i]] <- num
-      }
+      val <- .ulam_eval_dim_expr(trimws(dim_tokens[[i]]), resolved_dims)
+      if (is.null(val) || val < 1L) return(NULL)
+      out[[i]] <- val
     }
     out
   }
 
+  # Seed with Stan `@model` shapes so untyped `.num` `emit` / deterministic
+  # matrix quantities also get exact multi-dimensional Stan shapes.
+  shapes <- .stan_extract_var_shapes(stan_code, resolved_dims = resolved_dims)
+
+  if (is.null(hdr)) {
+    return(shapes)
+  }
+
   body_txt <- substr(cleaned, hdr$body_start, nchar(cleaned))
   lines <- strsplit(body_txt, "\n", fixed = TRUE)[[1L]]
-  shapes <- list()
   plate_dims <- character(0L)
   plate_vars <- character(0L)
+
+  parse_num_ty_dims <- function(ty_str) {
+    ty <- trimws(ty_str)
+    if (!nzchar(ty)) return(character(0L))
+    # Handles both plain (`real[R, C]`, `chol_cov[D]`, `chol_corr[K]`, `spd[K]`)
+    # and constrained (`lower(0)[R, C]`, `upper(1)[R, C]`, `interval(0, 1)[R, C]`) bases.
+    tm <- regmatches(
+      ty,
+      regexec("^([A-Za-z_][A-Za-z0-9_]*)(?:\\([^)]*\\))?\\s*\\[([^\\]]+)\\]$", ty, perl = TRUE)
+    )[[1L]]
+    if (length(tm) < 3L) return(character(0L))
+    tbase <- tm[[2L]]
+    tdims <- trimws(strsplit(tm[[3L]], ",", fixed = TRUE)[[1L]])
+    if (tbase %in% c("chol_corr", "chol_cov", "spd") && length(tdims) == 1L) {
+      return(c(tdims[[1L]], tdims[[1L]]))
+    }
+    tdims
+  }
+
+  collect_plate_dims <- function(idx_str) {
+    if (!nzchar(idx_str)) return(character(0L))
+    idxs <- trimws(strsplit(idx_str, ",", fixed = TRUE)[[1L]])
+    out <- character(0L)
+    for (ix in idxs) {
+      pos <- match(ix, plate_vars)
+      if (!is.na(pos)) out <- c(out, plate_dims[[pos]])
+    }
+    out
+  }
 
   for (ln in lines) {
     tln <- trimws(ln)
@@ -718,37 +1016,31 @@ numenomics_ulam_fit <- function(
       next
     }
 
-    # Typed sample declarations: `name[...]: base[D1, D2] ~ ...` or `name: chol_corr[K] ~ ...`
+    # Typed sample declarations: `name[...]: base[D1, D2] ~ ...`,
+    # `name: lower(0)[R, C] ~ ...`, `name: chol_cov[D] ~ ...`, etc.
     sm <- regmatches(
       tln,
       regexec("^([A-Za-z_][A-Za-z0-9_]*)(?:\\[([^\\]]+)\\])?\\s*(?::\\s*([^~]+))?\\s*~", tln, perl = TRUE)
     )[[1L]]
     if (length(sm) >= 2L && !startsWith(tln, "observe ")) {
       vname <- sm[[2L]]
-      idx_str <- sm[[3L]]
-      ty_str <- trimws(sm[[4L]])
-      vdims <- character(0L)
-      if (nzchar(idx_str)) {
-        idxs <- trimws(strsplit(idx_str, ",", fixed = TRUE)[[1L]])
-        for (ix in idxs) {
-          pos <- match(ix, plate_vars)
-          if (!is.na(pos)) {
-            vdims <- c(vdims, plate_dims[[pos]])
-          }
-        }
+      vdims <- c(collect_plate_dims(sm[[3L]]), parse_num_ty_dims(sm[[4L]]))
+      if (length(vdims) >= 2L) {
+        sh <- resolve_dim_vec(vdims)
+        if (!is.null(sh)) shapes[[vname]] <- sh
       }
-      if (nzchar(ty_str)) {
-        tm <- regmatches(ty_str, regexec("^([A-Za-z_][A-Za-z0-9_]*)\\s*\\[([^\\]]+)\\]$", ty_str, perl = TRUE))[[1L]]
-        if (length(tm) >= 3L) {
-          tbase <- tm[[2L]]
-          tdims <- trimws(strsplit(tm[[3L]], ",", fixed = TRUE)[[1L]])
-          if (tbase %in% c("chol_corr", "spd") && length(tdims) == 1L) {
-            vdims <- c(vdims, tdims[[1L]], tdims[[1L]])
-          } else {
-            vdims <- c(vdims, tdims)
-          }
-        }
-      }
+      next
+    }
+
+    # Typed or plated `emit` / deterministic bindings:
+    # `emit M[i, j] = ...`, `emit M: real[R, C] = ...`, `M[i, j] = ...`
+    bm <- regmatches(
+      tln,
+      regexec("^(?:emit\\s+)?([A-Za-z_][A-Za-z0-9_]*)(?:\\[([^\\]]+)\\])?\\s*(?::\\s*([^=]+))?\\s*=", tln, perl = TRUE)
+    )[[1L]]
+    if (length(bm) >= 2L) {
+      vname <- bm[[2L]]
+      vdims <- c(collect_plate_dims(bm[[3L]]), parse_num_ty_dims(bm[[4L]]))
       if (length(vdims) >= 2L) {
         sh <- resolve_dim_vec(vdims)
         if (!is.null(sh)) shapes[[vname]] <- sh
@@ -764,7 +1056,7 @@ numenomics_ulam_fit <- function(
 # indices (`a[0]`, `log_lik[0]`) to Stan 1-based indices (`a[1]`, `log_lik[1]`),
 # and reshapes multi-dimensional arrays from `.num` row-major flat order into
 # Stan column-major `fnames_oi` order (`B[1,1], B[2,1], ..., B[1,2], B[2,2]`).
-.numfit_to_stan_draws_array <- function(fit, stan_code = NULL) {
+.numfit_to_stan_draws_array <- function(fit, stan_code = NULL, stan_data = NULL) {
   draws <- as_draws_array.numfit(fit)
   raw_arr <- as.array(draws)
   raw_names <- dimnames(raw_arr)[[3L]]
@@ -773,7 +1065,12 @@ numenomics_ulam_fit <- function(
     return(draws)
   }
 
-  shapes <- .num_extract_var_shapes(fit$num_source, fit$dim_sizes %||% list())
+  shapes <- .num_extract_var_shapes(
+    fit$num_source,
+    dim_sizes = fit$dim_sizes %||% list(),
+    stan_code = stan_code,
+    stan_data = stan_data
+  )
 
   is_idx <- grepl("^[^\\[]+\\[[0-9]+\\]$", raw_names, perl = TRUE)
   bases <- raw_names
