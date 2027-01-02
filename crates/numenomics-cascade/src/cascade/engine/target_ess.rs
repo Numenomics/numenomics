@@ -561,10 +561,7 @@ fn unpack_mams_draws(out: &MamsChainOutput, dim: usize) -> Vec<Vec<f64>> {
 /// `numenomics_algo::mams` (`1` initial attempt + up to `32` jittered fallback attempts).
 const MAX_FROZEN_INIT_EVALS_PER_LANE: u64 = 33;
 
-fn frozen_metric_center_and_scales(
-    warm_states: &[MamsLockstep4WarmupState],
-    dim: usize,
-) -> (Vec<f64>, Vec<Vec<f64>>) {
+fn frozen_warmup_center(warm_states: &[MamsLockstep4WarmupState], dim: usize) -> Vec<f64> {
     // Compute the pooled location strictly from `warmup_mean` (frozen during the slow metric
     // window alongside `metric`), NEVER reading `warm_states[*].thetas` (the terminal Phase-1a
     // positions launched by Phase-1b).
@@ -589,58 +586,17 @@ fn frozen_metric_center_and_scales(
             };
         }
     }
-    let scales = warm_states
-        .iter()
-        .map(|st| {
-            let diag = st.metric.diag_scales();
-            (0..dim)
-                .map(|j| {
-                    let s = diag.get(j).copied().unwrap_or(1.0);
-                    if s.is_finite() && s > 0.0 {
-                        s.clamp(1e-3, 1e3)
-                    } else {
-                        1.0
-                    }
-                })
-                .collect()
-        })
-        .collect();
-    (center, scales)
+    center
 }
 
-fn dispersed_superchain_starts_scaled(
-    dim: usize,
-    k_superchains: usize,
-    center: &[f64],
-    scales: &[Vec<f64>],
-    seed: u64,
-) -> Vec<[Vec<f64>; 4]> {
-    // Antithetic overdispersed superchain starts centered at `center` and scaled by frozen
-    // Phase-1a metric diagonal scales (never reading `warm_states[*].thetas`, which are the
-    // Phase-1b pilot starting states).
-    let mut unit_anchors: Vec<Vec<f64>> = Vec::with_capacity(k_superchains);
-    for k in 0..k_superchains {
-        if k % 2 == 1 {
-            let prev = &unit_anchors[k - 1];
-            unit_anchors.push(prev.iter().map(|&v| -v).collect());
-        } else {
-            let mut anchor_rng = Substream::new(seed, PhaseDomain::Pilot, (k / 2) as u32, 0xA100);
-            unit_anchors.push((0..dim).map(|_| 2.0 * anchor_rng.normal_f64()).collect());
+fn cap_l2_norm(v: &mut [f64], max_norm: f64) {
+    let norm_sq: f64 = v.iter().map(|&x| x * x).sum();
+    if norm_sq > max_norm * max_norm {
+        let scale = max_norm / norm_sq.sqrt();
+        for x in v.iter_mut() {
+            *x *= scale;
         }
     }
-    (0..k_superchains)
-        .map(|k| {
-            let anchor = &unit_anchors[k];
-            let sc = &scales[k];
-            core::array::from_fn(|w| {
-                let mut lane_rng =
-                    Substream::new(seed, PhaseDomain::Pilot, (4 * k + w) as u32, 0xA200);
-                (0..dim)
-                    .map(|j| center[j] + sc[j] * (anchor[j] + 0.15 * lane_rng.normal_f64()))
-                    .collect()
-            })
-        })
-        .collect()
 }
 
 fn phase2_fresh_superchain_starts(
@@ -649,14 +605,87 @@ fn phase2_fresh_superchain_starts(
     warm_states: &[MamsLockstep4WarmupState],
     seed: u64,
 ) -> Vec<[Vec<f64>; 4]> {
-    let (center, scales) = frozen_metric_center_and_scales(warm_states, dim);
-    dispersed_superchain_starts_scaled(dim, k_superchains, &center, &scales, seed)
+    // Antithetic typical-set superchain starts centered strictly at the slow-window `warmup_mean`
+    // and perturbed in **metric-whitened coordinates** via `LowRankDiagMetric::apply_whiten_forward`
+    // (`S = M^{-1/2}`, respecting dense/block/plate/low-rank correlation structure), NEVER reading
+    // `warm_states[*].thetas` (the Phase-1b pilot starting states).
+    //
+    // Using typical-set whitened radius (`0.75 * N(0, I_d)` capped at `1.25 * sqrt(d)` plus
+    // `0.15 * N(0, I_d)` intra-superchain jitter capped at `0.5 * sqrt(d)`) keeps frozen-step-size
+    // MAMS chains on the correlated posterior typical set across all seeds and CPU FP roundings.
+    let center = frozen_warmup_center(warm_states, dim);
+    let sqrt_d = (dim.max(1) as f64).sqrt();
+    let max_anchor_norm = 1.25 * sqrt_d;
+    let max_lane_norm = 0.5 * sqrt_d;
+
+    let mut whitened_anchors: Vec<Vec<f64>> = Vec::with_capacity(k_superchains);
+    for k in 0..k_superchains {
+        if k % 2 == 1 {
+            let prev = &whitened_anchors[k - 1];
+            whitened_anchors.push(prev.iter().map(|&v| -v).collect());
+        } else {
+            let mut anchor_rng = Substream::new(seed, PhaseDomain::Pilot, (k / 2) as u32, 0xA100);
+            let mut a: Vec<f64> = (0..dim).map(|_| 0.75 * anchor_rng.normal_f64()).collect();
+            cap_l2_norm(&mut a, max_anchor_norm);
+            whitened_anchors.push(a);
+        }
+    }
+    let mut z_lane = vec![0.0_f64; dim];
+    let mut delta = vec![0.0_f64; dim];
+    (0..k_superchains)
+        .map(|k| {
+            let anchor = &whitened_anchors[k];
+            let metric = &warm_states[k].metric;
+            core::array::from_fn(|w| {
+                let mut lane_rng =
+                    Substream::new(seed, PhaseDomain::Pilot, (4 * k + w) as u32, 0xA200);
+                for slot in &mut z_lane {
+                    *slot = 0.15 * lane_rng.normal_f64();
+                }
+                cap_l2_norm(&mut z_lane, max_lane_norm);
+                for (z, &a) in z_lane.iter_mut().zip(anchor) {
+                    *z += a;
+                }
+                metric.apply_whiten_forward(&z_lane, &mut delta);
+                (0..dim)
+                    .map(|j| {
+                        let c = center[j];
+                        let dj = delta[j];
+                        if dj.is_finite() { c + dj } else { c }
+                    })
+                    .collect()
+            })
+        })
+        .collect()
 }
 
 fn dispersed_superchain_starts(dim: usize, k_superchains: usize, seed: u64) -> Vec<[Vec<f64>; 4]> {
-    let zero_center = vec![0.0_f64; dim];
-    let unit_scales = vec![vec![1.0_f64; dim]; k_superchains];
-    dispersed_superchain_starts_scaled(dim, k_superchains, &zero_center, &unit_scales, seed)
+    // Margossian et al. (2024): initialize each superchain `k` around a distinct overdispersed
+    // anchor with antithetic pairing `(2p, 2p+1)` at scale `2.0` and tight intra-superchain
+    // perturbation `0.15 * eps_{k,w}` so `B_super` genuinely tests convergence across opposite
+    // regions of state space and detects multimodal trapping during Phase-1 warmup.
+    let mut anchors: Vec<Vec<f64>> = Vec::with_capacity(k_superchains);
+    for k in 0..k_superchains {
+        if k % 2 == 1 {
+            let prev = &anchors[k - 1];
+            anchors.push(prev.iter().map(|&v| -v).collect());
+        } else {
+            let mut anchor_rng = Substream::new(seed, PhaseDomain::Pilot, (k / 2) as u32, 0xA100);
+            anchors.push((0..dim).map(|_| 2.0 * anchor_rng.normal_f64()).collect());
+        }
+    }
+    (0..k_superchains)
+        .map(|k| {
+            let anchor = &anchors[k];
+            core::array::from_fn(|w| {
+                let mut lane_rng =
+                    Substream::new(seed, PhaseDomain::Pilot, (4 * k + w) as u32, 0xA200);
+                (0..dim)
+                    .map(|j| anchor[j] + 0.15 * lane_rng.normal_f64())
+                    .collect()
+            })
+        })
+        .collect()
 }
 
 fn certify_compiled_for_lockstep<'a>(
@@ -3421,6 +3450,58 @@ mod tests {
             assert!(
                 (mean - 5.0).abs() < 0.15,
                 "shifted coord {j}: expected mean ~5.0, got {mean}"
+            );
+        }
+    }
+
+    #[test]
+    fn lockstep_phase2_whitened_fresh_starts_converge_on_correlated_6d_ridge() {
+        // Strongly correlated 6-D ridge posterior (`x_j - 0.9 * x_{j-1} ~ N(0, 0.2^2)`): verify
+        // whitened `apply_whiten_forward` fresh starts mix cleanly across multiple seeds without
+        // falling off the correlated ridge (`min_ess >= 400`, `nested_rhat <= 1.01`).
+        let mut g_corr = FactorGraph::new();
+        let x = g_corr
+            .add_block("x", VarType::Continuous, &[6], false)
+            .unwrap();
+        g_corr
+            .add_factor(
+                "c0",
+                FactorKind::Normal,
+                &[g_corr.var(x, 0), Expr::c(0.0), Expr::c(1.0)],
+            )
+            .unwrap();
+        for j in 1..6 {
+            let mu_j = Expr::c(0.9) * g_corr.var(x, j - 1);
+            g_corr
+                .add_factor(
+                    format!("c{j}"),
+                    FactorKind::Normal,
+                    &[g_corr.var(x, j), mu_j, Expr::c(0.2)],
+                )
+                .unwrap();
+        }
+        let gt_corr = GraphTarget::new(Arc::new(g_corr));
+        for &corr_seed in &[17_u64, 77, 131] {
+            let cfg_corr = CascadeConfig {
+                n_chains: 8,
+                seed: corr_seed,
+                target_ess: Some(TargetEssConfig {
+                    target_ess: 400,
+                    topology: TargetEssTopologyPreference::LockstepW4Mams,
+                    extension_mode: TargetEssExtensionMode::DiscardAndDouble,
+                    n_superchains: Some(2),
+                    force_avx2_eligible: true,
+                    ..TargetEssConfig::default()
+                }),
+                ..CascadeConfig::default()
+            };
+            let out_corr = run_cascade(&gt_corr, &cfg_corr);
+            assert!(!out_corr.abstained);
+            let r_corr = out_corr.diagnostics.target_ess_receipt.as_ref().unwrap();
+            assert!(r_corr.gate_passed);
+            assert!(
+                r_corr.target_reached,
+                "correlated 6-D ridge (seed={corr_seed}) must reach target_ess=400: {r_corr:?}"
             );
         }
     }

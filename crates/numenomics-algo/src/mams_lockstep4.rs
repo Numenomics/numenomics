@@ -1430,7 +1430,9 @@ fn run_mams_lockstep4_warmup_internal<E: Batch4GradEvaluator>(
                         SlowWindowAction::None => {}
                         SlowWindowAction::RefreshKeep => {
                             let old_log_det = metrics[0].log_det_inv_mass();
-                            warmup_mean.copy_from_slice(adapter_shared.pos_mean());
+                            if adapter_shared.pos_count() > 0 {
+                                warmup_mean.copy_from_slice(adapter_shared.pos_mean());
+                            }
                             adapter_shared.write_fisher_inv_mass(&mut shared_inv_mass);
                             let shared_metric = LowRankDiagMetric::fit_from_history(
                                 adapter_shared.pos_hist(),
@@ -1456,7 +1458,9 @@ fn run_mams_lockstep4_warmup_internal<E: Batch4GradEvaluator>(
                         }
                         SlowWindowAction::InstallAndReset => {
                             let old_log_det = metrics[0].log_det_inv_mass();
-                            warmup_mean.copy_from_slice(adapter_shared.pos_mean());
+                            if adapter_shared.pos_count() > 0 {
+                                warmup_mean.copy_from_slice(adapter_shared.pos_mean());
+                            }
                             adapter_shared.write_fisher_inv_mass(&mut shared_inv_mass);
                             let shared_metric = LowRankDiagMetric::fit_from_history(
                                 adapter_shared.pos_hist(),
