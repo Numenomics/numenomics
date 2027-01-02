@@ -15,6 +15,7 @@ mod help;
 pub mod mcp;
 pub mod plan_emit;
 mod sbc_cache;
+pub mod sbi;
 pub mod tabular_io;
 
 pub use bench::BenchArgs;
@@ -22,6 +23,7 @@ pub use plan_emit::{
     PlanEmitOptions, PlanOutputFormat, emit_contract_program, emit_declarative_plan,
     emit_rewrite_pair,
 };
+pub use sbi::{SbiAction, SbiArgs};
 pub use tabular_io::{
     DataFileKind, LoadedModelData, detect_data_file_kind, load_model_data_file,
     load_model_data_with_encodings, load_predict_data_file, load_table_file,
@@ -111,6 +113,8 @@ pub enum Command {
     Bisect(BisectArgs),
     /// Translate Stan or `brms` source to `.num`.
     ImportStan(ImportStanArgs),
+    /// Run simulation-based and amortized inference (`fit`, `verify`, `sample`, `log-prob`, `compare`, `diagnose`).
+    Sbi(SbiArgs),
     /// Run the JSON-RPC 2.0 MCP server on stdin/stdout.
     Mcp,
     /// Display help for all commands.
@@ -514,6 +518,7 @@ fn execute(command: Command, stdin_text: Option<&str>) -> Result<String, String>
         Command::Sbc(a) => cmd_sbc(&a),
         Command::Audit(a) => cmd_audit(&a),
         Command::Bisect(a) => cmd_bisect(&a),
+        Command::Sbi(a) => sbi::cmd_sbi(&a),
         Command::Mcp => mcp::serve_mcp_stdio().map(|()| String::new()),
         Command::ImportStan(a) => cmd_import_stan(&a),
         Command::Help => Ok(help::overview()),
@@ -552,6 +557,7 @@ pub fn parse_command(args: &[String]) -> Result<Command, String> {
         "sbc" => Ok(Command::Sbc(parse_sbc(rest)?)),
         "audit" => Ok(Command::Audit(parse_audit(rest)?)),
         "bisect" => Ok(Command::Bisect(parse_bisect(rest)?)),
+        "sbi" => Ok(Command::Sbi(sbi::parse_sbi(rest)?)),
         "import-stan" => Ok(Command::ImportStan(parse_import_stan(rest)?)),
         "mcp" => {
             if let Some(extra) = rest.first() {

@@ -1045,6 +1045,7 @@ dependencies = [
  "numenomics-model",
  "numenomics-passes",
  "numenomics-ref",
+ "numenomics-sbi",
  "numenomics-stan-import",
  "numenomics-syntax",
  "parquet",

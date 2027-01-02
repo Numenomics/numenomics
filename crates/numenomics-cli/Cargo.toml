@@ -33,6 +33,7 @@ numenomics-lower = { version = "0.10.0", path = "../numenomics-lower" }
 numenomics-model = { version = "0.10.0", path = "../numenomics-model" }
 numenomics-passes = { version = "0.10.0", path = "../numenomics-passes" }
 numenomics-ref = { version = "0.10.0", path = "../numenomics-ref" }
+numenomics-sbi = { version = "0.10.0", path = "../numenomics-sbi" }
 numenomics-stan-import = { version = "0.10.0", path = "../numenomics-stan-import" }
 numenomics-syntax = { version = "0.10.0", path = "../numenomics-syntax" }
 parquet = { version = "54", default-features = false, features = ["snap", "flate2", "zstd"] }
