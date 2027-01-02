@@ -22,6 +22,7 @@
 )]
 
 use core::f64::consts::PI;
+use std::borrow::Cow;
 
 use numenomics_core::rng::Substream;
 use numenomics_core::special::log_sum_exp;
@@ -263,8 +264,8 @@ impl ArBarLomaxHead {
     #[must_use]
     pub const fn non_fm_policy_descriptor(&self) -> SbiNonFmPolicyV1 {
         SbiNonFmPolicyV1 {
-            schema: SBI_POLICY_SCHEMA_V1,
-            kind: "non_fm",
+            schema: Cow::Borrowed(SBI_POLICY_SCHEMA_V1),
+            kind: Cow::Borrowed("non_fm"),
             method: NonFmMethodKind::ArRiemannBarLomax,
             claimed_capability: PolicyCapabilityKind::NormalizedPosterior,
             base_head_normalized: true,

@@ -17,8 +17,10 @@
     clippy::similar_names
 )]
 
+use std::borrow::Cow;
+
 use numenomics_core::rng::Substream;
-use numenomics_core::special::{sigmoid, softplus};
+use numenomics_core::special::sigmoid;
 use serde::{Deserialize, Serialize};
 
 use crate::SbiError;
@@ -41,9 +43,18 @@ pub const HYBRID_RATIO_MAX_BASE_KL_X100: u32 = 200;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyViolation {
     /// Machine-readable Lean/Rust contract error code (e.g. `ESCALATION_ACCEPT_ON_OOD`).
-    pub code: &'static str,
+    pub code: Cow<'static, str>,
     /// Human-readable explanation.
     pub detail: String,
+}
+
+impl PolicyViolation {
+    fn new(code: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            code: Cow::Borrowed(code),
+            detail: detail.into(),
+        }
+    }
 }
 
 /// Non-flow-matching SBI method family (`SbiSpinorNonFmRef.NonFmMethod`).
@@ -80,8 +91,8 @@ impl From<ArtifactCapability> for PolicyCapabilityKind {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SbiNonFmPolicyV1 {
-    pub schema: &'static str,
-    pub kind: &'static str,
+    pub schema: Cow<'static, str>,
+    pub kind: Cow<'static, str>,
     pub method: NonFmMethodKind,
     pub claimed_capability: PolicyCapabilityKind,
     pub base_head_normalized: bool,
@@ -95,89 +106,93 @@ pub struct SbiNonFmPolicyV1 {
 #[must_use]
 pub fn verify_non_fm_policy(policy: &SbiNonFmPolicyV1) -> Vec<PolicyViolation> {
     let mut violations = Vec::new();
-    if policy.schema != SBI_POLICY_SCHEMA_V1 {
-        violations.push(PolicyViolation {
-            code: "POLICY_INVALID_SCHEMA",
-            detail: format!(
+    if policy.schema.as_ref() != SBI_POLICY_SCHEMA_V1 {
+        violations.push(PolicyViolation::new(
+            "POLICY_INVALID_SCHEMA",
+            format!(
                 "expected schema '{SBI_POLICY_SCHEMA_V1}', got '{}'",
                 policy.schema
             ),
-        });
+        ));
     }
-    if policy.kind != "non_fm" {
-        violations.push(PolicyViolation {
-            code: "POLICY_INVALID_KIND",
-            detail: format!("expected kind 'non_fm', got '{}'", policy.kind),
-        });
+    if policy.kind.as_ref() != "non_fm" {
+        violations.push(PolicyViolation::new(
+            "POLICY_INVALID_KIND",
+            format!("expected kind 'non_fm', got '{}'", policy.kind),
+        ));
     }
     match policy.method {
         NonFmMethodKind::SelfConsistencyFlow => {
             if policy.claimed_capability == PolicyCapabilityKind::NormalizedPosterior
                 && !policy.base_head_normalized
             {
-                violations.push(PolicyViolation {
-                    code: "NONFM_SC_BASE_NOT_NORMALIZED",
-                    detail: "self_consistency_flow claiming normalized_posterior requires base_head_normalized=true"
-                        .to_owned(),
-                });
+                violations.push(PolicyViolation::new(
+                    "NONFM_SC_BASE_NOT_NORMALIZED",
+                    "self_consistency_flow claiming normalized_posterior requires base_head_normalized=true",
+                ));
             }
         }
         NonFmMethodKind::ArRiemannBarLomax => {
             if policy.claimed_capability == PolicyCapabilityKind::NormalizedPosterior
                 && !policy.base_head_normalized
             {
-                violations.push(PolicyViolation {
-                    code: "NONFM_AR_BAR_HEAD_NOT_NORMALIZED",
-                    detail: "ar_riemann_bar_lomax claiming normalized_posterior requires base_head_normalized=true"
-                        .to_owned(),
-                });
+                violations.push(PolicyViolation::new(
+                    "NONFM_AR_BAR_HEAD_NOT_NORMALIZED",
+                    "ar_riemann_bar_lomax claiming normalized_posterior requires base_head_normalized=true",
+                ));
             }
         }
         NonFmMethodKind::HybridFlowRatioPsis => {
             if policy.claimed_capability == PolicyCapabilityKind::NormalizedPosterior {
-                violations.push(PolicyViolation {
-                    code: "NONFM_HYBRID_RATIO_CLAIMS_NORMALIZED",
-                    detail: "hybrid_flow_ratio_psis must not claim normalized_posterior".to_owned(),
-                });
+                violations.push(PolicyViolation::new(
+                    "NONFM_HYBRID_RATIO_CLAIMS_NORMALIZED",
+                    "hybrid_flow_ratio_psis must not claim normalized_posterior",
+                ));
             }
             if !policy.psis_gate_enabled {
-                violations.push(PolicyViolation {
-                    code: "NONFM_HYBRID_RATIO_MISSING_PSIS_GATE",
-                    detail: "hybrid_flow_ratio_psis requires psis_gate_enabled=true".to_owned(),
-                });
+                violations.push(PolicyViolation::new(
+                    "NONFM_HYBRID_RATIO_MISSING_PSIS_GATE",
+                    "hybrid_flow_ratio_psis requires psis_gate_enabled=true",
+                ));
             }
             if policy.base_kl_nats_x100 > policy.max_hybrid_kl_nats_x100 {
-                violations.push(PolicyViolation {
-                    code: "NONFM_HYBRID_RATIO_HIGH_BASE_KL",
-                    detail: format!(
+                violations.push(PolicyViolation::new(
+                    "NONFM_HYBRID_RATIO_HIGH_BASE_KL",
+                    format!(
                         "base_kl_nats_x100={} exceeds max_hybrid_kl_nats_x100={}",
                         policy.base_kl_nats_x100, policy.max_hybrid_kl_nats_x100
                     ),
-                });
+                ));
             }
         }
-        NonFmMethodKind::ConditionalMeanFlow | NonFmMethodKind::CompositionalScoreSmc => {
+        NonFmMethodKind::ConditionalMeanFlow => {
             if policy.claimed_capability != PolicyCapabilityKind::PosteriorSampler {
-                violations.push(PolicyViolation {
-                    code: "NONFM_SAMPLER_ONLY_CLAIMS_DENSITY",
-                    detail: "conditional_mean_flow and compositional_score_smc must claim posterior_sampler"
-                        .to_owned(),
-                });
+                violations.push(PolicyViolation::new(
+                    "NONFM_CMF_MUST_BE_SAMPLER",
+                    "conditional_mean_flow must claim posterior_sampler",
+                ));
+            }
+        }
+        NonFmMethodKind::CompositionalScoreSmc => {
+            if policy.claimed_capability != PolicyCapabilityKind::PosteriorSampler {
+                violations.push(PolicyViolation::new(
+                    "NONFM_CSM_MUST_BE_SAMPLER",
+                    "compositional_score_smc must claim posterior_sampler",
+                ));
             }
         }
         NonFmMethodKind::RawEqmNonUnitSchedule => {
             if policy.claimed_capability != PolicyCapabilityKind::PosteriorSampler {
-                violations.push(PolicyViolation {
-                    code: "NONFM_SAMPLER_ONLY_CLAIMS_DENSITY",
-                    detail: "raw_eqm_non_unit_schedule must claim posterior_sampler".to_owned(),
-                });
+                violations.push(PolicyViolation::new(
+                    "NONFM_EQM_MUST_BE_SAMPLER",
+                    "raw_eqm_non_unit_schedule must claim posterior_sampler",
+                ));
             }
             if policy.target_is_multimodal_bayesian {
-                violations.push(PolicyViolation {
-                    code: "NONFM_RAW_EQM_FORBIDDEN_ON_MULTIMODAL_BAYESIAN",
-                    detail: "raw_eqm_non_unit_schedule is forbidden on multimodal Bayesian targets"
-                        .to_owned(),
-                });
+                violations.push(PolicyViolation::new(
+                    "NONFM_RAW_EQM_FORBIDDEN_ON_MULTIMODAL_BAYESIAN",
+                    "raw_eqm_non_unit_schedule is forbidden on multimodal Bayesian targets",
+                ));
             }
         }
     }
@@ -199,8 +214,8 @@ pub enum EscalationRouteKind {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SbiEscalationPolicyV1 {
-    pub schema: &'static str,
-    pub kind: &'static str,
+    pub schema: Cow<'static, str>,
+    pub kind: Cow<'static, str>,
     pub ood_rejected: bool,
     pub psis_k_hat_x100: u32,
     pub has_explicit_likelihood: bool,
@@ -218,105 +233,102 @@ pub struct SbiEscalationPolicyV1 {
 #[must_use]
 pub fn verify_escalation_policy(policy: &SbiEscalationPolicyV1) -> Vec<PolicyViolation> {
     let mut violations = Vec::new();
-    if policy.schema != SBI_POLICY_SCHEMA_V1 {
-        violations.push(PolicyViolation {
-            code: "POLICY_INVALID_SCHEMA",
-            detail: format!(
+    if policy.schema.as_ref() != SBI_POLICY_SCHEMA_V1 {
+        violations.push(PolicyViolation::new(
+            "POLICY_INVALID_SCHEMA",
+            format!(
                 "expected schema '{SBI_POLICY_SCHEMA_V1}', got '{}'",
                 policy.schema
             ),
-        });
+        ));
     }
-    if policy.kind != "escalation" {
-        violations.push(PolicyViolation {
-            code: "POLICY_INVALID_KIND",
-            detail: format!("expected kind 'escalation', got '{}'", policy.kind),
-        });
+    if policy.kind.as_ref() != "escalation" {
+        violations.push(PolicyViolation::new(
+            "POLICY_INVALID_KIND",
+            format!("expected kind 'escalation', got '{}'", policy.kind),
+        ));
     }
     match policy.route {
         EscalationRouteKind::AcceptAmortized => {
             if policy.ood_rejected {
-                violations.push(PolicyViolation {
-                    code: "ESCALATION_ACCEPT_ON_OOD",
-                    detail: "cannot accept_amortized when ood_rejected=true".to_owned(),
-                });
+                violations.push(PolicyViolation::new(
+                    "ESCALATION_ACCEPT_ON_OOD",
+                    "cannot accept_amortized when ood_rejected=true",
+                ));
             }
             if policy.has_explicit_likelihood && policy.psis_k_hat_x100 > PSIS_KHAT_ADMIT_MAX_X100 {
-                violations.push(PolicyViolation {
-                    code: "ESCALATION_ACCEPT_HIGH_KHAT",
-                    detail: format!(
+                violations.push(PolicyViolation::new(
+                    "ESCALATION_ACCEPT_HIGH_KHAT",
+                    format!(
                         "accept_amortized requires psis_k_hat_x100 <= {PSIS_KHAT_ADMIT_MAX_X100}, got {}",
                         policy.psis_k_hat_x100
                     ),
-                });
+                ));
             }
         }
         EscalationRouteKind::PsisReweight => {
             if !policy.has_explicit_likelihood {
-                violations.push(PolicyViolation {
-                    code: "ESCALATION_PSIS_REQUIRES_LIKELIHOOD",
-                    detail: "psis_reweight requires has_explicit_likelihood=true".to_owned(),
-                });
+                violations.push(PolicyViolation::new(
+                    "ESCALATION_PSIS_REQUIRES_LIKELIHOOD",
+                    "psis_reweight requires has_explicit_likelihood=true",
+                ));
             }
             if policy.ood_rejected {
-                violations.push(PolicyViolation {
-                    code: "ESCALATION_PSIS_ON_OOD",
-                    detail: "cannot psis_reweight when ood_rejected=true".to_owned(),
-                });
+                violations.push(PolicyViolation::new(
+                    "ESCALATION_PSIS_ON_OOD",
+                    "cannot psis_reweight when ood_rejected=true",
+                ));
             }
             if policy.psis_k_hat_x100 > PSIS_KHAT_CAUTION_MAX_X100 {
-                violations.push(PolicyViolation {
-                    code: "ESCALATION_PSIS_KHAT_EXCEEDS_70",
-                    detail: format!(
+                violations.push(PolicyViolation::new(
+                    "ESCALATION_PSIS_KHAT_EXCEEDS_70",
+                    format!(
                         "psis_reweight requires psis_k_hat_x100 <= {PSIS_KHAT_CAUTION_MAX_X100}, got {}",
                         policy.psis_k_hat_x100
                     ),
-                });
+                ));
             }
         }
         EscalationRouteKind::EscalateMcmcSmc => {
             if !policy.has_explicit_likelihood {
-                violations.push(PolicyViolation {
-                    code: "ESCALATION_MCMC_REQUIRES_LIKELIHOOD",
-                    detail: "escalate_mcmc_smc requires has_explicit_likelihood=true".to_owned(),
-                });
+                violations.push(PolicyViolation::new(
+                    "ESCALATION_MCMC_REQUIRES_LIKELIHOOD",
+                    "escalate_mcmc_smc requires has_explicit_likelihood=true",
+                ));
             }
             if !policy.transport_frozen_before_sampling {
-                violations.push(PolicyViolation {
-                    code: "ESCALATION_MCMC_UNFROZEN_TRANSPORT",
-                    detail: "escalate_mcmc_smc requires transport_frozen_before_sampling=true"
-                        .to_owned(),
-                });
+                violations.push(PolicyViolation::new(
+                    "ESCALATION_MCMC_UNFROZEN_TRANSPORT",
+                    "escalate_mcmc_smc requires transport_frozen_before_sampling=true",
+                ));
             }
             if !policy.bridge_cross_fitted {
-                violations.push(PolicyViolation {
-                    code: "ESCALATION_BRIDGE_NOT_CROSS_FITTED",
-                    detail: "escalate_mcmc_smc requires bridge_cross_fitted=true".to_owned(),
-                });
+                violations.push(PolicyViolation::new(
+                    "ESCALATION_BRIDGE_NOT_CROSS_FITTED",
+                    "escalate_mcmc_smc requires bridge_cross_fitted=true",
+                ));
             }
             if policy.target_is_heavy_tailed && !policy.base_is_heavy_tailed {
-                violations.push(PolicyViolation {
-                    code: "ESCALATION_LIPSCHITZ_BARRIER_LIGHT_BASE",
-                    detail: "heavy-tailed target requires heavy-tailed preconditioning base"
-                        .to_owned(),
-                });
+                violations.push(PolicyViolation::new(
+                    "ESCALATION_LIPSCHITZ_BARRIER_LIGHT_BASE",
+                    "heavy-tailed target requires heavy-tailed preconditioning base",
+                ));
             }
         }
         EscalationRouteKind::TsnpeDefensiveRound => {
             if policy.tsnpe_defensive_beta_x100 == 0 {
-                violations.push(PolicyViolation {
-                    code: "ESCALATION_TSNPE_ZERO_DEFENSIVE_BETA",
-                    detail: "tsnpe_defensive_round requires 1 <= tsnpe_defensive_beta_x100 <= 100"
-                        .to_owned(),
-                });
+                violations.push(PolicyViolation::new(
+                    "ESCALATION_TSNPE_ZERO_DEFENSIVE_BETA",
+                    "tsnpe_defensive_round requires 1 <= tsnpe_defensive_beta_x100 <= 100",
+                ));
             } else if policy.tsnpe_defensive_beta_x100 > 100 {
-                violations.push(PolicyViolation {
-                    code: "ESCALATION_TSNPE_BETA_OVER_100",
-                    detail: format!(
+                violations.push(PolicyViolation::new(
+                    "ESCALATION_TSNPE_BETA_OVER_100",
+                    format!(
                         "tsnpe_defensive_beta_x100={} exceeds 100",
                         policy.tsnpe_defensive_beta_x100
                     ),
-                });
+                ));
             }
         }
     }
@@ -347,15 +359,31 @@ pub struct EscalationInputs {
     pub require_exact_asymptotics: bool,
 }
 
+/// Conservative fixed-point x100 upper-bound quantization avoiding binary-float `+1` overshoot
+/// on exact hundredths (e.g. `0.07`, `0.14`, `0.28`, `0.55`, `0.56`).
+#[inline]
+fn quantize_nonneg_x100_ceil(val: f64, cap: u32) -> u32 {
+    if val <= 0.0 {
+        0
+    } else {
+        (val * 100.0 - 1e-9).ceil().clamp(0.0, f64::from(cap)) as u32
+    }
+}
+
+/// Conservative fixed-point x100 lower-bound quantization avoiding binary-float `-1` undershoot
+/// on exact hundredths.
+#[inline]
+fn quantize_nonneg_x100_floor(val: f64, cap: u32) -> u32 {
+    if val <= 0.0 {
+        0
+    } else {
+        (val * 100.0 + 1e-9).floor().clamp(0.0, f64::from(cap)) as u32
+    }
+}
+
 fn quantize_k_hat_x100(k_hat: Option<f64>, has_explicit_likelihood: bool) -> u32 {
     match k_hat {
-        Some(k) if k.is_finite() => {
-            if k <= 0.0 {
-                0
-            } else {
-                (k * 100.0).ceil().min(10_000.0) as u32
-            }
-        }
+        Some(k) if k.is_finite() => quantize_nonneg_x100_ceil(k, 10_000),
         // Missing or non-finite k_hat on an explicit-likelihood model fails closed (> 70).
         _ if has_explicit_likelihood => 10_000,
         _ => 0,
@@ -403,8 +431,8 @@ pub fn decide_escalation_route(
     };
 
     let policy = SbiEscalationPolicyV1 {
-        schema: SBI_POLICY_SCHEMA_V1,
-        kind: "escalation",
+        schema: Cow::Borrowed(SBI_POLICY_SCHEMA_V1),
+        kind: Cow::Borrowed("escalation"),
         ood_rejected: inputs.ood_rejected,
         psis_k_hat_x100: k_hat_x100,
         has_explicit_likelihood: inputs.has_explicit_likelihood,
@@ -418,7 +446,7 @@ pub fn decide_escalation_route(
 
     let violations = verify_escalation_policy(&policy);
     if !violations.is_empty() {
-        let codes: Vec<&str> = violations.iter().map(|v| v.code).collect();
+        let codes: Vec<&str> = violations.iter().map(|v| v.code.as_ref()).collect();
         return Err(SbiError::InvalidConfig {
             detail: format!(
                 "escalation route {:?} rejected by SbiEscalationRef contract: {}",
@@ -686,13 +714,11 @@ impl HybridRatioRefiner {
     /// `NumenomicsPlan.SbiSpinorNonFmRef.checkNonFmContract`.
     #[must_use]
     pub fn non_fm_policy_descriptor(&self) -> SbiNonFmPolicyV1 {
-        let base_kl_x100 = (self.base_kl_nats.max(0.0) * 100.0).ceil().min(100_000.0) as u32;
-        let max_kl_x100 = (self.max_base_kl_nats.max(0.0) * 100.0)
-            .floor()
-            .min(100_000.0) as u32;
+        let base_kl_x100 = quantize_nonneg_x100_ceil(self.base_kl_nats, 100_000);
+        let max_kl_x100 = quantize_nonneg_x100_floor(self.max_base_kl_nats, 100_000);
         SbiNonFmPolicyV1 {
-            schema: SBI_POLICY_SCHEMA_V1,
-            kind: "non_fm",
+            schema: Cow::Borrowed(SBI_POLICY_SCHEMA_V1),
+            kind: Cow::Borrowed("non_fm"),
             method: NonFmMethodKind::HybridFlowRatioPsis,
             claimed_capability: PolicyCapabilityKind::UnnormalizedRatio,
             base_head_normalized: true,
@@ -832,11 +858,6 @@ impl HybridRatioRefiner {
                 classifier.forward_batch_cached(x_slice, bs, l_slice, &mut ws);
                 for (b, &idx) in order[start..end].iter().enumerate() {
                     // Exact unweighted BCE gradient: d/ds [softplus(-s)*y + softplus(s)*(1-y)] = sigmoid(s) - y
-                    let _loss_check = if y_all[idx] > 0.5 {
-                        softplus(-l_slice[b])
-                    } else {
-                        softplus(l_slice[b])
-                    };
                     dl_slice[b] = (sigmoid(l_slice[b]) - y_all[idx]) * inv_bs;
                 }
 
@@ -949,14 +970,17 @@ impl HybridRatioRefiner {
             rng,
         )?;
 
-        let verdict = match psis_k_hat {
-            Some(k) if k.is_finite() && k <= 0.50 => PsisGateVerdict::Admitted,
-            Some(k) if k.is_finite() && k <= 0.70 => PsisGateVerdict::Caution,
-            _ => PsisGateVerdict::FallbackToReference,
+        let k_hat_x100 = quantize_k_hat_x100(psis_k_hat, true);
+        let verdict = if k_hat_x100 <= PSIS_KHAT_ADMIT_MAX_X100 {
+            PsisGateVerdict::Admitted
+        } else if k_hat_x100 <= PSIS_KHAT_CAUTION_MAX_X100 {
+            PsisGateVerdict::Caution
+        } else {
+            PsisGateVerdict::FallbackToReference
         };
 
         if verdict == PsisGateVerdict::FallbackToReference {
-            // Fail closed back to unmodified reference draws (cyclic if n_out > n_ref).
+            // Fail closed back to unmodified reference-flow draws (cyclic if n_out > n_ref).
             let mut fallback = Vec::with_capacity(n_out * self.dim);
             for i in 0..n_out {
                 let src_idx = i % n_ref;
@@ -964,7 +988,7 @@ impl HybridRatioRefiner {
                     .extend_from_slice(&ref_draws[src_idx * self.dim..(src_idx + 1) * self.dim]);
             }
             return Ok(HybridRefinedDraws {
-                capability: PolicyCapabilityKind::UnnormalizedRatio,
+                capability: PolicyCapabilityKind::NormalizedPosterior,
                 verdict,
                 draws: fallback,
                 ess: n_out.min(n_ref) as f64,
@@ -1056,20 +1080,44 @@ mod tests {
                 .contains("ESCALATION_TSNPE_ZERO_DEFENSIVE_BETA")
         );
 
-        // Exact JSON serialization matches sbi-policy/v1 wire schema
-        let json_str = serde_json::to_string(&p2).unwrap();
-        let val: serde_json::Value = serde_json::from_str(&json_str).unwrap();
-        assert_eq!(val["schema"], "sbi-policy/v1");
-        assert_eq!(val["kind"], "escalation");
-        assert_eq!(val["route"], "psis_reweight");
-        assert_eq!(val["psis_k_hat_x100"], 62);
+        // Exact JSON round-trip from an owned runtime String + deny_unknown_fields + quantization parity
+        let json_str: String = serde_json::to_string(&p2).unwrap();
+        let parsed: SbiEscalationPolicyV1 = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(parsed, p2);
+        assert_eq!(verify_escalation_policy(&parsed), Vec::new());
+
+        let bad_unknown = json_str.replacen('}', r#","extra_field":1}"#, 1);
+        assert!(serde_json::from_str::<SbiEscalationPolicyV1>(&bad_unknown).is_err());
+
+        let bad_schema = json_str.replace("sbi-policy/v1", "wrong/v0");
+        let parsed_bad: SbiEscalationPolicyV1 = serde_json::from_str(&bad_schema).unwrap();
+        let bad_codes: Vec<String> = verify_escalation_policy(&parsed_bad)
+            .into_iter()
+            .map(|v| v.code.into_owned())
+            .collect();
+        assert!(bad_codes.iter().any(|c| c == "POLICY_INVALID_SCHEMA"));
+
+        // Exact hundredths (0.07, 0.14, 0.28, 0.55, 0.56, 0.50, 0.70, 2.00) must not overshoot/undershoot
+        for k in 0..=200_u32 {
+            let x = f64::from(k) / 100.0;
+            assert_eq!(
+                quantize_nonneg_x100_ceil(x, 100_000),
+                k,
+                "ceil failed for {x}"
+            );
+            assert_eq!(
+                quantize_nonneg_x100_floor(x, 100_000),
+                k,
+                "floor failed for {x}"
+            );
+        }
     }
 
     #[test]
     fn non_fm_policy_verifier_enforces_all_lean_gates() {
         let mut pol = SbiNonFmPolicyV1 {
-            schema: SBI_POLICY_SCHEMA_V1,
-            kind: "non_fm",
+            schema: Cow::Borrowed(SBI_POLICY_SCHEMA_V1),
+            kind: Cow::Borrowed("non_fm"),
             method: NonFmMethodKind::HybridFlowRatioPsis,
             claimed_capability: PolicyCapabilityKind::NormalizedPosterior,
             base_head_normalized: true,
@@ -1078,21 +1126,62 @@ mod tests {
             max_hybrid_kl_nats_x100: 200,
             target_is_multimodal_bayesian: true,
         };
-        let codes: Vec<&str> = verify_non_fm_policy(&pol)
+        let codes: Vec<String> = verify_non_fm_policy(&pol)
             .into_iter()
-            .map(|v| v.code)
+            .map(|v| v.code.into_owned())
             .collect();
-        assert!(codes.contains(&"NONFM_HYBRID_RATIO_CLAIMS_NORMALIZED"));
-        assert!(codes.contains(&"NONFM_HYBRID_RATIO_MISSING_PSIS_GATE"));
-        assert!(codes.contains(&"NONFM_HYBRID_RATIO_HIGH_BASE_KL"));
+        assert!(
+            codes
+                .iter()
+                .any(|c| c == "NONFM_HYBRID_RATIO_CLAIMS_NORMALIZED")
+        );
+        assert!(
+            codes
+                .iter()
+                .any(|c| c == "NONFM_HYBRID_RATIO_MISSING_PSIS_GATE")
+        );
+        assert!(codes.iter().any(|c| c == "NONFM_HYBRID_RATIO_HIGH_BASE_KL"));
+
+        // Distinct Lean sampler-only error codes + owned String round-trip
+        for (method, expected_code) in [
+            (
+                NonFmMethodKind::ConditionalMeanFlow,
+                "NONFM_CMF_MUST_BE_SAMPLER",
+            ),
+            (
+                NonFmMethodKind::CompositionalScoreSmc,
+                "NONFM_CSM_MUST_BE_SAMPLER",
+            ),
+            (
+                NonFmMethodKind::RawEqmNonUnitSchedule,
+                "NONFM_EQM_MUST_BE_SAMPLER",
+            ),
+        ] {
+            pol.method = method;
+            pol.claimed_capability = PolicyCapabilityKind::NormalizedPosterior;
+            let raw: String = serde_json::to_string(&pol).unwrap();
+            let rt: SbiNonFmPolicyV1 = serde_json::from_str(&raw).unwrap();
+            let c: Vec<String> = verify_non_fm_policy(&rt)
+                .into_iter()
+                .map(|v| v.code.into_owned())
+                .collect();
+            assert!(
+                c.iter().any(|x| x == expected_code),
+                "expected {expected_code} for {method:?}, got {c:?}"
+            );
+        }
 
         pol.method = NonFmMethodKind::RawEqmNonUnitSchedule;
         pol.claimed_capability = PolicyCapabilityKind::PosteriorSampler;
-        let codes2: Vec<&str> = verify_non_fm_policy(&pol)
+        let codes2: Vec<String> = verify_non_fm_policy(&pol)
             .into_iter()
-            .map(|v| v.code)
+            .map(|v| v.code.into_owned())
             .collect();
-        assert!(codes2.contains(&"NONFM_RAW_EQM_FORBIDDEN_ON_MULTIMODAL_BAYESIAN"));
+        assert!(
+            codes2
+                .iter()
+                .any(|c| c == "NONFM_RAW_EQM_FORBIDDEN_ON_MULTIMODAL_BAYESIAN")
+        );
     }
 
     #[test]
@@ -1209,6 +1298,29 @@ mod tests {
         assert!(
             mean0 > 0.3 && mean1 < -0.15,
             "refined mean should shift toward (+0.8, -0.5), got ({mean0}, {mean1})"
+        );
+
+        // Boundary case: base_kl == max_base_kl == 0.55 (binary float overshoot trap) stays valid
+        let cfg_boundary = HybridRatioConfig {
+            max_base_kl_nats: 0.55,
+            max_epochs: 2,
+            ..cfg
+        };
+        let ref_b = HybridRatioRefiner::fit_on_cal_ratio(
+            &cal_s,
+            &cal_u,
+            &neg_u,
+            n_cal,
+            s_dim,
+            d,
+            0.55,
+            &cfg_boundary,
+            &mut rng,
+        )
+        .unwrap();
+        assert_eq!(
+            verify_non_fm_policy(&ref_b.non_fm_policy_descriptor()),
+            Vec::new()
         );
 
         // Defensive TSNPE weight bounds
