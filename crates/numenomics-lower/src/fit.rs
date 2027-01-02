@@ -1909,12 +1909,16 @@ pub fn validate_json_tensor_shape(
                     actual_shape[0]
                 ));
             }
-        } else if declared_rank == 1
-            && let Some(d) = model.dim(var.ty.dims[0])
-            && let Size::Dynamic(dyn_name) = &d.size
-        {
-            dim_sizes.insert(dyn_name.clone(), actual_shape[0]);
-            dim_sizes.insert(d.name.clone(), actual_shape[0]);
+        } else {
+            infer_single_unknown_flat_dim(
+                model,
+                var_name,
+                &var.ty.dims,
+                &expected_dims,
+                actual_shape[0],
+                &format_expected,
+                dim_sizes,
+            )?;
         }
         return Ok(());
     }
@@ -1965,6 +1969,46 @@ pub fn validate_json_tensor_shape(
         }
     }
 
+    Ok(())
+}
+
+fn infer_single_unknown_flat_dim(
+    model: &Model,
+    var_name: &str,
+    dims: &[DimId],
+    expected_dims: &[(String, Option<usize>)],
+    flat_len: usize,
+    format_expected: &dyn Fn() -> String,
+    dim_sizes: &mut BTreeMap<String, usize>,
+) -> Result<(), String> {
+    let mut known_prod = 1usize;
+    let mut unknown_dim: Option<(DimId, usize)> = None;
+    for (&dim_id, (_, sz)) in dims.iter().zip(expected_dims) {
+        if let Some(n) = sz {
+            known_prod = known_prod.saturating_mul(*n);
+        } else {
+            match unknown_dim {
+                None => unknown_dim = Some((dim_id, 1)),
+                Some((prev, ref mut count)) if prev == dim_id => *count += 1,
+                Some(_) => return Ok(()),
+            }
+        }
+    }
+    if known_prod > 0
+        && let Some((dim_id, 1)) = unknown_dim
+        && let Some(d) = model.dim(dim_id)
+        && let Size::Dynamic(dyn_name) = &d.size
+    {
+        if !flat_len.is_multiple_of(known_prod) {
+            return Err(format!(
+                "data `{var_name}` flat array has {flat_len} elements, not divisible by known dimensions product {known_prod} for shape {}",
+                format_expected()
+            ));
+        }
+        let inferred = flat_len / known_prod;
+        dim_sizes.insert(dyn_name.clone(), inferred);
+        dim_sizes.insert(d.name.clone(), inferred);
+    }
     Ok(())
 }
 
@@ -2070,6 +2114,7 @@ pub fn parse_bound_data_value(val: &Value, model: &Model) -> Result<BoundData, S
         }
     }
 
+    bound.dim_sizes = effective_dims;
     Ok(bound)
 }
 

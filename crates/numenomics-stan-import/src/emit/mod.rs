@@ -408,6 +408,17 @@ pub(crate) fn emit_num(
             dims.add_int_data(&decl.name);
         }
     }
+    for decl in &program.data {
+        if decl.ty.base == StanBaseType::Int
+            && decl.ty.type_dims.is_empty()
+            && decl.ty.array_dims.len() == 1
+        {
+            let static_len = dims
+                .form_of(&decl.ty.array_dims[0])
+                .and_then(|f| f.as_constant());
+            dims.add_int_data_array(&decl.name, static_len);
+        }
+    }
     let mut declarations = BTreeMap::new();
     for block in statement_blocks(program) {
         for_each_decl(block, &mut |d| {

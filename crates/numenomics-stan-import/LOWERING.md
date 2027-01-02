@@ -52,15 +52,20 @@ A Stan block may use a parameter before the statement that gives its prior.
 
 ## 2. Dimensions
 
-A size is reduced to a linear form over integer data (`c₀ + Σ cᵢ·nᵢ`); equal
-forms are the same dimension.
+A size is reduced to a linear form over integer data and constant-indexed 1D
+integer `data` arrays (`c₀ + Σ cᵢ·aᵢ`, where each atom `aᵢ` is either a scalar
+integer `data` variable `N` or a positive-literal 1-based lookup `arr[c]` into
+a declared 1D `int` `data` array such as `brms`'s `knots_1[1]` or `Jmo[1]`);
+equal forms are the same dimension.
 
 | Stan size | `.num` dimension |
 |---|---|
 | `N` (integer data) | `N` |
 | `3` | `Dim3 = 3` |
-| `N_obs + N_mis` | `N_obs_plus_N_mis`, bound by the caller; reported as a warning |
+| `knots_1[1]`, `Jmo[1]` (1D `int` data array, positive literal `c >= 1`) | `knots_1_1`, `Jmo_1` (disambiguated on collision), unified across blocks, with a zero-parameter runtime equality guard `sum(ones(D)) == arr[c - 1]` and an import warning; automatically inferred from shaped data arrays (e.g. `Zs_1_1`, `con_simo_1`) when binding JSON |
+| `N_obs + N_mis`, `knots_1[1] - 1` | `N_obs_plus_N_mis`, `knots_1_1_minus_1`, bound by the caller (with runtime equality guard when indexed); reported as a warning |
 | `int N = N_obs + N_mis;` in `transformed data` | the same dimension, named `N` |
+| `arr[0]`, `arr[-1]`, `arr[i]`, `arr[c]` with `c > static_len`, non-1D/real/parameter arrays | `Unsupported` |
 | a size variable that is assigned twice, or declared twice | `Unsupported` |
 | anything else (`max(g)`, `num_elements(x) / 2`) | `Unsupported` |
 

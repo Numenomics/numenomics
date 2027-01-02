@@ -2770,3 +2770,634 @@ model { b ~ normal(means_X, 1); target += sum(Xc * b) * 0.0; }
         same.warnings
     );
 }
+
+fn dirichlet_lpdf(x: &[f64], alpha: &[f64]) -> f64 {
+    assert_eq!(x.len(), alpha.len());
+    let sum_alpha: f64 = alpha.iter().sum();
+    let mut lp = lgamma(sum_alpha);
+    for (&xi, &ai) in x.iter().zip(alpha) {
+        lp -= lgamma(ai);
+        lp += (ai - 1.0) * xi.ln();
+    }
+    lp
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn stan_simplex_forward(u: &[f64]) -> (Vec<f64>, f64) {
+    let k = u.len() + 1;
+    let mut x = vec![0.0; k];
+    let mut log_rem = 0.0;
+    let mut log_jac = 0.0;
+    for (idx, &ui) in u.iter().enumerate() {
+        let shift = ((k - 1 - idx) as f64).ln();
+        let z = ui - shift;
+        let log_s = -(-z).exp().ln_1p();
+        let log_1ms = -z.exp().ln_1p();
+        x[idx] = (log_rem + log_s).exp();
+        log_jac += log_rem + log_s + log_1ms;
+        log_rem += log_1ms;
+    }
+    x[k - 1] = log_rem.exp();
+    (x, log_jac)
+}
+
+/// Issue #422: Verbatim `brms::make_stancode(y ~ s(year))` (`Ch04:b4.10` / `b4.11`)
+/// with `array[nb_1] int knots_1; matrix[N, knots_1[1]] Zs_1_1; vector[knots_1[1]] zs_1_1;`
+/// and `Zs_1_1 * (sds_1[1] * zs_1_1)`.
+///
+/// Verifies:
+/// 1. `knots_1[1]` unifies across `data`, `parameters`, and `transformed parameters` onto one
+///    `.num` dimension `knots_1_1` with an import warning noting 0-based `knots_1[0]` and a
+///    zero-parameter runtime equality guard.
+/// 2. Exact `RefInterpreter`, `compile_plan`, and `compile_plan_for_data` log-density + central
+///    FD gradient parity (`< 1e-5`) for both `prior_only = 0` and `prior_only = 1`.
+/// 3. Runtime guard rejects mismatched `knots_1` vs `knots_1_1` on both `RefInterpreter` and
+///    `ReducedPosterior`.
+#[test]
+fn brms_422_spline_s_year_verbatim_parity_and_guard() {
+    let stan = r"
+data {
+  int<lower=1> N;
+  vector[N] Y;
+  int Ks;
+  matrix[N, Ks] Xs;
+  int nb_1;
+  array[nb_1] int knots_1;
+  matrix[N, knots_1[1]] Zs_1_1;
+  int prior_only;
+}
+parameters {
+  real Intercept;
+  vector[Ks] bs;
+  vector[knots_1[1]] zs_1_1;
+  vector<lower=0>[nb_1] sds_1;
+  real<lower=0> sigma;
+}
+transformed parameters {
+  vector[knots_1[1]] s_1_1;
+  real lprior = 0;
+  s_1_1 = sds_1[1] * zs_1_1;
+  lprior += student_t_lpdf(Intercept | 3, 0, 2.5);
+  lprior += student_t_lpdf(sds_1 | 3, 0, 2.5)
+    - 1 * student_t_lccdf(0 | 3, 0, 2.5);
+  lprior += student_t_lpdf(sigma | 3, 0, 2.5)
+    - 1 * student_t_lccdf(0 | 3, 0, 2.5);
+}
+model {
+  if (!prior_only) {
+    vector[N] mu = rep_vector(0.0, N);
+    mu += Intercept + Xs * bs + Zs_1_1 * s_1_1;
+    target += normal_lpdf(Y | mu, sigma);
+  }
+  target += lprior;
+  target += std_normal_lpdf(zs_1_1);
+}
+";
+    let imported = import(stan);
+    assert!(
+        imported.warnings.iter().any(|w| w.contains("knots_1[1]")
+            && w.contains("knots_1_1")
+            && w.contains("knots_1[0]")),
+        "expected warning describing knots_1[1] -> knots_1_1 / knots_1[0], got: {:?}",
+        imported.warnings
+    );
+    assert!(
+        imported.num_source.contains("Zs_1_1: real[N, knots_1_1]"),
+        "expected unified knots_1_1 dim on Zs_1_1:\n{}",
+        imported.num_source
+    );
+    assert!(
+        imported.num_source.contains("plate i in knots_1_1 {")
+            && imported.num_source.contains("zs_1_1[i]"),
+        "expected unified knots_1_1 dim on zs_1_1:\n{}",
+        imported.num_source
+    );
+    assert!(
+        imported
+            .num_source
+            .contains("sum(ones(knots_1_1)) == knots_1[0]"),
+        "expected runtime equality guard on knots_1_1:\n{}",
+        imported.num_source
+    );
+
+    // N = 5, Ks = 1, nb_1 = 1, knots_1 = [4].
+    let y = vec![1.4, -0.3, 2.2, 0.8, -1.1];
+    let xs = vec![-1.0, -0.5, 0.0, 0.5, 1.0];
+    let zs = vec![
+        0.2, -0.4, 0.7, 0.1, //
+        -0.3, 0.5, 0.2, -0.6, //
+        0.8, 0.1, -0.2, 0.4, //
+        -0.5, -0.1, 0.6, 0.3, //
+        0.4, 0.7, -0.5, -0.2,
+    ];
+
+    let intercept = 0.35;
+    let bs = [0.65];
+    let zs_1_1 = [0.4, -0.7, 0.25, 0.9];
+    let sds_1 = [0.8];
+    let sigma = 1.15;
+
+    for prior_only in [0_i64, 1_i64] {
+        let ref_data = DataEnv::new()
+            .with_dim("N", 5)
+            .with_dim("Ks", 1)
+            .with_dim("nb_1", 1)
+            .with_dim("knots_1_1", 4)
+            .with_reals("Y", y.clone())
+            .with_reals("Xs", xs.clone())
+            .with_ints("knots_1", vec![4])
+            .with_reals("Zs_1_1", zs.clone())
+            .with_ints("prior_only", vec![prior_only]);
+        let bound_data = BoundData::new()
+            .with_dim("N", 5)
+            .with_dim("Ks", 1)
+            .with_dim("nb_1", 1)
+            .with_dim("knots_1_1", 4)
+            .with_reals("Y", y.clone())
+            .with_reals("Xs", xs.clone())
+            .with_ints("knots_1", vec![4])
+            .with_reals("Zs_1_1", zs.clone())
+            .with_ints("prior_only", vec![prior_only]);
+
+        let exact_constrained = |iv: f64, b0: f64, z: [f64; 4], sd0: f64, sig: f64| -> f64 {
+            let mut lp = student_t_lpdf(iv, 3.0, 0.0, 2.5)
+                + student_t_lpdf(sd0, 3.0, 0.0, 2.5)
+                + LN_2
+                + student_t_lpdf(sig, 3.0, 0.0, 2.5)
+                + LN_2;
+            for zk in z {
+                lp += normal_lpdf(zk, 0.0, 1.0);
+            }
+            if prior_only == 0 {
+                for n in 0..5 {
+                    let mut spline = 0.0;
+                    for k in 0..4 {
+                        spline += zs[n * 4 + k] * (sd0 * z[k]);
+                    }
+                    let mu = iv + xs[n] * b0 + spline;
+                    lp += normal_lpdf(y[n], mu, sig);
+                }
+            }
+            lp
+        };
+
+        let params = ParamEnv::new()
+            .with_real("Intercept", intercept)
+            .with_reals("bs", bs.to_vec())
+            .with_reals("zs_1_1", zs_1_1.to_vec())
+            .with_reals("sds_1", sds_1.to_vec())
+            .with_real("sigma", sigma);
+        let ref_lp = log_density(&imported, &ref_data, &params);
+        let exp_lp = exact_constrained(intercept, bs[0], zs_1_1, sds_1[0], sigma);
+        assert!(
+            (ref_lp - exp_lp).abs() < 1e-12 * (1.0 + exp_lp.abs()),
+            "prior_only={prior_only}: RefInterpreter ({ref_lp:.15}) != exact ({exp_lp:.15})\n{}",
+            imported.num_source
+        );
+
+        let plan = compile_plan(&imported.model, CompileOptions::default()).unwrap();
+        let post = ReducedPosterior::bind(plan, &bound_data).unwrap();
+        let mut idx_map = std::collections::BTreeMap::new();
+        for v in &post.layout().vars {
+            idx_map.insert(v.name.as_str(), (v.offset, v.len));
+        }
+        let mut q = vec![0.0; post.layout().total_dim];
+        q[idx_map["Intercept"].0] = intercept;
+        q[idx_map["bs"].0] = bs[0];
+        q[idx_map["zs_1_1"].0..idx_map["zs_1_1"].0 + 4].copy_from_slice(&zs_1_1);
+        q[idx_map["sds_1"].0] = sds_1[0].ln();
+        q[idx_map["sigma"].0] = sigma.ln();
+
+        let eval_exact = |qv: &[f64]| -> f64 {
+            let iv = qv[idx_map["Intercept"].0];
+            let b0 = qv[idx_map["bs"].0];
+            let zo = idx_map["zs_1_1"].0;
+            let z = [qv[zo], qv[zo + 1], qv[zo + 2], qv[zo + 3]];
+            let lsd = qv[idx_map["sds_1"].0];
+            let lsig = qv[idx_map["sigma"].0];
+            exact_constrained(iv, b0, z, lsd.exp(), lsig.exp()) + lsd + lsig
+        };
+        verify_compiled_exact_and_fd(&imported, &bound_data, &q, eval_exact, 1e-11);
+        verify_compiled_for_data_exact_and_fd(&imported, &bound_data, &q, eval_exact, 1e-11);
+
+        // Runtime equality guard MUST reject mismatched `knots_1` (3 or 5 vs width 4)!
+        for bad_knots in [3_i64, 5] {
+            let bad_ref = DataEnv::new()
+                .with_dim("N", 5)
+                .with_dim("Ks", 1)
+                .with_dim("nb_1", 1)
+                .with_dim("knots_1_1", 4)
+                .with_reals("Y", y.clone())
+                .with_reals("Xs", xs.clone())
+                .with_ints("knots_1", vec![bad_knots])
+                .with_reals("Zs_1_1", zs.clone())
+                .with_ints("prior_only", vec![prior_only]);
+            let ref_out = numenomics_ref::RefInterpreter::new(&imported.model)
+                .eval_log_density(&bad_ref, &params);
+            assert!(
+                !matches!(ref_out, Outcome::Finite(v) if v.is_finite()),
+                "RefInterpreter must reject mismatched knots_1=[{bad_knots}] vs knots_1_1=4, got {ref_out:?}"
+            );
+
+            let bad_bound = BoundData::new()
+                .with_dim("N", 5)
+                .with_dim("Ks", 1)
+                .with_dim("nb_1", 1)
+                .with_dim("knots_1_1", 4)
+                .with_reals("Y", y.clone())
+                .with_reals("Xs", xs.clone())
+                .with_ints("knots_1", vec![bad_knots])
+                .with_reals("Zs_1_1", zs.clone())
+                .with_ints("prior_only", vec![prior_only]);
+            let plan = compile_plan(&imported.model, CompileOptions::default()).unwrap();
+            if let Ok(bad_post) = ReducedPosterior::bind(plan, &bad_bound) {
+                let out = bad_post.eval_value(&q, &mut ReducedScratch::default());
+                assert!(
+                    !matches!(out, Outcome::Finite(v) if v.is_finite()),
+                    "ReducedPosterior must reject mismatched knots_1=[{bad_knots}] vs knots_1_1=4, got {out:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Issue #422: Multi-basis spline (`knots_1[1]`, `knots_1[2]`, `knots_2[1]`), linear combination
+/// (`knots_1[1] - 1`), `for (k in 1:knots_1[1])`, `rep_vector(0.0, knots_1[1])`, legacy array
+/// syntax `int knots_2[nb_2]`, name-collision disambiguation, AND `Ch12:b12.6`-style monotonic
+/// `simplex[Jmo[1]] simo_1` + `vector[Jmo[1]] con_simo_1`.
+#[test]
+fn brms_422_multi_basis_spline_and_monotonic_jmo_parity() {
+    let stan = r"
+data {
+  int<lower=1> N;
+  vector[N] Y;
+  int<lower=1> nb_1;
+  array[nb_1] int<lower=1> knots_1;
+  matrix[N, knots_1[1]] Zs_1_1;
+  matrix[N, knots_1[2]] Zs_1_2;
+  int<lower=1> nb_2;
+  int<lower=1> knots_2[nb_2];
+  matrix[N, knots_2[1]] Zs_2_1;
+  int<lower=1> Imo;
+  array[Imo] int<lower=1> Jmo;
+  array[N] int<lower=1> Xmo_1;
+  vector[Jmo[1]] con_simo_1;
+  int prior_only;
+}
+parameters {
+  real Intercept;
+  vector[knots_1[1]] zs_1_1;
+  vector[knots_1[2]] zs_1_2;
+  vector[knots_2[1]] zs_2_1;
+  vector[knots_1[1] - 1] diff_pen;
+  vector<lower=0>[nb_1] sds_1;
+  vector<lower=0>[nb_2] sds_2;
+  simplex[Jmo[1]] simo_1;
+  real bsp_mo;
+  real<lower=0> sigma;
+}
+transformed parameters {
+  vector[knots_1[1]] s_1_1 = sds_1[1] * zs_1_1;
+  vector[knots_1[2]] s_1_2 = sds_1[2] * zs_1_2;
+  vector[knots_2[1]] s_2_1 = sds_2[1] * zs_2_1;
+  vector[Jmo[1]] csum_mo = cumulative_sum(simo_1);
+  real lprior = 0;
+  lprior += student_t_lpdf(Intercept | 3, 0, 2.5);
+  lprior += dirichlet_lpdf(simo_1 | con_simo_1);
+  lprior += normal_lpdf(bsp_mo | 0, 2);
+  lprior += student_t_lpdf(sds_1 | 3, 0, 2.5) - 2 * student_t_lccdf(0 | 3, 0, 2.5);
+  lprior += student_t_lpdf(sds_2 | 3, 0, 2.5) - 1 * student_t_lccdf(0 | 3, 0, 2.5);
+  lprior += student_t_lpdf(sigma | 3, 0, 2.5) - 1 * student_t_lccdf(0 | 3, 0, 2.5);
+}
+model {
+  vector[knots_1[1]] z_zero = rep_vector(0.0, knots_1[1]);
+  for (k in 1:knots_1[1]) {
+    target += normal_lpdf(zs_1_1[k] | z_zero[k], 1);
+  }
+  target += std_normal_lpdf(zs_1_2);
+  target += std_normal_lpdf(zs_2_1);
+  target += std_normal_lpdf(diff_pen);
+  if (!prior_only) {
+    vector[N] mu = rep_vector(0.0, N);
+    mu += Intercept + Zs_1_1 * s_1_1 + Zs_1_2 * s_1_2 + Zs_2_1 * s_2_1 + 0.05 * sum(diff_pen);
+    for (n in 1:N) {
+      mu[n] += bsp_mo * csum_mo[Xmo_1[n]];
+    }
+    target += normal_lpdf(Y | mu, sigma);
+  }
+  target += lprior;
+}
+";
+    let imported = import(stan);
+    for expected in [
+        "knots_1_1",
+        "knots_1_2",
+        "knots_2_1",
+        "knots_1_1_minus_1",
+        "Jmo_1",
+    ] {
+        assert!(
+            imported.num_source.contains(expected),
+            "expected dimension `{expected}` in emitted .num:\n{}",
+            imported.num_source
+        );
+    }
+    assert!(
+        imported.num_source.contains("con_simo_1: real[Jmo_1]")
+            && imported.num_source.contains("simo_1: simplex[Jmo_1]"),
+        "expected unified Jmo_1 across data and parameters:\n{}",
+        imported.num_source
+    );
+    assert!(
+        imported
+            .num_source
+            .contains("sum(ones(knots_1_1_minus_1)) == knots_1[0] - 1"),
+        "expected linear-combination runtime guard:\n{}",
+        imported.num_source
+    );
+    assert!(
+        imported.num_source.contains("sum(ones(Jmo_1)) == Jmo[0]"),
+        "expected Jmo_1 runtime guard:\n{}",
+        imported.num_source
+    );
+
+    // N = 4, nb_1 = 2 (knots_1 = [3, 2]), nb_2 = 1 (knots_2 = [2]), Imo = 1 (Jmo = [3]).
+    let y = vec![0.9, -0.4, 1.8, 0.2];
+    let zs11 = vec![
+        0.2, -0.3, 0.5, //
+        -0.1, 0.4, -0.2, //
+        0.6, 0.1, 0.3, //
+        -0.4, 0.2, -0.5,
+    ];
+    let zs12 = vec![0.3, -0.2, 0.5, 0.1, -0.4, 0.6, 0.2, -0.3];
+    let zs21 = vec![-0.2, 0.4, 0.3, -0.5, 0.1, 0.2, -0.6, 0.3];
+    let xmo_zero = vec![0usize, 1, 2, 1];
+    let con_simo = vec![1.5, 2.0, 1.0];
+
+    let bound_data = BoundData::new()
+        .with_dim("N", 4)
+        .with_dim("nb_1", 2)
+        .with_dim("knots_1_1", 3)
+        .with_dim("knots_1_2", 2)
+        .with_dim("knots_1_1_minus_1", 2)
+        .with_dim("nb_2", 1)
+        .with_dim("knots_2_1", 2)
+        .with_dim("Imo", 1)
+        .with_dim("Jmo_1", 3)
+        .with_reals("Y", y.clone())
+        .with_ints("knots_1", vec![3, 2])
+        .with_reals("Zs_1_1", zs11.clone())
+        .with_reals("Zs_1_2", zs12.clone())
+        .with_ints("knots_2", vec![2])
+        .with_reals("Zs_2_1", zs21.clone())
+        .with_ints("Jmo", vec![3])
+        .with_indices("Xmo_1", &xmo_zero)
+        .with_reals("con_simo_1", con_simo.clone())
+        .with_ints("prior_only", vec![0]);
+
+    let plan = compile_plan(&imported.model, CompileOptions::default()).unwrap();
+    let post = ReducedPosterior::bind(plan, &bound_data).unwrap();
+    let mut idx_map = std::collections::BTreeMap::new();
+    for v in &post.layout().vars {
+        idx_map.insert(v.name.as_str(), (v.offset, v.len));
+    }
+
+    let intercept = 0.2;
+    let z11 = [0.3, -0.5, 0.4];
+    let z12 = [-0.2, 0.7];
+    let z21 = [0.5, -0.3];
+    let dpen = [0.25, -0.15];
+    let sds1 = [0.6_f64, 0.9_f64];
+    let sds2 = [0.7_f64];
+    let u_simo = [0.3_f64, -0.4_f64];
+    let bsp_mo = 0.85_f64;
+    let sigma = 1.1_f64;
+
+    let mut q = vec![0.0; post.layout().total_dim];
+    q[idx_map["Intercept"].0] = intercept;
+    q[idx_map["zs_1_1"].0..idx_map["zs_1_1"].0 + 3].copy_from_slice(&z11);
+    q[idx_map["zs_1_2"].0..idx_map["zs_1_2"].0 + 2].copy_from_slice(&z12);
+    q[idx_map["zs_2_1"].0..idx_map["zs_2_1"].0 + 2].copy_from_slice(&z21);
+    q[idx_map["diff_pen"].0..idx_map["diff_pen"].0 + 2].copy_from_slice(&dpen);
+    q[idx_map["sds_1"].0..idx_map["sds_1"].0 + 2].copy_from_slice(&[sds1[0].ln(), sds1[1].ln()]);
+    q[idx_map["sds_2"].0] = sds2[0].ln();
+    q[idx_map["simo_1"].0..idx_map["simo_1"].0 + 2].copy_from_slice(&u_simo);
+    q[idx_map["bsp_mo"].0] = bsp_mo;
+    q[idx_map["sigma"].0] = sigma.ln();
+
+    let eval_exact = |qv: &[f64]| -> f64 {
+        let iv = qv[idx_map["Intercept"].0];
+        let z11v = &qv[idx_map["zs_1_1"].0..idx_map["zs_1_1"].0 + 3];
+        let z12v = &qv[idx_map["zs_1_2"].0..idx_map["zs_1_2"].0 + 2];
+        let z21v = &qv[idx_map["zs_2_1"].0..idx_map["zs_2_1"].0 + 2];
+        let dpv = &qv[idx_map["diff_pen"].0..idx_map["diff_pen"].0 + 2];
+        let lsd1 = &qv[idx_map["sds_1"].0..idx_map["sds_1"].0 + 2];
+        let lsd2 = qv[idx_map["sds_2"].0];
+        let us = &qv[idx_map["simo_1"].0..idx_map["simo_1"].0 + 2];
+        let bm = qv[idx_map["bsp_mo"].0];
+        let lsig = qv[idx_map["sigma"].0];
+
+        let (simo, simo_jac) = stan_simplex_forward(us);
+        let csum = [simo[0], simo[0] + simo[1], simo[0] + simo[1] + simo[2]];
+        let sd1 = [lsd1[0].exp(), lsd1[1].exp()];
+        let sd2 = lsd2.exp();
+        let sig = lsig.exp();
+
+        let mut lp = student_t_lpdf(iv, 3.0, 0.0, 2.5)
+            + dirichlet_lpdf(&simo, &con_simo)
+            + normal_lpdf(bm, 0.0, 2.0)
+            + student_t_lpdf(sd1[0], 3.0, 0.0, 2.5)
+            + student_t_lpdf(sd1[1], 3.0, 0.0, 2.5)
+            + 2.0 * LN_2
+            + student_t_lpdf(sd2, 3.0, 0.0, 2.5)
+            + LN_2
+            + student_t_lpdf(sig, 3.0, 0.0, 2.5)
+            + LN_2
+            + lsd1[0]
+            + lsd1[1]
+            + lsd2
+            + lsig
+            + simo_jac;
+        for &v in z11v.iter().chain(z12v).chain(z21v).chain(dpv) {
+            lp += normal_lpdf(v, 0.0, 1.0);
+        }
+        let dpen_sum: f64 = dpv.iter().sum();
+        for n in 0..4 {
+            let mut mu = iv + 0.05 * dpen_sum + bm * csum[xmo_zero[n]];
+            for k in 0..3 {
+                mu += zs11[n * 3 + k] * (sd1[0] * z11v[k]);
+            }
+            for k in 0..2 {
+                mu += zs12[n * 2 + k] * (sd1[1] * z12v[k]);
+                mu += zs21[n * 2 + k] * (sd2 * z21v[k]);
+            }
+            lp += normal_lpdf(y[n], mu, sig);
+        }
+        lp
+    };
+
+    verify_compiled_exact_and_fd(&imported, &bound_data, &q, eval_exact, 1e-11);
+    verify_compiled_for_data_exact_and_fd(&imported, &bound_data, &q, eval_exact, 1e-11);
+
+    // Collision-free disambiguation when a user already declared `knots_1_1`.
+    let collision_stan = r"
+data {
+  int<lower=1> nb_1;
+  array[nb_1] int<lower=1> knots_1;
+  int<lower=1> knots_1_1;
+}
+parameters {
+  vector[knots_1_1] a;
+  vector[knots_1[1]] b;
+}
+model {
+  a ~ std_normal();
+  b ~ std_normal();
+}
+";
+    let coll = import(collision_stan);
+    assert!(
+        coll.num_source.contains("knots_1_1_")
+            && coll
+                .num_source
+                .contains("plate i in knots_1_1 {\n        a[i]")
+            && coll
+                .num_source
+                .contains("plate i in knots_1_1_ {\n        b[i]"),
+        "expected collision-free disambiguation `knots_1_1_`:\n{}",
+        coll.num_source
+    );
+}
+
+/// Issue #422 negative controls: invalid indexed array sizes MUST fail closed cleanly at import time.
+#[test]
+fn brms_422_indexed_int_array_sizes_fail_closed() {
+    // 1. 0-based index `knots_1[0]`.
+    let (c0, _, _) = refused(
+        r"
+data {
+  int<lower=1> nb_1;
+  array[nb_1] int knots_1;
+}
+parameters {
+  vector[knots_1[0]] z;
+}
+model { z ~ std_normal(); }
+",
+    );
+    assert!(
+        c0.contains("non-positive") || c0.contains("knots_1[0]"),
+        "unexpected refusal for knots_1[0]: {c0}"
+    );
+
+    // 2. Negative index `knots_1[-1]`.
+    let (c_neg, _, _) = refused(
+        r"
+data {
+  int<lower=1> nb_1;
+  array[nb_1] int knots_1;
+}
+parameters {
+  vector[knots_1[-1]] z;
+}
+model { z ~ std_normal(); }
+",
+    );
+    assert!(
+        c_neg.contains("non-positive") || c_neg.contains("knots_1[-1]"),
+        "unexpected refusal for knots_1[-1]: {c_neg}"
+    );
+
+    // 3. Dynamic / non-literal index `knots_1[i]`.
+    let (c_dyn, _, _) = refused(
+        r"
+data {
+  int<lower=1> nb_1;
+  array[nb_1] int knots_1;
+  int<lower=1> i;
+}
+parameters {
+  vector[knots_1[i]] z;
+}
+model { z ~ std_normal(); }
+",
+    );
+    assert!(
+        c_dyn.contains("dynamically indexed") || c_dyn.contains("knots_1"),
+        "unexpected refusal for knots_1[i]: {c_dyn}"
+    );
+
+    // 4. Real data array used as size.
+    refused(
+        r"
+data {
+  int<lower=1> M;
+  array[M] real x;
+}
+parameters {
+  vector[x[1]] z;
+}
+model { z ~ std_normal(); }
+",
+    );
+
+    // 5. 2D integer data array used as size.
+    refused(
+        r"
+data {
+  array[2, 2] int mat_k;
+}
+parameters {
+  vector[mat_k[1, 1]] z;
+}
+model { z ~ std_normal(); }
+",
+    );
+
+    // 6. Parameter vector/array used as size.
+    refused(
+        r"
+data {
+  int<lower=1> nb_1;
+}
+parameters {
+  vector[nb_1] p;
+  vector[p[1]] z;
+}
+model { p ~ std_normal(); z ~ std_normal(); }
+",
+    );
+
+    // 7. Out-of-bounds against static array length `c > L`.
+    let (c_oob, _, _) = refused(
+        r"
+data {
+  array[2] int knots_1;
+}
+parameters {
+  vector[knots_1[3]] z;
+}
+model { z ~ std_normal(); }
+",
+    );
+    assert!(
+        c_oob.contains("out-of-bounds") || c_oob.contains("knots_1[3]"),
+        "unexpected refusal for static OOB knots_1[3]: {c_oob}"
+    );
+
+    // 8. Non-data (`transformed data`) integer array used as size.
+    refused(
+        r"
+data {
+  int<lower=1> nb_1;
+}
+transformed data {
+  array[nb_1] int td_knots = rep_array(3, nb_1);
+}
+parameters {
+  vector[td_knots[1]] z;
+}
+model { z ~ std_normal(); }
+",
+    );
+}
