@@ -141,3 +141,121 @@
     @test_throws ArgumentError sbi_escalate(; ood_rejected = false, has_explicit_likelihood = true, psis_k_hat = true)
     @test_throws ErrorException sbi_escalate(; ood_rejected = true, has_explicit_likelihood = false, tsnpe_defensive_beta = 0.0)
 end
+
+@testset "Numenomics SBI GraphIr Dense CPU Runtime" begin
+    zero_lin(in_d, out_d) = Dict(
+        "in_dim" => in_d,
+        "out_dim" => out_d,
+        "weight" => zeros(Float64, in_d * out_d),
+        "bias" => zeros(Float64, out_d),
+    )
+    blk = Dict(
+        "act_log_scale" => [0.0, 0.0],
+        "act_bias" => [0.0, 0.0],
+        "perm_fwd" => [1, 0],
+        "perm_inv" => [1, 0],
+        "d1" => 1,
+        "d2" => 1,
+        "net1" => Dict("fc1" => zero_lin(3, 4), "fc2" => zero_lin(4, 4), "out" => zero_lin(4, 2)),
+        "net2" => Dict("fc1" => zero_lin(3, 4), "fc2" => zero_lin(4, 4), "out" => zero_lin(4, 2)),
+    )
+    cfg = Dict(
+        "param_dim" => 2,
+        "obs_dim" => 2,
+        "bounds" => [Dict("kind" => "bounded", "lo" => 0.0, "hi" => 1.0), Dict("kind" => "unbounded")],
+        "scaler" => Dict(
+            "mean" => [0.0, 0.0],
+            "scale" => [1.0, 1.0],
+            "used_isotropic" => true,
+            "max_to_median_std_ratio" => 1.0,
+        ),
+        "stage0" => Dict(
+            "kind" => "ridge",
+            "param_dim" => 2,
+            "obs_dim" => 2,
+            "mean_u" => [0.0, 0.0],
+            "mean_x" => [0.0, 0.0],
+            "weight" => [0.0, 0.0, 0.0, 0.0],
+            "chol_lower" => [1.0, 0.0, 0.0, 1.0],
+            "log_det_whiten" => 0.0,
+            "selected_ridge" => nothing,
+        ),
+        "flow" => Dict(
+            "DualCouplingEnsemble" => Dict(
+                "dim" => 2,
+                "cond_dim" => 2,
+                "stack_weights" => [1.0],
+                "members" => [Dict("blocks" => [blk], "mobius" => nothing, "low_rank_base" => nothing)],
+            ),
+        ),
+    )
+    art = Dict(
+        "provenance" => Dict(
+            "schema" => "numsbi/v1",
+            "artifact_id" => "jl-graph-ir",
+            "model_id" => "demo-2d",
+            "simulator_version" => "v1",
+            "backend" => "BurnWgpuVulkan",
+            "arch" => "NvidiaSm120Blackwell",
+            "precision" => "NativeF32",
+            "burn_ge_023" => false,
+            "cuda_tf32_opt_out" => false,
+            "shared_autotune_cache" => false,
+            "capability" => "NormalizedPosterior",
+            "support_charts_fitted_in_f64" => true,
+            "calibration_computed_in_f64" => true,
+            "parity_evidence" => Dict(
+                "kind" => "LogDensity",
+                "n_probe" => 64,
+                "n_nonfinite" => 0,
+                "median_nats" => 1e-4,
+                "p90_nats" => 2e-4,
+                "max_nats" => 4e-4,
+                "cpu32_median_nats" => 1e-4,
+                "cpu32_p90_nats" => 2e-4,
+            ),
+            "grad_receipt" => Dict(
+                "driver_build_id" => "burn-0.22.1-wgpu",
+                "op_families_checked" => true,
+                "full_batch_checked" => true,
+                "n_nonfinite" => 0,
+                "max_rel_err" => 1e-4,
+            ),
+        ),
+        "payload" => Dict(
+            "kind" => "GraphIr",
+            "topology" => "GmmCouplingFlow",
+            "param_dim" => 2,
+            "causal_edges" => Any[],
+            "coupling_visits" => [
+                Dict("mask" => [false, true], "edges" => [[0, 1]]),
+                Dict("mask" => [true, false], "edges" => [[1, 0]]),
+            ],
+            "required_inversion_depth" => 2,
+            "inversion_depth_executed" => 2,
+            "config_json" => JSON3.write(cfg),
+            "tensors" => [Dict("name" => "ensemble.stack_weights", "shape" => [1], "data" => [1.0])],
+        ),
+    )
+    art_json = JSON3.write(art)
+    @test sbi_verify(art_json)["status"] == "ACCEPTED"
+    m = sbi_load(art_json)
+    try
+        @test m.d_theta == 2
+        @test m.d_y == 2
+        samp = sbi_sample(m, [0.1, -0.2]; draws = 12, seed = 7)
+        @test size(samp.draws) == (12, 2)
+        @test length(samp.log_qs) == 12
+        @test all(0.0 .< samp.draws[:, 1] .< 1.0)
+        @test isnan(samp.ood_score)
+        lps = sbi_log_prob(m, [0.1, -0.2], [0.5 0.0; -0.2 0.0])
+        @test isfinite(lps[1])
+        @test lps[2] == -Inf
+        diag = sbi_diagnose(m; obs = [0.1, -0.2])
+        @test diag["payload_kind"] == "GraphIr"
+        @test diag["flow_kind"] == "DualCouplingEnsemble"
+        @test isfinite(Float64(diag["observation"]["stage0_log_det_whiten"]))
+    finally
+        close(m)
+    end
+end

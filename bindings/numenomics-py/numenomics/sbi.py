@@ -350,7 +350,9 @@ class Prism:
         res["log_qs"] = (
             np.asarray(res["log_qs"], dtype=np.float64) if res.get("log_qs") is not None else None
         )
-        res["ood_score"] = _decode_ext_f64(res["ood_score"])
+        res["ood_score"] = (
+            _decode_ext_f64(res["ood_score"]) if res.get("ood_score") is not None else None
+        )
         return res
 
     def prior_shift_resample(
@@ -416,7 +418,9 @@ class Prism:
         res["ess"] = _decode_ext_f64(res["ess"])
         if res.get("psis_k_hat") is not None:
             res["psis_k_hat"] = _decode_ext_f64(res["psis_k_hat"])
-        res["ood_score"] = _decode_ext_f64(res["ood_score"])
+        res["ood_score"] = (
+            _decode_ext_f64(res["ood_score"]) if res.get("ood_score") is not None else None
+        )
         return res
 
     def log_prob(self, y_obs: Any, theta: Any) -> dict[str, Any]:
@@ -453,8 +457,14 @@ class Prism:
         res["log_probs"] = np.array(
             [_decode_ext_f64(v) for v in res["log_probs"]], dtype=np.float64
         )
-        res["in_conformal_hpd"] = np.asarray(res["in_conformal_hpd"], dtype=bool)
-        res["ood_score"] = _decode_ext_f64(res["ood_score"])
+        res["in_conformal_hpd"] = (
+            np.asarray(res["in_conformal_hpd"], dtype=bool)
+            if res.get("in_conformal_hpd") is not None
+            else None
+        )
+        res["ood_score"] = (
+            _decode_ext_f64(res["ood_score"]) if res.get("ood_score") is not None else None
+        )
         return res
 
     def diagnose(self, y_obs: Any | None = None) -> dict[str, Any]:
@@ -474,18 +484,26 @@ class Prism:
                     obs_path.write_text(obs_json, encoding="utf-8")
                     cli_args += ["--obs", str(obs_path)]
                 res = _run_sbi_cli(cli_args)
-        res["stacked_selection_nll"] = _decode_ext_f64(res["stacked_selection_nll"])
-        for key in (
-            "conformal_alpha",
-            "conformal_hpd_threshold",
-            "cal_mean_log_prob",
-            "cal_energy_score",
-            "ood_median_dist",
-            "ood_q95_threshold",
-        ):
-            res["calibration"][key] = _decode_ext_f64(res["calibration"][key])
-        if res.get("observation") is not None:
-            res["observation"]["ood_score"] = _decode_ext_f64(res["observation"]["ood_score"])
+        if res.get("stacked_selection_nll") is not None:
+            res["stacked_selection_nll"] = _decode_ext_f64(res["stacked_selection_nll"])
+        if isinstance(res.get("calibration"), dict):
+            for key in (
+                "conformal_alpha",
+                "conformal_hpd_threshold",
+                "cal_mean_log_prob",
+                "cal_energy_score",
+                "ood_median_dist",
+                "ood_q95_threshold",
+            ):
+                if res["calibration"].get(key) is not None:
+                    res["calibration"][key] = _decode_ext_f64(res["calibration"][key])
+        if isinstance(res.get("observation"), dict):
+            if res["observation"].get("ood_score") is not None:
+                res["observation"]["ood_score"] = _decode_ext_f64(res["observation"]["ood_score"])
+            if res["observation"].get("stage0_log_det_whiten") is not None:
+                res["observation"]["stage0_log_det_whiten"] = _decode_ext_f64(
+                    res["observation"]["stage0_log_det_whiten"]
+                )
         return res
 
 

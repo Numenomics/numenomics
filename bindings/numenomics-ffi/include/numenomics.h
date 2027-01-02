@@ -707,10 +707,11 @@ int numenomics_prism_to_numsbi_json(
 );
 
 /*
- * Load and contract-verify a `.numsbi/v1` `Prism` artifact into an opaque
- * `NumenomicsPrismModel` handle. Rejects invalid contracts and non-`Prism`
- * payloads (`GraphIr`) fail-closed, and preserves `PosteriorSampler` capability
- * guards across `numenomics_prism_log_prob_*` and `numenomics_prism_sample_*`.
+ * Load and contract-verify a `.numsbi/v1` `Prism` or dense `GraphIr` artifact
+ * into an opaque `NumenomicsPrismModel` handle. Rejects invalid contracts and
+ * unsupported/malformed payloads fail-closed, and preserves `PosteriorSampler`
+ * capability guards across `numenomics_prism_log_prob_*` and
+ * `numenomics_prism_sample_*`.
  */
 int numenomics_prism_from_numsbi_json(
     const char *artifact_json,

@@ -11,12 +11,12 @@
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_sbi::SbiError;
 use numenomics_sbi::prism::{
-    ArtifactCapability, ArtifactPayloadV1, EscalationInputs, GpuArchTier, GradParityReceipt,
-    ModelComparisonConfig, ModelComparisonVerdict, NUMSBI_SCHEMA_V1, NumsbiArtifactV1,
-    NumsbiProvenanceV1, ObservationSchema, ParamSupport, ParityEvidence, Prism, PrismArtifact,
-    PrismConfig, PrismModelComparison, SbiEscalationPolicyV1, SbiNonFmPolicyV1, TrainBackendKind,
-    TrainPrecisionMode, decide_escalation_route, prior_shift_resample_from_log_ratios,
-    verify_escalation_policy, verify_non_fm_policy,
+    ArtifactCapability, ArtifactPayloadV1, EscalationInputs, ExportedDensePosterior, GpuArchTier,
+    GradParityReceipt, ModelComparisonConfig, ModelComparisonVerdict, NUMSBI_SCHEMA_V1,
+    NumsbiArtifactV1, NumsbiProvenanceV1, ObservationSchema, ParamSupport, ParityEvidence, Prism,
+    PrismArtifact, PrismConfig, PrismModelComparison, SbiEscalationPolicyV1, SbiNonFmPolicyV1,
+    TrainBackendKind, TrainPrecisionMode, TypedGraphIrArtifact, decide_escalation_route,
+    prior_shift_resample_from_log_ratios, verify_escalation_policy, verify_non_fm_policy,
 };
 use serde_json::{Value, json};
 use wasm_bindgen::prelude::*;
@@ -158,19 +158,47 @@ fn parse_supports(val: &Value, d_theta: usize) -> Result<Vec<ParamSupport>, Stri
     Ok(out)
 }
 
-fn load_verified_prism_artifact(
+enum LoadedPosterior {
+    Prism(Box<PrismArtifact>),
+    GraphIr {
+        ir: TypedGraphIrArtifact,
+        posterior: Box<ExportedDensePosterior>,
+    },
+}
+
+fn load_verified_posterior(
     artifact_json: &str,
-) -> Result<(NumsbiProvenanceV1, PrismArtifact), String> {
+) -> Result<(NumsbiProvenanceV1, LoadedPosterior), String> {
     let envelope: NumsbiArtifactV1 =
         serde_json::from_str(artifact_json).map_err(|e| format!("NUMSBI_INVALID_JSON: {e}"))?;
     envelope.verify_contract().map_err(|e| e.to_string())?;
     let prov = envelope.provenance;
     match envelope.payload {
-        ArtifactPayloadV1::Prism(prism) => Ok((prov, *prism)),
-        ArtifactPayloadV1::GraphIr(_) => Err(
-            "NUMSBI_UNSUPPORTED_PAYLOAD: GraphIr artifacts can be verified via sbi_verify_json but cannot be executed by Prism runtime"
-                .to_owned(),
-        ),
+        ArtifactPayloadV1::Prism(prism) => Ok((prov, LoadedPosterior::Prism(prism))),
+        ArtifactPayloadV1::GraphIr(ir) => {
+            let posterior: ExportedDensePosterior =
+                serde_json::from_str(&ir.config_json).map_err(|e| {
+                    format!(
+                        "NUMSBI_UNSUPPORTED_PAYLOAD: failed to decode dense GraphIr snapshot from config_json: {e}"
+                    )
+                })?;
+            if posterior.param_dim != ir.param_dim {
+                return Err(format!(
+                    "NUMSBI_UNSUPPORTED_PAYLOAD: GraphIr config param_dim {} does not match header param_dim {}",
+                    posterior.param_dim, ir.param_dim
+                ));
+            }
+            posterior
+                .validate()
+                .map_err(|e| format!("invalid GraphIr posterior snapshot: {e}"))?;
+            Ok((
+                prov,
+                LoadedPosterior::GraphIr {
+                    ir,
+                    posterior: Box::new(posterior),
+                },
+            ))
+        }
     }
 }
 
@@ -373,27 +401,55 @@ pub fn sbi_sample_inner(
     if draws == 0 {
         return Err("`draws` must be >= 1".to_owned());
     }
-    let (prov, prism) = load_verified_prism_artifact(artifact_json)?;
-    let ObservationSchema::DenseVector { dim } = *prism.schema() else {
-        return Err("WASM dense sample requires a DenseVector Prism artifact".to_owned());
-    };
+    let (prov, loaded) = load_verified_posterior(artifact_json)?;
     let obs_val: Value =
         serde_json::from_str(obs_json).map_err(|e| format!("invalid obs JSON: {e}"))?;
-    let obs = parse_obs_dense(&obs_val, dim)?;
-    let cond = prism.condition_dense(&obs).map_err(|e| e.to_string())?;
-    let mut rng = Substream::new(seed, PhaseDomain::Production, 0x5741_534D, 0);
-    let (samples, log_qs) = cond.sample(draws, &mut rng).map_err(|e| e.to_string())?;
-    let opt_lqs = (prov.capability == ArtifactCapability::NormalizedPosterior).then_some(log_qs);
-    let out = json!({
-        "ok": true,
-        "capability": prov.capability,
-        "n_draws": samples.len(),
-        "param_dim": prism.dim(),
-        "ood_score": json_ext_f64(cond.ood_score()),
-        "is_ood": cond.is_ood(),
-        "draws": samples,
-        "log_qs": opt_lqs,
-    });
+    let out = match loaded {
+        LoadedPosterior::Prism(prism) => {
+            let ObservationSchema::DenseVector { dim } = *prism.schema() else {
+                return Err("WASM dense sample requires a DenseVector Prism artifact".to_owned());
+            };
+            let obs = parse_obs_dense(&obs_val, dim)?;
+            let cond = prism.condition_dense(&obs).map_err(|e| e.to_string())?;
+            let mut rng = Substream::new(seed, PhaseDomain::Production, 0x5741_534D, 0);
+            let (samples, log_qs) = cond.sample(draws, &mut rng).map_err(|e| e.to_string())?;
+            let opt_lqs =
+                (prov.capability == ArtifactCapability::NormalizedPosterior).then_some(log_qs);
+            json!({
+                "ok": true,
+                "payload_kind": "Prism",
+                "capability": prov.capability,
+                "n_draws": samples.len(),
+                "param_dim": prism.dim(),
+                "ood_score": json_ext_f64(cond.ood_score()),
+                "is_ood": cond.is_ood(),
+                "draws": samples,
+                "log_qs": opt_lqs,
+            })
+        }
+        LoadedPosterior::GraphIr { posterior, .. } => {
+            let obs = parse_obs_dense(&obs_val, posterior.obs_dim)?;
+            let compute_lq = prov.capability == ArtifactCapability::NormalizedPosterior;
+            let (flat_samples, lqs) = posterior
+                .sample_dense_batch_f64(&obs, 1, draws, seed, compute_lq)
+                .map_err(|e| e.to_string())?;
+            let d = posterior.param_dim;
+            let samples: Vec<Vec<f64>> =
+                flat_samples.chunks_exact(d).map(<[f64]>::to_vec).collect();
+            let opt_lqs = compute_lq.then_some(lqs);
+            json!({
+                "ok": true,
+                "payload_kind": "GraphIr",
+                "capability": prov.capability,
+                "n_draws": samples.len(),
+                "param_dim": d,
+                "ood_score": Value::Null,
+                "is_ood": Value::Null,
+                "draws": samples,
+                "log_qs": opt_lqs,
+            })
+        }
+    };
     serde_json::to_string(&out).map_err(|e| e.to_string())
 }
 
@@ -411,25 +467,22 @@ pub fn sbi_log_prob_inner(
     obs_json: &str,
     theta_json: &str,
 ) -> Result<String, String> {
-    let (prov, prism) = load_verified_prism_artifact(artifact_json)?;
+    let (prov, loaded) = load_verified_posterior(artifact_json)?;
     if prov.capability != ArtifactCapability::NormalizedPosterior {
         return Err(
             "NUMSBI_CAPABILITY_VIOLATION: artifact capability is PosteriorSampler; log_prob requires NormalizedPosterior"
                 .to_owned(),
         );
     }
-    let ObservationSchema::DenseVector { dim } = *prism.schema() else {
-        return Err("WASM dense log_prob requires a DenseVector Prism artifact".to_owned());
-    };
     let obs_val: Value =
         serde_json::from_str(obs_json).map_err(|e| format!("invalid obs JSON: {e}"))?;
-    let obs = parse_obs_dense(&obs_val, dim)?;
-    let cond = prism.condition_dense(&obs).map_err(|e| e.to_string())?;
-
     let th_val: Value =
         serde_json::from_str(theta_json).map_err(|e| format!("invalid theta JSON: {e}"))?;
     let inner = th_val.get("theta").unwrap_or(&th_val);
-    let d = prism.dim();
+    let d = match &loaded {
+        LoadedPosterior::Prism(prism) => prism.dim(),
+        LoadedPosterior::GraphIr { posterior, .. } => posterior.param_dim,
+    };
     let (flat_th, n_q) = if inner
         .as_array()
         .and_then(|a| a.first())
@@ -457,52 +510,79 @@ pub fn sbi_log_prob_inner(
         (f, 1)
     };
 
-    let mut u_tmp = vec![0.0_f64; d];
-    let mut saturation_count = 0_usize;
-    let mut out_of_support_count = 0_usize;
-    for i in 0..n_q {
-        let th = &flat_th[i * d..(i + 1) * d];
-        if prism.support().is_in_strict_support(th) {
-            let (lj, sat) = prism
-                .support()
-                .theta_to_u_checked(th, &mut u_tmp)
-                .map_err(|e| e.to_string())?;
-            if sat || !lj.is_finite() {
-                saturation_count += 1;
+    let out = match loaded {
+        LoadedPosterior::Prism(prism) => {
+            let ObservationSchema::DenseVector { dim } = *prism.schema() else {
+                return Err("WASM dense log_prob requires a DenseVector Prism artifact".to_owned());
+            };
+            let obs = parse_obs_dense(&obs_val, dim)?;
+            let cond = prism.condition_dense(&obs).map_err(|e| e.to_string())?;
+            let mut u_tmp = vec![0.0_f64; d];
+            let mut saturation_count = 0_usize;
+            let mut out_of_support_count = 0_usize;
+            for i in 0..n_q {
+                let th = &flat_th[i * d..(i + 1) * d];
+                if prism.support().is_in_strict_support(th) {
+                    let (lj, sat) = prism
+                        .support()
+                        .theta_to_u_checked(th, &mut u_tmp)
+                        .map_err(|e| e.to_string())?;
+                    if sat || !lj.is_finite() {
+                        saturation_count += 1;
+                    }
+                } else {
+                    out_of_support_count += 1;
+                }
             }
-        } else {
-            out_of_support_count += 1;
+            if saturation_count > 0 {
+                return Err(format!(
+                    "NUMSBI_SUPPORT_SATURATION: {saturation_count}/{n_q} in-support query point(s) saturated the parameter support chart boundary"
+                ));
+            }
+            let lps = cond
+                .log_prob_batch(&flat_th, n_q)
+                .map_err(|e| e.to_string())?;
+            let mut in_hpd = Vec::with_capacity(n_q);
+            for (i, &lp) in lps.iter().enumerate() {
+                let th = &flat_th[i * d..(i + 1) * d];
+                if !prism.support().is_in_strict_support(th) || !lp.is_finite() {
+                    in_hpd.push(false);
+                } else {
+                    in_hpd.push(cond.in_conformal_hpd_set(th).map_err(|e| e.to_string())?);
+                }
+            }
+            json!({
+                "ok": true,
+                "payload_kind": "Prism",
+                "capability": "NormalizedPosterior",
+                "n_queries": n_q,
+                "saturation_count": 0,
+                "out_of_support_count": out_of_support_count,
+                "log_probs": lps.iter().map(|&v| json_ext_f64(v)).collect::<Vec<_>>(),
+                "in_conformal_hpd": in_hpd,
+                "ood_score": json_ext_f64(cond.ood_score()),
+                "is_ood": cond.is_ood(),
+            })
         }
-    }
-    if saturation_count > 0 {
-        return Err(format!(
-            "NUMSBI_SUPPORT_SATURATION: {saturation_count}/{n_q} in-support query point(s) saturated the parameter support chart boundary"
-        ));
-    }
-
-    let lps = cond
-        .log_prob_batch(&flat_th, n_q)
-        .map_err(|e| e.to_string())?;
-    let mut in_hpd = Vec::with_capacity(n_q);
-    for (i, &lp) in lps.iter().enumerate() {
-        let th = &flat_th[i * d..(i + 1) * d];
-        if !prism.support().is_in_strict_support(th) || !lp.is_finite() {
-            in_hpd.push(false);
-        } else {
-            in_hpd.push(cond.in_conformal_hpd_set(th).map_err(|e| e.to_string())?);
+        LoadedPosterior::GraphIr { posterior, .. } => {
+            let obs = parse_obs_dense(&obs_val, posterior.obs_dim)?;
+            let (lps, out_of_support_count) = posterior
+                .log_prob_dense_batch_f64(&obs, 1, &flat_th, n_q)
+                .map_err(|e| e.to_string())?;
+            json!({
+                "ok": true,
+                "payload_kind": "GraphIr",
+                "capability": "NormalizedPosterior",
+                "n_queries": n_q,
+                "saturation_count": 0,
+                "out_of_support_count": out_of_support_count,
+                "log_probs": lps.iter().map(|&v| json_ext_f64(v)).collect::<Vec<_>>(),
+                "in_conformal_hpd": Value::Null,
+                "ood_score": Value::Null,
+                "is_ood": Value::Null,
+            })
         }
-    }
-    let out = json!({
-        "ok": true,
-        "capability": "NormalizedPosterior",
-        "n_queries": n_q,
-        "saturation_count": 0,
-        "out_of_support_count": out_of_support_count,
-        "log_probs": lps.iter().map(|&v| json_ext_f64(v)).collect::<Vec<_>>(),
-        "in_conformal_hpd": in_hpd,
-        "ood_score": json_ext_f64(cond.ood_score()),
-        "is_ood": cond.is_ood(),
-    });
+    };
     serde_json::to_string(&out).map_err(|e| e.to_string())
 }
 
@@ -522,28 +602,44 @@ pub fn sbi_prior_shift_inner(
     if draws == 0 {
         return Err("`draws` must be >= 1".to_owned());
     }
-    let (prov, prism) = load_verified_prism_artifact(artifact_json)?;
+    let (prov, loaded) = load_verified_posterior(artifact_json)?;
     if prov.capability != ArtifactCapability::NormalizedPosterior {
         return Err(
             "NUMSBI_CAPABILITY_VIOLATION: prior_shift requires NormalizedPosterior".to_owned(),
         );
     }
-    let ObservationSchema::DenseVector { dim } = *prism.schema() else {
-        return Err("WASM prior_shift requires a DenseVector Prism artifact".to_owned());
-    };
     let obs_val: Value =
         serde_json::from_str(obs_json).map_err(|e| format!("invalid obs JSON: {e}"))?;
-    let obs = parse_obs_dense(&obs_val, dim)?;
-    let cond = prism.condition_dense(&obs).map_err(|e| e.to_string())?;
+    let (d, payload_kind, ood_score_val, is_ood_val) = match loaded {
+        LoadedPosterior::Prism(prism) => {
+            let ObservationSchema::DenseVector { dim } = *prism.schema() else {
+                return Err("WASM prior_shift requires a DenseVector Prism artifact".to_owned());
+            };
+            let obs = parse_obs_dense(&obs_val, dim)?;
+            let cond = prism.condition_dense(&obs).map_err(|e| e.to_string())?;
+            (
+                prism.dim(),
+                "Prism",
+                json_ext_f64(cond.ood_score()),
+                json!(cond.is_ood()),
+            )
+        }
+        LoadedPosterior::GraphIr { posterior, .. } => {
+            let obs = parse_obs_dense(&obs_val, posterior.obs_dim)?;
+            let x = posterior.scaler.transform_row(&obs);
+            posterior
+                .stage0
+                .log_det_whiten_for_obs(&x)
+                .map_err(|e| e.to_string())?;
+            (posterior.param_dim, "GraphIr", Value::Null, Value::Null)
+        }
+    };
 
     let cand_val: Value = serde_json::from_str(candidates_json)
         .map_err(|e| format!("invalid candidates JSON: {e}"))?;
     let (flat_c, n_c, d_c) = parse_matrix_2d(&cand_val, "candidates")?;
-    if d_c != prism.dim() {
-        return Err(format!(
-            "candidate width {d_c} != artifact dim {}",
-            prism.dim()
-        ));
+    if d_c != d {
+        return Err(format!("candidate width {d_c} != artifact dim {d}"));
     }
     let lr_val: Value = serde_json::from_str(log_ratios_json)
         .map_err(|e| format!("invalid log_ratios JSON: {e}"))?;
@@ -567,9 +663,8 @@ pub fn sbi_prior_shift_inner(
         }
     }
     let mut rng = Substream::new(seed, PhaseDomain::Production, 0x5750_5301, 0);
-    let shifted =
-        prior_shift_resample_from_log_ratios(&flat_c, &lrs, n_c, prism.dim(), draws, &mut rng)
-            .map_err(|e| e.to_string())?;
+    let shifted = prior_shift_resample_from_log_ratios(&flat_c, &lrs, n_c, d, draws, &mut rng)
+        .map_err(|e| e.to_string())?;
     let log10_s = (n_c as f64).log10();
     let k_thresh = if log10_s > 0.0 {
         (1.0 - 1.0 / log10_s).min(0.7)
@@ -582,6 +677,7 @@ pub fn sbi_prior_shift_inner(
     };
     let out = json!({
         "ok": true,
+        "payload_kind": payload_kind,
         "method_tier": "weighted_is_with_diagnostics",
         "n_candidates": n_c,
         "n_draws": shifted.draws.len(),
@@ -589,8 +685,8 @@ pub fn sbi_prior_shift_inner(
         "psis_k_hat": shifted.psis_k_hat.map(json_ext_f64),
         "k_hat_threshold": k_thresh,
         "escalate_or_retrain": escalate_or_retrain,
-        "ood_score": json_ext_f64(cond.ood_score()),
-        "is_ood": cond.is_ood(),
+        "ood_score": ood_score_val,
+        "is_ood": is_ood_val,
         "draws": shifted.draws,
     });
     serde_json::to_string(&out).map_err(|e| e.to_string())
@@ -601,54 +697,98 @@ pub fn sbi_prior_shift_inner(
 /// # Errors
 /// Returns an error string on contract failure or invalid observation.
 pub fn sbi_diagnose_inner(artifact_json: &str, obs_json: Option<&str>) -> Result<String, String> {
-    let (p, prism) = load_verified_prism_artifact(artifact_json)?;
-    let obs_ood = if let Some(raw_obs) = obs_json {
-        let ObservationSchema::DenseVector { dim } = *prism.schema() else {
-            return Err(
-                "WASM dense diagnose with obs requires a DenseVector Prism artifact".to_owned(),
-            );
-        };
-        let obs_val: Value =
-            serde_json::from_str(raw_obs).map_err(|e| format!("invalid obs JSON: {e}"))?;
-        let obs = parse_obs_dense(&obs_val, dim)?;
-        let cond = prism.condition_dense(&obs).map_err(|e| e.to_string())?;
-        Some((cond.ood_score(), cond.is_ood()))
-    } else {
-        None
+    let (p, loaded) = load_verified_posterior(artifact_json)?;
+    let doc = match loaded {
+        LoadedPosterior::Prism(prism) => {
+            let obs_ood = if let Some(raw_obs) = obs_json {
+                let ObservationSchema::DenseVector { dim } = *prism.schema() else {
+                    return Err(
+                        "WASM dense diagnose with obs requires a DenseVector Prism artifact"
+                            .to_owned(),
+                    );
+                };
+                let obs_val: Value =
+                    serde_json::from_str(raw_obs).map_err(|e| format!("invalid obs JSON: {e}"))?;
+                let obs = parse_obs_dense(&obs_val, dim)?;
+                let cond = prism.condition_dense(&obs).map_err(|e| e.to_string())?;
+                Some((cond.ood_score(), cond.is_ood()))
+            } else {
+                None
+            };
+            let s = prism.summary();
+            let cal = &s.calibration;
+            json!({
+                "ok": true,
+                "payload_kind": "Prism",
+                "schema": p.schema,
+                "artifact_id": p.artifact_id,
+                "model_id": p.model_id,
+                "capability": p.capability,
+                "backend": p.backend,
+                "arch": p.arch,
+                "precision": p.precision,
+                "param_dim": s.d_theta,
+                "summary_dim": s.summary_dim,
+                "n_total": s.n_total,
+                "n_train": s.n_train,
+                "n_selection": s.n_selection,
+                "n_calibration": s.n_calibration,
+                "active_members": s.active_members,
+                "member_weights": s.member_weights.iter().map(|&w| json_ext_f64(w)).collect::<Vec<_>>(),
+                "stacked_selection_nll": json_ext_f64(s.stacked_selection_nll),
+                "calibration": {
+                    "conformal_alpha": json_ext_f64(cal.conformal_alpha),
+                    "conformal_hpd_threshold": json_ext_f64(cal.conformal_hpd_threshold),
+                    "cal_mean_log_prob": json_ext_f64(cal.cal_mean_log_prob),
+                    "cal_energy_score": json_ext_f64(cal.cal_energy_score),
+                    "ood_median_dist": json_ext_f64(cal.ood_median_dist),
+                    "ood_q95_threshold": json_ext_f64(cal.ood_q95_threshold),
+                },
+                "observation": obs_ood.map(|(score, flag)| json!({
+                    "ood_score": json_ext_f64(score),
+                    "is_ood": flag,
+                })),
+            })
+        }
+        LoadedPosterior::GraphIr { ir, posterior } => {
+            let stage0_ld = if let Some(raw_obs) = obs_json {
+                let obs_val: Value =
+                    serde_json::from_str(raw_obs).map_err(|e| format!("invalid obs JSON: {e}"))?;
+                let obs = parse_obs_dense(&obs_val, posterior.obs_dim)?;
+                let x = posterior.scaler.transform_row(&obs);
+                Some(
+                    posterior
+                        .stage0
+                        .log_det_whiten_for_obs(&x)
+                        .map_err(|e| e.to_string())?,
+                )
+            } else {
+                None
+            };
+            json!({
+                "ok": true,
+                "payload_kind": "GraphIr",
+                "schema": p.schema,
+                "artifact_id": p.artifact_id,
+                "model_id": p.model_id,
+                "capability": p.capability,
+                "backend": p.backend,
+                "arch": p.arch,
+                "precision": p.precision,
+                "topology": ir.topology,
+                "flow_kind": posterior.flow_kind_label(),
+                "param_dim": posterior.param_dim,
+                "obs_dim": posterior.obs_dim,
+                "n_members": posterior.n_members(),
+                "stack_weights": posterior.stack_weights().into_iter().map(json_ext_f64).collect::<Vec<_>>(),
+                "n_tensors": ir.tensors.len(),
+                "calibration": Value::Null,
+                "observation": stage0_ld.map(|ld| json!({
+                    "stage0_log_det_whiten": json_ext_f64(ld),
+                })),
+            })
+        }
     };
-    let s = prism.summary();
-    let cal = &s.calibration;
-    let doc = json!({
-        "ok": true,
-        "schema": p.schema,
-        "artifact_id": p.artifact_id,
-        "model_id": p.model_id,
-        "capability": p.capability,
-        "backend": p.backend,
-        "arch": p.arch,
-        "precision": p.precision,
-        "param_dim": s.d_theta,
-        "summary_dim": s.summary_dim,
-        "n_total": s.n_total,
-        "n_train": s.n_train,
-        "n_selection": s.n_selection,
-        "n_calibration": s.n_calibration,
-        "active_members": s.active_members,
-        "member_weights": s.member_weights.iter().map(|&w| json_ext_f64(w)).collect::<Vec<_>>(),
-        "stacked_selection_nll": json_ext_f64(s.stacked_selection_nll),
-        "calibration": {
-            "conformal_alpha": json_ext_f64(cal.conformal_alpha),
-            "conformal_hpd_threshold": json_ext_f64(cal.conformal_hpd_threshold),
-            "cal_mean_log_prob": json_ext_f64(cal.cal_mean_log_prob),
-            "cal_energy_score": json_ext_f64(cal.cal_energy_score),
-            "ood_median_dist": json_ext_f64(cal.ood_median_dist),
-            "ood_q95_threshold": json_ext_f64(cal.ood_q95_threshold),
-        },
-        "observation": obs_ood.map(|(score, flag)| json!({
-            "ood_score": json_ext_f64(score),
-            "is_ood": flag,
-        })),
-    });
     serde_json::to_string(&doc).map_err(|e| e.to_string())
 }
 
@@ -1188,5 +1328,183 @@ mod tests {
 
         let arr_rec: Value = serde_json::from_str(&sbi_verify_policy_inner("[]")).unwrap();
         assert_eq!(arr_rec["errors"][0]["code"], "POLICY_INVALID_KIND");
+    }
+
+    #[test]
+    fn wasm_graph_ir_dense_sample_log_prob_prior_shift_diagnose_and_guards() {
+        use numenomics_sbi::prism::{
+            CpuCompactMlpMember, CpuDualCouplingBlockMember, CpuDualCouplingEnsembleSnapshot,
+            CpuDualCouplingMemberSnapshot, CpuLinearSnapshot, ExportedFlowCore, ExportedStage0,
+            GraphTopologyKind, IsotropicRmsScaler, Stage0RidgeTransport, SupportBoundSpec,
+        };
+
+        let zero_lin = |in_d: usize, out_d: usize| CpuLinearSnapshot {
+            in_dim: in_d,
+            out_dim: out_d,
+            weight: vec![0.0; in_d * out_d],
+            bias: vec![0.0; out_d],
+        };
+        let d = 2_usize;
+        let obs_dim = 2_usize;
+        let blk = CpuDualCouplingBlockMember {
+            act_log_scale: vec![0.0; d],
+            act_bias: vec![0.0; d],
+            perm_fwd: vec![1, 0],
+            perm_inv: vec![1, 0],
+            d1: 1,
+            d2: 1,
+            net1: CpuCompactMlpMember {
+                fc1: zero_lin(1 + obs_dim, 4),
+                fc2: zero_lin(4, 4),
+                out: zero_lin(4, 2),
+            },
+            net2: CpuCompactMlpMember {
+                fc1: zero_lin(1 + obs_dim, 4),
+                fc2: zero_lin(4, 4),
+                out: zero_lin(4, 2),
+            },
+        };
+        let snap = CpuDualCouplingEnsembleSnapshot {
+            dim: d,
+            cond_dim: obs_dim,
+            stack_weights: vec![1.0],
+            members: vec![CpuDualCouplingMemberSnapshot {
+                blocks: vec![blk],
+                mobius: None,
+                low_rank_base: None,
+            }],
+        };
+        let visits = snap.coupling_visits();
+        let req_depth = visits.len();
+        let blobs = snap.to_named_tensor_blobs();
+        let posterior = ExportedDensePosterior {
+            param_dim: d,
+            obs_dim,
+            bounds: vec![
+                SupportBoundSpec::Bounded { lo: 0.0, hi: 1.0 },
+                SupportBoundSpec::Unbounded,
+            ],
+            scaler: IsotropicRmsScaler {
+                mean: vec![0.0, 0.0],
+                scale: vec![1.0, 1.0],
+                used_isotropic: true,
+                max_to_median_std_ratio: 1.0,
+            },
+            stage0: ExportedStage0::Ridge(Stage0RidgeTransport {
+                param_dim: d,
+                obs_dim,
+                mean_u: vec![0.0; d],
+                mean_x: vec![0.0; obs_dim],
+                weight: vec![0.0; obs_dim * d],
+                chol_lower: vec![1.0, 0.0, 0.0, 1.0],
+                log_det_whiten: 0.0,
+                selected_ridge: None,
+            }),
+            flow: ExportedFlowCore::DualCouplingEnsemble(snap),
+        };
+        let cfg_json = serde_json::to_string(&posterior).unwrap();
+        let make_art = |cap: ArtifactCapability| {
+            serde_json::to_string(&NumsbiArtifactV1 {
+                provenance: NumsbiProvenanceV1 {
+                    schema: NUMSBI_SCHEMA_V1.to_owned(),
+                    artifact_id: "wasm-graph-ir".to_owned(),
+                    model_id: "demo-2d".to_owned(),
+                    simulator_version: "v1".to_owned(),
+                    backend: TrainBackendKind::BurnWgpuVulkan,
+                    arch: GpuArchTier::NvidiaSm120Blackwell,
+                    precision: TrainPrecisionMode::NativeF32,
+                    burn_ge_023: false,
+                    cuda_tf32_opt_out: false,
+                    shared_autotune_cache: false,
+                    capability: cap,
+                    support_charts_fitted_in_f64: true,
+                    calibration_computed_in_f64: true,
+                    parity_evidence: match cap {
+                        ArtifactCapability::NormalizedPosterior => ParityEvidence::LogDensity {
+                            n_probe: 64,
+                            n_nonfinite: 0,
+                            median_nats: 1e-4,
+                            p90_nats: 2e-4,
+                            max_nats: 4e-4,
+                            cpu32_median_nats: 1e-4,
+                            cpu32_p90_nats: 2e-4,
+                        },
+                        ArtifactCapability::PosteriorSampler => ParityEvidence::SampleMap {
+                            n_probe: 64,
+                            n_nonfinite: 0,
+                            max_scaled_diff: 1e-3,
+                        },
+                    },
+                    grad_receipt: GradParityReceipt {
+                        driver_build_id: "burn-0.22.1-wgpu".to_owned(),
+                        op_families_checked: true,
+                        full_batch_checked: true,
+                        n_nonfinite: 0,
+                        max_rel_err: 1e-4,
+                    },
+                },
+                payload: ArtifactPayloadV1::GraphIr(TypedGraphIrArtifact {
+                    topology: GraphTopologyKind::GmmCouplingFlow,
+                    param_dim: d,
+                    causal_edges: Vec::new(),
+                    coupling_visits: visits.clone(),
+                    required_inversion_depth: req_depth,
+                    inversion_depth_executed: req_depth,
+                    config_json: cfg_json.clone(),
+                    tensors: blobs.clone(),
+                }),
+            })
+            .unwrap()
+        };
+
+        let norm = make_art(ArtifactCapability::NormalizedPosterior);
+        let samp: Value =
+            serde_json::from_str(&sbi_sample_inner(&norm, "[0.1, -0.2]", 12, 7).unwrap()).unwrap();
+        assert_eq!(samp["payload_kind"], "GraphIr");
+        assert_eq!(samp["n_draws"], 12);
+        assert!(samp["log_qs"].is_array());
+        assert!(samp["ood_score"].is_null());
+
+        let lp: Value = serde_json::from_str(
+            &sbi_log_prob_inner(&norm, "[0.1, -0.2]", "[[0.5, 0.0], [-0.2, 0.0]]").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(lp["payload_kind"], "GraphIr");
+        assert_eq!(lp["out_of_support_count"], 1);
+        assert!(lp["log_probs"][0].is_f64());
+        assert_eq!(lp["log_probs"][1], "-inf");
+        assert!(lp["in_conformal_hpd"].is_null());
+
+        let ps: Value = serde_json::from_str(
+            &sbi_prior_shift_inner(
+                &norm,
+                "[0.1, -0.2]",
+                &samp["draws"].to_string(),
+                &json!(vec![0.0_f64; 12]).to_string(),
+                6,
+                9,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ps["payload_kind"], "GraphIr");
+        assert_eq!(ps["n_draws"], 6);
+
+        let diag: Value =
+            serde_json::from_str(&sbi_diagnose_inner(&norm, Some("[0.1, -0.2]")).unwrap()).unwrap();
+        assert_eq!(diag["payload_kind"], "GraphIr");
+        assert_eq!(diag["flow_kind"], "DualCouplingEnsemble");
+        assert!(diag["observation"]["stage0_log_det_whiten"].is_f64());
+
+        let sampler = make_art(ArtifactCapability::PosteriorSampler);
+        let s_out: Value =
+            serde_json::from_str(&sbi_sample_inner(&sampler, "[0.1, -0.2]", 4, 3).unwrap())
+                .unwrap();
+        assert!(s_out["log_qs"].is_null());
+        assert!(
+            sbi_log_prob_inner(&sampler, "[0.1, -0.2]", "[0.5, 0.0]")
+                .unwrap_err()
+                .contains("NUMSBI_CAPABILITY_VIOLATION")
+        );
     }
 }
