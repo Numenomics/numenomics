@@ -21,7 +21,7 @@ cubecl = { version = "0.11.4", optional = true, default-features = false, featur
 # when cubecl-llvm 0.11.4 enables `disable-alltargets-init`.
 llvm-sys = { version = ">=231.0.0, <=231.0.5", optional = true, default-features = false, features = ["no-llvm-linking", "disable-alltargets-init"] }
 numenomics-core = { path = "../numenomics-core" }
-numenomics-sbi = { path = "../numenomics-sbi" }
+numenomics-sbi = { path = "../numenomics-sbi", default-features = false }
 serde = { version = "1", features = ["derive"] }
 
 [profile.dev]

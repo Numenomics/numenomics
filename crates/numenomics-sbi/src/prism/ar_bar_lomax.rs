@@ -3,7 +3,7 @@
 //! Pure non-flow [`ArtifactCapability::NormalizedPosterior`] density estimator combining:
 //! 1. Stage-0 `Train`-only CV Ridge-Cholesky preconditioning (`PrismLinearGaussian`:
 //!    `z_0 = L_0^{-1} (u - mu_ridge(s))`).
-//! 2. Per-coordinate Riemann-bar + two-sided Lomax wing partitions reusing [`crate::pfn::Grid`]
+//! 2. Per-coordinate Riemann-bar + two-sided Lomax wing partitions reusing [`Grid`]
 //!    (`B` strictly increasing interior quantile edges `[q_0.01, q_0.99]`, `B + 2` cells,
 //!    `tail_nu >= 2` defaulting to `3`, `tail_lambda = max(0.5 * IQR, 1e-3)`).
 //! 3. Causal per-coordinate `ResMlp` logit networks mapping `(summary, z_{0,<j})` to exact
@@ -30,10 +30,10 @@ use numenomics_core::stats;
 use serde::{Deserialize, Serialize};
 
 use crate::SbiError;
+pub use crate::grid::{Grid, ResponseKind};
 use crate::nn::{
     AdamState, ResMlp, ResMlpBatchWorkspace, ResMlpGrads, sample_categorical, shuffle_indices,
 };
-use crate::pfn::{Grid, ResponseKind};
 use crate::prism::artifact_v1::ArtifactCapability;
 use crate::prism::chart_mixture_rqs::PrismLinearGaussian;
 use crate::prism::wave4_policy::{

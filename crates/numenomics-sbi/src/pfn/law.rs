@@ -1,28 +1,18 @@
 //! Scoring and sampling share one immutable validated integer table.
+pub(super) use super::Grid;
 use super::{
     DYADIC_M, EllipticalMixture, M, PfnConfig, PhaseDomain, ResponseKind, ResponseScale, Result,
     Substream, check_values, dimension, finite, invalid, positive, size, ticket,
 };
+use crate::grid::Wing;
 use numenomics_core::special::log_sum_exp;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Wing {
-    lambda: f64,
-    nu: f64,
-}
-
 impl Wing {
-    fn log_density(self, d: f64) -> f64 {
-        self.nu.ln() - self.lambda.ln() - (self.nu + 1.) * (d / self.lambda).ln_1p()
-    }
     fn survival(self, d: f64) -> f64 {
         (-self.nu * (d / self.lambda).ln_1p()).exp()
-    }
-    fn inverse(self, log_survival: f64) -> f64 {
-        self.lambda * (-log_survival / self.nu).exp_m1()
     }
     fn crps(self, p: f64, x: f64) -> f64 {
         let correction = ((1. - self.nu) * (x / self.lambda).ln_1p()).exp_m1();
@@ -37,16 +27,6 @@ impl Wing {
             variance: (self.nu > 2.).then(|| distance.powi(2) * self.nu / (self.nu - 2.)),
         }
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Grid {
-    pub response_kind: ResponseKind,
-    pub grid_edges: Vec<f64>,
-    pub tail_lambda_left: f64,
-    pub tail_lambda_right: f64,
-    pub tail_nu_left: u32,
-    pub tail_nu_right: u32,
 }
 
 impl PfnConfig {
@@ -72,48 +52,6 @@ impl PfnConfig {
 }
 
 impl Grid {
-    pub(super) fn validate(&self) -> Result<()> {
-        if !positive(self.tail_lambda_left)
-            || !positive(self.tail_lambda_right)
-            || self.tail_nu_left < 2
-            || self.tail_nu_right < 2
-            || (self.binary() && !self.grid_edges.is_empty())
-            || (!self.binary() && self.grid_edges.len() < 2)
-            || self.grid_edges.windows(2).any(|p| !positive(p[1] - p[0]))
-        {
-            return Err(invalid("invalid PFN response grid"));
-        }
-        Ok(())
-    }
-    pub(super) fn binary(&self) -> bool {
-        self.response_kind == ResponseKind::Bernoulli
-    }
-    pub(super) fn cells(&self) -> usize {
-        if self.binary() {
-            2
-        } else {
-            self.grid_edges.len() + 1
-        }
-    }
-    fn left(&self) -> Wing {
-        Wing {
-            lambda: self.tail_lambda_left,
-            nu: f64::from(self.tail_nu_left),
-        }
-    }
-    fn right(&self) -> Wing {
-        Wing {
-            lambda: self.tail_lambda_right,
-            nu: f64::from(self.tail_nu_right),
-        }
-    }
-    fn lo(&self) -> f64 {
-        self.grid_edges[0]
-    }
-    fn hi(&self) -> f64 {
-        self.grid_edges[self.grid_edges.len() - 1]
-    }
-
     // Includes the raw-unit Jacobian. Knots are owned by the bar on the right.
     pub(super) fn observation(&self, s: ResponseScale, y: f64) -> Result<(usize, f64)> {
         if self.binary() {
@@ -124,74 +62,8 @@ impl Grid {
             };
         }
         let x = s.standardize(y)?;
-        let i = self.grid_edges.partition_point(|&b| b <= x);
-        let shape = if i == 0 {
-            self.left().log_density(self.lo() - x)
-        } else if i == self.grid_edges.len() {
-            self.right().log_density(x - self.hi())
-        } else {
-            -(self.grid_edges[i] - self.grid_edges[i - 1]).ln()
-        };
+        let (i, shape) = self.unit_continuous_cell(x)?;
         Ok((i, finite(shape - s.scale.ln())?))
-    }
-
-    fn jitter(&self, i: usize, p: f64) -> f64 {
-        if self.binary() {
-            i as f64
-        } else if i == 0 {
-            self.lo() - self.left().inverse(p.ln())
-        } else if i == self.grid_edges.len() {
-            self.hi() + self.right().inverse((-p).ln_1p())
-        } else {
-            self.grid_edges[i - 1] + p * (self.grid_edges[i] - self.grid_edges[i - 1])
-        }
-    }
-
-    /// Validate that this grid represents a continuous Riemann-bar + two-sided Lomax wing law.
-    pub(crate) fn validate_continuous(&self) -> Result<()> {
-        self.validate()?;
-        if self.binary() {
-            return Err(invalid("expected continuous Riemann-bar + Lomax grid"));
-        }
-        Ok(())
-    }
-
-    /// Total number of partition cells (`B + 2` for continuous grids).
-    #[must_use]
-    pub(crate) fn n_cells(&self) -> usize {
-        self.cells()
-    }
-
-    /// Map a unit-scale continuous value `x` to `(cell_idx, log_cell_density)`.
-    pub(crate) fn continuous_cell_and_log_density(&self, x: f64) -> Result<(usize, f64)> {
-        if self.binary() {
-            return Err(invalid("expected continuous Riemann-bar + Lomax grid"));
-        }
-        self.observation(
-            ResponseScale {
-                shift: 0.0,
-                scale: 1.0,
-                unit_fallback: false,
-            },
-            x,
-        )
-    }
-
-    /// Exact inverse-CDF draw inside cell `cell` given uniform draw `u_unit in (0, 1)`.
-    pub(crate) fn sample_continuous_cell(&self, cell: usize, u_unit: f64) -> Result<f64> {
-        if self.binary() {
-            return Err(invalid("expected continuous Riemann-bar + Lomax grid"));
-        }
-        if cell >= self.cells() {
-            return Err(invalid("cell index out of range for Grid"));
-        }
-        if !u_unit.is_finite() {
-            return Err(invalid(
-                "non-finite uniform draw for Grid::sample_continuous_cell",
-            ));
-        }
-        let p = u_unit.clamp(1e-12, 1.0 - 1e-12);
-        finite(self.jitter(cell, p))
     }
 
     pub(super) fn cell(&self, i: usize) -> LinearMoments {

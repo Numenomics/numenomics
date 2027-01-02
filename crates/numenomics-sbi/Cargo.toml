@@ -1,6 +1,6 @@
 [package]
 name = "numenomics-sbi"
-description = "Native pure-Rust simulation-based and amortized Bayesian inference (CAP compositional block proposals, TailFlow-SBI heavy-tailed flow matching + NRE, LC2ST & split-conformal calibration, ExternalProposalAdapter)"
+description = "Native pure-Rust simulation-based and amortized Bayesian inference (Prism, PFN v2 continuous multivariate & raw tabular predictive engines, CAP block proposals, TailFlow-SBI, LC2ST & split-conformal calibration)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,8 +14,16 @@ documentation.workspace = true
 readme.workspace = true
 
 [features]
-default = []
+default = ["legacy-pfn"]
 parallel = ["dep:rayon"]
+# Deprecated legacy `DeFinettiEpistemicPFN` module (`pfn`) and `pfn_worker` example.
+# Superseded by `pfn_v2` (`RawPredictivePfn`, `FrozenPfnV2`, `BaggedMartingalePosterior`);
+# scheduled for removal in v0.11. Opt out via `default-features = false`.
+legacy-pfn = []
+
+[[example]]
+name = "pfn_worker"
+required-features = ["legacy-pfn"]
 
 [dependencies]
 faer.workspace = true

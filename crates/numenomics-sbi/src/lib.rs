@@ -17,14 +17,17 @@
 //!   control-variate training + Neyman allocation, coupled prior-free likelihood-ratio head
 //!   $r_\omega(y, \theta)$ (`NRE`) for zero-retrain prior shift, online OOD detection, and
 //!   local active sequential refinement (`TSNPE`).
-//! - [`pfn`] fits [`DeFinettiEpistemicPFN`] to whole response blocks. Context-only
-//!   discovery averages linear regressions, stationary and polynomial Gaussian
-//!   processes, Student-t noise scales and eligible AR(1) models by evidence.
-//!   [`JointPrediction::table`] exposes dyadic tickets for sampling and scoring.
-//!   [`JointPrediction::continuous_law`] supplies a joint Gaussian/Student mixture
-//!   for continuous responses in analytic and learned modes. The MIR/Lean proof
-//!   boundary covers discrete scalar kernels. Floating-point inference and the
-//!   continuous law are outside it.
+//! - [`pfn_v2`]: **PFN v2** pure-Rust in-context Bayesian inference engine spanning
+//!   Track A continuous multivariate posteriors ([`FrozenPfnV2`]: H6b measure-operator encoder +
+//!   H1/H2 score-driven Newton Mesa fiber + H3/H7 bounded-tail bijective flow with Lean-verified
+//!   `pfn_kernels::conformal_rank` calibration), Track B zero-asymmetry raw tabular joint
+//!   predictive inference ([`RawPredictivePfn`]: exact closed-form 48-node Gauss–Legendre
+//!   Inverse-Gamma MVN scale-mixture Schur fiber + QR-canonicalized [`BornRuleFtt`]), and
+//!   training-free [`BaggedMartingalePosterior`].
+//! - `pfn` *(deprecated, gated by `legacy-pfn`, scheduled for removal in v0.11)*: legacy
+//!   `DeFinettiEpistemicPFN` block-predictive mixture retained during `0.10.x` for backward
+//!   compatibility. The MIR/Lean proof boundary in `numenomics-kernels::pfn` remains permanently
+//!   preserved and powers `pfn_v2` conformal calibration.
 //! - [`prism`]: **Prism** amortized & simulation-based inference engine combining exact $C^2$
 //!   support bijections, structure-aware observation encoders, chart-mixture neural spline
 //!   flows (`CM-RQS`), local-bank shrinkage KDE, monotone EM log-score stacking, split-conformal
@@ -38,7 +41,16 @@ use thiserror::Error;
 pub mod adapter;
 pub mod calibration;
 pub mod cap;
+pub(crate) mod grid;
 pub(crate) mod nn;
+#[cfg(feature = "legacy-pfn")]
+#[cfg_attr(
+    not(test),
+    deprecated(
+        since = "0.10.1",
+        note = "superseded by `numenomics_sbi::pfn_v2` (`RawPredictivePfn`, `FrozenPfnV2`, `BaggedMartingalePosterior`); scheduled for removal in v0.11"
+    )
+)]
 pub mod pfn;
 pub(crate) use numenomics_kernels::pfn as pfn_kernels;
 pub mod pfn_v2;
@@ -69,6 +81,9 @@ pub use cap::{
     RqsCouplingHead, StudentTMixtureHead, block_csir_step, sqrt_alloc_integer_step,
     square_root_allocation_k,
 };
+#[cfg(feature = "legacy-pfn")]
+// Deprecation warnings for top-level legacy re-exports propagate from `pub mod pfn`.
+#[allow(deprecated)]
 pub use pfn::{
     BalancedCoupling, DeFinettiEpistemicPFN, FrozenPfn, JointPrediction, Marginal, PfnCertResult,
     PfnConfig, PfnMode, TrajectoryCalibrator, balanced_coupling_table, verify_finite_events,

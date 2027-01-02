@@ -1,4 +1,7 @@
-//! Native JSON Lines bridge for `numenomics.pfn_worker.v2`.
+//! Legacy JSON Lines bridge for `numenomics.pfn_worker.v2` (requires `legacy-pfn`).
+//! Superseded by `examples/pfn_v2_worker.rs` (`numenomics.pfn_v2_worker.v1`).
+#![allow(deprecated)]
+
 use std::io::{self, BufRead, Write};
 
 use numenomics_core::rng::{PhaseDomain, Substream};

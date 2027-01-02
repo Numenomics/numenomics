@@ -1,3 +1,6 @@
+//! **Deprecated legacy PFN (`legacy-pfn` feature, scheduled for removal in v0.11).**
+//! Prefer [`crate::pfn_v2`] (`RawPredictivePfn`, `FrozenPfnV2`, `BaggedMartingalePosterior`).
+//!
 //! A prior-fitted mixture for whole response blocks. Conditioning consumes only
 //! visible data. Each query has its own emission given a common latent state.
 //! Training differentiates the smooth law, deployment scores the released tickets.
@@ -9,6 +12,7 @@
 //! (including each candidate's query rows) before selecting a forecast block.
 //!
 //! ```
+//! # #![allow(deprecated)]
 //! use numenomics_core::rng::{PhaseDomain, Substream};
 //! use numenomics_sbi::pfn::{DeFinettiEpistemicPFN, PfnConfig, synthetic};
 //!
@@ -26,6 +30,7 @@
 //! ```
 
 #![allow(
+    deprecated,
     clippy::cast_precision_loss,
     clippy::many_single_char_names,
     clippy::similar_names
@@ -49,9 +54,10 @@ mod tests;
 #[cfg(test)]
 mod tests_v2;
 
+pub use crate::grid::{Grid, ResponseKind};
 pub use bank::{AnalyticPrediction, BankPosterior};
 pub use continuous::{ContinuousComponent, EllipticalMixture};
-pub use law::{Grid, JointPrediction, LinearMoments, Marginal, PredictionTable};
+pub use law::{JointPrediction, LinearMoments, Marginal, PredictionTable};
 pub use model::{BatchStats, Conditioned, DeFinettiEpistemicPFN, FrozenPfn, TrainingState};
 
 /// Denominator for gates and conditional rows. Marginals use its square.
@@ -102,14 +108,6 @@ fn size(rows: usize, cols: usize) -> Result<usize> {
     rows.checked_mul(cols)
         .filter(|&n| n <= 1 << 24)
         .ok_or_else(|| invalid("PFN dense array exceeds 2^24 elements"))
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ResponseKind {
-    #[default]
-    Continuous,
-    Bernoulli,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

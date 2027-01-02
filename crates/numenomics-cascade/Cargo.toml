@@ -29,7 +29,7 @@ numenomics-diag = { version = "0.10.0", path = "../numenomics-diag" }
 numenomics-kernels = { version = "0.10.0", path = "../numenomics-kernels" }
 numenomics-ir = { version = "0.10.0", path = "../numenomics-ir", default-features = false, features = ["faer"] }
 numenomics-algo = { version = "0.10.0", path = "../numenomics-algo", default-features = false }
-numenomics-sbi = { version = "0.10.0", path = "../numenomics-sbi" }
+numenomics-sbi = { version = "0.10.0", path = "../numenomics-sbi", default-features = false }
 rayon = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
