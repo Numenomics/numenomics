@@ -91,6 +91,11 @@ pub use cascade::fast_modes::{
     InferenceMode, LaplaceConfig, LaplaceTargetOutput, OptimizeConfig, OptimizeTargetOutput,
     PathfinderModeConfig, PathfinderModeOutput, run_laplace, run_optimize, run_pathfinder,
 };
+pub use cascade::stereographic_mams::{
+    ConvergedTailDiagnostic, StereoChart, StereoMamsWorkspace, StereographicConformalMamsHook,
+    StereographicMamsChainStats, StereographicMamsConfig, StereographicMamsOutput,
+    StereographicSuitability, diagnose_converged_tail_index, stereographic_suitability_from_probe,
+};
 pub use error::VNextError;
 pub use target::{
     ExactNormalizedTarget, FnTarget, GraphTarget, MixedTarget, Target, TargetNormExt, TargetNormRef,

@@ -19,6 +19,7 @@ pub mod harmonic_window;
 pub mod heavy_tail_probe;
 pub mod multichart_tail;
 pub mod plan;
+pub mod stereographic_mams;
 
 pub use cgtt::{CgttChild, CgttTarget, MultiDriverCgtt};
 pub use discover::{
@@ -47,4 +48,10 @@ pub use multichart_tail::{
 };
 pub use plan::{
     BudgetedTarget, ChainBudgetGuard, Deadline, EvalBudget, LocalBudgetGuard, Stopwatch,
+};
+pub use stereographic_mams::{
+    ConvergedTailDiagnostic, DEFAULT_RAPIDITY_CAP, MANIFOLD_DRIFT_TOL, MAX_DELTA_E, MN2_LAMBDA,
+    NORTH_POLE_EPS, StereoChart, StereoMamsWorkspace, StereographicConformalMamsHook,
+    StereographicMamsChainStats, StereographicMamsConfig, StereographicMamsOutput,
+    StereographicSuitability, diagnose_converged_tail_index, stereographic_suitability_from_probe,
 };

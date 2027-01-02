@@ -31,6 +31,8 @@ pub enum StreamTag {
     SqueezeRejection1D = 10,
     /// Analytical conditional location `mu | tau, y` back-sampling for collapsed cores.
     CollapsedCoreMu = 11,
+    /// Opt-in `Spin+(D, 1)` stereographic conformal MAMS transitions (`H2b`).
+    StereographicMams = 12,
 }
 
 /// Build the substream for `(seed, phase, lane, tag, step)`.
