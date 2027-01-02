@@ -63,6 +63,14 @@ impl Default for ConformalMobiusConfig {
 /// Möbius bijection (`a` must satisfy `||a|| < 1`).
 pub fn conformal_mobius_forward_f64(u: &[f64], a: &[f64]) -> (Vec<f64>, f64) {
     assert_eq!(u.len(), a.len(), "u and a dimensions must match");
+    assert!(
+        u.iter().all(|v| v.is_finite()),
+        "input u must contain only finite values"
+    );
+    assert!(
+        a.iter().all(|v| v.is_finite()),
+        "Mobius parameter a must contain only finite values"
+    );
     let d = u.len();
     let r2: f64 = u.iter().map(|v| v * v).sum();
     let s = (1.0 + r2).sqrt();
@@ -99,6 +107,7 @@ pub fn conformal_mobius_inverse_f64(v: &[f64], a: &[f64]) -> (Vec<f64>, f64) {
 /// Uses elementwise sum-of-products `(a * x).sum_dim(1)` rather than `matmul` to preserve full
 /// IEEE `f32` accuracy under CUDA `cubek-matmul` TF32 promotion (`burn#6140`).
 pub fn conformal_mobius_forward_burn(u: Tensor<2>, a: Tensor<2>) -> (Tensor<2>, Tensor<1>) {
+    assert_eq!(u.dims(), a.dims(), "u and a tensor shapes must match");
     let [batch, dim] = u.dims();
     let r2 = (u.clone() * u.clone()).sum_dim(1); // [B, 1]
     let one_p_r2 = r2.clone() + 1.0;

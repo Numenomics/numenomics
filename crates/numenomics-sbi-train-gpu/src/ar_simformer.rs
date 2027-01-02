@@ -115,7 +115,7 @@ impl CausalTokenBlock {
         }
     }
 
-    fn forward(&self, x: Tensor<3>, causal_bias: Tensor<4>) -> Tensor<3> {
+    fn forward(&self, x: Tensor<3>, causal_mask: Tensor<4, Bool>) -> Tensor<3> {
         let [batch, seq, d_model] = x.dims();
         let h = self.n1.forward(x.clone());
         let qkv = self.qkv.forward(h); // [B, D, 3*C]
@@ -135,8 +135,10 @@ impl CausalTokenBlock {
             .swap_dims(1, 2);
 
         let scale = 1.0_f32 / (self.head_dim as f32).sqrt();
-        let scores = q.matmul(k.swap_dims(2, 3)) * scale
-            + causal_bias.expand([batch, self.num_heads, seq, seq]);
+        let scores = (q.matmul(k.swap_dims(2, 3)) * scale).mask_fill(
+            causal_mask.expand([batch, self.num_heads, seq, seq]),
+            f32::NEG_INFINITY,
+        );
         let weights = softmax(scores, 3);
         let ctx = weights
             .matmul(v)
@@ -161,7 +163,7 @@ pub struct ArSimformerTokenAttn {
     blocks: Vec<CausalTokenBlock>,
     out_norm: TokenRmsNorm,
     head: Linear,
-    causal_bias: Tensor<4>, // [1, 1, D, D] (0 on lower tri+diag, -1e9 on strictly upper tri)
+    causal_mask: Tensor<4, Bool>, // [1, 1, D, D] (true strictly above diagonal -> -inf)
     dim: usize,
     d_model: usize,
     num_mix: usize,
@@ -173,8 +175,11 @@ impl ArSimformerTokenAttn {
     pub fn new(cfg: &ArSimformerConfig, device: &Device) -> Self {
         assert!(cfg.dim >= 2, "ArSimformerTokenAttn requires dim >= 2");
         assert!(cfg.cond_dim >= 1, "cond_dim must be >= 1");
+        assert!(cfg.d_model >= 1, "d_model must be >= 1");
+        assert!(cfg.num_heads >= 1, "num_heads must be >= 1");
         assert!(cfg.num_mix >= 1, "num_mix must be >= 1");
         assert!(cfg.num_layers >= 1, "num_layers must be >= 1");
+        assert!(cfg.coord_gate_dim >= 1, "coord_gate_dim must be >= 1");
         assert_eq!(
             cfg.d_model % cfg.num_heads,
             0,
@@ -202,18 +207,33 @@ impl ArSimformerTokenAttn {
             .map(|_| CausalTokenBlock::new(cfg.d_model, cfg.num_heads, device))
             .collect();
         let out_norm = TokenRmsNorm::new(cfg.d_model, device);
-        let head = LinearConfig::new(cfg.d_model, 3 * cfg.num_mix)
+        let mut head = LinearConfig::new(cfg.d_model, 3 * cfg.num_mix)
             .with_initializer(Initializer::Zeros)
             .init(device);
-
-        let mut mask_vals = vec![0.0_f32; cfg.dim * cfg.dim];
-        for r in 0..cfg.dim {
-            for c in (r + 1)..cfg.dim {
-                mask_vals[r * cfg.dim + c] = -1e9_f32;
+        // Symmetry-break mixture component means across [-1.2, +1.2] so all K components receive
+        // distinct responsibilities and specialize immediately rather than collapsing to K=1!
+        let mut head_bias = vec![0.0_f32; 3 * cfg.num_mix];
+        if cfg.num_mix > 1 {
+            for k in 0..cfg.num_mix {
+                let frac = (k as f32) / ((cfg.num_mix - 1) as f32);
+                head_bias[cfg.num_mix + k] = -1.2 + 2.4 * frac;
             }
         }
-        let causal_bias = Tensor::<1>::from_floats(mask_vals.as_slice(), device)
-            .reshape([1, 1, cfg.dim, cfg.dim]);
+        head.bias = Some(Param::from_tensor(Tensor::<1>::from_floats(
+            head_bias.as_slice(),
+            device,
+        )));
+
+        let mut mask_vals = vec![false; cfg.dim * cfg.dim];
+        for r in 0..cfg.dim {
+            for c in (r + 1)..cfg.dim {
+                mask_vals[r * cfg.dim + c] = true;
+            }
+        }
+        let causal_mask = Tensor::<4, Bool>::from_data(
+            TensorData::new(mask_vals, [1, 1, cfg.dim, cfg.dim]),
+            device,
+        );
 
         Self {
             val_proj,
@@ -225,7 +245,7 @@ impl ArSimformerTokenAttn {
             blocks,
             out_norm,
             head,
-            causal_bias,
+            causal_mask,
             dim: cfg.dim,
             d_model: cfg.d_model,
             num_mix: cfg.num_mix,
@@ -246,7 +266,9 @@ impl ArSimformerTokenAttn {
         y: Tensor<2>,
     ) -> (Tensor<3>, Tensor<3>, Tensor<3>) {
         let [batch, dim] = z_prev.dims();
+        let [y_batch, _] = y.dims();
         assert_eq!(dim, self.dim, "z_prev dimension mismatch");
+        assert_eq!(batch, y_batch, "z_prev and y batch sizes must match");
         let device = z_prev.device();
 
         let mut bos_row = vec![0.0_f32; dim];
@@ -276,7 +298,7 @@ impl ArSimformerTokenAttn {
             + y_loc;
 
         for blk in &self.blocks {
-            h = blk.forward(h, self.causal_bias.clone());
+            h = blk.forward(h, self.causal_mask.clone());
         }
 
         let raw = self.head.forward(self.out_norm.forward(h)); // [B, D, 3*K]
@@ -293,7 +315,9 @@ impl ArSimformerTokenAttn {
     /// Exact normalized `log_prob(z | y)` in a single parallel forward pass (`[B, D] -> [B]`).
     pub fn log_prob(&self, z: Tensor<2>, y: Tensor<2>) -> Tensor<1> {
         let [batch, dim] = z.dims();
+        let [y_batch, _] = y.dims();
         assert_eq!(dim, self.dim, "z dimension mismatch");
+        assert_eq!(batch, y_batch, "z and y batch sizes must match");
         let device = z.device();
 
         let zeros_col = Tensor::<2>::zeros([batch, 1], &device);
@@ -370,6 +394,33 @@ mod tests {
         assert!(
             final_nll < init_nll,
             "AR-Simformer NLL should decrease: init={init_nll}, final={final_nll}"
+        );
+        // P0 regression check: verify zero-initialized mixture scale head moved away from 0!
+        let hw = model.head.weight.val();
+        let [in_h, _] = hw.dims();
+        let scale_head_max: f32 = hw
+            .clone()
+            .slice([0..in_h, (2 * cfg.num_mix)..(3 * cfg.num_mix)])
+            .abs()
+            .max()
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap()[0];
+        assert!(
+            scale_head_max > 1e-4,
+            "zero-init AR-Simformer scale head stayed frozen at {scale_head_max}"
+        );
+        // P1 regression check: verify mixture components specialize (non-uniform logits & distinct means)!
+        let logit_head_max: f32 = hw
+            .slice([0..in_h, 0..cfg.num_mix])
+            .abs()
+            .max()
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap()[0];
+        assert!(
+            logit_head_max > 1e-4,
+            "AR-Simformer mixture logits stayed symmetric/frozen at {logit_head_max}"
         );
 
         // Strict causality: perturbing z_prev[:, >= 3] must produce 0 change at tokens 0, 1, 2!

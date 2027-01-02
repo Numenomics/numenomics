@@ -21,6 +21,7 @@ use std::f32::consts::PI;
 use burn::module::Param;
 use burn::prelude::*;
 use burn::tensor::Int;
+use burn::tensor::activation::softplus;
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_sbi::prism::artifact_v1::ArtifactCapability;
 use serde::{Deserialize, Serialize};
@@ -59,6 +60,7 @@ impl IsotropicRmsScaler {
         for row in y_train {
             assert_eq!(row.len(), d, "inconsistent observation dimension");
             for (j, &val) in row.iter().enumerate() {
+                assert!(val.is_finite(), "y_train must contain only finite values");
                 mean[j] += val;
             }
         }
@@ -128,41 +130,48 @@ impl IsotropicRmsScaler {
     }
 }
 
-/// Sign-preserving cancellation-free `arcsinh(x) = sign(x) * ln(|x| + sqrt(x^2 + 1))`
-/// followed by shifted softplus `softplus(z + ln(e - 1))`, satisfying `f(0) = 1.0`.
+/// Cancellation-free, `abs`-free `arcsinh(x)` followed by Burn's smooth shifted softplus
+/// `softplus(asinh(x) + ln(e - 1))`, satisfying `f(0) = 1.0` and exact nonzero derivative
+/// `f'(0) = sigmoid(ln(e - 1)) = (e - 1) / e ≈ 0.63212` so zero-initialized scale heads train
+/// cleanly from step 0.
 pub fn shifted_softplus_arcsinh_burn<const D: usize>(raw: Tensor<D>) -> Tensor<D> {
-    let abs_x = raw.clone().abs();
-    let mag = (abs_x.clone() + (abs_x.clone() * abs_x + 1.0).sqrt()).log();
-    let neg_mask = raw.lower_elem(0.0);
-    let asinh_x = mag.clone().mask_where(neg_mask, mag.neg());
+    let x = raw.clamp(-1.0e8, 1.0e8);
+    let sq = (x.clone() * x.clone() + 1.0).sqrt();
+    // Both branches avoid `abs()` so backward at x == 0 uses the exact smooth pos_branch derivative 1.0!
+    let pos_branch = (x.clone() + sq.clone()).clamp_min(1e-7).log();
+    let neg_branch = (x.clone().neg() + sq).clamp_min(1e-7).log().neg();
+    let asinh_x = pos_branch.mask_where(x.lower_elem(0.0), neg_branch);
     let z = asinh_x + SHIFTED_SP_OFFSET;
-    let pos = z.clone().clamp_min(0.0);
-    let sp = pos + (z.abs().neg().exp() + 1.0).log();
-    sp.clamp_min(1e-5)
+    softplus(z, 1.0).clamp_min(1e-5)
 }
 
 /// Exact convex EM log-score stacking over inner validation log-densities `[M][N_val]`.
 ///
-/// Returns simplex weights `w` (`w_m >= 1e-4`, `sum w_m = 1.0`) maximizing the held-out mixture
-/// log-score `mean_n logsumexp_m(log w_m + val_log_q[m][n])`.
+/// Applies a `1e-4` floor before final simplex renormalization (so all weights are strictly
+/// positive and sum to `1.0`) maximizing `mean_n logsumexp_m(log w_m + val_log_q[m][n])`.
+/// When `n_iters == 0`, returns exact uniform weights `1 / M`.
 pub fn fit_log_score_stacking_weights_f64(
     val_log_q_members: &[Vec<f64>],
     n_iters: usize,
 ) -> Vec<f64> {
     let m = val_log_q_members.len();
     assert!(m >= 1, "at least one member required");
-    if m == 1 {
-        return vec![1.0];
-    }
     let n = val_log_q_members[0].len();
     assert!(n >= 1, "validation set must be non-empty");
     for row in val_log_q_members {
         assert_eq!(row.len(), n, "member validation length mismatch");
+        assert!(
+            row.iter().all(|v| v.is_finite()),
+            "val_log_q_members must contain only finite values"
+        );
+    }
+    if m == 1 || n_iters == 0 {
+        return vec![1.0 / (m as f64); m];
     }
 
     let mut w = vec![1.0 / (m as f64); m];
     let mut log_w = vec![0.0_f64; m];
-    for _ in 0..n_iters.max(1) {
+    for _ in 0..n_iters {
         for (lw, &wi) in log_w.iter_mut().zip(w.iter()) {
             *lw = wi.max(1e-12).ln();
         }
@@ -313,50 +322,41 @@ impl BatchedCompactMlp {
     }
 }
 
-/// Per-member learnable ActNorm initialized at identity (`scale = 1`, `bias = 0`).
+/// Per-member learnable ActNorm parameterized by bounded `log_scale in [-3, 3]` and `bias`.
+///
+/// Guarantees strictly positive scale, exact forward/inverse invertibility, and exact `log_det`
+/// for all parameter values (matching `ActNorm1d` in `ortho_affine.rs`).
 #[derive(Module, Debug)]
 struct BatchedActNorm {
-    scale: Param<Tensor<3>>, // [M, 1, D]
-    bias: Param<Tensor<3>>,  // [M, 1, D]
+    log_scale: Param<Tensor<3>>, // [M, 1, D]
+    bias: Param<Tensor<3>>,      // [M, 1, D]
 }
 
 impl BatchedActNorm {
     fn new(m: usize, dim: usize, device: &Device) -> Self {
         Self {
-            scale: Param::from_tensor(Tensor::<3>::ones([m, 1, dim], device)),
+            log_scale: Param::from_tensor(Tensor::<3>::zeros([m, 1, dim], device)),
             bias: Param::from_tensor(Tensor::<3>::zeros([m, 1, dim], device)),
         }
     }
 
     fn forward(&self, x: Tensor<3>) -> (Tensor<3>, Tensor<2>) {
         let [m, batch, dim] = x.dims();
-        let s = self.scale.val();
+        let ls = self.log_scale.val().clamp(-3.0, 3.0);
         let b = self.bias.val();
-        let y = x * s.clone().expand([m, batch, dim]) + b.expand([m, batch, dim]);
-        let ld = s
-            .abs()
-            .clamp_min(1e-6)
-            .log()
-            .sum_dim(2)
-            .reshape([m, 1])
-            .expand([m, batch]);
+        let scale = ls.clone().exp().expand([m, batch, dim]);
+        let y = x * scale + b.expand([m, batch, dim]);
+        let ld = ls.sum_dim(2).reshape([m, 1]).expand([m, batch]);
         (y, ld)
     }
 
     fn inverse(&self, y: Tensor<3>) -> (Tensor<3>, Tensor<2>) {
         let [m, batch, dim] = y.dims();
-        let s = self.scale.val();
+        let ls = self.log_scale.val().clamp(-3.0, 3.0);
         let b = self.bias.val();
-        let abs_s = s.clone().abs().clamp_min(1e-6);
-        let neg_mask = s.lower_elem(0.0);
-        let s_safe = abs_s.clone().mask_where(neg_mask, abs_s.clone().neg());
-        let x = (y - b.expand([m, batch, dim])) / s_safe.expand([m, batch, dim]);
-        let ld = abs_s
-            .log()
-            .neg()
-            .sum_dim(2)
-            .reshape([m, 1])
-            .expand([m, batch]);
+        let inv_scale = ls.clone().neg().exp().expand([m, batch, dim]);
+        let x = (y - b.expand([m, batch, dim])) * inv_scale;
+        let ld = ls.neg().sum_dim(2).reshape([m, 1]).expand([m, batch]);
         (x, ld)
     }
 }
@@ -606,15 +606,28 @@ impl BatchedDualCouplingEnsemble {
         log_base + ld
     }
 
-    /// Exact stacked mixture `log_prob` for simplex weights `weights` (`len == M`).
+    /// Exact stacked mixture `log_prob` for non-negative finite weights `weights` (`len == M`).
+    ///
+    /// Automatically normalizes `weights` onto the probability simplex so the returned density
+    /// is always strictly normalized.
     pub fn log_prob_stacked(&self, z: Tensor<2>, ctx: Tensor<2>, weights: &[f32]) -> Tensor<1> {
         assert_eq!(
             weights.len(),
             self.num_members,
             "weights length must match M"
         );
+        assert!(
+            weights.iter().all(|w| w.is_finite() && *w >= 0.0),
+            "stacking weights must be finite and non-negative"
+        );
+        let w_sum: f32 = weights.iter().sum();
+        assert!(
+            w_sum > 0.0 && w_sum.is_finite(),
+            "stacking weights must sum to > 0"
+        );
         let [batch, dim] = z.dims();
-        let [_, cond_dim] = ctx.dims();
+        let [ctx_batch, cond_dim] = ctx.dims();
+        assert_eq!(batch, ctx_batch, "z and ctx batch sizes must match");
         let device = z.device();
         let z_m = z
             .unsqueeze_dim::<3>(0)
@@ -623,7 +636,10 @@ impl BatchedDualCouplingEnsemble {
             .unsqueeze_dim::<3>(0)
             .expand([self.num_members, batch, cond_dim]);
         let lp_m = self.log_prob_members(z_m, ctx_m); // [M, B]
-        let log_w: Vec<f32> = weights.iter().map(|&w| w.max(1e-12).ln()).collect();
+        let log_w: Vec<f32> = weights
+            .iter()
+            .map(|&w| (w / w_sum).max(1e-12).ln())
+            .collect();
         let log_w_t = Tensor::<1>::from_floats(log_w.as_slice(), &device)
             .reshape([self.num_members, 1])
             .expand([self.num_members, batch]);
@@ -670,14 +686,12 @@ mod tests {
     }
 
     #[test]
-    fn shifted_softplus_arcsinh_is_exact_at_zero_and_stable_at_extremes() {
-        let dev = Device::default();
+    fn shifted_softplus_arcsinh_is_exact_at_zero_nonzero_grad_and_stable_at_extremes() {
+        let dev = Device::default().autodiff();
         let xs = [-100.0_f32, -10.0, -1.0, 0.0, 1.0, 10.0, 100.0];
-        let t = Tensor::<1>::from_floats(xs.as_slice(), &dev);
-        let y: Vec<f32> = shifted_softplus_arcsinh_burn(t)
-            .into_data()
-            .try_to_vec()
-            .unwrap();
+        let t = Tensor::<1>::from_floats(xs.as_slice(), &dev).require_grad();
+        let out = shifted_softplus_arcsinh_burn(t.clone());
+        let y: Vec<f32> = out.clone().into_data().try_to_vec().unwrap();
         assert!(
             (y[3] - 1.0).abs() < 1e-5,
             "f(0) must equal 1.0, got {}",
@@ -689,6 +703,56 @@ mod tests {
         for w in y.windows(2) {
             assert!(w[1] > w[0], "must be strictly increasing: {:?}", y);
         }
+        let grads = out.sum().backward();
+        let g: Vec<f32> = t
+            .grad(&grads)
+            .expect("grad wrt raw")
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+        let expected_g0 = (std::f32::consts::E - 1.0) / std::f32::consts::E;
+        assert!(
+            (g[3] - expected_g0).abs() < 1e-4,
+            "gradient at raw=0 must be {expected_g0}, got {}",
+            g[3]
+        );
+        assert!(g.iter().all(|v| v.is_finite() && *v >= 0.0));
+    }
+
+    #[test]
+    fn batched_actnorm_bounded_log_scale_is_exact_at_extremes() {
+        let dev = Device::default();
+        let mut act = BatchedActNorm::new(2, 4, &dev);
+        let extreme = Tensor::<1>::from_floats(
+            [0.0_f32, -10.0, 10.0, 1.5, -10.0, 0.0, 1.5, 10.0].as_slice(),
+            &dev,
+        )
+        .reshape([2, 1, 4]);
+        act.log_scale = Param::from_tensor(extreme);
+        let x = Tensor::<1>::from_floats(
+            (0..24)
+                .map(|i| (i as f32 * 0.37).sin())
+                .collect::<Vec<_>>()
+                .as_slice(),
+            &dev,
+        )
+        .reshape([2, 3, 4]);
+        let (y, ld_fwd) = act.forward(x.clone());
+        let (x_rec, ld_inv) = act.inverse(y);
+        let err: f32 = (x_rec - x)
+            .abs()
+            .max()
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap()[0];
+        let ld_err: f32 = (ld_fwd + ld_inv)
+            .abs()
+            .max()
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap()[0];
+        assert!(err < 1e-4, "actnorm roundtrip err={err}");
+        assert!(ld_err < 1e-5, "actnorm log_det err={ld_err}");
     }
 
     #[test]
@@ -757,6 +821,21 @@ mod tests {
         assert!(
             final_nll < init_nll,
             "ensemble NLL should decrease: init={init_nll}, final={final_nll}"
+        );
+        // P0 regression check: verify zero-initialized coupling scale rows actually moved!
+        let d2 = ens.couplings[0].d2;
+        let out_w = ens.couplings[0].net1.out.weight.val();
+        let [m_w, in_w, _] = out_w.dims();
+        let scale_w_max: f32 = out_w
+            .slice([0..m_w, 0..in_w, 0..d2])
+            .abs()
+            .max()
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap()[0];
+        assert!(
+            scale_w_max > 1e-4,
+            "zero-init coupling scale weights stayed frozen at {scale_w_max}"
         );
 
         let (eps, ld_fwd) = ens.forward_members(z.clone(), ctx.clone());
