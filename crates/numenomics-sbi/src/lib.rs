@@ -73,11 +73,16 @@ pub use pfn::{
     PfnConfig, PfnMode, TrajectoryCalibrator, balanced_coupling_table, verify_finite_events,
 };
 pub use prism::{
-    ChartMixtureRqs, ChartMixtureRqsConfig, ConditionedPrism, LocalBankKde, LocalKdeQuery,
-    ObservationSchema, PRISM_MAX_CHARTS, ParamSupport, PriorShiftDraws, Prism, PrismArtifact,
-    PrismCalibrationSummary, PrismConfig, PrismEncoder, PrismHaarRqs, PrismHaarRqsConfig,
-    PrismLinearGaussian, PrismMdn, PrismMdnConfig, PrismMember, PrismPortfolioSummary,
-    SupportTransform,
+    ArBarLomaxConfig, ArBarLomaxHead, ChartMixtureRqs, ChartMixtureRqsConfig, ConditionedPrism,
+    EscalationInputs, EscalationRouteKind, HybridRatioConfig, HybridRatioRefiner,
+    HybridRefinedDraws, LocalBankKde, LocalKdeQuery, NonFmMethodKind, ObservationSchema,
+    PRISM_MAX_CHARTS, ParamSupport, PolicyCapabilityKind, PolicyViolation, PriorShiftDraws, Prism,
+    PrismArtifact, PrismCalibrationSummary, PrismConfig, PrismEncoder, PrismHaarRqs,
+    PrismHaarRqsConfig, PrismLinearGaussian, PrismMdn, PrismMdnConfig, PrismMember,
+    PrismPortfolioSummary, PsisGateVerdict, SBI_POLICY_SCHEMA_V1, SbiEscalationPolicyV1,
+    SbiNonFmPolicyV1, SelfConsistencyConfig, SelfConsistencyResult, SupportTransform,
+    decide_escalation_route, defensive_tsnpe_log_weight, self_consistency_loss_huber,
+    verify_escalation_policy, verify_non_fm_policy,
 };
 pub use tailflow::{
     BaseDistribution, CoupledControlVariateEstimate, MultiFidelityConfig, NeymanAllocation,

@@ -15,6 +15,7 @@
 //!    HPD & Energy Score calibration, summary-space OOD detection, zero-retrain HZ-PSIS prior
 //!    shift, and [`crate::ExternalProposalAdapter`] integration for exact TCE oracle debiasing.
 
+pub mod ar_bar_lomax;
 pub mod artifact_v1;
 pub mod chart_mixture_rqs;
 pub mod encoder;
@@ -26,6 +27,9 @@ pub mod model_comparison;
 pub mod portfolio;
 pub mod support;
 pub mod symmetry_chart;
+pub mod wave4_policy;
+
+pub use ar_bar_lomax::{ArBarLomaxConfig, ArBarLomaxHead};
 
 pub use artifact_v1::{
     ArtifactCapability, ArtifactPayloadV1, CouplingVisitSpec, GpuArchTier, GradParityReceipt,
@@ -52,6 +56,14 @@ pub use portfolio::{
 };
 pub use support::{ParamSupport, SupportTransform};
 pub use symmetry_chart::{BoundedOrderedStickChart, sort_exchangeable_tuples};
+pub use wave4_policy::{
+    EscalationInputs, EscalationRouteKind, HYBRID_RATIO_MAX_BASE_KL_X100, HybridRatioConfig,
+    HybridRatioRefiner, HybridRefinedDraws, NonFmMethodKind, PSIS_KHAT_ADMIT_MAX_X100,
+    PSIS_KHAT_CAUTION_MAX_X100, PolicyCapabilityKind, PolicyViolation, PsisGateVerdict,
+    SBI_POLICY_SCHEMA_V1, SbiEscalationPolicyV1, SbiNonFmPolicyV1, SelfConsistencyConfig,
+    SelfConsistencyResult, decide_escalation_route, defensive_tsnpe_log_weight,
+    self_consistency_loss_huber, verify_escalation_policy, verify_non_fm_policy,
+};
 
 #[cfg(test)]
 mod tests {

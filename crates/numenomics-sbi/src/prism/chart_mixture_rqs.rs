@@ -3426,6 +3426,99 @@ impl PrismLinearGaussian {
         let mean = self.predict_mean(summary);
         self.sample_u_with_mean(&mean, rng)
     }
+
+    /// Exact log-Jacobian determinant `-sum_j ln L_0[j, j]` of the Stage-0 whitening map
+    /// `u -> z_0 = L_0^{-1} (u - mu(summary))`.
+    #[must_use]
+    pub fn log_det_whiten(&self) -> f64 {
+        self.log_norm_const + (self.dim as f64) * HALF_LN_2PI
+    }
+
+    /// Stage-0 exact-Jacobian whitening `u -> (z_0 = L_0^{-1}(u - mu(summary)), log_det_whiten)`.
+    ///
+    /// # Errors
+    /// Returns [`SbiError`] on dimension mismatch or non-finite inputs.
+    pub fn whiten_residual(&self, u: &[f64], summary: &[f64]) -> Result<(Vec<f64>, f64), SbiError> {
+        if u.len() != self.dim {
+            return Err(SbiError::DimensionMismatch {
+                expected: self.dim,
+                actual: u.len(),
+            });
+        }
+        if summary.len() != self.summary_dim {
+            return Err(SbiError::DimensionMismatch {
+                expected: self.summary_dim,
+                actual: summary.len(),
+            });
+        }
+        if !u.iter().all(|v| v.is_finite()) || !summary.iter().all(|v| v.is_finite()) {
+            return Err(SbiError::NumericalFailure {
+                detail: "non-finite input in PrismLinearGaussian::whiten_residual".to_owned(),
+            });
+        }
+        let mean = self.predict_mean(summary);
+        let d = self.dim;
+        let mut z0 = vec![0.0; d];
+        for i in 0..d {
+            let mut rhs = u[i] - mean[i];
+            let row_off = i * d;
+            for j in 0..i {
+                rhs -= self.chol_l[row_off + j] * z0[j];
+            }
+            let zi = rhs / self.chol_l[row_off + i];
+            if !zi.is_finite() {
+                return Err(SbiError::NumericalFailure {
+                    detail: "non-finite whitened residual in PrismLinearGaussian::whiten_residual"
+                        .to_owned(),
+                });
+            }
+            z0[i] = zi;
+        }
+        Ok((z0, self.log_det_whiten()))
+    }
+
+    /// Exact inverse of [`Self::whiten_residual`]: `z_0 -> u = mu(summary) + L_0 z_0`.
+    ///
+    /// # Errors
+    /// Returns [`SbiError`] on dimension mismatch or non-finite inputs.
+    pub fn unwhiten_residual(&self, z0: &[f64], summary: &[f64]) -> Result<Vec<f64>, SbiError> {
+        if z0.len() != self.dim {
+            return Err(SbiError::DimensionMismatch {
+                expected: self.dim,
+                actual: z0.len(),
+            });
+        }
+        if summary.len() != self.summary_dim {
+            return Err(SbiError::DimensionMismatch {
+                expected: self.summary_dim,
+                actual: summary.len(),
+            });
+        }
+        if !z0.iter().all(|v| v.is_finite()) || !summary.iter().all(|v| v.is_finite()) {
+            return Err(SbiError::NumericalFailure {
+                detail: "non-finite input in PrismLinearGaussian::unwhiten_residual".to_owned(),
+            });
+        }
+        let mean = self.predict_mean(summary);
+        let d = self.dim;
+        let mut u = vec![0.0; d];
+        for i in 0..d {
+            let row_off = i * d;
+            let mut acc = mean[i];
+            for j in 0..=i {
+                acc += self.chol_l[row_off + j] * z0[j];
+            }
+            if !acc.is_finite() {
+                return Err(SbiError::NumericalFailure {
+                    detail:
+                        "non-finite unwhitened output in PrismLinearGaussian::unwhiten_residual"
+                            .to_owned(),
+                });
+            }
+            u[i] = acc;
+        }
+        Ok(u)
+    }
 }
 
 #[cfg(test)]
