@@ -1941,8 +1941,10 @@ class _PyMcTranslator:
                 if sum_in is not None and len(sum_in) == 1:
                     cur_v = sum_in[0]
                     raw_ax = getattr(sum_v.owner.op, "axis", None)
-                    if raw_ax is None:
-                        remapped_axes: tuple[int, ...] = tuple(range(cur_v.ndim))
+                    if cur_v.ndim == 0:
+                        remapped_axes: tuple[int, ...] = ()
+                    elif raw_ax is None:
+                        remapped_axes = tuple(range(cur_v.ndim))
                     elif isinstance(raw_ax, int):
                         remapped_axes = (raw_ax % cur_v.ndim,)
                     else:
@@ -3406,6 +3408,8 @@ class _PyMcTranslator:
         """Lower PyTensor reductions (`Sum`, `Mean`, `LogSumExp`, `Prod`, `Max`, `Min`)."""
         if axes_override is not None:
             norm_axes = axes_override
+        elif arg.ndim == 0:
+            norm_axes = ()
         else:
             raw_axis = getattr(op, "axis", None)
             if raw_axis is None:

@@ -1851,6 +1851,28 @@ class TestPotentialParetoAndOps(ModelTestCase):
         with self.assertRaises(NotImplementedError):
             from_pymc(m_tr, name="pymc_lse_transposed")
 
+        # Case 5 (R3 P2 #2): 0-d scalar reduction with `axis=0` must be identity (no ZeroDivisionError).
+        with pm.Model() as m_sc:
+            a = pm.Normal("a", np.float64(0.0), np.float64(1.0))
+            pm.Potential("lse_sc", pt.log(pt.sum(pt.exp(a), axis=0)) + np.float64(0.5) * pt.sum(a, axis=0))
+        b_sc = from_pymc(m_sc, name="pymc_lse_scalar_axis0")
+        self.assertTrue(b_sc.check()["ok"])
+        aud_sc = b_sc.audit(b_sc.extracted_data)
+        self.assertTrue(aud_sc["passed"] and aud_sc["grad_passed"], aud_sc)
+        lp_sc_ref = float(m_sc.compile_logp(jacobian=False)({"a": np.float64(0.45)}))
+        g_sc_ref = np.asarray(m_sc.compile_dlogp(jacobian=False)({"a": np.float64(0.45)}), dtype=float).reshape(-1)
+        doc_sc = json.loads(
+            ppl_log_density(
+                b_sc.export_num(), json.dumps(b_sc.extracted_data), json.dumps({"a": 0.45})
+            )
+        )
+        self.assertEqual(doc_sc["status"], "finite", doc_sc)
+        self.assertAlmostEqual(float(doc_sc["log_density"]), lp_sc_ref, places=11)
+        if bench is not None:
+            lp_num, g_num = self._probe_num_bench(bench, b_sc, [0.45])
+            self.assertAlmostEqual(lp_num, lp_sc_ref, places=11)
+            self.assertTrue(np.allclose(g_num, g_sc_ref, rtol=1e-11, atol=1e-11), (g_num, g_sc_ref))
+
 
 if __name__ == "__main__":
     unittest.main()

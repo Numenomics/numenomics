@@ -1057,6 +1057,79 @@ class TestNumPyroV010Semantics(unittest.TestCase):
                 )
                 self.assertNotEqual(doc["status"], "finite", (label, doc))
 
+        # R3 P2 #1: bit-exact subnormal ties (`5e-324` and odd subnormal `1.5e-323`) must not
+        # underflow or round (`max(x, y)/x == 1.0`, `min(x, y)/x == 1.0`) and keep `(0.5, 0.5)` grad.
+        for sub_val in (float(np.nextafter(0.0, 1.0)), float(3.0 * np.nextafter(0.0, 1.0))):
+            with self.subTest(subnormal=sub_val):
+                def _sub_ratio_model():
+                    a = numpyro.sample("a", dist.Normal(0.0, 1.0))
+                    b = numpyro.sample("b", dist.Normal(0.0, 1.0))
+                    numpyro.factor("r_max", jnp.maximum(a, b) / a)
+                    numpyro.factor("r_min", jnp.minimum(a, b) / a)
+
+                mb_sub = from_numpyro(_sub_ratio_model)
+                self.assertTrue(mb_sub.check()["ok"])
+                # Compare against exact IEEE-754 float64 value (`max(s, s)/s == 1.0`, `min(s, s)/s == 1.0`,
+                # since XLA CPU flushes subnormal division to NaN).
+                lp_exact = -math.log(2.0 * math.pi) - sub_val * sub_val + 2.0
+                doc_sub = json.loads(
+                    ppl_log_density(
+                        mb_sub.export_num(),
+                        json.dumps(mb_sub.extracted_data),
+                        json.dumps({"a": sub_val, "b": sub_val}),
+                    )
+                )
+                self.assertEqual(doc_sub["status"], "finite", doc_sub)
+                self.assertAlmostEqual(float(doc_sub["log_density"]), lp_exact, places=12)
+
+                if bench is not None:
+                    def _sub_grad_model():
+                        a = numpyro.sample("a", dist.Normal(0.0, 1.0))
+                        b = numpyro.sample("b", dist.Normal(0.0, 1.0))
+                        numpyro.factor("f_max", jnp.maximum(a, b))
+                        numpyro.factor("f_min", 0.25 * jnp.minimum(a, b))
+
+                    mb_sg = from_numpyro(_sub_grad_model)
+                    self.assertTrue(mb_sg.check()["ok"])
+                    lp_sg_ref, g_sg_ref = jax.value_and_grad(
+                        lambda v: numpyro.infer.util.log_density(
+                            _sub_grad_model, (), {}, {"a": v[0], "b": v[1]}
+                        )[0]
+                    )(jnp.asarray([sub_val, sub_val], dtype=jnp.float64))
+                    with tempfile.TemporaryDirectory() as td:
+                        nf, df, qf = Path(td) / "m.num", Path(td) / "d.json", Path(td) / "q.json"
+                        nf.write_text(mb_sg.export_num(), encoding="utf-8")
+                        df.write_text(json.dumps({}), encoding="utf-8")
+                        qf.write_text(json.dumps([[sub_val, sub_val]]), encoding="utf-8")
+                        proc = subprocess.run(
+                            [
+                                str(bench),
+                                "--num-model",
+                                str(nf),
+                                "--data",
+                                str(df),
+                                "--regime",
+                                "blackbox",
+                                "--probe-parity",
+                                str(qf),
+                            ],
+                            capture_output=True,
+                            text=True,
+                            check=True,
+                        )
+                        pr = json.loads(proc.stdout)["probes"][0]
+                    self.assertEqual(pr["status"], "finite", pr)
+                    self.assertAlmostEqual(float(pr["logp"]) - float(pr["log_jac"]), float(lp_sg_ref), places=12)
+                    self.assertTrue(
+                        np.allclose(
+                            np.asarray(pr["grad"], dtype=float),
+                            np.asarray(g_sg_ref, dtype=float),
+                            rtol=1e-12,
+                            atol=1e-12,
+                        ),
+                        (pr["grad"], g_sg_ref),
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

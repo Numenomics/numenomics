@@ -2397,14 +2397,20 @@ class _NumPyroTranslator:
             explicit_dims = self._explicit_elemwise_dims(final_dims, [lhs_e, rhs_e])
             if sym_op == "max_elem":
                 if out_dtype.kind == "f":
-                    # Exact JAX `max_p` semantics: propagate NaN from either operand (both `>`
-                    # comparisons are false on NaN, falling into `0.5*lhs + 0.5*rhs = NaN`) AND
-                    # route exact tie gradients `(0.5, 0.5)` matching JAX's `_balanced_cmp`.
+                    # Exact JAX `max_p` semantics on finite domains: propagate NaN from either
+                    # operand (both `>` comparisons are false on NaN, falling into
+                    # `lhs + 0.5 * (rhs - lhs) = NaN`), preserve bit-exact subnormal and
+                    # extreme-magnitude values on ties (`rhs - lhs == 0`), and route exact tie
+                    # gradients `(0.5, 0.5)` matching JAX's `_balanced_cmp`.
                     mid = _SymExpr(
                         "add",
                         (
-                            _SymExpr("mul", (0.5, lhs_e), dims=explicit_dims),
-                            _SymExpr("mul", (0.5, rhs_e), dims=explicit_dims),
+                            lhs_e,
+                            _SymExpr(
+                                "mul",
+                                (0.5, _SymExpr("sub", (rhs_e, lhs_e), dims=explicit_dims)),
+                                dims=explicit_dims,
+                            ),
                         ),
                         dims=explicit_dims,
                     )
@@ -2426,13 +2432,18 @@ class _NumPyroTranslator:
                     )
             elif sym_op == "min_elem":
                 if out_dtype.kind == "f":
-                    # Exact JAX `min_p` semantics: propagate NaN from either operand AND route
-                    # exact tie gradients `(0.5, 0.5)` matching JAX's `_balanced_cmp`.
+                    # Exact JAX `min_p` semantics on finite domains: propagate NaN from either
+                    # operand, preserve bit-exact subnormal and extreme-magnitude values on ties
+                    # (`rhs - lhs == 0`), and route exact tie gradients `(0.5, 0.5)` matching JAX.
                     mid = _SymExpr(
                         "add",
                         (
-                            _SymExpr("mul", (0.5, lhs_e), dims=explicit_dims),
-                            _SymExpr("mul", (0.5, rhs_e), dims=explicit_dims),
+                            lhs_e,
+                            _SymExpr(
+                                "mul",
+                                (0.5, _SymExpr("sub", (rhs_e, lhs_e), dims=explicit_dims)),
+                                dims=explicit_dims,
+                            ),
                         ),
                         dims=explicit_dims,
                     )
