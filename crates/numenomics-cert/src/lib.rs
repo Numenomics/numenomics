@@ -56,7 +56,9 @@ pub use cert::{
     THEOREM_TRANSPORT_SPARSE_GAUSSIAN, ThinQrWitness,
 };
 pub use checker::{
-    CertError, ObsScaleSpec, classify_obs_scale, is_strictly_data_mask_opt, verify_certificate,
+    CertError, ObsScaleSpec, classify_obs_scale, is_circulant_nonneg_data_expr,
+    is_circulant_positive_data_expr, is_circulant_positive_expr, is_strictly_data_mask_opt,
+    verify_certificate,
 };
 pub use diffref::{
     CertCheckBatch, CertCheckCase, CertDistFamily, CertFactor, CertModifier, CertSupportKind,

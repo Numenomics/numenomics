@@ -728,49 +728,154 @@ pub(super) fn matches_opt_expr_or_const(
 }
 
 pub(super) fn is_algebraically_positive(d: &Density<Constrained>, expr: ExprId) -> bool {
+    let mut visited = Vec::new();
+    classify_positivity(d, expr, &mut visited, 0).0
+}
+
+fn const_real_value(d: &Density<Constrained>, expr: ExprId) -> Option<f64> {
+    match d.exprs.get(expr).map(|n| &n.kind) {
+        Some(ExprKind::Atom {
+            atom: Atom::Const(Literal::Real(c)),
+            ..
+        }) if c.is_finite() => Some(*c),
+        Some(ExprKind::Atom {
+            atom: Atom::Const(Literal::Int(c)),
+            ..
+        }) =>
+        {
+            #[allow(clippy::cast_precision_loss)]
+            Some(*c as f64)
+        }
+        _ => None,
+    }
+}
+
+/// Returns `(is_strictly_positive, is_nonnegative)` in the TCB without trusting declared
+/// `Support` annotations on `VarKind::Deterministic` variables (always recursing acyclically
+/// into `det.init`).
+fn classify_positivity(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    visited: &mut Vec<VarId>,
+    depth: usize,
+) -> (bool, bool) {
+    if depth > 64 {
+        return (false, false);
+    }
     let Some(node) = d.exprs.get(expr) else {
-        return false;
+        return (false, false);
     };
     match &node.kind {
         ExprKind::Atom {
             atom: Atom::Const(Literal::Real(v)),
             ..
-        } => *v > 0.0 && v.is_finite(),
+        } => {
+            let finite = v.is_finite();
+            (finite && *v > 0.0, finite && *v >= 0.0)
+        }
         ExprKind::Atom {
             atom: Atom::Const(Literal::Int(v)),
             ..
-        } => *v > 0,
+        } => (*v > 0, *v >= 0),
         ExprKind::Atom {
             atom: Atom::Ref(vid),
             ..
-        } => var_has_nonneg_lower_support(d, *vid),
-        ExprKind::Gather { source, .. } => is_algebraically_positive(d, *source),
-        _ => false,
+        } => {
+            if let Some(det) = d.deterministic_vars.iter().find(|v| v.id == *vid) {
+                if visited.contains(vid) {
+                    return (false, false);
+                }
+                let Some(init) = det.init else {
+                    return (false, false);
+                };
+                visited.push(*vid);
+                let res = classify_positivity(d, init, visited, depth + 1);
+                visited.pop();
+                return res;
+            }
+            let pos = var_has_nonneg_lower_support(d, *vid);
+            (pos, pos)
+        }
+        ExprKind::Gather { source, .. } => classify_positivity(d, *source, visited, depth + 1),
+        ExprKind::Map { op, args } => match op {
+            MapOp::Exp | MapOp::Softplus | MapOp::Log1pExp | MapOp::Sigmoid => (true, true),
+            MapOp::Expand(_) => args.first().map_or((false, false), |&a| {
+                classify_positivity(d, a, visited, depth + 1)
+            }),
+            MapOp::Square => args.first().map_or((false, false), |&a| {
+                let (pos, _) = classify_positivity(d, a, visited, depth + 1);
+                (pos, true)
+            }),
+            MapOp::Abs | MapOp::Relu => (false, true),
+            MapOp::Sqrt | MapOp::Inv => args.first().map_or((false, false), |&a| {
+                let (pos, nonneg) = classify_positivity(d, a, visited, depth + 1);
+                (
+                    pos,
+                    if matches!(op, MapOp::Sqrt) {
+                        nonneg
+                    } else {
+                        pos
+                    },
+                )
+            }),
+            MapOp::Add if args.len() == 2 => {
+                let (pa, na) = classify_positivity(d, args[0], visited, depth + 1);
+                let (pb, nb) = classify_positivity(d, args[1], visited, depth + 1);
+                ((pa && nb) || (na && pb), na && nb)
+            }
+            MapOp::Mul if args.len() == 2 => {
+                let (pa, na) = classify_positivity(d, args[0], visited, depth + 1);
+                let (pb, nb) = classify_positivity(d, args[1], visited, depth + 1);
+                (pa && pb, na && nb)
+            }
+            MapOp::Div if args.len() == 2 => {
+                let (pa, na) = classify_positivity(d, args[0], visited, depth + 1);
+                let (pb, _) = classify_positivity(d, args[1], visited, depth + 1);
+                (pa && pb, na && pb)
+            }
+            MapOp::Pow if args.len() == 2 => {
+                let (pa, _) = classify_positivity(d, args[0], visited, depth + 1);
+                if pa && const_real_value(d, args[1]).is_some() {
+                    (true, true)
+                } else {
+                    (false, false)
+                }
+            }
+            MapOp::Select if args.len() == 3 => {
+                let (pt, nt) = classify_positivity(d, args[1], visited, depth + 1);
+                let (pe, ne) = classify_positivity(d, args[2], visited, depth + 1);
+                (pt && pe, nt && ne)
+            }
+            _ => (false, false),
+        },
+        _ => (false, false),
     }
 }
 
 pub(super) fn var_has_nonneg_lower_support(d: &Density<Constrained>, vid: VarId) -> bool {
+    // Only trust declared supports on `state_vars` (enforced by Pass 6 bijectors & runtime
+    // `check_supports`) and `data_vars` (enforced at bind/eval). Never trust declared supports
+    // on `deterministic_vars` without recursing into their `init` expression.
     let var = d
         .state_vars
         .iter()
         .chain(&d.data_vars)
-        .chain(&d.deterministic_vars)
         .find(|v| v.id == vid);
     let Some(v) = var else {
         return false;
     };
     match v.ty.support {
-        Support::Lower(lo) | Support::Interval(lo, _) => match d.exprs.get(lo).map(|n| &n.kind) {
-            Some(ExprKind::Atom {
-                atom: Atom::Const(Literal::Real(c)),
-                ..
-            }) => *c >= 0.0 && c.is_finite(),
-            Some(ExprKind::Atom {
-                atom: Atom::Const(Literal::Int(c)),
-                ..
-            }) => *c >= 0,
-            _ => false,
-        },
+        Support::Lower(lo) => const_real_value(d, lo).is_some_and(|c| c >= 0.0),
+        Support::Interval(lo, hi) => {
+            let Some(a) = const_real_value(d, lo) else {
+                return false;
+            };
+            if a < 0.0 {
+                return false;
+            }
+            const_real_value(d, hi).is_none_or(|b| b > a)
+        }
+        Support::Simplex(_) | Support::PositiveOrdered(_) => true,
         _ => false,
     }
 }

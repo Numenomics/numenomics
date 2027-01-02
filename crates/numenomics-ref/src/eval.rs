@@ -2224,12 +2224,12 @@ impl<'a> EvalContext<'a> {
                         };
                         Ok(Tensor::scalar(Scalar::Real(lp_v)))
                     } else if kernel.0 == CIRCULANT_GP_WHITEN_KERNEL {
-                        if args.len() != 8 && args.len() != 9 {
+                        if args.len() != 10 && args.len() != 11 {
                             return Err(Outcome::Fault {
                                 site,
                                 kind: FaultKind::DimensionMismatch,
                                 message: format!(
-                                    "`{CIRCULANT_GP_WHITEN_KERNEL}` expects 8 or 9 arguments, got {}",
+                                    "`{CIRCULANT_GP_WHITEN_KERNEL}` expects 10 or 11 arguments, got {}",
                                     args.len()
                                 ),
                             });
@@ -2258,6 +2258,14 @@ impl<'a> EvalContext<'a> {
                             .as_i64(site)?;
                         let m2_raw = self
                             .eval_expr_inner(args[7], custom_kernel.as_deref_mut())?
+                            .to_scalar(site)?
+                            .as_i64(site)?;
+                        let n1_raw = self
+                            .eval_expr_inner(args[8], custom_kernel.as_deref_mut())?
+                            .to_scalar(site)?
+                            .as_i64(site)?;
+                        let n2_raw = self
+                            .eval_expr_inner(args[9], custom_kernel.as_deref_mut())?
                             .to_scalar(site)?
                             .as_i64(site)?;
 
@@ -2289,17 +2297,17 @@ impl<'a> EvalContext<'a> {
                             GpKernel::Matern52 => StationaryKernel::Matern52,
                             GpKernel::OrnsteinUhlenbeck => StationaryKernel::OrnsteinUhlenbeck,
                             GpKernel::Periodic => {
-                                if args.len() != 9 {
+                                if args.len() != 11 {
                                     return Err(Outcome::Fault {
                                         site,
                                         kind: FaultKind::DimensionMismatch,
                                         message: format!(
-                                            "`{CIRCULANT_GP_WHITEN_KERNEL}` Periodic kernel requires 9 arguments"
+                                            "`{CIRCULANT_GP_WHITEN_KERNEL}` Periodic kernel requires 11 arguments"
                                         ),
                                     });
                                 }
                                 let period = self
-                                    .eval_expr_inner(args[8], custom_kernel.as_deref_mut())?
+                                    .eval_expr_inner(args[10], custom_kernel.as_deref_mut())?
                                     .to_scalar(site)?
                                     .as_f64(site)?;
                                 if !(period > 0.0 && period.is_finite()) {
@@ -2326,6 +2334,16 @@ impl<'a> EvalContext<'a> {
                             site,
                             kind: FaultKind::DomainError,
                             message: format!("invalid embed_m2 {m2_raw}"),
+                        })?;
+                        let grid_n1 = usize::try_from(n1_raw).map_err(|_| Outcome::Fault {
+                            site,
+                            kind: FaultKind::DomainError,
+                            message: format!("invalid grid_n1 {n1_raw}"),
+                        })?;
+                        let grid_n2 = usize::try_from(n2_raw).map_err(|_| Outcome::Fault {
+                            site,
+                            kind: FaultKind::DomainError,
+                            message: format!("invalid grid_n2 {n2_raw}"),
                         })?;
                         let w_vals = w_t.to_f64_vec(site)?;
                         let x_vals = x_t.to_f64_vec(site)?;
@@ -2354,6 +2372,15 @@ impl<'a> EvalContext<'a> {
                         };
                         let mut f_out = vec![0.0_f64; d];
                         if m2 == 0 {
+                            if grid_n2 != 0 || grid_n1 != d {
+                                return Err(Outcome::Fault {
+                                    site,
+                                    kind: FaultKind::DimensionMismatch,
+                                    message: format!(
+                                        "`{CIRCULANT_GP_WHITEN_KERNEL}` 1D bound grid D={d} != witness ({grid_n1}, {grid_n2})"
+                                    ),
+                                });
+                            }
                             if w_vals.len() != m1 {
                                 return Err(Outcome::Fault {
                                     site,
@@ -2399,12 +2426,12 @@ impl<'a> EvalContext<'a> {
                                 cfg.grid_atol,
                             )
                             .map_err(map_circ_err)?;
-                            if n1 * n2 != d {
+                            if n1 != grid_n1 || n2 != grid_n2 || n1.checked_mul(n2) != Some(d) {
                                 return Err(Outcome::Fault {
                                     site,
                                     kind: FaultKind::DimensionMismatch,
                                     message: format!(
-                                        "`{CIRCULANT_GP_WHITEN_KERNEL}` 2D grid ({n1}x{n2}) != D={d}"
+                                        "`{CIRCULANT_GP_WHITEN_KERNEL}` 2D bound grid ({n1}x{n2}, D={d}) != witness ({grid_n1}x{grid_n2})"
                                     ),
                                 });
                             }

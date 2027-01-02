@@ -16,6 +16,7 @@ use crate::cert::{
     KroneckerGpWitness,
 };
 use crate::tono::{dense_gp_positivity_obligation, replay_tono_cert};
+use numenomics_core::circulant_gp::{MAX_CIRCULANT_EMBED_AXIS, MAX_CIRCULANT_EMBED_TOTAL};
 use numenomics_model::{
     Atom, Constrained, Density, DimId, DistFamily, Dtype, ExprId, ExprKind, FactorKind, FactorRole,
     GpKernel, LinOp, Literal, MapOp, Size, Stage, Support, VarId, VarKind,
@@ -1077,24 +1078,77 @@ pub(super) fn verify_circulant_gp(
             "period_expr must be Some iff kernel is GpKernel::Periodic".into(),
         ));
     }
-    let total_m: usize = if is_2d {
+
+    // Validate concrete physical grid extents (grid_n1, grid_n2), exact non-periodic
+    // Toeplitz padding `M_k >= (2 * (N_k - 1)).next_power_of_two()`, and resource safety caps.
+    let grid_n1 = w.grid_n1 as usize;
+    if grid_n1 < 2 {
+        return Err(invalid(format!(
+            "circulant GP grid_n1 must be >= 2, got {grid_n1}"
+        )));
+    }
+    let min_m1 = (grid_n1 - 1)
+        .checked_mul(2)
+        .and_then(usize::checked_next_power_of_two)
+        .ok_or_else(|| invalid("1D non-periodic circulant padding overflow".into()))?;
+    let (d_witness, total_m): (usize, usize) = if is_2d {
+        let Some(n2_u32) = w.grid_n2 else {
+            return Err(invalid(
+                "2D circulant GP witness requires grid_n2 = Some(n2 >= 2)".into(),
+            ));
+        };
+        let grid_n2 = n2_u32 as usize;
+        if grid_n2 < 2 {
+            return Err(invalid(format!(
+                "2D circulant GP grid_n2 must be >= 2, got {grid_n2}"
+            )));
+        }
+        let d_wit = grid_n1
+            .checked_mul(grid_n2)
+            .ok_or_else(|| invalid("2D circulant GP physical grid size overflow".into()))?;
+        let min_m2 = (grid_n2 - 1)
+            .checked_mul(2)
+            .and_then(usize::checked_next_power_of_two)
+            .ok_or_else(|| invalid("2D non-periodic circulant padding overflow".into()))?;
         let m1 = w.embed_m1 as usize;
         let m2 = w.embed_m2 as usize;
-        if m1 < 2 || !m1.is_power_of_two() || m2 < 2 || !m2.is_power_of_two() {
+        if m1 < min_m1 || !m1.is_power_of_two() || m2 < min_m2 || !m2.is_power_of_two() {
             return Err(invalid(format!(
-                "2D circulant embed dims ({m1}, {m2}) must be powers of two >= 2"
+                "2D non-periodic circulant embed dims ({m1}, {m2}) must be powers of two >= ({min_m1}, {min_m2}) for grid ({grid_n1}, {grid_n2})"
             )));
         }
-        m1.checked_mul(m2)
-            .ok_or_else(|| invalid("2D circulant embedding size overflow".into()))?
+        if m1 > MAX_CIRCULANT_EMBED_AXIS || m2 > MAX_CIRCULANT_EMBED_AXIS {
+            return Err(invalid(format!(
+                "2D circulant embed dims ({m1}, {m2}) exceed per-axis safety cap {MAX_CIRCULANT_EMBED_AXIS}"
+            )));
+        }
+        let tot = m1
+            .checked_mul(m2)
+            .ok_or_else(|| invalid("2D circulant embedding size overflow".into()))?;
+        if tot > MAX_CIRCULANT_EMBED_TOTAL {
+            return Err(invalid(format!(
+                "2D circulant total embed size {tot} exceeds safety cap {MAX_CIRCULANT_EMBED_TOTAL}"
+            )));
+        }
+        (d_wit, tot)
     } else {
+        if w.grid_n2.is_some() {
+            return Err(invalid(
+                "1D circulant GP witness must have grid_n2 = None".into(),
+            ));
+        }
         let m1 = w.embed_m1 as usize;
-        if m1 < 2 || !m1.is_power_of_two() {
+        if m1 < min_m1 || !m1.is_power_of_two() {
             return Err(invalid(format!(
-                "1D circulant embed dim {m1} must be a power of two >= 2"
+                "1D non-periodic circulant embed dim {m1} must be a power of two >= {min_m1} for grid_n1={grid_n1}"
             )));
         }
-        m1
+        if m1 > MAX_CIRCULANT_EMBED_AXIS || m1 > MAX_CIRCULANT_EMBED_TOTAL {
+            return Err(invalid(format!(
+                "1D circulant embed dim {m1} exceeds safety cap (axis <= {MAX_CIRCULANT_EMBED_AXIS}, total <= {MAX_CIRCULANT_EMBED_TOTAL})"
+            )));
+        }
+        (grid_n1, m1)
     };
 
     // 2. Validate latent_dim and fresh embed_dim in dims.
@@ -1104,10 +1158,10 @@ pub(super) fn verify_circulant_gp(
         .find(|d| d.id == w.latent_dim)
         .ok_or_else(|| invalid(format!("unknown latent_dim {:?}", w.latent_dim)))?;
     if let Size::Static(d) = latent_decl.size
-        && (d < 2 || total_m < d)
+        && d != d_witness
     {
         return Err(invalid(format!(
-            "embed size M={total_m} must satisfy M >= D >= 2 (D={d})"
+            "static latent_dim size D={d} does not match witness grid product {d_witness}"
         )));
     }
     if pre.dims.iter().any(|d| d.id == w.embed_dim) {
@@ -1253,7 +1307,7 @@ pub(super) fn verify_circulant_gp(
 
     // 7b. Validate optional jitter: non-negative finite scalar Stage::Data.
     if let Some(j) = w.jitter_expr
-        && !is_nonneg_finite_scalar_data_expr(pre, j)
+        && !is_circulant_nonneg_data_expr(pre, j)
     {
         return Err(invalid(
             "jitter_expr must be a non-negative finite scalar Stage::Data expression".into(),
@@ -1261,7 +1315,8 @@ pub(super) fn verify_circulant_gp(
     }
 
     // 7c. Validate hyperparameters alpha, rho, and optional period:
-    //     scalar, plate-free, free of gp_var, algebraically strictly positive.
+    //     scalar, plate-free, free of gp_var, algebraically strictly positive
+    //     (and period must be Stage::Data / constant, never parameter-dependent).
     for &(label, expr) in &[
         ("amplitude_expr", w.amplitude_expr),
         ("lengthscale_expr", w.lengthscale_expr),
@@ -1277,7 +1332,7 @@ pub(super) fn verify_circulant_gp(
         if dense_gp_expr_dims(pre, expr).as_deref() != Some(&[]) {
             return Err(invalid(format!("{label} must be scalar")));
         }
-        if !is_algebraically_positive(pre, expr) {
+        if !is_circulant_positive_expr(pre, expr) {
             return Err(CertError::UnprovedPositiveDefiniteness(expr));
         }
     }
@@ -1293,8 +1348,11 @@ pub(super) fn verify_circulant_gp(
         if dense_gp_expr_dims(pre, period).as_deref() != Some(&[]) {
             return Err(invalid("period_expr must be scalar".into()));
         }
-        if !is_algebraically_positive(pre, period) {
-            return Err(CertError::UnprovedPositiveDefiniteness(period));
+        if !is_circulant_positive_data_expr(pre, period) {
+            return Err(invalid(
+                "period_expr for Periodic kernel must be a strictly positive finite Stage::Data / constant scalar"
+                    .into(),
+            ));
         }
     }
 
@@ -1575,9 +1633,35 @@ fn is_data_stage_circulant_inputs(
     false
 }
 
+/// Trusted positivity predicate shared by Pass 5 circulant GP discovery and TCB verification.
+///
+/// Never trusts declared `Support` on `VarKind::Deterministic` variables; always recurses
+/// acyclically into `det.init`.
+#[must_use]
+pub fn is_circulant_positive_expr(d: &Density<Constrained>, expr: ExprId) -> bool {
+    is_algebraically_positive(d, expr)
+}
+
 /// Checks that `expr` is non-negative (`>= 0`), finite, scalar (`dims == []`), and `Stage::Data` /
-/// `Stage::Static` (independent of all `state_vars`).
-fn is_nonneg_finite_scalar_data_expr(d: &Density<Constrained>, expr: ExprId) -> bool {
+/// `Stage::Static` (independent of all `state_vars`), shared between Pass 5 discovery and TCB.
+#[must_use]
+pub fn is_circulant_nonneg_data_expr(d: &Density<Constrained>, expr: ExprId) -> bool {
+    check_circulant_scalar_data_expr(d, expr, false)
+}
+
+/// Checks that `expr` is strictly positive (`> 0`), finite, scalar (`dims == []`), and
+/// `Stage::Data` / `Stage::Static` (independent of all `state_vars`), shared between Pass 5
+/// discovery and TCB (used for `GpKernel::Periodic` period).
+#[must_use]
+pub fn is_circulant_positive_data_expr(d: &Density<Constrained>, expr: ExprId) -> bool {
+    check_circulant_scalar_data_expr(d, expr, true)
+}
+
+fn check_circulant_scalar_data_expr(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    strictly_positive: bool,
+) -> bool {
     let mut visited = Vec::new();
     let mut cur = expr;
     for _ in 0..32 {
@@ -1588,11 +1672,21 @@ fn is_nonneg_finite_scalar_data_expr(d: &Density<Constrained>, expr: ExprId) -> 
             ExprKind::Atom {
                 atom: Atom::Const(Literal::Real(v)),
                 dims,
-            } => return dims.is_empty() && *v >= 0.0 && v.is_finite(),
+            } => {
+                return dims.is_empty()
+                    && v.is_finite()
+                    && if strictly_positive {
+                        *v > 0.0
+                    } else {
+                        *v >= 0.0
+                    };
+            }
             ExprKind::Atom {
                 atom: Atom::Const(Literal::Int(v)),
                 dims,
-            } => return dims.is_empty() && *v >= 0,
+            } => {
+                return dims.is_empty() && if strictly_positive { *v > 0 } else { *v >= 0 };
+            }
             ExprKind::Atom {
                 atom: Atom::Ref(vid),
                 dims,
@@ -1702,7 +1796,7 @@ fn circulant_whiten_call_matches(
     if kernel.0 != KERNEL_CIRCULANT_GP_WHITEN {
         return false;
     }
-    let expected_len = if w.period_expr.is_some() { 9 } else { 8 };
+    let expected_len = if w.period_expr.is_some() { 11 } else { 10 };
     if args.len() != expected_len {
         return false;
     }
@@ -1718,11 +1812,13 @@ fn circulant_whiten_call_matches(
         || !is_const_int_val(post, args[5], i64::from(w.kernel.tag()))
         || !is_const_int_val(post, args[6], i64::from(w.embed_m1))
         || !is_const_int_val(post, args[7], i64::from(w.embed_m2))
+        || !is_const_int_val(post, args[8], i64::from(w.grid_n1))
+        || !is_const_int_val(post, args[9], i64::from(w.grid_n2.unwrap_or(0)))
     {
         return false;
     }
     if let Some(p) = w.period_expr
-        && args[8] != p
+        && args[10] != p
     {
         return false;
     }

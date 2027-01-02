@@ -495,6 +495,44 @@ pub fn try_resolve_dim_len(
     }
 }
 
+/// Resolves a dimension length across BOTH `plan.post_constrained.dims` (which may introduce
+/// pass-local static dimensions such as Pass 5 Circulant GP `embed_dim`) and `plan.model.dims`.
+#[must_use]
+pub fn try_resolve_plan_dim_len(
+    plan: &CompiledPlan,
+    dim_id: DimId,
+    dim_sizes: &BTreeMap<String, usize>,
+) -> Option<usize> {
+    if let Some(d) = plan.post_constrained.dims.iter().find(|dd| dd.id == dim_id) {
+        return match &d.size {
+            Size::Static(n) => Some(*n),
+            Size::Dynamic(name) => dim_sizes
+                .get(name)
+                .or_else(|| dim_sizes.get(&d.name))
+                .copied(),
+        };
+    }
+    try_resolve_dim_len(&plan.model, dim_id, dim_sizes)
+}
+
+/// Counts total constrained scalar coordinates across `plan.post_constrained.state_vars` using
+/// combined `plan.post_constrained.dims` + `plan.model.dims` resolution.
+#[must_use]
+pub fn try_count_plan_state_coords(
+    plan: &CompiledPlan,
+    dim_sizes: &BTreeMap<String, usize>,
+) -> Option<usize> {
+    let mut total = 0usize;
+    for v in &plan.post_constrained.state_vars {
+        let mut prod = 1usize;
+        for &did in &v.ty.dims {
+            prod = prod.checked_mul(try_resolve_plan_dim_len(plan, did, dim_sizes)?)?;
+        }
+        total = total.checked_add(prod)?;
+    }
+    Some(total)
+}
+
 /// Counts total scalar coordinates across `vars` when every referenced dimension is known.
 #[must_use]
 pub fn try_count_state_coords(
@@ -539,20 +577,9 @@ pub fn try_count_reduced_coords(
     dim_sizes: &BTreeMap<String, usize>,
 ) -> Option<usize> {
     if plan.coordinates != CoordinateSpace::Unconstrained {
-        return try_count_state_coords(&plan.post_constrained.state_vars, &plan.model, dim_sizes);
+        return try_count_plan_state_coords(plan, dim_sizes);
     }
-    let resolve_post_dim = |did: numenomics_model::DimId| -> Option<usize> {
-        if let Some(d) = plan.post_constrained.dims.iter().find(|dd| dd.id == did) {
-            return match &d.size {
-                numenomics_model::Size::Static(n) => Some(*n),
-                numenomics_model::Size::Dynamic(name) => dim_sizes
-                    .get(name)
-                    .or_else(|| dim_sizes.get(&d.name))
-                    .copied(),
-            };
-        }
-        try_resolve_dim_len(&plan.model, did, dim_sizes)
-    };
+    let resolve_post_dim = |did: DimId| try_resolve_plan_dim_len(plan, did, dim_sizes);
     let mut total = 0usize;
     for v in &plan.post_constrained.state_vars {
         let mut c_len = 1usize;
@@ -566,7 +593,7 @@ pub fn try_count_reduced_coords(
             .map(|b| &b.bijector);
         let u_len = match bij {
             Some(BijectorKind::Simplex { dim } | BijectorKind::ZeroSum { dim }) => {
-                let k = try_resolve_dim_len(&plan.model, *dim, dim_sizes)?;
+                let k = resolve_post_dim(*dim)?;
                 if k > 0 && c_len.is_multiple_of(k) {
                     (c_len / k) * k.saturating_sub(1)
                 } else {
@@ -574,7 +601,7 @@ pub fn try_count_reduced_coords(
                 }
             }
             Some(BijectorKind::CholCorr { dim }) => {
-                let k = try_resolve_dim_len(&plan.model, *dim, dim_sizes)?;
+                let k = resolve_post_dim(*dim)?;
                 if k > 0 && c_len.is_multiple_of(k * k) {
                     (c_len / (k * k)) * (k * k.saturating_sub(1) / 2)
                 } else {
@@ -582,8 +609,8 @@ pub fn try_count_reduced_coords(
                 }
             }
             Some(BijectorKind::SpdChol { rows, cols }) => {
-                let m = try_resolve_dim_len(&plan.model, *rows, dim_sizes)?;
-                let n = try_resolve_dim_len(&plan.model, *cols, dim_sizes)?;
+                let m = resolve_post_dim(*rows)?;
+                let n = resolve_post_dim(*cols)?;
                 if m > 0 && n > 0 && n <= m && c_len.is_multiple_of(m * n) {
                     (c_len / (m * n)) * (m * n - n * (n - 1) / 2)
                 } else {
@@ -591,7 +618,7 @@ pub fn try_count_reduced_coords(
                 }
             }
             Some(BijectorKind::Spd { dim }) => {
-                let k = try_resolve_dim_len(&plan.model, *dim, dim_sizes)?;
+                let k = resolve_post_dim(*dim)?;
                 if k > 0 && c_len.is_multiple_of(k * k) {
                     (c_len / (k * k)) * (k * (k + 1) / 2)
                 } else {
@@ -610,7 +637,15 @@ pub fn try_count_reduced_coords(
 #[must_use]
 pub fn count_reduced_coords(plan: &CompiledPlan, dim_sizes: &BTreeMap<String, usize>) -> usize {
     try_count_reduced_coords(plan, dim_sizes).unwrap_or_else(|| {
-        count_state_coords(&plan.post_constrained.state_vars, &plan.model, dim_sizes)
+        let mut total = 0usize;
+        for v in &plan.post_constrained.state_vars {
+            let mut prod = 1usize;
+            for &did in &v.ty.dims {
+                prod *= try_resolve_plan_dim_len(plan, did, dim_sizes).unwrap_or(1);
+            }
+            total += prod;
+        }
+        total
     })
 }
 
@@ -1096,6 +1131,14 @@ fn var_len(model: &Model, dim_sizes: &BTreeMap<String, usize>, var: &VarDecl) ->
         .product()
 }
 
+fn plan_var_len(plan: &CompiledPlan, dim_sizes: &BTreeMap<String, usize>, var: &VarDecl) -> usize {
+    var.ty
+        .dims
+        .iter()
+        .map(|&d| try_resolve_plan_dim_len(plan, d, dim_sizes).unwrap_or(1))
+        .product()
+}
+
 /// One constrained state `θ`, in `plan.post_constrained.state_vars` order.
 struct ThetaProbe {
     values: Vec<Vec<f64>>,
@@ -1109,7 +1152,7 @@ impl ThetaProbe {
         let mut log_jacobian = 0.0;
         for (var_idx, var) in plan.post_constrained.state_vars.iter().enumerate() {
             let support = ProbeSupport::resolve(plan, bound, var)?;
-            let len = var_len(&plan.model, &bound.dim_sizes, var);
+            let len = plan_var_len(plan, &bound.dim_sizes, var);
             let x = support.interior(len, var_idx, probe_idx);
             if charted {
                 log_jacobian += support.log_jacobian(&x);
@@ -1166,7 +1209,7 @@ enum ProbeSupport {
 #[allow(clippy::cast_precision_loss)]
 impl ProbeSupport {
     fn resolve(plan: &CompiledPlan, bound: &BoundData, var: &VarDecl) -> Result<Self, String> {
-        let axis = |dim| resolve_dim_len(&plan.model, dim, &bound.dim_sizes);
+        let axis = |dim| try_resolve_plan_dim_len(plan, dim, &bound.dim_sizes).unwrap_or(1);
         Ok(match var.ty.support {
             Support::Real => Self::Real,
             Support::Lower(lo) => Self::Lower(const_bound(plan, lo)?),
@@ -1443,6 +1486,7 @@ fn build_post_eval_model(plan: &CompiledPlan, emits: Vec<EmitDecl>) -> Model {
         }
     }
     Model {
+        dims: plan.post_constrained.dims.clone(),
         vars,
         exprs: plan.post_constrained.exprs.clone(),
         emits,
@@ -1463,6 +1507,7 @@ fn apply_non_centerings(
         && plan.thin_qr_rewrites.is_empty()
         && plan.helmert_collapses.is_empty()
         && plan.helmert_zero_means.is_empty()
+        && plan.circulant_gp_rewrites.is_empty()
     {
         return Ok(0.0);
     }
@@ -1690,6 +1735,96 @@ fn apply_non_centerings(
             .reals
             .insert(nc.centered_name.clone(), centered.clone());
         params.reals.insert(nc.centered_name.clone(), centered);
+    }
+
+    for cgp in &plan.circulant_gp_rewrites {
+        let w = probe
+            .value(plan, cgp.whitened_var)
+            .ok_or_else(|| format!("no state for `{}`", cgp.whitened_name))?;
+        let det_binding = plan
+            .post_constrained
+            .deterministic_vars
+            .iter()
+            .find(|v| v.id == cgp.gp_var)
+            .ok_or_else(|| {
+                format!(
+                    "missing deterministic binding for circulant GP `{}`",
+                    cgp.gp_name
+                )
+            })?;
+        let init_expr = det_binding.init.ok_or_else(|| {
+            format!(
+                "deterministic binding for circulant GP `{}` has no init",
+                cgp.gp_name
+            )
+        })?;
+        let post_eval = build_post_eval_model(
+            plan,
+            vec![EmitDecl {
+                name: cgp.gp_name.clone(),
+                expr: init_expr,
+                ty: det_binding.ty.clone(),
+                span: plan.model.span,
+            }],
+        );
+        let values = RefInterpreter::new(&post_eval)
+            .eval_emits(data, &scratch)
+            .map_err(|outcome| {
+                format!(
+                    "Reference Interpreter could not reconstruct circulant GP `{}`: {outcome:?}",
+                    cgp.gp_name
+                )
+            })?;
+        let f_vals = values
+            .get(&cgp.gp_name)
+            .ok_or_else(|| format!("missing emitted circulant GP `{}`", cgp.gp_name))?
+            .clone();
+        scratch.reals.insert(cgp.gp_name.clone(), f_vals.clone());
+        params.reals.insert(cgp.gp_name.clone(), f_vals);
+
+        let prior_factor = plan
+            .model
+            .factors
+            .iter()
+            .find(|f| f.id == cgp.prior_factor_id)
+            .or_else(|| {
+                plan.model.factors.iter().find(|f| {
+                    matches!(
+                        &f.kind,
+                        FactorKind::Dist {
+                            family: DistFamily::MvNormal,
+                            value,
+                            ..
+                        } if matches!(
+                            plan.model.exprs.get(*value).map(|n| &n.kind),
+                            Some(ExprKind::Atom {
+                                atom: Atom::Ref(id),
+                                ..
+                            }) if *id == cgp.gp_var
+                        )
+                    )
+                })
+            })
+            .ok_or_else(|| {
+                format!(
+                    "missing original MvNormal prior factor for circulant GP `{}`",
+                    cgp.gp_name
+                )
+            })?;
+        let prior_model = Model {
+            factors: vec![prior_factor.clone()],
+            emits: Vec::new(),
+            ..plan.model.clone()
+        };
+        let log_f_prior = finite(
+            RefInterpreter::new(&prior_model).eval_log_density(data, &scratch),
+            "Reference Interpreter (circulant GP prior)",
+        )?;
+        let half_ln_two_pi = 0.5 * std::f64::consts::TAU.ln();
+        #[allow(clippy::cast_precision_loss)]
+        let log_whitened_prior =
+            -(w.len() as f64) * half_ln_two_pi - 0.5 * w.iter().map(|v| v * v).sum::<f64>();
+        log_jacobian += log_whitened_prior - log_f_prior;
     }
     Ok(log_jacobian)
 }
@@ -3057,5 +3192,100 @@ model hc_pc_2level[G, N](g: index[G][N], y: int[N]) {
             non_center_report.max_diff,
             non_center_report.grad_max_diff
         );
+    }
+
+    #[test]
+    fn audit_pass5_circulant_gp_1d_poisson_lgcp_passes() {
+        let d = 32usize;
+        #[allow(clippy::cast_precision_loss)]
+        let h = 1.0 / ((d - 1) as f64);
+        #[allow(clippy::cast_precision_loss)]
+        let xs: Vec<f64> = (0..d).map(|i| (i as f64) * h).collect();
+        #[allow(clippy::cast_possible_truncation)]
+        let ys: Vec<i64> = (0..d)
+            .map(|i| ((2.0 + (2.0 * std::f64::consts::PI * xs[i]).sin()).round() as i64).max(0))
+            .collect();
+        let bound = BoundData::new()
+            .with_dim("N", d)
+            .with_reals("x", xs)
+            .with_ints("y", ys);
+
+        for (label, src, expected_extra_params) in [
+            (
+                "fixed",
+                r"
+model lgcp_audit_fixed[N](x: real[N], y: int[N]) {
+    beta0 ~ normal(0, 2)
+    K = rbf(x, 0.8, 0.25) + diag(1e-6, N)
+    f: real[N] ~ mv_normal(zeros(N), K)
+    plate i in N {
+        observe y[i] ~ poisson_log(beta0 + f[i])
+    }
+}
+",
+                1usize,
+            ),
+            (
+                "sampled",
+                r"
+model lgcp_audit_sampled[N](x: real[N], y: int[N]) {
+    beta0 ~ normal(0, 2)
+    alpha: positive ~ half_normal(1.0)
+    rho: positive ~ half_normal(1.0)
+    K = matern32(x, alpha, rho) + diag(1e-6, N)
+    f: real[N] ~ mv_normal(zeros(N), K)
+    plate i in N {
+        observe y[i] ~ poisson_log(beta0 + f[i])
+    }
+}
+",
+                3usize,
+            ),
+        ] {
+            let model = compile_source(src, &ModuleRegistry::new(), None).expect("compile");
+            let plan = numenomics_passes::compile_plan_with_data(
+                &model,
+                CompileOptions::default(),
+                &bound,
+            )
+            .expect("compile_plan_with_data");
+            assert_eq!(
+                plan.circulant_gp_rewrites.len(),
+                1,
+                "{label}: expected Pass 5 Circulant GP rewrite"
+            );
+            let m = plan.circulant_gp_rewrites[0].embed_m1;
+            let expected_dim = m + expected_extra_params;
+            assert_eq!(
+                try_count_plan_state_coords(&plan, &bound.dim_sizes),
+                Some(expected_dim),
+                "{label}: try_count_plan_state_coords must resolve embed_dim"
+            );
+            assert_eq!(
+                try_count_reduced_coords(&plan, &bound.dim_sizes),
+                Some(expected_dim),
+                "{label}: try_count_reduced_coords must resolve embed_dim"
+            );
+            assert_eq!(count_reduced_coords(&plan, &bound.dim_sizes), expected_dim);
+
+            let report = audit_plan(&plan, &bound)
+                .unwrap_or_else(|e| panic!("{label}: audit_plan failed: {e}"));
+            assert!(
+                report.passed && report.grad_passed,
+                "{label}: audit_plan failed: max_diff={}, tol={}, grad_max_diff={}, grad_tol={}",
+                report.max_diff,
+                report.tolerance,
+                report.grad_max_diff,
+                report.grad_tolerance
+            );
+            assert!(report.receipt.all_certificates_verified);
+            assert!(
+                report
+                    .certificates
+                    .iter()
+                    .any(|c| c.pass == 5 && c.rule_id == numenomics_cert::RULE_CIRCULANT_GP_WHITEN),
+                "{label}: expected verified pass5.circulant_gp_whiten certificate"
+            );
+        }
     }
 }

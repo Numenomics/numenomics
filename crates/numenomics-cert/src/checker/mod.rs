@@ -21,6 +21,9 @@ mod tests;
 
 pub use self::expr_walk::{ObsScaleSpec, classify_obs_scale, is_strictly_data_mask_opt};
 pub use self::frame::CertError;
+pub use self::gp::{
+    is_circulant_nonneg_data_expr, is_circulant_positive_data_expr, is_circulant_positive_expr,
+};
 
 use self::conjugate::verify_non_gaussian_conjugate;
 use self::dynamic_block::verify_dynamic_block;

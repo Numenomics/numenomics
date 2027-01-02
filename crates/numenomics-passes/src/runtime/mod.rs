@@ -2498,15 +2498,25 @@ impl ReducedPosterior {
             }
             let mut lp = lowered.compiled.log_density(q, &mut scratch.cd);
             if !lp.is_finite() {
-                if let Some(CirculantFaultKind::NonPsdEmbedding) =
-                    lowered.compiled.circulant_fault(&scratch.cd)
-                {
-                    return Outcome::Fault {
-                        site: self.plan.model.span,
-                        kind: FaultKind::NonPositiveDefinite,
-                        message: "circulant GP embedding is not strictly PSD at sampled hyperparameters for fixed M"
-                            .into(),
-                    };
+                match lowered.compiled.circulant_fault(&scratch.cd) {
+                    Some(CirculantFaultKind::NonPsdEmbedding) => {
+                        return Outcome::Fault {
+                            site: self.plan.model.span,
+                            kind: FaultKind::NonPositiveDefinite,
+                            message: "circulant GP embedding is not strictly PSD at sampled hyperparameters for fixed M"
+                                .into(),
+                        };
+                    }
+                    Some(CirculantFaultKind::InvalidHyperparams) => {
+                        return Outcome::Fault {
+                            site: self.plan.model.span,
+                            kind: FaultKind::DomainError,
+                            message:
+                                "circulant GP hyperparameter domain overflow (alpha^2 non-finite)"
+                                    .into(),
+                        };
+                    }
+                    None => {}
                 }
                 return Outcome::OutsideSupport;
             }
@@ -2684,15 +2694,25 @@ impl ReducedPosterior {
             let mut lp = lowered.compiled.log_density_grad(q, g_out, &mut scratch.cd);
             if !lp.is_finite() {
                 g_out.fill(0.0);
-                if let Some(CirculantFaultKind::NonPsdEmbedding) =
-                    lowered.compiled.circulant_fault(&scratch.cd)
-                {
-                    return Outcome::Fault {
-                        site: self.plan.model.span,
-                        kind: FaultKind::NonPositiveDefinite,
-                        message: "circulant GP embedding is not strictly PSD at sampled hyperparameters for fixed M"
-                            .into(),
-                    };
+                match lowered.compiled.circulant_fault(&scratch.cd) {
+                    Some(CirculantFaultKind::NonPsdEmbedding) => {
+                        return Outcome::Fault {
+                            site: self.plan.model.span,
+                            kind: FaultKind::NonPositiveDefinite,
+                            message: "circulant GP embedding is not strictly PSD at sampled hyperparameters for fixed M"
+                                .into(),
+                        };
+                    }
+                    Some(CirculantFaultKind::InvalidHyperparams) => {
+                        return Outcome::Fault {
+                            site: self.plan.model.span,
+                            kind: FaultKind::DomainError,
+                            message:
+                                "circulant GP hyperparameter domain overflow (alpha^2 non-finite)"
+                                    .into(),
+                        };
+                    }
+                    None => {}
                 }
                 return Outcome::OutsideSupport;
             }

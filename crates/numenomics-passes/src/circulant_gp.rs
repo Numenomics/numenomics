@@ -19,12 +19,13 @@
 
 #![forbid(unsafe_code)]
 
-use crate::logquad::{expr_uses_var, is_provably_positive_expr, support_bounds_use_var};
+use crate::logquad::{expr_uses_var, support_bounds_use_var};
 use crate::plan::PassError;
 use crate::runtime::BoundData;
 use numenomics_cert::{
     CertWitness, CirculantGpWitness, KERNEL_CIRCULANT_GP_WHITEN, RULE_CIRCULANT_GP_WHITEN,
-    RewriteCertificate, THEOREM_CIRCULANT_GP_WHITEN, verify_certificate,
+    RewriteCertificate, THEOREM_CIRCULANT_GP_WHITEN, is_circulant_nonneg_data_expr,
+    is_circulant_positive_data_expr, is_circulant_positive_expr, verify_certificate,
 };
 use numenomics_core::circulant_gp::{
     CirculantConfig, CirculantEmbedding1D, CirculantEmbedding2D, CirculantError, StationaryKernel,
@@ -182,6 +183,10 @@ pub struct CirculantGpRewrite {
     pub embed_dim: DimId,
     /// Name of `embed_dim`.
     pub embed_dim_name: String,
+    /// Concrete physical grid extent along axis 1 (`D` for 1D, `N1` for 2D).
+    pub grid_n1: usize,
+    /// Concrete physical grid extent along axis 2 (`None` for 1D, `Some(N2)` for 2D).
+    pub grid_n2: Option<usize>,
     /// Power-of-two embedding dimension along axis 1 (`M` for 1D, `M1` for 2D).
     pub embed_m1: usize,
     /// Power-of-two embedding dimension along axis 2 (`0` for 1D, `M2 >= 2` for 2D).
@@ -399,7 +404,7 @@ pub fn circulant_gp_one_with_data(
                 hp_failed = true;
                 break;
             }
-            if !is_provably_positive_expr(pre, expr, &BTreeSet::new(), true) {
+            if !is_circulant_positive_expr(pre, expr) {
                 record_decline(
                     v.id,
                     &v.name,
@@ -442,12 +447,15 @@ pub fn circulant_gp_one_with_data(
                 );
                 continue;
             }
-            if !is_provably_positive_expr(pre, period_expr, &BTreeSet::new(), true) {
+            if !is_circulant_positive_data_expr(pre, period_expr) {
                 record_decline(
                     v.id,
                     &v.name,
                     prior_factor.span,
-                    CirculantGpDeclineReason::UnprovedPositiveHyperparam { param: "period" },
+                    CirculantGpDeclineReason::NonBindableExpression {
+                        detail: "`period` for Periodic kernel must be a strictly positive Stage::Data / constant scalar"
+                            .into(),
+                    },
                     declines,
                     decisions,
                 );
@@ -520,6 +528,20 @@ pub fn circulant_gp_one_with_data(
         let jitter_val = match matched_cov.jitter_expr {
             None => 0.0,
             Some(j_expr) => {
+                if !is_circulant_nonneg_data_expr(pre, j_expr) {
+                    record_decline(
+                        v.id,
+                        &v.name,
+                        prior_factor.span,
+                        CirculantGpDeclineReason::NonBindableExpression {
+                            detail: "jitter must be a non-negative finite literal or declared non-negative Stage::Data Real scalar"
+                                .into(),
+                        },
+                        declines,
+                        decisions,
+                    );
+                    continue;
+                }
                 if let Some(jv) = eval_nonneg_scalar_data_expr(pre, j_expr, data) {
                     jv
                 } else {
@@ -571,7 +593,7 @@ pub fn circulant_gp_one_with_data(
         let rho_static = eval_pos_scalar_data_expr(pre, matched_cov.lengthscale_expr, data);
         let alpha_probe = alpha_static.unwrap_or(1.0);
 
-        let (embed_m1, embed_m2) = if !is_2d {
+        let (grid_n1, grid_n2, embed_m1, embed_m2) = if !is_2d {
             let spacing =
                 match validate_uniform_grid_1d(x_coords, config.grid_rtol, config.grid_atol) {
                     Ok(h) => h,
@@ -630,7 +652,7 @@ pub fn circulant_gp_one_with_data(
                 probe
             };
             match probe_res {
-                Ok(emb) => (emb.embed_size(), 0usize),
+                Ok(emb) => (d_len, None, emb.embed_size(), 0usize),
                 Err(CirculantError::EmbeddingNotPsd {
                     embed_size,
                     min_eig,
@@ -741,7 +763,7 @@ pub fn circulant_gp_one_with_data(
                 probe
             };
             match probe_res {
-                Ok(emb) => (emb.m1(), emb.m2()),
+                Ok(emb) => (n1, Some(n2), emb.m1(), emb.m2()),
                 Err(CirculantError::EmbeddingNotPsd {
                     embed_size,
                     min_eig,
@@ -868,6 +890,22 @@ pub fn circulant_gp_one_with_data(
             },
             sp,
         );
+        #[allow(clippy::cast_possible_wrap)]
+        let n1_e = post.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Int(grid_n1 as i64)),
+                dims: Vec::new(),
+            },
+            sp,
+        );
+        #[allow(clippy::cast_possible_wrap)]
+        let n2_e = post.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Int(grid_n2.unwrap_or(0) as i64)),
+                dims: Vec::new(),
+            },
+            sp,
+        );
         let mut call_args = vec![
             w_ref,
             matched_cov.inputs_expr,
@@ -877,6 +915,8 @@ pub fn circulant_gp_one_with_data(
             k_tag_e,
             m1_e,
             m2_e,
+            n1_e,
+            n2_e,
         ];
         if let Some(p_expr) = matched_cov.period_expr {
             call_args.push(p_expr);
@@ -971,6 +1011,8 @@ pub fn circulant_gp_one_with_data(
             whitened_var,
             latent_dim,
             embed_dim,
+            grid_n1: grid_n1 as u32,
+            grid_n2: grid_n2.map(|n| n as u32),
             embed_m1: embed_m1 as u32,
             embed_m2: embed_m2 as u32,
             prior_factor_id: prior_factor.id,
@@ -1032,6 +1074,8 @@ pub fn circulant_gp_one_with_data(
             latent_dim_name,
             embed_dim,
             embed_dim_name,
+            grid_n1,
+            grid_n2,
             embed_m1,
             embed_m2,
             kernel: matched_cov.kernel,

@@ -1584,10 +1584,26 @@ fn build_valid_circulant_gp_1d() -> (
         },
         sp,
     );
+    let n1_e = post.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Int(32)),
+            dims: Vec::new(),
+        },
+        sp,
+    );
+    let n2_e = post.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Int(0)),
+            dims: Vec::new(),
+        },
+        sp,
+    );
     let call_expr = post.exprs.push(
         ExprKind::Call {
             kernel: KernelId::new(KERNEL_CIRCULANT_GP_WHITEN),
-            args: vec![w_ref, x_ref, alpha_ref, rho_ref, jitter, k_tag, m1_e, m2_e],
+            args: vec![
+                w_ref, x_ref, alpha_ref, rho_ref, jitter, k_tag, m1_e, m2_e, n1_e, n2_e,
+            ],
         },
         sp,
     );
@@ -1638,6 +1654,8 @@ fn build_valid_circulant_gp_1d() -> (
         whitened_var: w_var,
         latent_dim: dim_n,
         embed_dim: dim_m,
+        grid_n1: 32,
+        grid_n2: None,
         embed_m1: 64,
         embed_m2: 0,
         prior_factor_id: FactorId(0),
@@ -1663,6 +1681,7 @@ fn build_valid_circulant_gp_1d() -> (
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn circulant_gp_tcb_accepts_valid_and_rejects_mutants() {
     use crate::cert::{RULE_CIRCULANT_GP_WHITEN, THEOREM_CIRCULANT_GP_WHITEN};
     use numenomics_model::{ExprId, Size};
@@ -1777,8 +1796,144 @@ fn circulant_gp_tcb_accepts_valid_and_rejects_mutants() {
         m_pre.state_vars[0].ty.support = Support::Lower(f_ref);
         m_post.state_vars[0].ty.support = Support::Lower(f_ref);
         assert!(matches!(
-            verify_certificate(&m_pre, &m_post, &seal(&m_pre, &m_post, w)),
+            verify_certificate(&m_pre, &m_post, &seal(&m_pre, &m_post, w.clone())),
             Err(CertError::LeakedVariableReference(_))
+        ));
+    }
+
+    // 9. Non-periodic padding violation: D = 32, M = 32 (< (2 * 31).next_power_of_two() = 64)
+    //    MUST be rejected by TCB even though M >= D and M is power-of-two!
+    {
+        let mut mw = w.clone();
+        mw.embed_m1 = 32;
+        let mut m_post = post.clone();
+        m_post.dims[1].size = Size::Static(32);
+        assert!(matches!(
+            verify_certificate(&pre, &m_post, &seal(&pre, &m_post, mw)),
+            Err(CertError::InvalidCirculantGp(_))
+        ));
+    }
+
+    // 10. Static D mismatch: latent_dim is Static(32) but witness claims grid_n1 = 16 -> InvalidCirculantGp
+    {
+        let mut mw = w.clone();
+        mw.grid_n1 = 16;
+        assert!(matches!(
+            verify_certificate(&pre, &post, &seal(&pre, &post, mw)),
+            Err(CertError::InvalidCirculantGp(_))
+        ));
+    }
+
+    // 11. OOM safety cap: embed_m1 = 1 << 21 (> MAX_CIRCULANT_EMBED_AXIS = 1 << 20) -> InvalidCirculantGp
+    {
+        let mut mw = w.clone();
+        mw.embed_m1 = 1 << 21;
+        let mut m_post = post.clone();
+        m_post.dims[1].size = Size::Static(1 << 21);
+        assert!(matches!(
+            verify_certificate(&pre, &m_post, &seal(&pre, &m_post, mw)),
+            Err(CertError::InvalidCirculantGp(_))
+        ));
+    }
+
+    // 12. Forged deterministic var support: `alpha_det: positive = -1.0` MUST be rejected by TCB!
+    {
+        use numenomics_model::{Ty, VarDecl};
+        let mut m_pre = pre.clone();
+        let neg_one = m_pre.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(-1.0)),
+                dims: Vec::new(),
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let det_id = VarId(99);
+        let zero_e = ExprId(0);
+        m_pre.deterministic_vars.push(VarDecl {
+            id: det_id,
+            name: "forged_alpha".into(),
+            kind: VarKind::Deterministic,
+            ty: Ty {
+                dtype: Dtype::Real,
+                dims: Vec::new(),
+                support: Support::Lower(zero_e),
+                stage: Stage::Param,
+            },
+            init: Some(neg_one),
+            span: SourceSpan::SYNTHETIC,
+        });
+        let det_ref = m_pre.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(det_id),
+                dims: Vec::new(),
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let new_cov = m_pre.exprs.push(
+            ExprKind::LinOp(LinOp::Sum(vec![
+                LinOp::Kernel {
+                    dim: w.latent_dim,
+                    kernel: GpKernel::Rbf,
+                    inputs: w.inputs_expr,
+                    params: vec![det_ref, w.lengthscale_expr],
+                },
+                LinOp::Diag {
+                    dim: w.latent_dim,
+                    diag: w.jitter_expr.expect("jitter"),
+                },
+            ])),
+            SourceSpan::SYNTHETIC,
+        );
+        if let FactorKind::Dist { args, .. } = &mut m_pre.factors[0].kind {
+            args[1] = new_cov;
+        }
+        assert!(
+            !crate::is_circulant_positive_expr(&m_pre, det_ref),
+            "TCB positivity predicate MUST NOT trust declared Support on forged deterministic var"
+        );
+        let mut m_post = post.clone();
+        m_post.exprs = m_pre.exprs.clone();
+        m_post.deterministic_vars = m_pre.deterministic_vars.clone();
+        let mut mw = w.clone();
+        mw.prior_covariance = new_cov;
+        mw.amplitude_expr = det_ref;
+        assert!(matches!(
+            verify_certificate(&m_pre, &m_post, &seal(&m_pre, &m_post, mw)),
+            Err(CertError::UnprovedPositiveDefiniteness(_))
+        ));
+    }
+
+    // 13. Periodic kernel with Stage::Param period MUST be rejected by TCB!
+    {
+        let mut m_pre = pre.clone();
+        let param_period = w.lengthscale_expr;
+        let new_cov = m_pre.exprs.push(
+            ExprKind::LinOp(LinOp::Sum(vec![
+                LinOp::Kernel {
+                    dim: w.latent_dim,
+                    kernel: GpKernel::Periodic,
+                    inputs: w.inputs_expr,
+                    params: vec![w.amplitude_expr, w.lengthscale_expr, param_period],
+                },
+                LinOp::Diag {
+                    dim: w.latent_dim,
+                    diag: w.jitter_expr.expect("jitter"),
+                },
+            ])),
+            SourceSpan::SYNTHETIC,
+        );
+        if let FactorKind::Dist { args, .. } = &mut m_pre.factors[0].kind {
+            args[1] = new_cov;
+        }
+        let mut m_post = post.clone();
+        m_post.exprs = m_pre.exprs.clone();
+        let mut mw = w;
+        mw.kernel = GpKernel::Periodic;
+        mw.prior_covariance = new_cov;
+        mw.period_expr = Some(param_period);
+        assert!(matches!(
+            verify_certificate(&m_pre, &m_post, &seal(&m_pre, &m_post, mw)),
+            Err(CertError::InvalidCirculantGp(_))
         ));
     }
 }

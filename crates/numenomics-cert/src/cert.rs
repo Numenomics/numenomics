@@ -230,8 +230,6 @@ pub const KERNEL_KRONECKER_GP_MARGINAL: &str = "kronecker_gp.marginal";
 /// Canonical spectral conditional reconstruction kernel for Pass 4 separable Kronecker 2D GP.
 pub const KERNEL_KRONECKER_GP_RECONSTRUCT: &str = "kronecker_gp.reconstruct";
 
-/// Canonical rule identifier for Pass 4 exact Beta–Binomial conjugate marginalization
-/// (`pudding@8c71b251`: `NumenomicsPPL/V010StructuralPasses.lean` Section 1.1).
 /// Canonical rule identifier for Pass 5 exact 1D/2D circulant-embedding spectral whitening
 /// (`Numenomics/pudding@c77722fa`, `V011CirculantSkewT.lean`).
 pub const RULE_CIRCULANT_GP_WHITEN: &str = "pass5.circulant_gp_whiten";
@@ -245,6 +243,8 @@ pub const THEOREM_CIRCULANT_GP_WHITEN: &str =
 /// (`f = mu + P Q diag(sqrt(lambda)) w`).
 pub const KERNEL_CIRCULANT_GP_WHITEN: &str = numenomics_model::CIRCULANT_GP_WHITEN_KERNEL;
 
+/// Canonical rule identifier for Pass 4 exact Beta–Binomial conjugate marginalization
+/// (`pudding@8c71b251`: `NumenomicsPPL/V010StructuralPasses.lean` Section 1.1).
 pub const RULE_CONJUGATE_BETA_BINOMIAL: &str = "pass4.conjugate_beta_binomial";
 
 /// Canonical Lean 4 theorem proved in `pudding/lean/src/NumenomicsPPL/V010StructuralPasses.lean`
@@ -1815,6 +1815,10 @@ pub struct CirculantGpWitness {
     pub latent_dim: DimId,
     /// Fresh static circulant embedding dimension `M >= D` (`Size::Static(M)`).
     pub embed_dim: DimId,
+    /// Concrete physical grid extent along axis 1 (`D` for 1D, `N1` for 2D; must be `>= 2`).
+    pub grid_n1: u32,
+    /// Concrete physical grid extent along axis 2 (`None` for 1D, `Some(N2)` with `N2 >= 2` for 2D).
+    pub grid_n2: Option<u32>,
     /// Embedded power-of-two size along axis 1 (`M` for 1D, `M1` for 2D).
     pub embed_m1: u32,
     /// Embedded power-of-two size along axis 2 (`0` for 1D, `M2 >= 2` for 2D).
@@ -1847,6 +1851,14 @@ impl CirculantGpWitness {
         enc.write_u32(self.whitened_var.0);
         enc.write_u32(self.latent_dim.0);
         enc.write_u32(self.embed_dim.0);
+        enc.write_u32(self.grid_n1);
+        match self.grid_n2 {
+            Some(n2) => {
+                enc.write_tag(1);
+                enc.write_u32(n2);
+            }
+            None => enc.write_tag(0),
+        }
         enc.write_u32(self.embed_m1);
         enc.write_u32(self.embed_m2);
         enc.write_u32(self.prior_factor_id.0);

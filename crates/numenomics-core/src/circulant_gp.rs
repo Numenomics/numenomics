@@ -27,6 +27,15 @@ use core::f64::consts::{FRAC_1_SQRT_2, PI, SQRT_2, TAU};
 use core::fmt;
 use core::ops::{Add, Mul, Sub};
 
+/// Maximum permitted power-of-two circulant embedding dimension along a single axis
+/// (`1 << 20 = 1,048,576`), enforced in both the TCB verifier and fixed-embedding constructors
+/// so untrusted witnesses cannot trigger arbitrary OOM allocations.
+pub const MAX_CIRCULANT_EMBED_AXIS: usize = 1 << 20;
+
+/// Maximum permitted total circulant embedding size (`M` in 1D, `M1 * M2` in 2D;
+/// `1 << 22 = 4,194,304`), enforced in both the TCB verifier and fixed-embedding constructors.
+pub const MAX_CIRCULANT_EMBED_TOTAL: usize = 1 << 22;
+
 /// Error returned when a grid, kernel, parameter, or circulant embedding violates
 /// exact mathematical preconditions.
 #[derive(Debug, Clone, PartialEq)]
@@ -1647,6 +1656,14 @@ impl CirculantEmbedding1D {
         periodic: bool,
         min_eig_tol: f64,
     ) -> Result<Self, CirculantError> {
+        if embed_size > MAX_CIRCULANT_EMBED_AXIS || embed_size > MAX_CIRCULANT_EMBED_TOTAL {
+            return Err(CirculantError::InvalidParameter {
+                name: "embed_size",
+                detail: format!(
+                    "fixed 1D embed_size {embed_size} exceeds safety cap (axis <= {MAX_CIRCULANT_EMBED_AXIS}, total <= {MAX_CIRCULANT_EMBED_TOTAL})"
+                ),
+            });
+        }
         let config = CirculantConfig {
             periodic,
             max_embed_dim: embed_size,
@@ -2694,6 +2711,23 @@ impl CirculantEmbedding2D {
         periodic: bool,
         min_eig_tol: f64,
     ) -> Result<Self, CirculantError> {
+        if m1 > MAX_CIRCULANT_EMBED_AXIS || m2 > MAX_CIRCULANT_EMBED_AXIS {
+            return Err(CirculantError::InvalidParameter {
+                name: "embed_dims",
+                detail: format!(
+                    "fixed 2D embed dims ({m1}, {m2}) exceed per-axis safety cap {MAX_CIRCULANT_EMBED_AXIS}"
+                ),
+            });
+        }
+        let (total_size_cap_check, _) = checked_2d_sizes(m1, m2)?;
+        if total_size_cap_check > MAX_CIRCULANT_EMBED_TOTAL {
+            return Err(CirculantError::InvalidParameter {
+                name: "embed_dims",
+                detail: format!(
+                    "fixed 2D total embed size {total_size_cap_check} exceeds safety cap {MAX_CIRCULANT_EMBED_TOTAL}"
+                ),
+            });
+        }
         let config = CirculantConfig {
             periodic,
             max_embed_dim: m1.max(m2),

@@ -3379,6 +3379,8 @@ fn verify_circulant_gp_wrapper_matches_cert(
         || cg.whitened_var != w.whitened_var
         || cg.latent_dim != w.latent_dim
         || cg.embed_dim != w.embed_dim
+        || cg.grid_n1 != w.grid_n1 as usize
+        || cg.grid_n2 != w.grid_n2.map(|n| n as usize)
         || cg.embed_m1 != w.embed_m1 as usize
         || cg.embed_m2 != w.embed_m2 as usize
         || cg.kernel != w.kernel

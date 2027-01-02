@@ -679,3 +679,186 @@ fn pass5_circulant_1d_large_scale_1024_smoke() {
         "explain() should mention pass5.circulant_gp_whiten:\n{explain}"
     );
 }
+
+#[test]
+fn pass5_circulant_r1_regressions_exp_hyperparam_unconstrained_jitter_param_period_and_alpha_overflow()
+ {
+    let d = 32usize;
+    let h = 1.0 / ((d - 1) as f64);
+    let xs: Vec<f64> = (0..d).map(|i| (i as f64) * h).collect();
+    let ys: Vec<i64> = (0..d).map(|i| (i % 4) as i64).collect();
+
+    // 1. `alpha = exp(log_alpha)` cleanly handled by Pass 5 without `PassError::Cert`!
+    {
+        let src = r"
+model lgcp_exp_alpha[N](x: real[N], y: int[N]) {
+    beta0 ~ normal(0, 2)
+    log_alpha ~ normal(0, 0.5)
+    alpha = exp(log_alpha)
+    rho: positive ~ half_normal(1.0)
+    K = matern32(x, alpha, rho) + diag(1e-6, N)
+    f: real[N] ~ mv_normal(zeros(N), K)
+    plate i in N {
+        observe y[i] ~ poisson_log(beta0 + f[i])
+    }
+}
+";
+        let model = compile_source(src, &ModuleRegistry::new(), None).expect("compile exp_alpha");
+        let bound = BoundData::new()
+            .with_dim("N", d)
+            .with_reals("x", xs.clone())
+            .with_ints("y", ys.clone());
+        let plan = compile_plan_with_data(&model, CompileOptions::default(), &bound)
+            .expect("exp(log_alpha) must NOT abort with PassError::Cert");
+        assert_eq!(plan.circulant_gp_rewrites.len(), 1);
+        plan.replay_certificates().expect("exp_alpha cert replay");
+
+        let post = ReducedPosterior::bind(plan, &bound).expect("bind exp_alpha");
+        let mut rng = Substream::new(7001, PhaseDomain::Pilot, 0, 0);
+        let q: Vec<f64> = (0..post.layout().total_dim)
+            .map(|_| 0.15 * rng.normal_f64())
+            .collect();
+        assert_fd_grad_parity(&post, &q, 1e-3, 1e-7, "exp_alpha_1d");
+        assert_ref_interpreter_parity(&post, &bound, &q, 1e-10, "exp_alpha_1d");
+    }
+
+    // 2. Unconstrained `j: real` data var cleanly declines Pass 5 (never aborts with PassError::Cert)!
+    {
+        let src = r"
+model lgcp_unconstrained_jitter[N](x: real[N], y: int[N], j: real) {
+    beta0 ~ normal(0, 2)
+    K = rbf(x, 0.8, 0.25) + diag(j, N)
+    f: real[N] ~ mv_normal(zeros(N), K)
+    plate i in N {
+        observe y[i] ~ poisson_log(beta0 + f[i])
+    }
+}
+";
+        let model = compile_source(src, &ModuleRegistry::new(), None).expect("compile");
+        let bound = BoundData::new()
+            .with_dim("N", d)
+            .with_reals("x", xs.clone())
+            .with_ints("y", ys.clone())
+            .with_reals("j", vec![1e-6]);
+        let plan = compile_plan_with_data(&model, CompileOptions::default(), &bound).expect(
+            "unconstrained j: real must cleanly decline Pass 5, not abort with PassError::Cert",
+        );
+        assert!(plan.circulant_gp_rewrites.is_empty());
+        assert!(
+            plan.circulant_gp_declines.iter().any(|dec| matches!(
+                dec.reason,
+                CirculantGpDeclineReason::NonBindableExpression { .. }
+            )),
+            "expected NonBindableExpression decline for unconstrained j: real, got {:?}",
+            plan.circulant_gp_declines
+        );
+    }
+
+    // 3. Parameter-dependent `period` for Periodic kernel cleanly declines Pass 5!
+    {
+        let src = r"
+model lgcp_param_period[N](x: real[N], y: int[N]) {
+    beta0 ~ normal(0, 2)
+    alpha: positive ~ half_normal(1.0)
+    rho: positive ~ half_normal(1.0)
+    period: positive ~ half_normal(1.0)
+    K = periodic(x, alpha, rho, period) + diag(1e-6, N)
+    f: real[N] ~ mv_normal(zeros(N), K)
+    plate i in N {
+        observe y[i] ~ poisson_log(beta0 + f[i])
+    }
+}
+";
+        let model = compile_source(src, &ModuleRegistry::new(), None).expect("compile");
+        let bound = BoundData::new()
+            .with_dim("N", d)
+            .with_reals("x", xs.clone())
+            .with_ints("y", ys.clone());
+        let plan = compile_plan_with_data(&model, CompileOptions::default(), &bound)
+            .expect("param-dependent Periodic period must cleanly decline Pass 5");
+        assert!(plan.circulant_gp_rewrites.is_empty());
+        assert!(
+            plan.circulant_gp_declines.iter().any(|dec| matches!(
+                dec.reason,
+                CirculantGpDeclineReason::NonBindableExpression { .. }
+            )),
+            "expected NonBindableExpression decline for Stage::Param period, got {:?}",
+            plan.circulant_gp_declines
+        );
+    }
+
+    // 4. Huge finite `alpha > sqrt(f64::MAX)` (`alpha = exp(400) ~ 5.2e173`, finite, `alpha^2 == inf`)
+    //    must map to `Outcome::Fault { kind: FaultKind::DomainError }` in BOTH ReducedPosterior and RefInterpreter!
+    {
+        let model = compile_source(poisson_lgcp_1d_sampled_src(), &ModuleRegistry::new(), None)
+            .expect("compile");
+        let bound = BoundData::new()
+            .with_dim("N", d)
+            .with_reals("x", xs)
+            .with_ints("y", ys);
+        let plan = compile_plan_with_data(&model, CompileOptions::default(), &bound).expect("plan");
+        assert_eq!(plan.circulant_gp_rewrites.len(), 1);
+        let post = ReducedPosterior::bind(plan.clone(), &bound).expect("bind");
+        let mut q = vec![0.0_f64; post.layout().total_dim];
+        let alpha_off = post
+            .layout()
+            .vars
+            .iter()
+            .find(|vl| vl.name == "alpha")
+            .expect("alpha layout")
+            .offset;
+        q[alpha_off] = 400.0; // exp(400) is finite (~5.22e173), but alpha^2 overflows to +inf!
+        let mut grad = vec![0.0; q.len()];
+        let mut scratch = ReducedScratch::default();
+
+        let out_vg = post.eval_value_grad(&q, &mut grad, &mut scratch);
+        assert!(
+            matches!(
+                out_vg,
+                Outcome::Fault {
+                    kind: FaultKind::DomainError,
+                    ..
+                }
+            ),
+            "eval_value_grad must map huge finite alpha overflow to FaultKind::DomainError, got {out_vg:?}"
+        );
+        assert!(grad.iter().all(|&gi| gi == 0.0));
+
+        let out_v = post.eval_value(&q, &mut scratch);
+        assert!(
+            matches!(
+                out_v,
+                Outcome::Fault {
+                    kind: FaultKind::DomainError,
+                    ..
+                }
+            ),
+            "eval_value must map huge finite alpha overflow to FaultKind::DomainError, got {out_v:?}"
+        );
+
+        // Verify RefInterpreter on post_constrained also returns FaultKind::DomainError!
+        let post_model = density_to_model(&plan.post_constrained, "alpha_overflow_ref");
+        let ref_data = bound_to_ref_data(&bound);
+        let cg = &plan.circulant_gp_rewrites[0];
+        let mut ref_params = ParamEnv::new();
+        ref_params.reals.insert("beta0".into(), vec![0.0]);
+        ref_params
+            .reals
+            .insert("alpha".into(), vec![400.0_f64.exp()]);
+        ref_params.reals.insert("rho".into(), vec![1.0]);
+        ref_params
+            .reals
+            .insert(cg.whitened_name.clone(), vec![0.0; cg.embed_m1]);
+        let ref_out = RefInterpreter::new(&post_model).eval_log_density(&ref_data, &ref_params);
+        assert!(
+            matches!(
+                ref_out,
+                Outcome::Fault {
+                    kind: FaultKind::DomainError,
+                    ..
+                }
+            ),
+            "RefInterpreter must also return FaultKind::DomainError on alpha^2 overflow, got {ref_out:?}"
+        );
+    }
+}

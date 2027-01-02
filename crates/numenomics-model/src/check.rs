@@ -4285,7 +4285,7 @@ where
             if name == PARTIAL_CENTER_FWD_KERNEL && args.len() >= 4 {
                 return infer_expr_dims(exprs, args[2], var_dims);
             }
-            if name == CIRCULANT_GP_WHITEN_KERNEL && args.len() >= 8 {
+            if name == CIRCULANT_GP_WHITEN_KERNEL && args.len() >= 10 {
                 let x_dims = infer_expr_dims(exprs, args[1], var_dims)?;
                 if let Some(&d0) = x_dims.first() {
                     return Ok(vec![d0]);

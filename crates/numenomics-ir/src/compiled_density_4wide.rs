@@ -1475,6 +1475,7 @@ impl Program {
                         ArrayMap::CondBranch(_)
                             | ArrayMap::CondBranchBatch { .. }
                             | ArrayMap::SelectBatch { .. }
+                            | ArrayMap::CirculantWhiten(_)
                     ) {
                         return false;
                     }
@@ -3881,5 +3882,70 @@ mod tests {
             theta4[n + 3][3] = -2e150;
             assert_4wide_matches_scalar(&format!("hypot_batch_n{n}"), &cd, &theta4, 1e-12);
         }
+    }
+
+    #[test]
+    fn circulant_whiten_disables_native_4wide_and_matches_scalar_lanes() {
+        use numenomics_core::circulant_gp::{CirculantEmbedding1D, StationaryKernel};
+        use numenomics_core::rng::{PhaseDomain, Substream};
+
+        let d = 16usize;
+        let m = 64usize;
+        let h = 1.0 / ((d - 1) as f64);
+        let base = CirculantEmbedding1D::from_uniform_fixed_embed(
+            d,
+            m,
+            h,
+            StationaryKernel::Matern32,
+            1.0,
+            0.35,
+            1e-6,
+            false,
+            0.0,
+        )
+        .expect("circulant 1D");
+
+        // Dynamic (alpha, rho) circulant whitening program: slots [0..m] = w, m = log_alpha, m+1 = log_rho.
+        let dim = m + 2;
+        let mut b = NativeDensityBuilder::over_reals(dim);
+        let w_slots: Vec<Expr> = (0..m).map(Expr::slot).collect();
+        let alpha = Expr::slot(m).exp();
+        let rho = Expr::slot(m + 1).exp();
+        let f_exprs = b
+            .circulant_whiten_1d(base, &w_slots, Some((&alpha, &rho, 1e-6)))
+            .expect("circulant_whiten_1d");
+        for w in &w_slots {
+            b.add_factor(&FactorKind::StdNormal, std::slice::from_ref(w))
+                .unwrap();
+        }
+        b.add_factor(&FactorKind::StdNormal, &[Expr::slot(m)])
+            .unwrap();
+        b.add_factor(&FactorKind::StdNormal, &[Expr::slot(m + 1)])
+            .unwrap();
+        for (i, fi) in f_exprs.iter().enumerate() {
+            #[allow(clippy::cast_precision_loss)]
+            let y_i = 0.25 * (i as f64).sin();
+            b.add_factor(
+                &FactorKind::Normal,
+                &[Expr::c(y_i), fi.clone(), Expr::c(0.8)],
+            )
+            .unwrap();
+        }
+        let cd = b.finish().expect("compile circulant density");
+        assert!(
+            !cd.supports_native_4wide(),
+            "CompiledDensity containing ArrayMap::CirculantWhiten MUST report supports_native_4wide() == false"
+        );
+
+        let mut rng = Substream::new(4242, PhaseDomain::Pilot, 1, 0);
+        let mut theta4 = vec![[0.0; 4]; dim];
+        for row in &mut theta4 {
+            for v in row.iter_mut() {
+                *v = 0.2 * rng.normal_f64();
+            }
+        }
+        // Keep rho in the PSD cone across all 4 lanes.
+        theta4[m + 1] = [-1.1, -0.9, -0.8, -1.2];
+        assert_4wide_matches_scalar("circulant_whiten_dynamic_1d", &cd, &theta4, 1e-12);
     }
 }

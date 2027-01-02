@@ -20,8 +20,9 @@ pub mod workflow;
 pub use audit::{
     AUDIT_REL_TOL, AUDIT_TOL, AuditReport, GRAD_AUDIT_REL_TOL, GRAD_AUDIT_TOL, VerifiedCertificate,
     audit_plan, count_reduced_coords, count_state_coords, interior_point, max_discrepancy,
-    normalize_explain_dim_header, replay_plan_certificates, try_count_reduced_coords,
-    try_count_state_coords, try_resolve_dim_len, with_charts,
+    normalize_explain_dim_header, replay_plan_certificates, try_count_plan_state_coords,
+    try_count_reduced_coords, try_count_state_coords, try_resolve_dim_len,
+    try_resolve_plan_dim_len, with_charts,
 };
 
 pub use cascade::{

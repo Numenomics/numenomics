@@ -451,8 +451,13 @@ impl CirculantWhitenOp {
                 let m = base.embed_size();
                 let (w, hp) = x.split_at(m);
                 let (alpha, rho) = (hp[0], hp[1]);
-                let s = pool.get_1d(m);
                 let (flag, sqrt_eigs) = work.split_at_mut(1);
+                if !(alpha > 0.0 && alpha.is_finite() && rho > 0.0 && rho.is_finite()) {
+                    flag[0] = 3.0;
+                    out.fill(f64::NAN);
+                    return false;
+                }
+                let s = pool.get_1d(m);
                 match base.eval_sqrt_eigvals_into(alpha, rho, *nugget, sqrt_eigs, s) {
                     Ok(()) => {
                         flag[0] = 0.0;
@@ -481,8 +486,13 @@ impl CirculantWhitenOp {
                 let m = base.embed_size();
                 let (w, hp) = x.split_at(m);
                 let (alpha, rho) = (hp[0], hp[1]);
-                let s = pool.get_2d(base.m1(), base.m2());
                 let (flag, sqrt_eigs) = work.split_at_mut(1);
+                if !(alpha > 0.0 && alpha.is_finite() && rho > 0.0 && rho.is_finite()) {
+                    flag[0] = 3.0;
+                    out.fill(f64::NAN);
+                    return false;
+                }
+                let s = pool.get_2d(base.m1(), base.m2());
                 match base.eval_sqrt_eigvals_into(alpha, rho, *nugget, sqrt_eigs, s) {
                     Ok(()) => {
                         flag[0] = 0.0;

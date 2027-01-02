@@ -275,9 +275,9 @@ impl LowerCtx<'_> {
             return Ok(SymTensor::scalar(total));
         }
         if kernel == CIRCULANT_GP_WHITEN_KERNEL {
-            if args.len() != 8 && args.len() != 9 {
+            if args.len() != 10 && args.len() != 11 {
                 return Err(format!(
-                    "`{CIRCULANT_GP_WHITEN_KERNEL}` expects 8 or 9 args, got {}",
+                    "`{CIRCULANT_GP_WHITEN_KERNEL}` expects 10 or 11 args, got {}",
                     args.len()
                 ));
             }
@@ -311,6 +311,16 @@ impl LowerCtx<'_> {
                 .as_scalar()?
                 .as_const()
                 .ok_or_else(|| format!("`{CIRCULANT_GP_WHITEN_KERNEL}` embed_m2 must be const"))?;
+            let n1_f = self
+                .lower_expr(args[8])?
+                .as_scalar()?
+                .as_const()
+                .ok_or_else(|| format!("`{CIRCULANT_GP_WHITEN_KERNEL}` grid_n1 must be const"))?;
+            let n2_f = self
+                .lower_expr(args[9])?
+                .as_scalar()?
+                .as_const()
+                .ok_or_else(|| format!("`{CIRCULANT_GP_WHITEN_KERNEL}` grid_n2 must be const"))?;
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let k_u8 = k_tag_f.round() as u8;
             let gp_kernel = GpKernel::from_tag(k_u8).ok_or_else(|| {
@@ -322,13 +332,13 @@ impl LowerCtx<'_> {
                 GpKernel::Matern52 => StationaryKernel::Matern52,
                 GpKernel::OrnsteinUhlenbeck => StationaryKernel::OrnsteinUhlenbeck,
                 GpKernel::Periodic => {
-                    if args.len() != 9 {
+                    if args.len() != 11 {
                         return Err(format!(
-                            "`{CIRCULANT_GP_WHITEN_KERNEL}` Periodic kernel expects 9 args"
+                            "`{CIRCULANT_GP_WHITEN_KERNEL}` Periodic kernel expects 11 args"
                         ));
                     }
                     let period_val = self
-                        .lower_expr(args[8])?
+                        .lower_expr(args[10])?
                         .as_scalar()?
                         .as_const()
                         .ok_or_else(|| {
@@ -348,6 +358,10 @@ impl LowerCtx<'_> {
             let m1 = m1_f.round() as usize;
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let m2 = m2_f.round() as usize;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let grid_n1 = n1_f.round() as usize;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let grid_n2 = n2_f.round() as usize;
             let mut x_coords = Vec::with_capacity(x_t.data.len());
             for elem in &x_t.data {
                 let c = elem.as_const().ok_or_else(|| {
@@ -363,6 +377,11 @@ impl LowerCtx<'_> {
             let alpha_const = alpha_e.as_const();
             let rho_const = rho_e.as_const();
             let out_exprs = if m2 == 0 {
+                if grid_n2 != 0 || grid_n1 != d {
+                    return Err(format!(
+                        "`{CIRCULANT_GP_WHITEN_KERNEL}` 1D bound grid D={d} does not match witness ({grid_n1}, {grid_n2})"
+                    ));
+                }
                 let spacing = validate_uniform_grid_1d(&x_coords, cfg.grid_rtol, cfg.grid_atol)
                     .map_err(|e| format!("`{CIRCULANT_GP_WHITEN_KERNEL}`: {e}"))?;
                 if let (Some(ac), Some(rc)) = (alpha_const, rho_const) {
@@ -402,9 +421,9 @@ impl LowerCtx<'_> {
                 let (n1, n2, hx, hy) =
                     detect_uniform_grid_2d_row_major(&x_coords, cfg.grid_rtol, cfg.grid_atol)
                         .map_err(|e| format!("`{CIRCULANT_GP_WHITEN_KERNEL}`: {e}"))?;
-                if n1 * n2 != d {
+                if n1 != grid_n1 || n2 != grid_n2 || n1.checked_mul(n2) != Some(d) {
                     return Err(format!(
-                        "`{CIRCULANT_GP_WHITEN_KERNEL}` 2D grid ({n1}x{n2}) != D={d}"
+                        "`{CIRCULANT_GP_WHITEN_KERNEL}` 2D bound grid ({n1}x{n2}, D={d}) does not match witness ({grid_n1}x{grid_n2})"
                     ));
                 }
                 if let (Some(ac), Some(rc)) = (alpha_const, rho_const) {
