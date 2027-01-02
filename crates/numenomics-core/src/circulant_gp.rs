@@ -1010,7 +1010,7 @@ impl StationaryKernel {
     pub fn eval_with_derivs(self, r: f64, alpha: f64, rho: f64) -> KernelEval {
         let a2 = alpha * alpha;
         let two_a = 2.0 * alpha;
-        let (phi, d_phi_d_rho) = match self {
+        let (phi, d_phi_num) = match self {
             Self::Rbf => {
                 let u = r / rho;
                 let u2 = u * u;
@@ -1018,7 +1018,7 @@ impl StationaryKernel {
                 if phi == 0.0 {
                     (0.0, 0.0)
                 } else {
-                    (phi, (u2 * phi) / rho)
+                    (phi, u2 * phi)
                 }
             }
             Self::Matern32 => {
@@ -1029,12 +1029,8 @@ impl StationaryKernel {
                     (0.0, 0.0)
                 } else {
                     let phi = (1.0 + s) * exp_neg_s;
-                    let d_phi = if phi == 0.0 {
-                        0.0
-                    } else {
-                        ((s * s) * exp_neg_s) / rho
-                    };
-                    (phi, d_phi)
+                    let d_num = if phi == 0.0 { 0.0 } else { (s * s) * exp_neg_s };
+                    (phi, d_num)
                 }
             }
             Self::Matern52 => {
@@ -1046,12 +1042,12 @@ impl StationaryKernel {
                 } else {
                     let s2 = s * s;
                     let phi = (1.0 + s + s2 / 3.0) * exp_neg_s;
-                    let d_phi = if phi == 0.0 {
+                    let d_num = if phi == 0.0 {
                         0.0
                     } else {
-                        ((s2 * (1.0 + s) / 3.0) * exp_neg_s) / rho
+                        (s2 * (1.0 + s) / 3.0) * exp_neg_s
                     };
-                    (phi, d_phi)
+                    (phi, d_num)
                 }
             }
             Self::OrnsteinUhlenbeck => {
@@ -1060,7 +1056,7 @@ impl StationaryKernel {
                 if phi == 0.0 {
                     (0.0, 0.0)
                 } else {
-                    (phi, (u * phi) / rho)
+                    (phi, u * phi)
                 }
             }
             Self::Periodic { period } => {
@@ -1076,7 +1072,7 @@ impl StationaryKernel {
                         if phi == 0.0 {
                             (0.0, 0.0)
                         } else {
-                            (phi, (2.0 * arg * phi) / rho)
+                            (phi, 2.0 * arg * phi)
                         }
                     } else {
                         (0.0, 0.0)
@@ -1084,14 +1080,24 @@ impl StationaryKernel {
                 }
             }
         };
+        let d_rho = if d_phi_num == 0.0 || alpha == 0.0 {
+            0.0
+        } else {
+            let d_phi = d_phi_num / rho;
+            if a2 > 0.0 && d_phi.is_finite() {
+                a2 * d_phi
+            } else {
+                // Rescaled order avoids `0.0 * inf = NaN` when `alpha * alpha` underflows
+                // and avoids spurious overflow when `d_phi_num / rho` overflows while
+                // `alpha^2 / rho` is finite.
+                let scale = (alpha / rho) * alpha;
+                if scale == 0.0 { 0.0 } else { scale * d_phi_num }
+            }
+        };
         KernelEval {
             value: if phi == 0.0 { 0.0 } else { a2 * phi },
             d_alpha: if phi == 0.0 { 0.0 } else { two_a * phi },
-            d_rho: if d_phi_d_rho == 0.0 {
-                0.0
-            } else {
-                a2 * d_phi_d_rho
-            },
+            d_rho,
         }
     }
 }
@@ -5287,6 +5293,48 @@ mod tests {
                 && ke_tiny_p.d_alpha.is_finite()
                 && ke_tiny_p.d_rho.is_finite(),
             "expected finite eval_with_derivs for tiny period, got {ke_tiny_p:?}"
+        );
+    }
+
+    #[test]
+    fn stationary_kernel_eval_with_derivs_tiny_alpha_and_rho_avoids_zero_times_inf() {
+        // Tiny `alpha = 1e-200` (`a2 = alpha * alpha == 0.0`) paired with subnormal `rho = 1e-320`
+        // (`d_phi_num / rho == +inf`): rescaled `(alpha / rho) * alpha * d_phi_num` avoids
+        // `0.0 * inf = NaN` across all 5 kernel arms and returns exact finite non-negative `d_rho`.
+        let tiny_kernels = [
+            StationaryKernel::Rbf,
+            StationaryKernel::Matern32,
+            StationaryKernel::Matern52,
+            StationaryKernel::OrnsteinUhlenbeck,
+            StationaryKernel::Periodic { period: 1.0 },
+        ];
+        for kernel in tiny_kernels {
+            let ke = kernel.eval_with_derivs(1e-320, 1e-200, 1e-320);
+            assert!(
+                ke.value.is_finite() && ke.value >= 0.0,
+                "{kernel:?} tiny-alpha/rho value invalid: {ke:?}"
+            );
+            assert!(
+                ke.d_alpha.is_finite() && ke.d_alpha >= 0.0,
+                "{kernel:?} tiny-alpha/rho d_alpha invalid: {ke:?}"
+            );
+            assert!(
+                ke.d_rho.is_finite() && ke.d_rho >= 0.0,
+                "{kernel:?} tiny-alpha/rho d_rho invalid: {ke:?}"
+            );
+        }
+        let ke_rbf_tiny = StationaryKernel::Rbf.eval_with_derivs(1e-320, 1e-200, 1e-320);
+        let expected_rbf_d_rho = ((1e-200_f64 / 1e-320_f64) * 1e-200_f64) * (-0.5_f64).exp();
+        assert!(
+            (ke_rbf_tiny.d_rho - expected_rbf_d_rho).abs() <= 1e-12 * expected_rbf_d_rho,
+            "Rbf tiny-alpha/rho d_rho mismatch: {} vs {expected_rbf_d_rho}",
+            ke_rbf_tiny.d_rho
+        );
+        let ke_per_tiny =
+            StationaryKernel::Periodic { period: 1.0 }.eval_with_derivs(1e-320, 1e-200, 1e-320);
+        assert!(
+            ke_per_tiny.d_rho.is_finite() && ke_per_tiny.d_rho > 0.0,
+            "Periodic tiny-alpha/rho expected finite positive d_rho, got {ke_per_tiny:?}"
         );
     }
 }
