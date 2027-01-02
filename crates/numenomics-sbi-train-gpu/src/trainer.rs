@@ -31,6 +31,10 @@ use numenomics_sbi::prism::artifact_v1::{
     NUMSBI_SCHEMA_V1, NamedTensorBlob, NumsbiArtifactV1, NumsbiProvenanceV1, TrainBackendKind,
     TrainPrecisionMode, TypedGraphIrArtifact,
 };
+pub use numenomics_sbi::prism::graph_ir_dense::{
+    CpuRqsEnsembleSnapshot, ExportedDensePosterior, ExportedFlowCore, ExportedStage0,
+    SupportBoundSpec, support_forward_vec, support_inverse_vec,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::arch_router::{
@@ -38,143 +42,13 @@ use crate::arch_router::{
     GpuSbiRoutingRequest, select_gpu_sbi_architecture,
 };
 use crate::batched_ensemble::{
-    BatchedDualCouplingConfig, BatchedDualCouplingEnsemble, CpuDualCouplingEnsembleSnapshot,
-    IsotropicRmsScaler, fit_log_score_stacking_weights_f64, shifted_softplus_arcsinh_burn,
+    BatchedDualCouplingConfig, BatchedDualCouplingEnsemble, IsotropicRmsScaler,
+    fit_log_score_stacking_weights_f64, shifted_softplus_arcsinh_burn,
 };
-use crate::gmm_coupling::{BatchedRqsCouplingEnsemble, CpuCouplingFlowSnapshot, GmmCouplingConfig};
+use crate::gmm_coupling::{BatchedRqsCouplingEnsemble, CpuCouplingFlowF32Ext, GmmCouplingConfig};
 use crate::parity::{build_grad_parity_receipt, build_log_density_parity_evidence};
 use crate::rqs::rqs_forward_burn;
-use crate::stage0_transport::{Stage0RidgeTransport, Stage0SchurTransport};
-
-/// Coordinate support specification matching `apin`'s `ParamBound`.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum SupportBoundSpec {
-    Unbounded,
-    Bounded { lo: f64, hi: f64 },
-    Lower { lo: f64 },
-    Upper { hi: f64 },
-}
-
-impl SupportBoundSpec {
-    /// Exact `f64` forward support map `theta -> (u, log|det du/dtheta|)`.
-    /// Returns `None` if `theta` lies strictly outside declared support (or non-finite).
-    /// When `clamp_interior` is `true`, values on closed interval boundaries (`theta == lo` or
-    /// `theta == hi`) are nudged slightly into the open interior for training/validation; strictly
-    /// out-of-support values (`theta < lo` or `theta > hi`) still return `None`.
-    #[must_use]
-    pub fn forward_f64(self, theta: f64, clamp_interior: bool) -> Option<(f64, f64)> {
-        if !theta.is_finite() {
-            return None;
-        }
-        match self {
-            Self::Unbounded => Some((theta, 0.0)),
-            Self::Bounded { lo, hi } => {
-                let span = hi - lo;
-                if !(span > 0.0 && span.is_finite()) {
-                    return None;
-                }
-                if theta < lo || theta > hi {
-                    return None;
-                }
-                let raw_p = (theta - lo) / span;
-                if !clamp_interior && (raw_p <= 0.0 || raw_p >= 1.0) {
-                    return None;
-                }
-                let p = if clamp_interior {
-                    raw_p.clamp(1e-7, 1.0 - 1e-7)
-                } else {
-                    raw_p
-                };
-                let u = (p / (1.0 - p)).ln();
-                let ld = -span.ln() - p.ln() - (1.0 - p).ln();
-                Some((u, ld))
-            }
-            Self::Lower { lo } => {
-                if !lo.is_finite() || theta < lo {
-                    return None;
-                }
-                let diff = theta - lo;
-                if !clamp_interior && diff <= 0.0 {
-                    return None;
-                }
-                let d = if clamp_interior {
-                    diff.max(1e-12)
-                } else {
-                    diff
-                };
-                let u = d.ln();
-                Some((u, -u))
-            }
-            Self::Upper { hi } => {
-                if !hi.is_finite() || theta > hi {
-                    return None;
-                }
-                let diff = hi - theta;
-                if !clamp_interior && diff <= 0.0 {
-                    return None;
-                }
-                let d = if clamp_interior {
-                    diff.max(1e-12)
-                } else {
-                    diff
-                };
-                let u = d.ln();
-                Some((u, -u))
-            }
-        }
-    }
-
-    /// Exact `f64` inverse support map `u -> theta`.
-    /// Clamps unbounded exponentials to `[-700, 700]` (matching `ParamSupport`) and keeps
-    /// `Bounded` sigmoid outputs strictly interior so `forward_f64(inverse_f64(u), false)` remains
-    /// finite across extreme `u`.
-    #[must_use]
-    pub fn inverse_f64(self, u: f64) -> f64 {
-        match self {
-            Self::Unbounded => u,
-            Self::Bounded { lo, hi } => {
-                let sig = if u >= 0.0 {
-                    1.0 / (1.0 + (-u).exp())
-                } else {
-                    let eu = u.exp();
-                    eu / (1.0 + eu)
-                };
-                let sig_safe = sig.clamp(1e-12, 1.0 - 1e-12);
-                lo + (hi - lo) * sig_safe
-            }
-            Self::Lower { lo } => lo + u.clamp(-700.0, 700.0).exp(),
-            Self::Upper { hi } => hi - u.clamp(-700.0, 700.0).exp(),
-        }
-    }
-}
-
-/// Forward support transform for a vector `theta -> (u, total_log_det)`.
-fn support_forward_vec(
-    bounds: &[SupportBoundSpec],
-    theta: &[f64],
-    clamp_interior: bool,
-) -> Option<(Vec<f64>, f64)> {
-    if bounds.len() != theta.len() {
-        return None;
-    }
-    let mut u = Vec::with_capacity(theta.len());
-    let mut ld = 0.0_f64;
-    for (&b, &t) in bounds.iter().zip(theta.iter()) {
-        let (ui, ldi) = b.forward_f64(t, clamp_interior)?;
-        u.push(ui);
-        ld += ldi;
-    }
-    Some((u, ld))
-}
-
-fn support_inverse_vec(bounds: &[SupportBoundSpec], u: &[f64]) -> Vec<f64> {
-    bounds
-        .iter()
-        .zip(u.iter())
-        .map(|(&b, &ui)| b.inverse_f64(ui))
-        .collect()
-}
+use crate::stage0_transport::Stage0RidgeTransport;
 
 /// JSON-serializable training (and optional held-out test) bank for `fit_and_export` / `numsbi-train`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -285,71 +159,14 @@ pub const fn default_driver_build_id() -> &'static str {
     }
 }
 
-/// Backend-free CPU `f64` Stage-0 residual preprocessor inside [`ExportedDensePosterior`].
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ExportedStage0 {
-    Ridge(Stage0RidgeTransport),
-    Schur(Stage0SchurTransport),
-}
-
-impl ExportedStage0 {
-    /// Exact `f64` forward whitening `(u, x) -> (z, log |det dz/du|)`.
-    ///
-    /// # Errors
-    /// Returns [`SbiError`] on dimension mismatch or non-finite inputs.
-    pub fn whiten_f64(&self, u: &[f64], x: &[f64]) -> Result<(Vec<f64>, f64), SbiError> {
-        match self {
-            Self::Ridge(r) => r.whiten_f64(u, x),
-            Self::Schur(s) => s.condition_standard_sbi(x)?.whiten_f64(u),
-        }
-    }
-
-    /// Exact `f64` inverse unwhitening `(z, x) -> (u, log |det du/dz|)`.
-    ///
-    /// # Errors
-    /// Returns [`SbiError`] on dimension mismatch or non-finite inputs.
-    pub fn unwhiten_f64(&self, z: &[f64], x: &[f64]) -> Result<(Vec<f64>, f64), SbiError> {
-        match self {
-            Self::Ridge(r) => r.unwhiten_f64(z, x),
-            Self::Schur(s) => s.condition_standard_sbi(x)?.unwhiten_f64(z),
-        }
-    }
-}
-
-/// Backend-free CPU `f64` snapshot of a stacked `M`-member RQS [`GmmCouplingFlow`] ensemble.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct CpuRqsEnsembleSnapshot {
-    pub members: Vec<CpuCouplingFlowSnapshot>,
-    pub stack_weights: Vec<f64>,
-}
-
-impl CpuRqsEnsembleSnapshot {
-    /// Exact pure-Rust CPU `f64` stacked mixture `log q(z | cond)`.
-    #[must_use]
-    pub fn log_prob_u_f64(&self, u: &[f64], cond: &[f64]) -> f64 {
-        let w_sum: f64 = self.stack_weights.iter().sum();
-        if !(w_sum > 0.0 && w_sum.is_finite()) {
-            return f64::NEG_INFINITY;
-        }
-        let terms: Vec<f64> = self
-            .members
-            .iter()
-            .zip(self.stack_weights.iter())
-            .map(|(mem, &w)| {
-                if w <= 0.0 {
-                    f64::NEG_INFINITY
-                } else {
-                    (w / w_sum).ln() + mem.log_prob_u_f64(u, cond)
-                }
-            })
-            .collect();
-        log_sum_exp(&terms)
-    }
-
+/// Burn-side `f32` intrinsic parity reference extension for [`CpuRqsEnsembleSnapshot`].
+pub trait CpuRqsEnsembleF32Ext {
     /// Intrinsic CPU `f32` stacked mixture `log q(z | cond)` for `ParityEvidence` calibration.
-    #[must_use]
-    pub fn log_prob_u_cpu_f32(&self, u: &[f32], cond: &[f32]) -> f64 {
+    fn log_prob_u_cpu_f32(&self, u: &[f32], cond: &[f32]) -> f64;
+}
+
+impl CpuRqsEnsembleF32Ext for CpuRqsEnsembleSnapshot {
+    fn log_prob_u_cpu_f32(&self, u: &[f32], cond: &[f32]) -> f64 {
         let w_sum: f32 = self.stack_weights.iter().map(|&w| w as f32).sum();
         if !(w_sum > 0.0 && w_sum.is_finite()) {
             return f64::NEG_INFINITY;
@@ -374,120 +191,39 @@ impl CpuRqsEnsembleSnapshot {
         let s: f32 = terms.iter().map(|&v| (v - m).exp()).sum();
         f64::from(m + s.ln())
     }
-
-    /// Exact pure-Rust CPU `f64` draw from the stacked `M`-member RQS ensemble.
-    #[must_use]
-    pub fn sample_u_f64(&self, cond: &[f64], rng: &mut Substream) -> Vec<f64> {
-        let w_sum: f64 = self.stack_weights.iter().sum();
-        let u = rng.uniform_f64() * w_sum;
-        let mut cdf = 0.0_f64;
-        let mut chosen = self.members.len() - 1;
-        for (mi, &w) in self.stack_weights.iter().enumerate() {
-            cdf += w;
-            if u <= cdf {
-                chosen = mi;
-                break;
-            }
-        }
-        self.members[chosen].sample_u_f64(cond, rng)
-    }
 }
 
-/// Pure-Rust backend-free exported flow variant inside [`ExportedDensePosterior`].
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub enum ExportedFlowCore {
-    GmmRqs(CpuCouplingFlowSnapshot),
-    GmmRqsEnsemble(CpuRqsEnsembleSnapshot),
-    DualCouplingEnsemble(CpuDualCouplingEnsembleSnapshot),
-}
-
-/// Complete backend-free CPU `f64` posterior snapshot reconstructed directly from `.numsbi/v1`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ExportedDensePosterior {
-    pub param_dim: usize,
-    pub obs_dim: usize,
-    pub bounds: Vec<SupportBoundSpec>,
-    pub scaler: IsotropicRmsScaler,
-    pub stage0: ExportedStage0,
-    pub flow: ExportedFlowCore,
-}
-
-impl ExportedDensePosterior {
-    /// Exact pure-Rust CPU `f64` normalized `log q(theta | y)`.
-    /// Returns `-inf` on invalid lengths, non-finite inputs, or out-of-support `theta`.
-    #[must_use]
-    pub fn log_prob_theta_f64(&self, theta: &[f64], y: &[f64]) -> f64 {
-        if theta.len() != self.param_dim
-            || y.len() != self.obs_dim
-            || !y.iter().all(|v| v.is_finite())
-        {
-            return f64::NEG_INFINITY;
-        }
-        let Some((u, ld_sup)) = support_forward_vec(&self.bounds, theta, false) else {
-            return f64::NEG_INFINITY;
-        };
-        let x = self.scaler.transform_row(y);
-        let Ok((z, ld_stage0)) = self.stage0.whiten_f64(&u, &x) else {
-            return f64::NEG_INFINITY;
-        };
-        let lp_z = match &self.flow {
-            ExportedFlowCore::GmmRqs(snap) => snap.log_prob_u_f64(&z, &x),
-            ExportedFlowCore::GmmRqsEnsemble(ens) => ens.log_prob_u_f64(&z, &x),
-            ExportedFlowCore::DualCouplingEnsemble(snap) => snap.log_prob_z_f64(&z, &x),
-        };
-        lp_z + ld_stage0 + ld_sup
-    }
-
-    /// Exact pure-Rust CPU `f64` posterior sampling `theta ~ q(theta | y)`.
+/// Convenience extension for decoding a validated [`ExportedDensePosterior`] directly from
+/// a `.numsbi/v1` `GraphIr` artifact.
+pub trait ExportedDensePosteriorExt: Sized {
+    /// Reconstruct and validate a pure-Rust CPU `f64` evaluator directly from a `.numsbi/v1`
+    /// `GraphIr` artifact.
     ///
     /// # Errors
-    /// Returns [`SbiError`] if `y` has invalid length or non-finite values.
-    pub fn sample_theta_f64(
-        &self,
-        y: &[f64],
-        n_draws: usize,
-        rng: &mut Substream,
-    ) -> Result<Vec<Vec<f64>>, SbiError> {
-        if y.len() != self.obs_dim {
-            return Err(SbiError::InvalidConfig {
-                detail: format!(
-                    "observation length mismatch in sample_theta_f64: expected {}, got {}",
-                    self.obs_dim,
-                    y.len()
-                ),
-            });
-        }
-        if !y.iter().all(|v| v.is_finite()) {
-            return Err(SbiError::NumericalFailure {
-                detail: "non-finite observation passed to sample_theta_f64".to_owned(),
-            });
-        }
-        let x = self.scaler.transform_row(y);
-        let mut draws = Vec::with_capacity(n_draws);
-        for _ in 0..n_draws {
-            let z = match &self.flow {
-                ExportedFlowCore::GmmRqs(snap) => snap.sample_u_f64(&x, rng),
-                ExportedFlowCore::GmmRqsEnsemble(ens) => ens.sample_u_f64(&x, rng),
-                ExportedFlowCore::DualCouplingEnsemble(snap) => snap.sample_z_f64(&x, rng),
-            };
-            let (u, _) = self.stage0.unwhiten_f64(&z, &x)?;
-            draws.push(support_inverse_vec(&self.bounds, &u));
-        }
-        Ok(draws)
-    }
+    /// Returns [`SbiError`] if the payload is not a supported `GraphIr` snapshot or fails validation.
+    fn from_numsbi_artifact(artifact: &NumsbiArtifactV1) -> Result<Self, SbiError>;
+}
 
-    /// Reconstruct a pure-Rust CPU `f64` evaluator directly from a `.numsbi/v1` `GraphIr` artifact.
-    ///
-    /// # Errors
-    /// Returns [`SbiError::InvalidConfig`] if the payload is not a supported `GraphIr` snapshot.
-    pub fn from_numsbi_artifact(artifact: &NumsbiArtifactV1) -> Result<Self, SbiError> {
+impl ExportedDensePosteriorExt for ExportedDensePosterior {
+    fn from_numsbi_artifact(artifact: &NumsbiArtifactV1) -> Result<Self, SbiError> {
         match &artifact.payload {
-            ArtifactPayloadV1::GraphIr(ir) => serde_json::from_str::<Self>(&ir.config_json)
-                .map_err(|e| SbiError::InvalidConfig {
-                    detail: format!(
-                        "failed to decode ExportedDensePosterior from GraphIr config_json: {e}"
-                    ),
-                }),
+            ArtifactPayloadV1::GraphIr(ir) => {
+                let post = serde_json::from_str::<Self>(&ir.config_json).map_err(|e| {
+                    SbiError::InvalidConfig {
+                        detail: format!(
+                            "failed to decode ExportedDensePosterior from GraphIr config_json: {e}"
+                        ),
+                    }
+                })?;
+                if post.param_dim != ir.param_dim {
+                    return Err(SbiError::DimensionMismatch {
+                        expected: ir.param_dim,
+                        actual: post.param_dim,
+                    });
+                }
+                post.validate()?;
+                Ok(post)
+            }
             ArtifactPayloadV1::Prism(_) => Err(SbiError::InvalidConfig {
                 detail: "expected GraphIr payload for ExportedDensePosterior".to_owned(),
             }),

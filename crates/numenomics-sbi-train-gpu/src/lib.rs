@@ -74,8 +74,8 @@ pub use conformal_mobius::{
 };
 pub use ema::{EDM2_GAMMA_SHARP, EDM2_GAMMA_SMOOTH, PowerLawEma, edm2_beta};
 pub use gmm_coupling::{
-    BatchedRqsCouplingEnsemble, CpuCouplingFlowSnapshot, GmmCouplingConfig, GmmCouplingFlow,
-    GmmCouplingTrainReport, fit_gmm_coupling_flow,
+    BatchedRqsCouplingEnsemble, CpuCouplingFlowF32Ext, CpuCouplingFlowSnapshot, GmmCouplingConfig,
+    GmmCouplingFlow, GmmCouplingTrainReport, fit_gmm_coupling_flow,
 };
 pub use hierarchical::{HierarchicalFactorizedFlow, HierarchicalFlowConfig};
 pub use huginn_loop::{
@@ -105,11 +105,13 @@ pub use set_transformer::{
 };
 pub use spectral_seq::{SpectralSequenceConfig, SpectralSequenceEncoder};
 pub use stage0_transport::{
-    SchurConditionalTransform, Stage0RidgeTransport, Stage0SchurTransport, Stage0TransportConfig,
+    SchurConditionalBurnExt, SchurConditionalTransform, Stage0RidgeTransport, Stage0SchurTransport,
+    Stage0TransportConfig,
 };
 pub use trainer::{
-    CpuRqsEnsembleSnapshot, ExportedDensePosterior, ExportedFlowCore, ExportedStage0,
-    FitExportOutput, FitExportReport, HeldoutEvalMetrics, SupportBoundSpec, TrainDataset,
-    TrainOptions, default_driver_build_id, default_gpu_arch, default_train_backend, fit_and_export,
+    CpuRqsEnsembleF32Ext, CpuRqsEnsembleSnapshot, ExportedDensePosterior,
+    ExportedDensePosteriorExt, ExportedFlowCore, ExportedStage0, FitExportOutput, FitExportReport,
+    HeldoutEvalMetrics, SupportBoundSpec, TrainDataset, TrainOptions, default_driver_build_id,
+    default_gpu_arch, default_train_backend, fit_and_export,
 };
 pub use uhfm::{UhfmConfig, UhfmFlowMap, UhfmPredictionKind, semigroup_warmup_weight};
