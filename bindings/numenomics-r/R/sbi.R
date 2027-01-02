@@ -46,7 +46,7 @@
 #' @export
 sbi_verify <- function(artifact) {
   raw <- .sbi_resolve_artifact_json(artifact)
-  jsonlite::fromJSON(numenomics_sbi_verify(raw), simplifyVector = TRUE)
+  jsonlite::fromJSON(.num_unwrap_native(numenomics_sbi_verify(raw)), simplifyVector = TRUE)
 }
 
 #' Fit a pure-Rust CPU `f64` Prism SBI posterior and return a verified `.numsbi/v1` `numsbi_fit`
@@ -88,8 +88,8 @@ sbi_fit <- function(
   if (!is.null(artifact_id)) req$artifact_id <- as.character(artifact_id)[1L]
   if (!is.null(simulator_version)) req$simulator_version <- as.character(simulator_version)[1L]
 
-  art_json <- numenomics_sbi_fit(.sbi_to_json(req, auto_unbox = TRUE))
-  receipt <- jsonlite::fromJSON(numenomics_sbi_verify(art_json), simplifyVector = TRUE)
+  art_json <- .num_unwrap_native(numenomics_sbi_fit(.sbi_to_json(req, auto_unbox = TRUE)))
+  receipt <- jsonlite::fromJSON(.num_unwrap_native(numenomics_sbi_verify(art_json)), simplifyVector = TRUE)
   structure(
     list(artifact_json = art_json, receipt = receipt),
     class = "numsbi_fit"
@@ -107,7 +107,7 @@ sbi_sample <- function(artifact, obs, draws = 1000L, seed = 1) {
   raw <- .sbi_resolve_artifact_json(artifact)
   obs_json <- .sbi_to_json(list(y = I(as.numeric(obs))), auto_unbox = FALSE)
   res <- jsonlite::fromJSON(
-    numenomics_sbi_sample(raw, obs_json, as.integer(draws), as.numeric(seed)),
+    .num_unwrap_native(numenomics_sbi_sample(raw, obs_json, as.integer(draws), as.numeric(seed))),
     simplifyVector = TRUE
   )
   if (!is.null(res$draws)) res$draws <- as.matrix(res$draws)
@@ -126,7 +126,10 @@ sbi_log_prob <- function(artifact, obs, theta) {
   obs_json <- .sbi_to_json(list(y = I(as.numeric(obs))), auto_unbox = FALSE)
   th_payload <- if (is.matrix(theta)) .sbi_as_row_list(theta) else I(as.numeric(theta))
   th_json <- .sbi_to_json(list(theta = th_payload), auto_unbox = TRUE)
-  res <- jsonlite::fromJSON(numenomics_sbi_log_prob(raw, obs_json, th_json), simplifyVector = TRUE)
+  res <- jsonlite::fromJSON(
+    .num_unwrap_native(numenomics_sbi_log_prob(raw, obs_json, th_json)),
+    simplifyVector = TRUE
+  )
   if (!is.null(res$log_probs)) res$log_probs <- .sbi_decode_ext_f64(res$log_probs)
   if (!is.null(res$ood_score)) res$ood_score <- .sbi_decode_ext_f64(res$ood_score)
   res
@@ -150,7 +153,9 @@ sbi_prior_shift <- function(artifact, obs, candidates, log_ratios, draws = 1000L
   }))
   lr_json <- .sbi_to_json(lr_enc, auto_unbox = TRUE)
   res <- jsonlite::fromJSON(
-    numenomics_sbi_prior_shift(raw, obs_json, cand_json, lr_json, as.integer(draws), as.numeric(seed)),
+    .num_unwrap_native(
+      numenomics_sbi_prior_shift(raw, obs_json, cand_json, lr_json, as.integer(draws), as.numeric(seed))
+    ),
     simplifyVector = TRUE
   )
   if (!is.null(res$draws)) res$draws <- as.matrix(res$draws)
@@ -168,7 +173,7 @@ sbi_prior_shift <- function(artifact, obs, candidates, log_ratios, draws = 1000L
 sbi_diagnose <- function(artifact, obs = NULL) {
   raw <- .sbi_resolve_artifact_json(artifact)
   obs_json <- if (is.null(obs)) NULL else .sbi_to_json(list(y = I(as.numeric(obs))), auto_unbox = FALSE)
-  jsonlite::fromJSON(numenomics_sbi_diagnose(raw, obs_json), simplifyVector = TRUE)
+  jsonlite::fromJSON(.num_unwrap_native(numenomics_sbi_diagnose(raw, obs_json)), simplifyVector = TRUE)
 }
 
 #' Calibrated multi-model comparison with conformal all-OOD abstention
@@ -203,7 +208,7 @@ sbi_compare <- function(models, obs, alpha_ood = 0.05, seed = 42, epochs = NULL,
   if (!is.null(epochs)) req$epochs <- as.integer(epochs)
   if (!is.null(hidden)) req$hidden <- as.integer(hidden)
   jsonlite::fromJSON(
-    numenomics_sbi_compare(.sbi_to_json(req, auto_unbox = TRUE)),
+    .num_unwrap_native(numenomics_sbi_compare(.sbi_to_json(req, auto_unbox = TRUE))),
     simplifyVector = TRUE
   )
 }

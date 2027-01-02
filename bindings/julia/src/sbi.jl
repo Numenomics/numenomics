@@ -37,6 +37,10 @@ function Base.close(h::NumenomicsPrismHandle)
     return nothing
 end
 
+function _opt_cstr(s::Union{Nothing, String})::Cstring
+    return s === nothing ? Cstring(C_NULL) : Base.unsafe_convert(Cstring, s)
+end
+
 function _take_ffi_string(ptr::Ptr{Cchar})::String
     ptr == C_NULL && error("unexpected NULL JSON string from numenomics-ffi")
     try
@@ -98,7 +102,7 @@ function sbi_fit(
     model_ref = Ref{Ptr{Cvoid}}(C_NULL)
     err_ref = Ref{Ptr{Cvoid}}(C_NULL)
     GC.@preserve y_flat th_flat cfg_str begin
-        cfg_ptr = cfg_str === nothing ? C_NULL : Base.unsafe_convert(Cstring, cfg_str)
+        cfg_ptr = _opt_cstr(cfg_str)
         status = ccall(
             _dlsym(:numenomics_prism_fit_dense),
             Cint,
@@ -111,7 +115,7 @@ function sbi_fit(
                 Ptr{Int32},
                 Ptr{Cdouble},
                 Ptr{Cdouble},
-                Ptr{Cchar},
+                Cstring,
                 UInt64,
                 Ref{Ptr{Cvoid}},
                 Ptr{Ptr{Cchar}},
@@ -154,13 +158,13 @@ function sbi_to_numsbi(
     m_s = model_id === nothing ? nothing : String(model_id)
     v_s = simulator_version === nothing ? nothing : String(simulator_version)
     GC.@preserve model a_s m_s v_s begin
-        a_ptr = a_s === nothing ? C_NULL : Base.unsafe_convert(Cstring, a_s)
-        m_ptr = m_s === nothing ? C_NULL : Base.unsafe_convert(Cstring, m_s)
-        v_ptr = v_s === nothing ? C_NULL : Base.unsafe_convert(Cstring, v_s)
+        a_ptr = _opt_cstr(a_s)
+        m_ptr = _opt_cstr(m_s)
+        v_ptr = _opt_cstr(v_s)
         status = ccall(
             _dlsym(:numenomics_prism_to_numsbi_json),
             Cint,
-            (Ptr{Cvoid}, Ptr{Cchar}, Ptr{Cchar}, Ptr{Cchar}, Ref{Ptr{Cchar}}, Ref{Ptr{Cvoid}}),
+            (Ptr{Cvoid}, Cstring, Cstring, Cstring, Ref{Ptr{Cchar}}, Ref{Ptr{Cvoid}}),
             model.ptr,
             a_ptr,
             m_ptr,
