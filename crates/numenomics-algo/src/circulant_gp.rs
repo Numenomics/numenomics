@@ -59,8 +59,9 @@ pub enum CirculantError {
         dim: usize,
     },
     /// Exact diagonal k-space FAHMC preconditioning (`M_w = I + h_bar * diag(lambda)`)
-    /// is only valid for exact periodic embeddings (`M == D`). Padded embeddings (`M > D`)
-    /// break Gram diagonality (`A^T A` is non-diagonal; see `paddedWhitening_gram_not_diagonal`).
+    /// is only valid for embeddings constructed in periodic mode (`is_periodic() == true`).
+    /// Non-periodic / padded embeddings (`M > D`) break Gram diagonality (`A^T A` is non-diagonal;
+    /// see `paddedWhitening_gram_not_diagonal`).
     PeriodicOnly,
     /// The `Periodic` 1D kernel is not supported on 2D isotropic Euclidean grids.
     UnsupportedKernelFor2D,
@@ -452,6 +453,12 @@ impl RealFftPlan {
             input.len()
         );
         assert_eq!(out.len(), self.half_spectrum_len());
+        assert!(
+            work.len() >= self.work_len(),
+            "rfft work buffer length {} < required {}",
+            work.len(),
+            self.work_len()
+        );
         if len == 1 {
             out[0] = Complex64::new(input.first().copied().unwrap_or(0.0), 0.0);
             return;
@@ -544,6 +551,12 @@ impl RealFftPlan {
             out.len() <= len,
             "irfft output length {} exceeds plan length {len}",
             out.len()
+        );
+        assert!(
+            work.len() >= self.work_len(),
+            "irfft work buffer length {} < required {}",
+            work.len(),
+            self.work_len()
         );
         if len == 1 {
             if let Some(first) = out.first_mut() {
@@ -978,10 +991,12 @@ fn validate_hyperparams(
     nugget: f64,
 ) -> Result<(), CirculantError> {
     kernel.validate()?;
-    if !alpha.is_finite() || alpha <= 0.0 {
+    if !alpha.is_finite() || alpha <= 0.0 || !(alpha * alpha).is_finite() {
         return Err(CirculantError::InvalidParameter {
             name: "alpha",
-            detail: format!("marginal scale alpha must be finite and > 0, got {alpha}"),
+            detail: format!(
+                "marginal scale alpha must be finite, > 0, and have finite alpha^2, got {alpha}"
+            ),
         });
     }
     if !rho.is_finite() || rho <= 0.0 {
@@ -997,6 +1012,32 @@ fn validate_hyperparams(
         });
     }
     Ok(())
+}
+
+fn checked_toeplitz_min_embed(dim: usize) -> Result<usize, CirculantError> {
+    dim.checked_sub(1)
+        .and_then(|d| d.checked_mul(2))
+        .and_then(usize::checked_next_power_of_two)
+        .ok_or_else(|| CirculantError::InvalidParameter {
+            name: "dim",
+            detail: format!("minimum Toeplitz embedding size overflows usize for dim={dim}"),
+        })
+}
+
+fn checked_2d_sizes(m1: usize, m2: usize) -> Result<(usize, usize), CirculantError> {
+    let total = m1
+        .checked_mul(m2)
+        .ok_or_else(|| CirculantError::InvalidParameter {
+            name: "max_embed_dim",
+            detail: format!("2D embedding size {m1} * {m2} overflows usize"),
+        })?;
+    let spec_len = m1
+        .checked_mul(m2 / 2 + 1)
+        .ok_or_else(|| CirculantError::InvalidParameter {
+            name: "max_embed_dim",
+            detail: format!("2D spectrum size {m1} * {} overflows usize", m2 / 2 + 1),
+        })?;
+    Ok((total, spec_len))
 }
 
 // ---------------------------------------------------------------------------
@@ -1172,6 +1213,18 @@ impl CirculantConfig {
                 ),
             });
         }
+        if !self.grid_rtol.is_finite() || self.grid_rtol < 0.0 {
+            return Err(CirculantError::InvalidParameter {
+                name: "grid_rtol",
+                detail: format!("grid_rtol must be finite and >= 0, got {}", self.grid_rtol),
+            });
+        }
+        if !self.grid_atol.is_finite() || self.grid_atol < 0.0 {
+            return Err(CirculantError::InvalidParameter {
+                name: "grid_atol",
+                detail: format!("grid_atol must be finite and >= 0, got {}", self.grid_atol),
+            });
+        }
         Ok(())
     }
 }
@@ -1292,38 +1345,8 @@ impl CirculantEmbedding1D {
         nugget: f64,
         config: CirculantConfig,
     ) -> Result<Self, CirculantError> {
-        config.validate()?;
-        validate_hyperparams(kernel, alpha, rho, nugget)?;
-        if dim < 2 {
-            return Err(CirculantError::NonUniformGrid {
-                detail: format!("expected grid dimension >= 2, got {dim}"),
-            });
-        }
-        if !spacing.is_finite() || spacing <= 0.0 {
-            return Err(CirculantError::InvalidParameter {
-                name: "spacing",
-                detail: format!("grid spacing must be finite and > 0, got {spacing}"),
-            });
-        }
-
-        let (m_init, max_m) = if config.periodic {
-            if !dim.is_power_of_two() {
-                return Err(CirculantError::PeriodicRequiresPowerOfTwo { dim });
-            }
-            (dim, dim)
-        } else {
-            let min_m = (2 * (dim - 1)).next_power_of_two();
-            if min_m > config.max_embed_dim {
-                return Err(CirculantError::InvalidParameter {
-                    name: "max_embed_dim",
-                    detail: format!(
-                        "max_embed_dim ({}) is smaller than minimum Toeplitz embedding size {min_m} for dim={dim}",
-                        config.max_embed_dim
-                    ),
-                });
-            }
-            (min_m, config.max_embed_dim)
-        };
+        let (m_init, max_m) =
+            validate_1d_setup_and_init_dim(dim, spacing, kernel, alpha, rho, nugget, config)?;
 
         let mut m = m_init;
         loop {
@@ -1432,7 +1455,10 @@ impl CirculantEmbedding1D {
         self.nugget
     }
 
-    /// Whether this embedding is an exact periodic lattice (`M == D`).
+    /// Returns `true` iff this embedding was constructed in periodic mode
+    /// (`config.periodic == true` with `M == D`).
+    ///
+    /// Note that a non-periodic `D == 2` embedding (`M == 2`) has `is_periodic() == false`.
     #[inline]
     #[must_use]
     pub const fn is_periodic(&self) -> bool {
@@ -1699,8 +1725,10 @@ impl CirculantEmbedding1D {
     /// `M_f = C^{-1} + h_bar * I` pulls back identically to `A^T M_f A = I + h_bar * diag(lambda)`.
     ///
     /// # Errors
-    /// - [`CirculantError::PeriodicOnly`] if this embedding is padded (`M > D`);
-    ///   see `paddedWhitening_gram_not_diagonal` and `harlequin#86`.
+    /// - [`CirculantError::PeriodicOnly`] whenever [`Self::is_periodic`] is `false`
+    ///   (i.e. constructed with `config.periodic == false`, including non-periodic `D == 2`
+    ///   and any padded `M > D` embedding); see `paddedWhitening_gram_not_diagonal` and
+    ///   `harlequin#86`.
     /// - [`CirculantError::InvalidParameter`] if `h_bar` is negative or non-finite.
     /// - [`CirculantError::DimensionMismatch`] if `out.len() != self.embed_size()`.
     pub fn fahmc_kspace_mass_diag(
@@ -1740,7 +1768,8 @@ impl CirculantEmbedding1D {
     /// `m_w(k)^{-1} = 1.0 / (1.0 + h_bar * lambda(k))` (`fahmcFourierMass_inv`) into `out`.
     ///
     /// # Errors
-    /// - [`CirculantError::PeriodicOnly`] if this embedding is padded (`M > D`).
+    /// - [`CirculantError::PeriodicOnly`] whenever [`Self::is_periodic`] is `false`
+    ///   (including non-periodic `D == 2` and any padded `M > D` embedding).
     /// - [`CirculantError::InvalidParameter`] if `h_bar` is negative or non-finite.
     /// - [`CirculantError::DimensionMismatch`] if `out.len() != self.embed_size()`.
     pub fn fahmc_kspace_inv_mass_diag(
@@ -1769,6 +1798,73 @@ impl CirculantEmbedding1D {
             *dst = 1.0 / (1.0 + h_bar * lam);
         }
         Ok(())
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn validate_1d_setup_and_init_dim(
+    dim: usize,
+    spacing: f64,
+    kernel: StationaryKernel,
+    alpha: f64,
+    rho: f64,
+    nugget: f64,
+    config: CirculantConfig,
+) -> Result<(usize, usize), CirculantError> {
+    config.validate()?;
+    validate_hyperparams(kernel, alpha, rho, nugget)?;
+    if dim < 2 {
+        return Err(CirculantError::NonUniformGrid {
+            detail: format!("expected grid dimension >= 2, got {dim}"),
+        });
+    }
+    if !spacing.is_finite() || spacing <= 0.0 {
+        return Err(CirculantError::InvalidParameter {
+            name: "spacing",
+            detail: format!("grid spacing must be finite and > 0, got {spacing}"),
+        });
+    }
+
+    if config.periodic {
+        if !dim.is_power_of_two() {
+            return Err(CirculantError::PeriodicRequiresPowerOfTwo { dim });
+        }
+        if dim > config.max_embed_dim {
+            return Err(CirculantError::InvalidParameter {
+                name: "max_embed_dim",
+                detail: format!(
+                    "max_embed_dim ({}) is smaller than periodic embedding size {dim}",
+                    config.max_embed_dim
+                ),
+            });
+        }
+        if let StationaryKernel::Periodic { period } = kernel {
+            let circumference = (dim as f64) * spacing;
+            let ratio = circumference / period;
+            let k = ratio.round();
+            let tol = config.grid_atol + config.grid_rtol * k;
+            if !ratio.is_finite() || k < 1.0 || (ratio - k).abs() > tol {
+                return Err(CirculantError::InvalidParameter {
+                    name: "period",
+                    detail: format!(
+                        "periodic lattice circumference D*h={circumference:.6e} must be a positive integer multiple of period={period:.6e} (ratio={ratio:.6e})"
+                    ),
+                });
+            }
+        }
+        Ok((dim, dim))
+    } else {
+        let min_m = checked_toeplitz_min_embed(dim)?;
+        if min_m > config.max_embed_dim {
+            return Err(CirculantError::InvalidParameter {
+                name: "max_embed_dim",
+                detail: format!(
+                    "max_embed_dim ({}) is smaller than minimum Toeplitz embedding size {min_m} for dim={dim}",
+                    config.max_embed_dim
+                ),
+            });
+        }
+        Ok((min_m, config.max_embed_dim))
     }
 }
 
@@ -1851,13 +1947,19 @@ impl CirculantScratch2D {
             "CirculantScratch2D requires power-of-two (m1, m2) >= 2, got ({m1}, {m2})"
         );
         let h2 = m2 / 2;
+        let total = m1
+            .checked_mul(m2)
+            .expect("CirculantScratch2D total size m1 * m2 overflows usize");
+        let spec_len = m1
+            .checked_mul(h2 + 1)
+            .expect("CirculantScratch2D spectrum size m1 * (m2 / 2 + 1) overflows usize");
         Self {
             m1,
             m2,
-            buf_spec: vec![Complex64::ZERO; m1 * (h2 + 1)],
+            buf_spec: vec![Complex64::ZERO; spec_len],
             buf_col: vec![Complex64::ZERO; m1],
             buf_row_fft: vec![Complex64::ZERO; h2],
-            buf_real: vec![0.0; m1 * m2],
+            buf_real: vec![0.0; total],
         }
     }
 
@@ -1964,6 +2066,7 @@ impl CirculantEmbedding2D {
             validate_2d_setup_and_init_dims(n1, n2, hx, hy, kernel, alpha, rho, nugget, config)?;
 
         loop {
+            let (total_size, spec_len) = checked_2d_sizes(m1, m2)?;
             let plan_col = Radix2Plan::new(m1)?;
             let plan_row = RealFftPlan::new(m2)?;
             let mut scratch = CirculantScratch2D::new(m1, m2);
@@ -1979,7 +2082,6 @@ impl CirculantEmbedding2D {
                 &mut scratch,
             );
             if min_eig.is_finite() && min_eig > config.min_eig_tol {
-                let spec_len = m1 * (m2 / 2 + 1);
                 let mut eigvals_rfft2 = vec![0.0; spec_len];
                 let mut sqrt_eigvals_rfft2 = vec![0.0; spec_len];
                 for k in 0..spec_len {
@@ -1987,9 +2089,9 @@ impl CirculantEmbedding2D {
                     eigvals_rfft2[k] = lam;
                     sqrt_eigvals_rfft2[k] = lam.sqrt();
                 }
-                let mut eigvals_packed = vec![0.0; m1 * m2];
+                let mut eigvals_packed = vec![0.0; total_size];
                 pack_eigvals_2d(&eigvals_rfft2, m1, m2, &mut eigvals_packed);
-                let m12_f = (m1 * m2) as f64;
+                let m12_f = total_size as f64;
                 return Ok(Self {
                     n1,
                     n2,
@@ -2014,20 +2116,22 @@ impl CirculantEmbedding2D {
             }
             if config.periodic {
                 return Err(CirculantError::EmbeddingNotPsd {
-                    embed_size: m1 * m2,
+                    embed_size: total_size,
                     min_eig,
                 });
             }
             match (m1.checked_mul(2), m2.checked_mul(2)) {
                 (Some(next_m1), Some(next_m2))
-                    if next_m1 <= config.max_embed_dim && next_m2 <= config.max_embed_dim =>
+                    if next_m1 <= config.max_embed_dim
+                        && next_m2 <= config.max_embed_dim
+                        && checked_2d_sizes(next_m1, next_m2).is_ok() =>
                 {
                     m1 = next_m1;
                     m2 = next_m2;
                 }
                 _ => {
                     return Err(CirculantError::EmbeddingNotPsd {
-                        embed_size: m1 * m2,
+                        embed_size: total_size,
                         min_eig,
                     });
                 }
@@ -2119,7 +2223,10 @@ impl CirculantEmbedding2D {
         self.nugget
     }
 
-    /// Whether this embedding is an exact periodic 2D torus (`m1 == n1 && m2 == n2`).
+    /// Returns `true` iff this embedding was constructed in periodic mode
+    /// (`config.periodic == true` with `m1 == n1 && m2 == n2`).
+    ///
+    /// Note that a non-periodic `2x2` embedding (`m1 == 2, m2 == 2`) has `is_periodic() == false`.
     #[inline]
     #[must_use]
     pub const fn is_periodic(&self) -> bool {
@@ -2486,7 +2593,9 @@ impl CirculantEmbedding2D {
     /// into `out` (`m1 * m2`) with zero heap allocations.
     ///
     /// # Errors
-    /// - [`CirculantError::PeriodicOnly`] if the embedding is padded (`m1 > n1 || m2 > n2`).
+    /// - [`CirculantError::PeriodicOnly`] whenever [`Self::is_periodic`] is `false`
+    ///   (i.e. constructed with `config.periodic == false`, including non-periodic `2x2`
+    ///   and any padded `m1 > n1 || m2 > n2` embedding).
     /// - [`CirculantError::InvalidParameter`] if `h_bar` is negative or non-finite.
     /// - [`CirculantError::DimensionMismatch`] if `out.len() != self.embed_size()`.
     pub fn fahmc_kspace_mass_diag(
@@ -2521,7 +2630,8 @@ impl CirculantEmbedding2D {
     /// `m_w(k)^{-1} = 1.0 / (1.0 + h_bar * lambda(k))` into `out`.
     ///
     /// # Errors
-    /// - [`CirculantError::PeriodicOnly`] if the embedding is padded.
+    /// - [`CirculantError::PeriodicOnly`] whenever [`Self::is_periodic`] is `false`
+    ///   (including non-periodic `2x2` and any padded `m1 > n1 || m2 > n2` embedding).
     /// - [`CirculantError::InvalidParameter`] if `h_bar` is negative or non-finite.
     /// - [`CirculantError::DimensionMismatch`] if `out.len() != self.embed_size()`.
     pub fn fahmc_kspace_inv_mass_diag(
@@ -2595,10 +2705,20 @@ fn validate_2d_setup_and_init_dims(
         if !n2.is_power_of_two() {
             return Err(CirculantError::PeriodicRequiresPowerOfTwo { dim: n2 });
         }
+        if n1 > config.max_embed_dim || n2 > config.max_embed_dim {
+            return Err(CirculantError::InvalidParameter {
+                name: "max_embed_dim",
+                detail: format!(
+                    "max_embed_dim ({}) is smaller than periodic 2D embedding size ({n1}, {n2})",
+                    config.max_embed_dim
+                ),
+            });
+        }
+        checked_2d_sizes(n1, n2)?;
         Ok((n1, n2))
     } else {
-        let min_m1 = (2 * (n1 - 1)).next_power_of_two();
-        let min_m2 = (2 * (n2 - 1)).next_power_of_two();
+        let min_m1 = checked_toeplitz_min_embed(n1)?;
+        let min_m2 = checked_toeplitz_min_embed(n2)?;
         if min_m1 > config.max_embed_dim || min_m2 > config.max_embed_dim {
             return Err(CirculantError::InvalidParameter {
                 name: "max_embed_dim",
@@ -2608,6 +2728,7 @@ fn validate_2d_setup_and_init_dims(
                 ),
             });
         }
+        checked_2d_sizes(min_m1, min_m2)?;
         Ok((min_m1, min_m2))
     }
 }
@@ -3770,5 +3891,453 @@ mod tests {
         let rhs2 = simd_dot(&w2, &gw2);
         assert!((lhs2 - rhs2).abs() < 1e-10 * lhs2.abs().max(1.0));
         assert!(hg2.d_alpha.is_finite() && hg2.d_rho.is_finite() && hg2.d_nugget.is_finite());
+    }
+
+    #[test]
+    fn periodic_kernel_commensurability_and_alpha_overflow_guard() {
+        let coords = uniform_coords(8, 0.0, 0.1);
+        let mut rng = Substream::new(101, PhaseDomain::Pilot, 5, 0);
+
+        // Non-commensurate period (D * h = 0.8, period = 1.0) must fail closed in periodic mode.
+        let err = CirculantEmbedding1D::from_grid(
+            &coords,
+            StationaryKernel::Periodic { period: 1.0 },
+            1.2,
+            0.7,
+            1e-3,
+            CirculantConfig::periodic(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, CirculantError::InvalidParameter { name: "period", .. }),
+            "expected InvalidParameter(period), got {err:?}"
+        );
+
+        // Commensurate periods (0.8 = D*h / 1, 0.4 = D*h / 2) succeed with < 1e-12 covariance parity.
+        for &period in &[0.8, 0.4] {
+            let kernel = StationaryKernel::Periodic { period };
+            let alpha = 1.2;
+            let rho = 0.7;
+            let nugget = 1e-3;
+            let emb = CirculantEmbedding1D::from_grid(
+                &coords,
+                kernel,
+                alpha,
+                rho,
+                nugget,
+                CirculantConfig::periodic(),
+            )
+            .expect("commensurate periodic kernel");
+            assert!(emb.is_periodic());
+            let mut scratch = emb.make_scratch();
+            let k_dense = dense_cov_1d(&coords, kernel, alpha, rho, nugget, true);
+            let dim = emb.dim();
+
+            let mut jac = vec![0.0; dim * dim];
+            let mut basis = vec![0.0; dim];
+            let mut col = vec![0.0; dim];
+            for k in 0..dim {
+                basis[k] = 1.0;
+                emb.forward_into(&basis, &mut col, &mut scratch);
+                for i in 0..dim {
+                    jac[i * dim + k] = col[i];
+                }
+                basis[k] = 0.0;
+            }
+            for i in 0..dim {
+                for j in 0..dim {
+                    let gram_ij = simd_dot(
+                        &jac[(i * dim)..((i + 1) * dim)],
+                        &jac[(j * dim)..((j + 1) * dim)],
+                    );
+                    assert!(
+                        (gram_ij - k_dense[i * dim + j]).abs() < 1e-12,
+                        "period={period} cov parity mismatch at ({i},{j})"
+                    );
+                }
+            }
+            let vec_v: Vec<f64> = (0..dim).map(|_| rng.normal_f64()).collect();
+            let mut kv_fft = vec![0.0; dim];
+            emb.cov_matvec_into(&vec_v, &mut kv_fft, &mut scratch);
+            for i in 0..dim {
+                let kv_dense = simd_dot(&k_dense[(i * dim)..((i + 1) * dim)], &vec_v);
+                assert!((kv_fft[i] - kv_dense).abs() < 1e-12);
+            }
+        }
+
+        // Extreme alpha = 1e308 overflows alpha^2 -> must return InvalidParameter cleanly.
+        let alpha_err = CirculantEmbedding1D::from_uniform(
+            8,
+            0.1,
+            StationaryKernel::Matern32,
+            1e308,
+            0.5,
+            1e-3,
+            CirculantConfig::non_periodic(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            alpha_err,
+            CirculantError::InvalidParameter { name: "alpha", .. }
+        ));
+        let mut emb_ok = CirculantEmbedding1D::from_uniform(
+            8,
+            0.1,
+            StationaryKernel::Matern32,
+            1.0,
+            0.5,
+            1e-3,
+            CirculantConfig::non_periodic(),
+        )
+        .expect("ok");
+        let mut scratch_ok = emb_ok.make_scratch();
+        let upd_err = emb_ok
+            .update_hyperparams(1e308, 0.5, 1e-3, &mut scratch_ok)
+            .unwrap_err();
+        assert!(matches!(
+            upd_err,
+            CirculantError::InvalidParameter { name: "alpha", .. }
+        ));
+    }
+
+    #[test]
+    fn periodic_max_embed_dim_and_usize_overflow_guards() {
+        // Periodic 1D exceeding max_embed_dim fails closed.
+        let err_1d = CirculantEmbedding1D::from_uniform(
+            16,
+            0.25,
+            StationaryKernel::Matern32,
+            1.0,
+            0.4,
+            1e-3,
+            CirculantConfig::periodic().with_max_embed_dim(8),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_1d,
+            CirculantError::InvalidParameter {
+                name: "max_embed_dim",
+                ..
+            }
+        ));
+
+        // Periodic 2D exceeding max_embed_dim fails closed.
+        let err_2d = CirculantEmbedding2D::from_uniform(
+            8,
+            8,
+            0.25,
+            0.25,
+            StationaryKernel::Matern32,
+            1.0,
+            0.3,
+            1e-3,
+            CirculantConfig::periodic().with_max_embed_dim(4),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_2d,
+            CirculantError::InvalidParameter {
+                name: "max_embed_dim",
+                ..
+            }
+        ));
+
+        // Overflowing dim = usize::MAX / 2 must return Err without panicking.
+        let ov_1d = CirculantEmbedding1D::from_uniform(
+            usize::MAX / 2,
+            0.1,
+            StationaryKernel::Matern32,
+            1.0,
+            0.5,
+            1e-3,
+            CirculantConfig::non_periodic(),
+        )
+        .unwrap_err();
+        assert!(matches!(ov_1d, CirculantError::InvalidParameter { .. }));
+
+        let ov_2d = CirculantEmbedding2D::from_uniform(
+            usize::MAX / 2,
+            4,
+            0.1,
+            0.1,
+            StationaryKernel::Matern32,
+            1.0,
+            0.5,
+            1e-3,
+            CirculantConfig::non_periodic(),
+        )
+        .unwrap_err();
+        assert!(matches!(ov_2d, CirculantError::InvalidParameter { .. }));
+    }
+
+    #[test]
+    fn rfft_arbitrary_zero_padded_input_lengths() {
+        let mut rng = Substream::new(102, PhaseDomain::Pilot, 6, 0);
+        for &m in &[1usize, 2, 4, 8] {
+            let plan = RealFftPlan::new(m).expect("plan");
+            let mut spec = vec![Complex64::ZERO; plan.half_spectrum_len()];
+            let mut work = vec![Complex64::ZERO; plan.work_len()];
+            let mut recon = vec![0.0; m];
+
+            for input_len in 0..=m {
+                let input: Vec<f64> = (0..input_len).map(|_| rng.normal_f64()).collect();
+                plan.rfft_zero_padded_into(&input, &mut spec, &mut work);
+
+                // Compare against direct O(M^2) DFT of zero-padded input.
+                for (k, &bin) in spec.iter().enumerate() {
+                    let mut ref_re = 0.0;
+                    let mut ref_im = 0.0;
+                    for (n, &xn) in input.iter().enumerate() {
+                        let angle = -TAU * ((k * n) as f64) / (m as f64);
+                        let (s, c) = angle.sin_cos();
+                        ref_re += xn * c;
+                        ref_im += xn * s;
+                    }
+                    assert!(
+                        (bin.re - ref_re).abs() < 1e-13 && (bin.im - ref_im).abs() < 1e-13,
+                        "m={m} input_len={input_len} bin={k}: got {bin:?} vs ({ref_re}, {ref_im})"
+                    );
+                }
+
+                // Inverse recovers exact zero-padded signal.
+                plan.irfft_into(&spec, &mut recon, &mut work);
+                for (n, &val) in recon.iter().enumerate() {
+                    let expected = input.get(n).copied().unwrap_or(0.0);
+                    assert!(
+                        (val - expected).abs() < 1e-13,
+                        "m={m} input_len={input_len} idx={n}: recon={val} vs {expected}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn small_dim_1d_and_2d_embeddings_parity_and_fd_grads() {
+        let mut rng = Substream::new(103, PhaseDomain::Pilot, 7, 0);
+        let eps = 1e-5;
+
+        // 1D D = 2, M = 2 (both non-periodic and periodic)
+        let coords2 = uniform_coords(2, 0.0, 0.35);
+        for periodic in [false, true] {
+            let cfg = if periodic {
+                CirculantConfig::periodic()
+            } else {
+                CirculantConfig::non_periodic()
+            };
+            let (alpha, rho, nugget) = (1.3, 0.5, 2e-3);
+            let mut emb = CirculantEmbedding1D::from_grid(
+                &coords2,
+                StationaryKernel::Matern32,
+                alpha,
+                rho,
+                nugget,
+                cfg,
+            )
+            .expect("1D D=2");
+            assert_eq!(emb.embed_size(), 2);
+            assert_eq!(emb.is_periodic(), periodic);
+            let mut mass = [0.0; 2];
+            if periodic {
+                emb.fahmc_kspace_mass_diag(1.5, &mut mass)
+                    .expect("periodic D=2 fahmc");
+            } else {
+                assert_eq!(
+                    emb.fahmc_kspace_mass_diag(1.5, &mut mass),
+                    Err(CirculantError::PeriodicOnly)
+                );
+            }
+            verify_1d_small_parity_and_fd(&mut emb, &coords2, eps, &mut rng);
+        }
+
+        // 2D small grids: 2x2 (non-periodic & periodic), 2x4 (non-periodic & periodic), 3x2 (non-periodic)
+        for &(n1, n2, periodic) in &[
+            (2usize, 2usize, false),
+            (2, 2, true),
+            (2, 4, false),
+            (2, 4, true),
+            (3, 2, false),
+        ] {
+            let xs = uniform_coords(n1, 0.0, 0.4);
+            let ys = uniform_coords(n2, 0.0, 0.35);
+            let cfg = if periodic {
+                CirculantConfig::periodic()
+            } else {
+                CirculantConfig::non_periodic()
+            };
+            let mut emb = CirculantEmbedding2D::from_grid(
+                &xs,
+                &ys,
+                StationaryKernel::Matern52,
+                1.2,
+                0.3,
+                5e-3,
+                cfg,
+            )
+            .expect("small 2D");
+            assert_eq!(emb.is_periodic(), periodic);
+            verify_2d_small_parity_and_fd(&mut emb, &xs, &ys, eps, &mut rng);
+        }
+    }
+
+    fn verify_1d_small_parity_and_fd(
+        emb: &mut CirculantEmbedding1D,
+        coords: &[f64],
+        eps: f64,
+        rng: &mut Substream,
+    ) {
+        let (dim, embed_size) = (emb.dim(), emb.embed_size());
+        let (alpha, rho, nugget) = (emb.alpha(), emb.rho(), emb.nugget());
+        let mut scratch = emb.make_scratch();
+        let k_dense = dense_cov_1d(coords, emb.kernel(), alpha, rho, nugget, emb.is_periodic());
+        let mut jac = vec![0.0; dim * embed_size];
+        let mut basis = vec![0.0; embed_size];
+        let mut col = vec![0.0; dim];
+        for k in 0..embed_size {
+            basis[k] = 1.0;
+            emb.forward_into(&basis, &mut col, &mut scratch);
+            for i in 0..dim {
+                jac[i * embed_size + k] = col[i];
+            }
+            basis[k] = 0.0;
+        }
+        for i in 0..dim {
+            for j in 0..dim {
+                let g_ij = simd_dot(
+                    &jac[(i * embed_size)..((i + 1) * embed_size)],
+                    &jac[(j * embed_size)..((j + 1) * embed_size)],
+                );
+                assert!((g_ij - k_dense[i * dim + j]).abs() < 1e-12);
+            }
+        }
+        let vec_w: Vec<f64> = (0..embed_size).map(|_| rng.normal_f64()).collect();
+        let vec_g: Vec<f64> = (0..dim).map(|_| rng.normal_f64()).collect();
+        let mut f_w = vec![0.0; dim];
+        let mut adj_g = vec![0.0; embed_size];
+        emb.forward_into(&vec_w, &mut f_w, &mut scratch);
+        emb.adjoint_into(&vec_g, &mut adj_g, &mut scratch);
+        assert!((simd_dot(&f_w, &vec_g) - simd_dot(&vec_w, &adj_g)).abs() < 1e-12);
+
+        let g_ana = emb.hyperparam_grad(&vec_w, &vec_g, &mut scratch);
+        let mut f_tmp = vec![0.0; dim];
+        let eps_nug = nugget * 3e-4;
+        for (ana, (ap, rp, np), (am, rm, nm), step) in [
+            (
+                g_ana.d_alpha,
+                (alpha + eps, rho, nugget),
+                (alpha - eps, rho, nugget),
+                eps,
+            ),
+            (
+                g_ana.d_rho,
+                (alpha, rho + eps, nugget),
+                (alpha, rho - eps, nugget),
+                eps,
+            ),
+            (
+                g_ana.d_nugget,
+                (alpha, rho, nugget + eps_nug),
+                (alpha, rho, nugget - eps_nug),
+                eps_nug,
+            ),
+        ] {
+            emb.update_hyperparams(ap, rp, np, &mut scratch)
+                .expect("1D+");
+            emb.forward_into(&vec_w, &mut f_tmp, &mut scratch);
+            let lp = simd_dot(&f_tmp, &vec_g);
+            emb.update_hyperparams(am, rm, nm, &mut scratch)
+                .expect("1D-");
+            emb.forward_into(&vec_w, &mut f_tmp, &mut scratch);
+            let lm = simd_dot(&f_tmp, &vec_g);
+            let fd = (lp - lm) / (2.0 * step);
+            assert!((ana - fd).abs() < 1e-7 * fd.abs().max(1.0));
+        }
+        emb.update_hyperparams(alpha, rho, nugget, &mut scratch)
+            .expect("restore");
+    }
+
+    fn verify_2d_small_parity_and_fd(
+        emb: &mut CirculantEmbedding2D,
+        xs: &[f64],
+        ys: &[f64],
+        eps: f64,
+        rng: &mut Substream,
+    ) {
+        let (dim, embed_size) = (emb.dim(), emb.embed_size());
+        let (alpha, rho, nugget) = (emb.alpha(), emb.rho(), emb.nugget());
+        let mut scratch = emb.make_scratch();
+        let k_dense = dense_cov_2d(xs, ys, emb.kernel(), alpha, rho, nugget, emb.is_periodic());
+        let mut jac = vec![0.0; dim * embed_size];
+        let mut basis = vec![0.0; embed_size];
+        let mut col = vec![0.0; dim];
+        for k in 0..embed_size {
+            basis[k] = 1.0;
+            emb.forward_into(&basis, &mut col, &mut scratch);
+            for i in 0..dim {
+                jac[i * embed_size + k] = col[i];
+            }
+            basis[k] = 0.0;
+        }
+        for i in 0..dim {
+            for j in 0..dim {
+                let g_ij = simd_dot(
+                    &jac[(i * embed_size)..((i + 1) * embed_size)],
+                    &jac[(j * embed_size)..((j + 1) * embed_size)],
+                );
+                assert!((g_ij - k_dense[i * dim + j]).abs() < 1e-12);
+            }
+        }
+        let vec_v: Vec<f64> = (0..dim).map(|_| rng.normal_f64()).collect();
+        let mut kv_fft = vec![0.0; dim];
+        emb.cov_matvec_into(&vec_v, &mut kv_fft, &mut scratch);
+        for i in 0..dim {
+            let kv_dense = simd_dot(&k_dense[(i * dim)..((i + 1) * dim)], &vec_v);
+            assert!((kv_fft[i] - kv_dense).abs() < 1e-12);
+        }
+
+        let vec_w: Vec<f64> = (0..embed_size).map(|_| rng.normal_f64()).collect();
+        let vec_g: Vec<f64> = (0..dim).map(|_| rng.normal_f64()).collect();
+        let mut f_w = vec![0.0; dim];
+        let mut adj_g = vec![0.0; embed_size];
+        emb.forward_into(&vec_w, &mut f_w, &mut scratch);
+        emb.adjoint_into(&vec_g, &mut adj_g, &mut scratch);
+        assert!((simd_dot(&f_w, &vec_g) - simd_dot(&vec_w, &adj_g)).abs() < 1e-12);
+
+        let g_ana = emb.hyperparam_grad(&vec_w, &vec_g, &mut scratch);
+        let mut f_tmp = vec![0.0; dim];
+        let eps_nug = nugget * 3e-4;
+        for (ana, (ap, rp, np), (am, rm, nm), step) in [
+            (
+                g_ana.d_alpha,
+                (alpha + eps, rho, nugget),
+                (alpha - eps, rho, nugget),
+                eps,
+            ),
+            (
+                g_ana.d_rho,
+                (alpha, rho + eps, nugget),
+                (alpha, rho - eps, nugget),
+                eps,
+            ),
+            (
+                g_ana.d_nugget,
+                (alpha, rho, nugget + eps_nug),
+                (alpha, rho, nugget - eps_nug),
+                eps_nug,
+            ),
+        ] {
+            emb.update_hyperparams(ap, rp, np, &mut scratch)
+                .expect("2D+");
+            emb.forward_into(&vec_w, &mut f_tmp, &mut scratch);
+            let lp = simd_dot(&f_tmp, &vec_g);
+            emb.update_hyperparams(am, rm, nm, &mut scratch)
+                .expect("2D-");
+            emb.forward_into(&vec_w, &mut f_tmp, &mut scratch);
+            let lm = simd_dot(&f_tmp, &vec_g);
+            let fd = (lp - lm) / (2.0 * step);
+            assert!((ana - fd).abs() < 1e-7 * fd.abs().max(1.0));
+        }
+        emb.update_hyperparams(alpha, rho, nugget, &mut scratch)
+            .expect("restore");
     }
 }
