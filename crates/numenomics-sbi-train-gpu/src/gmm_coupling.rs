@@ -7,11 +7,12 @@
 //! exports plain CPU `f64` weights ([`CpuCouplingFlowSnapshot`]) with zero Burn/CubeCL runtime
 //! types for `.numsbi/v1` parity verification.
 
+use burn::module::Param;
 use burn::nn::{Linear, LinearConfig};
 use burn::optim::{AdamWConfig, GradientsParams};
 use burn::prelude::*;
 use burn::tensor::activation::{log_softmax, silu, tanh};
-use numenomics_core::rng::Substream;
+use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_core::special::{HALF_LN_2PI, lgamma, log_sum_exp};
 use numenomics_sbi::prism::artifact_v1::{CouplingVisitSpec, NamedTensorBlob};
 use numenomics_sbi::rqs_ref::{rqs_forward_1d, rqs_inverse_1d};
@@ -86,6 +87,26 @@ pub struct CouplingRqsBlock {
     swap: bool,
 }
 
+fn deterministic_linear(
+    in_dim: usize,
+    out_dim: usize,
+    seed: u64,
+    stream_id: u64,
+    device: &Device,
+) -> Linear {
+    let mut rng = Substream::new(seed, PhaseDomain::Pilot, 0x474D_4D4C, stream_id);
+    let std_dev = (2.0 / ((in_dim + out_dim) as f64)).sqrt();
+    let w_vals: Vec<f32> = (0..(in_dim * out_dim))
+        .map(|_| (rng.normal_f64() * std_dev) as f32)
+        .collect();
+    let mut lin = LinearConfig::new(in_dim, out_dim).init(device);
+    lin.weight = Param::from_tensor(
+        Tensor::<1>::from_floats(w_vals.as_slice(), device).reshape([in_dim, out_dim]),
+    );
+    lin.bias = Some(Param::from_tensor(Tensor::<1>::zeros([out_dim], device)));
+    lin
+}
+
 impl CouplingRqsBlock {
     /// Construct a new coupling block (splits `dim` into `[dim_a, dim_b]`, alternating `swap`).
     pub fn new(
@@ -106,6 +127,36 @@ impl CouplingRqsBlock {
             l0: LinearConfig::new(in_dim, hidden_dim).init(device),
             l1: LinearConfig::new(hidden_dim, hidden_dim).init(device),
             l2: LinearConfig::new(hidden_dim, out_dim).init(device),
+            dim_a,
+            dim_b,
+            n_bins,
+            bound,
+            swap,
+        }
+    }
+
+    /// Construct a deterministically seeded coupling block for diverse `M`-member RQS ensembles.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_seeded(
+        dim: usize,
+        cond_dim: usize,
+        hidden_dim: usize,
+        n_bins: usize,
+        bound: f32,
+        swap: bool,
+        seed: u64,
+        stream_base: u64,
+        device: &Device,
+    ) -> Self {
+        let dim_a = dim / 2;
+        let dim_b = dim - dim_a;
+        let (in_part, out_part) = if swap { (dim_b, dim_a) } else { (dim_a, dim_b) };
+        let in_dim = in_part + cond_dim;
+        let out_dim = out_part * rqs_params_per_dim(n_bins);
+        Self {
+            l0: deterministic_linear(in_dim, hidden_dim, seed, stream_base, device),
+            l1: deterministic_linear(hidden_dim, hidden_dim, seed, stream_base + 1, device),
+            l2: deterministic_linear(hidden_dim, out_dim, seed, stream_base + 2, device),
             dim_a,
             dim_b,
             n_bins,
@@ -193,6 +244,28 @@ impl ConditionalBaseHead {
         Self {
             l0: LinearConfig::new(cond_dim, hidden_dim).init(device),
             l1: LinearConfig::new(hidden_dim, out_dim).init(device),
+            dim,
+            n_components,
+            base_df,
+        }
+    }
+
+    /// Construct a deterministically seeded conditional diagonal mixture base head.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_seeded(
+        cond_dim: usize,
+        dim: usize,
+        n_components: usize,
+        hidden_dim: usize,
+        base_df: Option<f32>,
+        seed: u64,
+        stream_base: u64,
+        device: &Device,
+    ) -> Self {
+        let out_dim = n_components * (1 + 2 * dim);
+        Self {
+            l0: deterministic_linear(cond_dim, hidden_dim, seed, stream_base, device),
+            l1: deterministic_linear(hidden_dim, out_dim, seed, stream_base + 1, device),
             dim,
             n_components,
             base_df,
@@ -294,6 +367,50 @@ impl GmmCouplingFlow {
         }
     }
 
+    /// Construct a deterministically seeded [`GmmCouplingFlow`] with configurable initial swap
+    /// parity (`swap_offset`) for diverse `M`-member RQS ensembles across all backends.
+    pub fn new_seeded(
+        cfg: &GmmCouplingConfig,
+        seed: u64,
+        swap_offset: usize,
+        device: &Device,
+    ) -> Self {
+        assert!(cfg.dim >= 2, "GmmCouplingFlow requires dim >= 2");
+        assert!(cfg.n_blocks >= 1, "GmmCouplingFlow requires n_blocks >= 1");
+        let blocks = (0..cfg.n_blocks)
+            .map(|i| {
+                CouplingRqsBlock::new_seeded(
+                    cfg.dim,
+                    cfg.cond_dim,
+                    cfg.hidden_dim,
+                    cfg.n_bins,
+                    cfg.bound,
+                    (i + swap_offset) % 2 == 1,
+                    seed,
+                    (i as u64) * 16 + 1,
+                    device,
+                )
+            })
+            .collect();
+        let base_h = (cfg.hidden_dim / 2).clamp(16, 128);
+        let base = ConditionalBaseHead::new_seeded(
+            cfg.cond_dim,
+            cfg.dim,
+            cfg.n_components.max(1),
+            base_h,
+            cfg.base_df,
+            seed,
+            (cfg.n_blocks as u64) * 16 + 100,
+            device,
+        );
+        Self {
+            blocks,
+            base,
+            dim: cfg.dim,
+            cond_dim: cfg.cond_dim,
+        }
+    }
+
     /// Forward flow `(u, cond) -> (z, total_log_det: [B])`.
     pub fn forward_flow(&self, u: Tensor<2>, cond: Tensor<2>) -> (Tensor<2>, Tensor<1>) {
         let [batch, _] = u.dims();
@@ -377,6 +494,462 @@ impl GmmCouplingFlow {
             n_components: self.base.n_components,
             base_df: self.base.base_df.map(f64::from),
         }
+    }
+}
+
+/// `M` independent linear layers fused into one portable 3D batched `Tensor::matmul` for RQS
+/// ensemble coupling (`[M, B, in_f] @ [M, in_f, out_f] + [M, 1, out_f]`).
+#[derive(Module, Debug)]
+struct BatchedRqsLinear3d {
+    weight: Param<Tensor<3>>, // [M, in_f, out_f]
+    bias: Param<Tensor<3>>,   // [M, 1, out_f]
+}
+
+impl BatchedRqsLinear3d {
+    fn new(
+        m: usize,
+        in_f: usize,
+        out_f: usize,
+        seed: u64,
+        stream_id: u64,
+        device: &Device,
+    ) -> Self {
+        let mut rng = Substream::new(seed, PhaseDomain::Pilot, 0x4252_5153, stream_id);
+        let std_dev = (2.0 / ((in_f + out_f) as f64)).sqrt();
+        let w_vals: Vec<f32> = (0..(m * in_f * out_f))
+            .map(|_| (rng.normal_f64() * std_dev) as f32)
+            .collect();
+        let weight = Param::from_tensor(
+            Tensor::<1>::from_floats(w_vals.as_slice(), device).reshape([m, in_f, out_f]),
+        );
+        let bias = Param::from_tensor(Tensor::<3>::zeros([m, 1, out_f], device));
+        Self { weight, bias }
+    }
+
+    fn forward(&self, x: Tensor<3>) -> Tensor<3> {
+        let [m, batch, _] = x.dims();
+        let [_, _, out_f] = self.weight.val().dims();
+        x.matmul(self.weight.val()) + self.bias.val().expand([m, batch, out_f])
+    }
+
+    fn extract_all_f64(&self) -> (usize, usize, Vec<f64>, Vec<f64>) {
+        let [_, in_f, out_f] = self.weight.val().dims();
+        let w: Vec<f32> = self.weight.val().into_data().try_to_vec().unwrap();
+        let b: Vec<f32> = self.bias.val().into_data().try_to_vec().unwrap();
+        (
+            in_f,
+            out_f,
+            w.into_iter().map(f64::from).collect(),
+            b.into_iter().map(f64::from).collect(),
+        )
+    }
+}
+
+#[derive(Module, Debug)]
+struct BatchedRqsCouplingBlock {
+    l0: BatchedRqsLinear3d,
+    l1: BatchedRqsLinear3d,
+    l2: BatchedRqsLinear3d,
+    dim_a: usize,
+    dim_b: usize,
+    n_bins: usize,
+    bound: f32,
+    swap: bool,
+}
+
+impl BatchedRqsCouplingBlock {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        m: usize,
+        dim: usize,
+        cond_dim: usize,
+        hidden_dim: usize,
+        n_bins: usize,
+        bound: f32,
+        swap: bool,
+        seed: u64,
+        stream_base: u64,
+        device: &Device,
+    ) -> Self {
+        let dim_a = dim / 2;
+        let dim_b = dim - dim_a;
+        let (in_part, out_part) = if swap { (dim_b, dim_a) } else { (dim_a, dim_b) };
+        let in_dim = in_part + cond_dim;
+        let out_dim = out_part * rqs_params_per_dim(n_bins);
+        Self {
+            l0: BatchedRqsLinear3d::new(m, in_dim, hidden_dim, seed, stream_base, device),
+            l1: BatchedRqsLinear3d::new(m, hidden_dim, hidden_dim, seed, stream_base + 1, device),
+            l2: BatchedRqsLinear3d::new(m, hidden_dim, out_dim, seed, stream_base + 2, device),
+            dim_a,
+            dim_b,
+            n_bins,
+            bound,
+            swap,
+        }
+    }
+
+    fn forward(&self, u: Tensor<3>, cond: Tensor<3>) -> (Tensor<3>, Tensor<2>) {
+        let [m, batch, dim] = u.dims();
+        let u_a = u.clone().slice([0..m, 0..batch, 0..self.dim_a]);
+        let u_b = u.slice([0..m, 0..batch, self.dim_a..dim]);
+        let (keep, trans) = if self.swap { (u_b, u_a) } else { (u_a, u_b) };
+        let out_part = trans.dims()[2];
+        let p_dim = rqs_params_per_dim(self.n_bins);
+
+        let inp = Tensor::cat(vec![keep.clone(), cond], 2);
+        let h0 = silu(self.l0.forward(inp));
+        let h1 = silu(self.l1.forward(h0.clone())) + h0;
+        let raw = self
+            .l2
+            .forward(h1)
+            .mul_scalar(0.1)
+            .reshape([m * batch, out_part, p_dim]);
+
+        let (y_2d, ld_2d) = rqs_forward_burn(
+            trans.reshape([m * batch, out_part]),
+            raw,
+            self.n_bins,
+            self.bound,
+        );
+        let y_trans = y_2d.reshape([m, batch, out_part]);
+        let out = if self.swap {
+            Tensor::cat(vec![y_trans, keep], 2)
+        } else {
+            Tensor::cat(vec![keep, y_trans], 2)
+        };
+        let ld_sum = ld_2d.sum_dim(1).reshape([m, batch]);
+        (out, ld_sum)
+    }
+
+    fn inverse(&self, z: Tensor<3>, cond: Tensor<3>) -> (Tensor<3>, Tensor<2>) {
+        let [m, batch, dim] = z.dims();
+        let z_a = z.clone().slice([0..m, 0..batch, 0..self.dim_a]);
+        let z_b = z.slice([0..m, 0..batch, self.dim_a..dim]);
+        let (keep, trans) = if self.swap { (z_b, z_a) } else { (z_a, z_b) };
+        let out_part = trans.dims()[2];
+        let p_dim = rqs_params_per_dim(self.n_bins);
+
+        let inp = Tensor::cat(vec![keep.clone(), cond], 2);
+        let h0 = silu(self.l0.forward(inp));
+        let h1 = silu(self.l1.forward(h0.clone())) + h0;
+        let raw = self
+            .l2
+            .forward(h1)
+            .mul_scalar(0.1)
+            .reshape([m * batch, out_part, p_dim]);
+
+        let (x_2d, ld_2d) = rqs_inverse_burn(
+            trans.reshape([m * batch, out_part]),
+            raw,
+            self.n_bins,
+            self.bound,
+        );
+        let x_trans = x_2d.reshape([m, batch, out_part]);
+        let out = if self.swap {
+            Tensor::cat(vec![x_trans, keep], 2)
+        } else {
+            Tensor::cat(vec![keep, x_trans], 2)
+        };
+        let ld_sum = ld_2d.sum_dim(1).reshape([m, batch]);
+        (out, ld_sum)
+    }
+}
+
+#[derive(Module, Debug)]
+struct BatchedConditionalBaseHead {
+    l0: BatchedRqsLinear3d,
+    l1: BatchedRqsLinear3d,
+    dim: usize,
+    n_components: usize,
+    base_df: Option<f32>,
+}
+
+impl BatchedConditionalBaseHead {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        m: usize,
+        cond_dim: usize,
+        dim: usize,
+        n_components: usize,
+        hidden_dim: usize,
+        base_df: Option<f32>,
+        seed: u64,
+        stream_base: u64,
+        device: &Device,
+    ) -> Self {
+        let out_dim = n_components * (1 + 2 * dim);
+        Self {
+            l0: BatchedRqsLinear3d::new(m, cond_dim, hidden_dim, seed, stream_base, device),
+            l1: BatchedRqsLinear3d::new(m, hidden_dim, out_dim, seed, stream_base + 1, device),
+            dim,
+            n_components,
+            base_df,
+        }
+    }
+
+    fn log_prob(&self, z: Tensor<3>, cond: Tensor<3>) -> Tensor<2> {
+        let [m, batch, dim] = z.dims();
+        let mb = m * batch;
+        let k = self.n_components;
+        let out_dim = k * (1 + 2 * dim);
+        let h = silu(self.l0.forward(cond));
+        let raw = self.l1.forward(h).reshape([mb, out_dim]);
+
+        let logits = raw.clone().slice([0..mb, 0..k]);
+        let log_pi = log_softmax(logits, 1);
+
+        let mu = raw
+            .clone()
+            .slice([0..mb, k..(k + k * dim)])
+            .reshape([mb, k, dim]);
+        let raw_ls = raw
+            .slice([0..mb, (k + k * dim)..(k + 2 * k * dim)])
+            .reshape([mb, k, dim]);
+        let log_std = tanh(raw_ls.div_scalar(GMM_LOG_STD_HALF))
+            .mul_scalar(GMM_LOG_STD_HALF)
+            .add_scalar(GMM_LOG_STD_MID);
+
+        let z3 = z.reshape([mb, 1, dim]).expand([mb, k, dim]);
+        let inv_std = log_std.clone().neg().exp();
+        let e = (z3 - mu) * inv_std;
+        let q = (e.clone() * e).sum_dim(2).squeeze_dim::<2>(2);
+        let sum_ls = log_std.sum_dim(2).squeeze_dim::<2>(2);
+
+        let d_f = dim as f64;
+        let (const_term, kernel) = match self.base_df {
+            Some(df) => {
+                let df64 = f64::from(df);
+                let c = (lgamma(f64::midpoint(df64, d_f))
+                    - lgamma(0.5 * df64)
+                    - 0.5 * d_f * (df64 * core::f64::consts::PI).ln())
+                    as f32;
+                let kern = (q.div_scalar(df).add_scalar(1.0))
+                    .log()
+                    .mul_scalar(-0.5 * (df + dim as f32));
+                (c, kern)
+            }
+            None => (-(d_f * HALF_LN_2PI) as f32, q.mul_scalar(-0.5)),
+        };
+
+        let log_comp = log_pi + kernel - sum_ls + const_term;
+        let max_c = log_comp.clone().max_dim(1);
+        let shifted = log_comp - max_c.clone().expand([mb, k]);
+        let lse = shifted.exp().sum_dim(1).log() + max_c;
+        lse.reshape([m, batch])
+    }
+}
+
+/// `M` independent RQS + conditional Student-$t$/GMM coupling flows fused into ONE batched Burn
+/// module (`[M, B, D]`), cutting host dispatch / CubeCL kernel launches by `M x` while exporting
+/// exact member-sliced [`CpuCouplingFlowSnapshot`]s.
+#[derive(Module, Debug)]
+pub struct BatchedRqsCouplingEnsemble {
+    blocks: Vec<BatchedRqsCouplingBlock>,
+    base: BatchedConditionalBaseHead,
+    num_members: usize,
+    dim: usize,
+    cond_dim: usize,
+}
+
+impl BatchedRqsCouplingEnsemble {
+    /// Construct `num_members` independent deterministically seeded RQS coupling flows fused on `device`.
+    pub fn new(cfg: &GmmCouplingConfig, num_members: usize, seed: u64, device: &Device) -> Self {
+        assert!(num_members >= 1, "num_members must be >= 1");
+        assert!(cfg.dim >= 2, "BatchedRqsCouplingEnsemble requires dim >= 2");
+        assert!(
+            cfg.n_blocks >= 1,
+            "BatchedRqsCouplingEnsemble requires n_blocks >= 1"
+        );
+        let blocks = (0..cfg.n_blocks)
+            .map(|i| {
+                BatchedRqsCouplingBlock::new(
+                    num_members,
+                    cfg.dim,
+                    cfg.cond_dim,
+                    cfg.hidden_dim,
+                    cfg.n_bins,
+                    cfg.bound,
+                    i % 2 == 1,
+                    seed,
+                    (i as u64) * 16 + 1,
+                    device,
+                )
+            })
+            .collect();
+        let base_h = (cfg.hidden_dim / 2).clamp(16, 128);
+        let base = BatchedConditionalBaseHead::new(
+            num_members,
+            cfg.cond_dim,
+            cfg.dim,
+            cfg.n_components.max(1),
+            base_h,
+            cfg.base_df,
+            seed,
+            (cfg.n_blocks as u64) * 16 + 100,
+            device,
+        );
+        Self {
+            blocks,
+            base,
+            num_members,
+            dim: cfg.dim,
+            cond_dim: cfg.cond_dim,
+        }
+    }
+
+    /// Forward batched flow `(u: [M, B, D], cond: [M, B, d_ctx]) -> (z: [M, B, D], ld: [M, B])`.
+    pub fn forward_members(&self, u: Tensor<3>, cond: Tensor<3>) -> (Tensor<3>, Tensor<2>) {
+        let [m, batch, _] = u.dims();
+        let mut x = u;
+        let mut total_ld = Tensor::<2>::zeros([m, batch], &x.device());
+        for blk in &self.blocks {
+            let (next_x, ld) = blk.forward(x, cond.clone());
+            x = next_x;
+            total_ld = total_ld + ld;
+        }
+        (x, total_ld)
+    }
+
+    /// Exact inverse batched flow `(z: [M, B, D], cond: [M, B, d_ctx]) -> (u: [M, B, D], ld: [M, B])`.
+    pub fn inverse_members(&self, z: Tensor<3>, cond: Tensor<3>) -> (Tensor<3>, Tensor<2>) {
+        let [m, batch, _] = z.dims();
+        let mut x = z;
+        let mut total_ld = Tensor::<2>::zeros([m, batch], &x.device());
+        for blk in self.blocks.iter().rev() {
+            let (next_x, ld) = blk.inverse(x, cond.clone());
+            x = next_x;
+            total_ld = total_ld + ld;
+        }
+        (x, total_ld)
+    }
+
+    /// Per-member normalized `log q_m(u | cond)` (`[M, B]`).
+    pub fn log_prob_members(&self, u: Tensor<3>, cond: Tensor<3>) -> Tensor<2> {
+        let (z, ld) = self.forward_members(u, cond.clone());
+        self.base.log_prob(z, cond) + ld
+    }
+
+    /// Exact stacked mixture `log q(u | cond)` (`[B]`) over simplex weights `weights`.
+    pub fn log_prob_stacked(&self, u: Tensor<2>, cond: Tensor<2>, weights: &[f32]) -> Tensor<1> {
+        assert_eq!(weights.len(), self.num_members);
+        assert!(weights.iter().all(|w| w.is_finite() && *w >= 0.0));
+        let w_sum: f32 = weights.iter().sum();
+        assert!(w_sum > 0.0 && w_sum.is_finite());
+        let [batch, dim] = u.dims();
+        let [c_batch, cond_dim] = cond.dims();
+        assert_eq!(batch, c_batch);
+        let device = u.device();
+        let u_m = u
+            .unsqueeze_dim::<3>(0)
+            .expand([self.num_members, batch, dim]);
+        let c_m = cond
+            .unsqueeze_dim::<3>(0)
+            .expand([self.num_members, batch, cond_dim]);
+        let lp_m = self.log_prob_members(u_m, c_m);
+        let log_w: Vec<f32> = weights
+            .iter()
+            .map(|&w| {
+                if w == 0.0 {
+                    f32::NEG_INFINITY
+                } else {
+                    (w / w_sum).ln()
+                }
+            })
+            .collect();
+        let log_w_t = Tensor::<1>::from_floats(log_w.as_slice(), &device)
+            .reshape([self.num_members, 1])
+            .expand([self.num_members, batch]);
+        let shifted = lp_m + log_w_t;
+        let lmax = shifted.clone().max_dim(0);
+        let lse = (shifted - lmax.clone().expand([self.num_members, batch]))
+            .exp()
+            .sum_dim(0)
+            .log()
+            + lmax;
+        lse.reshape([batch])
+    }
+
+    /// Extract flattened `[M * out_dim]` gradient of `blocks[0].l2.bias` for VJP parity receipts.
+    #[must_use]
+    pub fn first_block_l2_bias_grad_f64(
+        &self,
+        grads: &burn::tensor::Gradients,
+    ) -> Option<Vec<f64>> {
+        let g = self.blocks.first()?.l2.bias.grad(grads)?;
+        let vals: Vec<f32> = g.into_data().try_to_vec().ok()?;
+        Some(vals.into_iter().map(f64::from).collect())
+    }
+
+    /// Extract flattened `[M * base_out_dim]` gradient of `base.l1.bias` for VJP parity receipts.
+    #[must_use]
+    pub fn base_l1_bias_grad_f64(&self, grads: &burn::tensor::Gradients) -> Option<Vec<f64>> {
+        let g = self.base.l1.bias.grad(grads)?;
+        let vals: Vec<f32> = g.into_data().try_to_vec().ok()?;
+        Some(vals.into_iter().map(f64::from).collect())
+    }
+
+    /// Export backend-free per-member [`CpuCouplingFlowSnapshot`]s for `.numsbi/v1`.
+    #[must_use]
+    pub fn export_cpu_snapshots(&self) -> Vec<CpuCouplingFlowSnapshot> {
+        let m = self.num_members;
+        let slice_lin =
+            |src: &(usize, usize, Vec<f64>, Vec<f64>), mi: usize| -> CpuLinearSnapshot {
+                let (in_f, out_f, w_all, b_all) = src;
+                let w_sz = in_f * out_f;
+                CpuLinearSnapshot {
+                    in_dim: *in_f,
+                    out_dim: *out_f,
+                    weight: w_all[mi * w_sz..(mi + 1) * w_sz].to_vec(),
+                    bias: b_all[mi * out_f..(mi + 1) * out_f].to_vec(),
+                }
+            };
+        let blk_hosts: Vec<_> = self
+            .blocks
+            .iter()
+            .map(|b| {
+                (
+                    b.l0.extract_all_f64(),
+                    b.l1.extract_all_f64(),
+                    b.l2.extract_all_f64(),
+                    b.dim_a,
+                    b.dim_b,
+                    b.n_bins,
+                    f64::from(b.bound),
+                    b.swap,
+                )
+            })
+            .collect();
+        let base_l0_all = self.base.l0.extract_all_f64();
+        let base_l1_all = self.base.l1.extract_all_f64();
+
+        (0..m)
+            .map(|mi| {
+                let blocks = blk_hosts
+                    .iter()
+                    .map(|(l0, l1, l2, dim_a, dim_b, n_bins, bound, swap)| {
+                        CpuCouplingBlockSnapshot {
+                            l0: slice_lin(l0, mi),
+                            l1: slice_lin(l1, mi),
+                            l2: slice_lin(l2, mi),
+                            dim_a: *dim_a,
+                            dim_b: *dim_b,
+                            n_bins: *n_bins,
+                            bound: *bound,
+                            swap: *swap,
+                        }
+                    })
+                    .collect();
+                CpuCouplingFlowSnapshot {
+                    dim: self.dim,
+                    cond_dim: self.cond_dim,
+                    blocks,
+                    base_l0: slice_lin(&base_l0_all, mi),
+                    base_l1: slice_lin(&base_l1_all, mi),
+                    n_components: self.base.n_components,
+                    base_df: self.base.base_df.map(f64::from),
+                }
+            })
+            .collect()
     }
 }
 
@@ -1364,5 +1937,113 @@ mod tests {
             TrainBackendKind::BurnCuda,
             "burn-cuda-0.22.1",
         );
+    }
+
+    #[test]
+    fn batched_rqs_coupling_ensemble_roundtrips_trains_and_matches_cpu_f64() {
+        let dev = Device::default().autodiff();
+        let cfg = GmmCouplingConfig {
+            dim: 4,
+            cond_dim: 4,
+            n_blocks: 2,
+            n_bins: 6,
+            bound: 5.0,
+            hidden_dim: 24,
+            n_components: 3,
+            base_df: Some(7.0),
+            epochs: 4,
+            batch_size: 16,
+            learning_rate: 3e-3,
+            weight_decay: 1e-3,
+            cautious_weight_decay: true,
+        };
+        let m = 2usize;
+        let batch = 8usize;
+        let mut ens = BatchedRqsCouplingEnsemble::new(&cfg, m, 2027_0102, &dev);
+        let mut optim = AdamWConfig::new()
+            .with_weight_decay(1e-3)
+            .with_cautious_weight_decay(true)
+            .init();
+
+        let u_vals: Vec<f32> = (0..(batch * cfg.dim))
+            .map(|i| ((i as f32 + 1.0) * 0.43).sin())
+            .collect();
+        let c_vals: Vec<f32> = (0..(batch * cfg.cond_dim))
+            .map(|i| ((i as f32 + 2.0) * 0.61).cos())
+            .collect();
+        let u_m = Tensor::<1>::from_floats(u_vals.as_slice(), &dev)
+            .reshape([1, batch, cfg.dim])
+            .expand([m, batch, cfg.dim]);
+        let c_m = Tensor::<1>::from_floats(c_vals.as_slice(), &dev)
+            .reshape([1, batch, cfg.cond_dim])
+            .expand([m, batch, cfg.cond_dim]);
+
+        let loss0: f32 = ens
+            .log_prob_members(u_m.clone(), c_m.clone())
+            .mean_dim(1)
+            .sum()
+            .neg()
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap()[0];
+        for _ in 0..6 {
+            let loss = ens
+                .log_prob_members(u_m.clone(), c_m.clone())
+                .mean_dim(1)
+                .sum()
+                .neg();
+            let grads = GradientsParams::from_grads(loss.backward(), &ens);
+            ens = optim.step(3e-3, ens, grads);
+        }
+        let loss1: f32 = ens
+            .log_prob_members(u_m.clone(), c_m.clone())
+            .mean_dim(1)
+            .sum()
+            .neg()
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap()[0];
+        assert!(loss1 < loss0, "expected NLL decrease: {loss0} -> {loss1}");
+
+        // Exact forward/inverse roundtrip across all M members
+        let (z_m, ld_f) = ens.forward_members(u_m.clone(), c_m.clone());
+        let (u_rt, ld_i) = ens.inverse_members(z_m, c_m);
+        let u_orig: Vec<f32> = u_m.into_data().try_to_vec().unwrap();
+        let u_rec: Vec<f32> = u_rt.into_data().try_to_vec().unwrap();
+        let ld_sum: Vec<f32> = (ld_f + ld_i).into_data().try_to_vec().unwrap();
+        let max_rt = u_orig
+            .iter()
+            .zip(u_rec.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        let max_ld = ld_sum.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
+        assert!(max_rt < 2e-3, "RQS ensemble roundtrip err: {max_rt}");
+        assert!(max_ld < 2e-3, "RQS ensemble ld roundtrip err: {max_ld}");
+
+        // Exact Burn stacked vs CPU f64 parity (including exact zero-weight member exclusion)
+        let snaps = ens.export_cpu_snapshots();
+        let u2 = Tensor::<1>::from_floats(u_vals.as_slice(), &dev).reshape([batch, cfg.dim]);
+        let c2 = Tensor::<1>::from_floats(c_vals.as_slice(), &dev).reshape([batch, cfg.cond_dim]);
+        let burn_lp: Vec<f32> = ens
+            .log_prob_stacked(u2, c2, &[1.0_f32, 0.0_f32])
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+        for b in 0..batch {
+            let ub: Vec<f64> = u_vals[b * cfg.dim..(b + 1) * cfg.dim]
+                .iter()
+                .map(|&v| f64::from(v))
+                .collect();
+            let cb: Vec<f64> = c_vals[b * cfg.cond_dim..(b + 1) * cfg.cond_dim]
+                .iter()
+                .map(|&v| f64::from(v))
+                .collect();
+            let cpu0 = snaps[0].log_prob_u_f64(&ub, &cb);
+            assert!(
+                (f64::from(burn_lp[b]) - cpu0).abs() < 2e-3,
+                "zero-weight member leaked or parity drifted at row {b}: burn={} cpu0={cpu0}",
+                burn_lp[b]
+            );
+        }
     }
 }

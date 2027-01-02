@@ -27,7 +27,14 @@ use numenomics_core::special::{HALF_LN_2PI, log_sum_exp};
 use numenomics_sbi::prism::artifact_v1::{ArtifactCapability, CouplingVisitSpec, NamedTensorBlob};
 use serde::{Deserialize, Serialize};
 
-use crate::conformal_mobius::hard_silu;
+use crate::conformal_mobius::{
+    conformal_mobius_forward_f32, conformal_mobius_forward_f64, conformal_mobius_inverse_f64,
+    hard_silu,
+};
+use crate::low_rank_base::{
+    MAX_DIAG_PREC, MIN_DIAG_PREC, batched_small_spd_logdet, low_rank_diag_log_prob_f64,
+    low_rank_diag_sample_f64,
+};
 
 const SHIFTED_SP_OFFSET: f32 = 0.541_324_85_f32; // ln(e - 1)
 
@@ -224,6 +231,10 @@ pub fn fit_log_score_stacking_weights_f64(
     w
 }
 
+fn default_mobius_ball_norm() -> f32 {
+    0.85
+}
+
 /// Configuration for [`BatchedDualCouplingEnsemble`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BatchedDualCouplingConfig {
@@ -239,6 +250,17 @@ pub struct BatchedDualCouplingConfig {
     pub hidden_dim: usize,
     /// Deterministic seed for per-member weight initialization and coordinate permutations.
     pub seed: u64,
+    /// Attach a member-batched exact $O(D)$ `Spin+(D, 1)` Conformal Möbius bijection after the
+    /// coupling stack (default `false` in `Default`; enabled by [`crate::arch_router`]).
+    #[serde(default)]
+    pub use_conformal_mobius: bool,
+    /// Strict open-ball radius cap `0 < mobius_max_ball_norm < 0.99` (default `0.85`).
+    #[serde(default = "default_mobius_ball_norm")]
+    pub mobius_max_ball_norm: f32,
+    /// Low-rank precision factor `r` for the conditional Woodbury Gaussian base (`0` = standard
+    /// normal `N(0, I)`, `1 <= r <= dim` = `Lambda(c) = diag(d) + U U^T`).
+    #[serde(default)]
+    pub low_rank_dim: usize,
 }
 
 impl Default for BatchedDualCouplingConfig {
@@ -250,6 +272,9 @@ impl Default for BatchedDualCouplingConfig {
             depth: 6,
             hidden_dim: 128,
             seed: 20261231,
+            use_conformal_mobius: false,
+            mobius_max_ball_norm: default_mobius_ball_norm(),
+            low_rank_dim: 0,
         }
     }
 }
@@ -519,12 +544,172 @@ impl BatchedDualCouplingBlock {
     }
 }
 
-/// `M` diverse-permutation compact `DualCoupling` flows fused into a single batched Burn module.
+/// Member-batched cancellation-free `Spin+(D, 1)` Conformal Möbius bijection (`[M, B, D]`).
+///
+/// Zero-initialized output head starts at exact identity (`a(ctx) = 0`, `log|det| = 0`), couples
+/// all `D` coordinates globally in $O(D)$ via elementwise dot products (zero TF32 `matmul`), and
+/// inverts analytically via `a -> -a`.
+#[derive(Module, Debug)]
+struct BatchedConformalMobius {
+    mlp: BatchedCompactMlp,
+    dim: usize,
+    max_ball_norm: f32,
+}
+
+fn conformal_mobius_forward_burn_3d(u: Tensor<3>, a: Tensor<3>) -> (Tensor<3>, Tensor<2>) {
+    let [m, batch, dim] = u.dims();
+    let r2 = (u.clone() * u.clone()).sum_dim(2); // [M, B, 1]
+    let one_p_r2 = r2.clone() + 1.0;
+    let s = one_p_r2.clone().sqrt();
+    let x = u / s.clone().expand([m, batch, dim]);
+    let x2 = r2 / one_p_r2;
+
+    let a2 = (a.clone() * a.clone()).sum_dim(2); // [M, B, 1]
+    let ax = (a.clone() * x.clone()).sum_dim(2); // [M, B, 1]
+    let denom = (ax.clone() * 2.0 + 1.0 + a2.clone() * x2.clone()).clamp_min(1e-6);
+    let one_m_a2 = (a2.neg() + 1.0).clamp_min(1e-6);
+
+    let c_a = (ax * 2.0 + 1.0 + x2).expand([m, batch, dim]);
+    let num = c_a * a + one_m_a2.clone().expand([m, batch, dim]) * x;
+    let inv_sqrt = (one_m_a2.clone() * denom.clone()).sqrt().recip();
+    let scale = (s * inv_sqrt).expand([m, batch, dim]);
+    let v = num * scale;
+
+    let factor = 0.5_f32 * (dim as f32 - 2.0);
+    let ld = ((one_m_a2.log() - denom.log()) * factor).reshape([m, batch]);
+    (v, ld)
+}
+
+impl BatchedConformalMobius {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        m: usize,
+        dim: usize,
+        cond_dim: usize,
+        hidden: usize,
+        max_ball_norm: f32,
+        seed: u64,
+        stream_base: u64,
+        device: &Device,
+    ) -> Self {
+        assert!(
+            max_ball_norm > 0.0 && max_ball_norm < 0.99,
+            "mobius_max_ball_norm must be in (0, 0.99)"
+        );
+        Self {
+            mlp: BatchedCompactMlp::new(m, cond_dim, dim, hidden, seed, stream_base, device),
+            dim,
+            max_ball_norm,
+        }
+    }
+
+    fn ball_vector(&self, ctx: Tensor<3>) -> Tensor<3> {
+        let [m, batch, _] = ctx.dims();
+        let raw = self.mlp.forward(ctx);
+        let n2 = (raw.clone() * raw.clone()).sum_dim(2);
+        let inv_scale = (n2 + 1.0).sqrt().recip() * self.max_ball_norm;
+        raw * inv_scale.expand([m, batch, self.dim])
+    }
+
+    fn forward(&self, u: Tensor<3>, ctx: Tensor<3>) -> (Tensor<3>, Tensor<2>) {
+        let a = self.ball_vector(ctx);
+        conformal_mobius_forward_burn_3d(u, a)
+    }
+
+    fn inverse(&self, v: Tensor<3>, ctx: Tensor<3>) -> (Tensor<3>, Tensor<2>) {
+        let a = self.ball_vector(ctx);
+        conformal_mobius_forward_burn_3d(v, a.neg())
+    }
+}
+
+/// Member-batched conditional Low-Rank + Diagonal precision Gaussian base (`[M, B, D]`).
+///
+/// Output heads are zero-initialized so the base starts at exact `N(0, I)`.
+#[derive(Module, Debug)]
+struct BatchedLowRankDiagBase {
+    fc1: BatchedLinear3d,
+    out_mu: BatchedLinear3d,
+    out_log_d: BatchedLinear3d,
+    out_u: BatchedLinear3d,
+    dim: usize,
+    rank: usize,
+}
+
+impl BatchedLowRankDiagBase {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        m: usize,
+        dim: usize,
+        cond_dim: usize,
+        rank: usize,
+        hidden: usize,
+        seed: u64,
+        stream_base: u64,
+        device: &Device,
+    ) -> Self {
+        assert!(rank >= 1 && rank <= dim, "low_rank_dim must be in 1..=dim");
+        let h = hidden.max(8);
+        Self {
+            fc1: BatchedLinear3d::new(m, cond_dim, h, false, seed, stream_base, device),
+            out_mu: BatchedLinear3d::new(m, h, dim, true, seed, stream_base + 1, device),
+            out_log_d: BatchedLinear3d::new(m, h, dim, true, seed, stream_base + 2, device),
+            out_u: BatchedLinear3d::new(m, h, dim * rank, true, seed, stream_base + 3, device),
+            dim,
+            rank,
+        }
+    }
+
+    fn log_prob(&self, eps: Tensor<3>, ctx: Tensor<3>) -> Tensor<2> {
+        let [m, batch, d] = eps.dims();
+        assert_eq!(d, self.dim, "BatchedLowRankDiagBase dim mismatch");
+        let mb = m * batch;
+        let dev = eps.device();
+
+        let h = burn::tensor::activation::silu(self.fc1.forward(ctx));
+        let mu = self.out_mu.forward(h.clone()).reshape([mb, d]);
+        let log_d = self
+            .out_log_d
+            .forward(h.clone())
+            .clamp(MIN_DIAG_PREC.ln() as f32, MAX_DIAG_PREC.ln() as f32);
+        let diag_prec = log_d.exp().reshape([mb, d]);
+        let u_mat = self.out_u.forward(h).reshape([mb, d, self.rank]);
+
+        let diff = eps.reshape([mb, d]) - mu;
+        let quad_d = (diff.clone() * diff.clone() * diag_prec.clone())
+            .sum_dim(1)
+            .squeeze_dim::<1>(1);
+        let ut = u_mat.clone().swap_dims(1, 2); // [mb, r, d]
+        let ut_diff = ut
+            .clone()
+            .matmul(diff.unsqueeze_dim::<3>(2))
+            .squeeze_dim::<2>(2);
+        let quad_u = (ut_diff.clone() * ut_diff).sum_dim(1).squeeze_dim::<1>(1);
+
+        let inv_d = diag_prec.clone().recip().unsqueeze_dim::<3>(2);
+        let d_inv_u = u_mat * inv_d;
+        let eye = Tensor::<2>::eye(self.rank, &dev)
+            .unsqueeze_dim::<3>(0)
+            .expand([mb, self.rank, self.rank]);
+        let m_cap = eye + ut.matmul(d_inv_u);
+
+        let log_det_cap = batched_small_spd_logdet(m_cap, self.rank);
+        let log_det_d = diag_prec.log().sum_dim(1).squeeze_dim::<1>(1);
+        let log_det_lambda = log_det_d + log_det_cap;
+        let const_term = (self.dim as f32) * (2.0 * PI).ln();
+        ((quad_d + quad_u - log_det_lambda + const_term) * (-0.5_f32)).reshape([m, batch])
+    }
+}
+
+/// `M` diverse-permutation compact `DualCoupling` flows fused into a single batched Burn module,
+/// with optional member-batched `Spin+(D, 1)` Conformal Möbius layer and conditional Low-Rank +
+/// Diagonal Woodbury Gaussian base.
 #[derive(Module, Debug)]
 pub struct BatchedDualCouplingEnsemble {
     acts: Vec<BatchedActNorm>,
     perms: Vec<BatchedRandomPermutation>,
     couplings: Vec<BatchedDualCouplingBlock>,
+    mobius: Option<BatchedConformalMobius>,
+    low_rank_base: Option<BatchedLowRankDiagBase>,
     num_members: usize,
     dim: usize,
 }
@@ -539,6 +724,12 @@ impl BatchedDualCouplingEnsemble {
         );
         assert!(cfg.cond_dim >= 1, "cond_dim must be >= 1");
         assert!(cfg.depth >= 1, "depth must be >= 1");
+        assert!(
+            cfg.low_rank_dim <= cfg.dim,
+            "low_rank_dim ({}) must be <= dim ({})",
+            cfg.low_rank_dim,
+            cfg.dim
+        );
 
         let mut acts = Vec::with_capacity(cfg.depth);
         let mut perms = Vec::with_capacity(cfg.depth);
@@ -562,10 +753,42 @@ impl BatchedDualCouplingEnsemble {
                 device,
             ));
         }
+        let mobius = if cfg.use_conformal_mobius {
+            let mob_hidden = (cfg.hidden_dim * 3 / 4).clamp(32, 96);
+            Some(BatchedConformalMobius::new(
+                cfg.num_members,
+                cfg.dim,
+                cfg.cond_dim,
+                mob_hidden,
+                cfg.mobius_max_ball_norm,
+                cfg.seed,
+                (cfg.depth as u64) * 32 + 1000,
+                device,
+            ))
+        } else {
+            None
+        };
+        let low_rank_base = if cfg.low_rank_dim > 0 {
+            let base_hidden = (cfg.hidden_dim / 2).clamp(32, 64);
+            Some(BatchedLowRankDiagBase::new(
+                cfg.num_members,
+                cfg.dim,
+                cfg.cond_dim,
+                cfg.low_rank_dim,
+                base_hidden,
+                cfg.seed,
+                (cfg.depth as u64) * 32 + 2000,
+                device,
+            ))
+        } else {
+            None
+        };
         Self {
             acts,
             perms,
             couplings,
+            mobius,
+            low_rank_base,
             num_members: cfg.num_members,
             dim: cfg.dim,
         }
@@ -593,6 +816,11 @@ impl BatchedDualCouplingEnsemble {
             h = h3;
             ld = ld + ld1 + ld2;
         }
+        if let Some(mob) = &self.mobius {
+            let (hm, ldm) = mob.forward(h, ctx);
+            h = hm;
+            ld = ld + ldm;
+        }
         (h, ld)
     }
 
@@ -601,6 +829,11 @@ impl BatchedDualCouplingEnsemble {
         let [m, batch, _] = eps.dims();
         let mut h = eps;
         let mut ld = Tensor::<2>::zeros([m, batch], &h.device());
+        if let Some(mob) = &self.mobius {
+            let (hm, ldm) = mob.inverse(h, ctx.clone());
+            h = hm;
+            ld = ld + ldm;
+        }
         for ((act, perm), cpl) in self
             .acts
             .iter()
@@ -620,9 +853,14 @@ impl BatchedDualCouplingEnsemble {
     /// Exact per-member `log_prob`: `z: [M, B, D]`, `ctx: [M, B, d_ctx]` -> `[M, B]`.
     pub fn log_prob_members(&self, z: Tensor<3>, ctx: Tensor<3>) -> Tensor<2> {
         let [m, batch, _] = z.dims();
-        let (eps, ld) = self.forward_members(z, ctx);
-        let log_2pi = (2.0 * PI).ln();
-        let log_base = ((eps.clone() * eps + log_2pi).sum_dim(2) * (-0.5_f32)).reshape([m, batch]);
+        let (eps, ld) = self.forward_members(z, ctx.clone());
+        let log_base = match &self.low_rank_base {
+            Some(base) => base.log_prob(eps, ctx),
+            None => {
+                let log_2pi = (2.0 * PI).ln();
+                ((eps.clone() * eps + log_2pi).sum_dim(2) * (-0.5_f32)).reshape([m, batch])
+            }
+        };
         log_base + ld
     }
 
@@ -684,6 +922,22 @@ impl BatchedDualCouplingEnsemble {
     #[must_use]
     pub fn first_actnorm_bias_grad_f64(&self, grads: &burn::tensor::Gradients) -> Option<Vec<f64>> {
         let g = self.acts.first()?.bias.grad(grads)?;
+        let vals: Vec<f32> = g.into_data().try_to_vec().ok()?;
+        Some(vals.into_iter().map(f64::from).collect())
+    }
+
+    /// Extract exact Burn autodiff gradient of `mobius.mlp.out.bias` (`[M * D]`) when enabled.
+    #[must_use]
+    pub fn mobius_out_bias_grad_f64(&self, grads: &burn::tensor::Gradients) -> Option<Vec<f64>> {
+        let g = self.mobius.as_ref()?.mlp.out.bias.grad(grads)?;
+        let vals: Vec<f32> = g.into_data().try_to_vec().ok()?;
+        Some(vals.into_iter().map(f64::from).collect())
+    }
+
+    /// Extract exact Burn autodiff gradient of `low_rank_base.out_mu.bias` (`[M * D]`) when enabled.
+    #[must_use]
+    pub fn low_rank_mu_bias_grad_f64(&self, grads: &burn::tensor::Gradients) -> Option<Vec<f64>> {
+        let g = self.low_rank_base.as_ref()?.out_mu.bias.grad(grads)?;
         let vals: Vec<f32> = g.into_data().try_to_vec().ok()?;
         Some(vals.into_iter().map(f64::from).collect())
     }
@@ -780,6 +1034,25 @@ impl BatchedDualCouplingEnsemble {
             }
         };
 
+        let mob_host = self.mobius.as_ref().map(|mob| {
+            (
+                extract_lin3(&mob.mlp.fc1),
+                extract_lin3(&mob.mlp.fc2),
+                extract_lin3(&mob.mlp.out),
+                f64::from(mob.max_ball_norm),
+            )
+        });
+        let base_host = self.low_rank_base.as_ref().map(|b| {
+            (
+                extract_lin3(&b.fc1),
+                extract_lin3(&b.out_mu),
+                extract_lin3(&b.out_log_d),
+                extract_lin3(&b.out_u),
+                b.dim,
+                b.rank,
+            )
+        });
+
         let cond_dim = layers_host[0].net1_fc1.0 - layers_host[0].d1;
         let mut members = Vec::with_capacity(m);
         for mi in 0..m {
@@ -804,7 +1077,31 @@ impl BatchedDualCouplingEnsemble {
                     },
                 });
             }
-            members.push(CpuDualCouplingMemberSnapshot { blocks });
+            let mobius = mob_host
+                .as_ref()
+                .map(|(fc1, fc2, out, max_r)| CpuMobiusMember {
+                    mlp: CpuCompactMlpMember {
+                        fc1: slice_lin(fc1, mi),
+                        fc2: slice_lin(fc2, mi),
+                        out: slice_lin(out, mi),
+                    },
+                    max_ball_norm: *max_r,
+                });
+            let low_rank_base = base_host
+                .as_ref()
+                .map(|(fc1, mu, log_d, u, dim_b, rank_b)| CpuLowRankBaseMember {
+                    fc1: slice_lin(fc1, mi),
+                    out_mu: slice_lin(mu, mi),
+                    out_log_d: slice_lin(log_d, mi),
+                    out_u: slice_lin(u, mi),
+                    dim: *dim_b,
+                    rank: *rank_b,
+                });
+            members.push(CpuDualCouplingMemberSnapshot {
+                blocks,
+                mobius,
+                low_rank_base,
+            });
         }
 
         CpuDualCouplingEnsembleSnapshot {
@@ -938,10 +1235,141 @@ pub struct CpuDualCouplingBlockMember {
     pub net2: CpuCompactMlpMember,
 }
 
+#[inline]
+fn silu_f64(x: f64) -> f64 {
+    x / (1.0 + (-x).exp())
+}
+
+#[inline]
+fn silu_f32(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}
+
+/// Plain backend-free `Spin+(D, 1)` Conformal Möbius snapshot for one ensemble member.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CpuMobiusMember {
+    pub mlp: CpuCompactMlpMember,
+    pub max_ball_norm: f64,
+}
+
+impl CpuMobiusMember {
+    fn ball_vector_f64(&self, cond: &[f64]) -> Vec<f64> {
+        let raw = self.mlp.forward_f64(cond);
+        let n2: f64 = raw.iter().map(|&v| v * v).sum();
+        let scale = self.max_ball_norm / (1.0 + n2).sqrt();
+        raw.into_iter().map(|v| v * scale).collect()
+    }
+
+    fn ball_vector_f32(&self, cond: &[f32]) -> Vec<f32> {
+        let raw = self.mlp.forward_f32(cond);
+        let n2: f32 = raw.iter().map(|&v| v * v).sum();
+        let scale = (self.max_ball_norm as f32) / (1.0_f32 + n2).sqrt();
+        raw.into_iter().map(|v| v * scale).collect()
+    }
+
+    fn forward_f64(&self, u: &[f64], cond: &[f64]) -> (Vec<f64>, f64) {
+        let a = self.ball_vector_f64(cond);
+        conformal_mobius_forward_f64(u, &a)
+    }
+
+    fn forward_f32(&self, u: &[f32], cond: &[f32]) -> (Vec<f32>, f32) {
+        let a = self.ball_vector_f32(cond);
+        conformal_mobius_forward_f32(u, &a)
+    }
+
+    fn inverse_f64(&self, v: &[f64], cond: &[f64]) -> (Vec<f64>, f64) {
+        let a = self.ball_vector_f64(cond);
+        conformal_mobius_inverse_f64(v, &a)
+    }
+}
+
+/// Plain backend-free conditional Low-Rank + Diagonal precision Gaussian base snapshot.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CpuLowRankBaseMember {
+    pub fc1: CpuLinearMember,
+    pub out_mu: CpuLinearMember,
+    pub out_log_d: CpuLinearMember,
+    pub out_u: CpuLinearMember,
+    pub dim: usize,
+    pub rank: usize,
+}
+
+impl CpuLowRankBaseMember {
+    fn predict_f64(&self, cond: &[f64]) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+        let h: Vec<f64> = self
+            .fc1
+            .forward_f64(cond)
+            .into_iter()
+            .map(silu_f64)
+            .collect();
+        let mu = self.out_mu.forward_f64(&h);
+        let lo = MIN_DIAG_PREC.ln();
+        let hi = MAX_DIAG_PREC.ln();
+        let diag_prec: Vec<f64> = self
+            .out_log_d
+            .forward_f64(&h)
+            .into_iter()
+            .map(|v| v.clamp(lo, hi).exp())
+            .collect();
+        let u_mat = self.out_u.forward_f64(&h);
+        (mu, diag_prec, u_mat)
+    }
+
+    fn log_prob_f64(&self, eps: &[f64], cond: &[f64]) -> f64 {
+        let (mu, diag_prec, u_mat) = self.predict_f64(cond);
+        low_rank_diag_log_prob_f64(eps, &mu, &diag_prec, &u_mat, self.rank)
+            .unwrap_or(f64::NEG_INFINITY)
+    }
+
+    fn log_prob_cpu_f32(&self, eps: &[f32], cond: &[f32]) -> f64 {
+        let h: Vec<f32> = self
+            .fc1
+            .forward_f32(cond)
+            .into_iter()
+            .map(silu_f32)
+            .collect();
+        let mu: Vec<f64> = self
+            .out_mu
+            .forward_f32(&h)
+            .into_iter()
+            .map(f64::from)
+            .collect();
+        let lo = MIN_DIAG_PREC.ln() as f32;
+        let hi = MAX_DIAG_PREC.ln() as f32;
+        let diag_prec: Vec<f64> = self
+            .out_log_d
+            .forward_f32(&h)
+            .into_iter()
+            .map(|v| f64::from(v.clamp(lo, hi).exp()))
+            .collect();
+        let u_mat: Vec<f64> = self
+            .out_u
+            .forward_f32(&h)
+            .into_iter()
+            .map(f64::from)
+            .collect();
+        let eps64: Vec<f64> = eps.iter().map(|&v| f64::from(v)).collect();
+        low_rank_diag_log_prob_f64(&eps64, &mu, &diag_prec, &u_mat, self.rank)
+            .unwrap_or(f64::NEG_INFINITY)
+    }
+
+    fn sample_f64(&self, cond: &[f64], rng: &mut Substream) -> Vec<f64> {
+        let (mu, diag_prec, u_mat) = self.predict_f64(cond);
+        let xi: Vec<f64> = (0..self.dim).map(|_| rng.normal_f64()).collect();
+        let eta: Vec<f64> = (0..self.rank).map(|_| rng.normal_f64()).collect();
+        low_rank_diag_sample_f64(&mu, &diag_prec, &u_mat, self.rank, &xi, &eta)
+            .expect("Woodbury sample from valid LowRankDiagGaussianBase failed")
+    }
+}
+
 /// One member flow inside [`CpuDualCouplingEnsembleSnapshot`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CpuDualCouplingMemberSnapshot {
     pub blocks: Vec<CpuDualCouplingBlockMember>,
+    #[serde(default)]
+    pub mobius: Option<CpuMobiusMember>,
+    #[serde(default)]
+    pub low_rank_base: Option<CpuLowRankBaseMember>,
 }
 
 impl CpuDualCouplingMemberSnapshot {
@@ -987,8 +1415,19 @@ impl CpuDualCouplingMemberSnapshot {
             h.extend_from_slice(&z1);
             h.extend_from_slice(&z2);
         }
-        let quad: f64 = h.iter().map(|&v| v * v).sum();
-        -0.5 * quad - (d as f64) * HALF_LN_2PI + ld
+        if let Some(mob) = &self.mobius {
+            let (hm, ldm) = mob.forward_f64(&h, cond);
+            h = hm;
+            ld += ldm;
+        }
+        let log_base = match &self.low_rank_base {
+            Some(base) => base.log_prob_f64(&h, cond),
+            None => {
+                let quad: f64 = h.iter().map(|&v| v * v).sum();
+                -0.5 * quad - (d as f64) * HALF_LN_2PI
+            }
+        };
+        log_base + ld
     }
 
     fn log_prob_z_cpu_f32(&self, z: &[f32], cond: &[f32]) -> f64 {
@@ -1031,12 +1470,30 @@ impl CpuDualCouplingMemberSnapshot {
             h.extend_from_slice(&z1);
             h.extend_from_slice(&z2);
         }
-        let quad: f32 = h.iter().map(|&v| v * v).sum();
-        f64::from(-0.5 * quad - (d as f32) * (HALF_LN_2PI as f32) + ld)
+        if let Some(mob) = &self.mobius {
+            let (hm, ldm) = mob.forward_f32(&h, cond);
+            h = hm;
+            ld += ldm;
+        }
+        let log_base = match &self.low_rank_base {
+            Some(base) => base.log_prob_cpu_f32(&h, cond),
+            None => {
+                let quad: f32 = h.iter().map(|&v| v * v).sum();
+                f64::from(-0.5 * quad - (d as f32) * (HALF_LN_2PI as f32))
+            }
+        };
+        log_base + f64::from(ld)
     }
 
     fn sample_z_f64(&self, cond: &[f64], dim: usize, rng: &mut Substream) -> Vec<f64> {
-        let mut h: Vec<f64> = (0..dim).map(|_| rng.normal_f64()).collect();
+        let mut h: Vec<f64> = match &self.low_rank_base {
+            Some(base) => base.sample_f64(cond, rng),
+            None => (0..dim).map(|_| rng.normal_f64()).collect(),
+        };
+        if let Some(mob) = &self.mobius {
+            let (hm, _) = mob.inverse_f64(&h, cond);
+            h = hm;
+        }
         for blk in self.blocks.iter().rev() {
             let z1 = &h[..blk.d1];
             let z2 = &h[blk.d1..];
@@ -1221,6 +1678,43 @@ impl CpuDualCouplingEnsembleSnapshot {
                     }
                 }
             }
+            if let Some(mob) = &mem.mobius {
+                for (lt, lin) in [
+                    ("fc1", &mob.mlp.fc1),
+                    ("fc2", &mob.mlp.fc2),
+                    ("out", &mob.mlp.out),
+                ] {
+                    blobs.push(NamedTensorBlob {
+                        name: format!("m{mi}.mobius.{lt}.weight"),
+                        shape: vec![lin.in_dim, lin.out_dim],
+                        data: lin.weight.clone(),
+                    });
+                    blobs.push(NamedTensorBlob {
+                        name: format!("m{mi}.mobius.{lt}.bias"),
+                        shape: vec![lin.out_dim],
+                        data: lin.bias.clone(),
+                    });
+                }
+            }
+            if let Some(base) = &mem.low_rank_base {
+                for (lt, lin) in [
+                    ("fc1", &base.fc1),
+                    ("out_mu", &base.out_mu),
+                    ("out_log_d", &base.out_log_d),
+                    ("out_u", &base.out_u),
+                ] {
+                    blobs.push(NamedTensorBlob {
+                        name: format!("m{mi}.low_rank_base.{lt}.weight"),
+                        shape: vec![lin.in_dim, lin.out_dim],
+                        data: lin.weight.clone(),
+                    });
+                    blobs.push(NamedTensorBlob {
+                        name: format!("m{mi}.low_rank_base.{lt}.bias"),
+                        shape: vec![lin.out_dim],
+                        data: lin.bias.clone(),
+                    });
+                }
+            }
         }
         blobs
     }
@@ -1355,6 +1849,7 @@ mod tests {
             depth: 3,
             hidden_dim: 32,
             seed: 42,
+            ..Default::default()
         };
         let mut ens = BatchedDualCouplingEnsemble::new(&cfg, &dev);
         let mut optim = AdamWConfig::new().with_weight_decay(1e-3).init();
@@ -1529,5 +2024,122 @@ mod tests {
         let dev = Device::default();
         let x = Tensor::<2>::zeros([2, 3], &dev);
         let _ = scale_shared_context_grad(x, 0);
+    }
+
+    #[test]
+    fn batched_dual_coupling_with_mobius_and_low_rank_base_trains_inverts_and_matches_cpu_f64() {
+        let dev = Device::default().autodiff();
+        let cfg = BatchedDualCouplingConfig {
+            num_members: 2,
+            dim: 8,
+            cond_dim: 6,
+            depth: 2,
+            hidden_dim: 24,
+            seed: 2027_0102,
+            use_conformal_mobius: true,
+            mobius_max_ball_norm: 0.85,
+            low_rank_dim: 2,
+        };
+        let mut ens = BatchedDualCouplingEnsemble::new(&cfg, &dev);
+        let mut optim = AdamWConfig::new()
+            .with_weight_decay(1e-3)
+            .with_cautious_weight_decay(true)
+            .init();
+
+        let batch = 16;
+        let z_vals: Vec<f32> = (0..(batch * cfg.dim))
+            .map(|i| ((i as f32 + 1.0) * 0.37).sin())
+            .collect();
+        let c_vals: Vec<f32> = (0..(batch * cfg.cond_dim))
+            .map(|i| ((i as f32 + 2.0) * 0.53).cos())
+            .collect();
+        let z_m = Tensor::<1>::from_floats(z_vals.as_slice(), &dev)
+            .reshape([1, batch, cfg.dim])
+            .expand([cfg.num_members, batch, cfg.dim]);
+        let c_m = Tensor::<1>::from_floats(c_vals.as_slice(), &dev)
+            .reshape([1, batch, cfg.cond_dim])
+            .expand([cfg.num_members, batch, cfg.cond_dim]);
+
+        let loss0: f32 = ens
+            .log_prob_members(z_m.clone(), c_m.clone())
+            .mean_dim(1)
+            .sum()
+            .neg()
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap()[0];
+        for _ in 0..8 {
+            let loss = ens
+                .log_prob_members(z_m.clone(), c_m.clone())
+                .mean_dim(1)
+                .sum()
+                .neg();
+            let grads = GradientsParams::from_grads(loss.backward(), &ens);
+            ens = optim.step(2e-3, ens, grads);
+        }
+        let loss1: f32 = ens
+            .log_prob_members(z_m.clone(), c_m.clone())
+            .mean_dim(1)
+            .sum()
+            .neg()
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap()[0];
+        assert!(
+            loss1 < loss0,
+            "expected NLL decrease with Mobius+LowRankBase: {loss0} -> {loss1}"
+        );
+
+        // Exact forward/inverse roundtrip including ConformalMobius
+        let (eps, ld_f) = ens.forward_members(z_m.clone(), c_m.clone());
+        let (z_rec, ld_i) = ens.inverse_members(eps, c_m.clone());
+        let z_orig: Vec<f32> = z_m.into_data().try_to_vec().unwrap();
+        let z_rt: Vec<f32> = z_rec.into_data().try_to_vec().unwrap();
+        let ld_sum: Vec<f32> = (ld_f + ld_i).into_data().try_to_vec().unwrap();
+        let max_rt = z_orig
+            .iter()
+            .zip(z_rt.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        let max_ld = ld_sum.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
+        assert!(max_rt < 5e-4, "roundtrip err too large: {max_rt}");
+        assert!(max_ld < 5e-4, "log_det roundtrip err too large: {max_ld}");
+
+        // Burn stacked log_prob vs CPU f64 snapshot parity + Woodbury sampling
+        let weights = vec![0.35_f64, 0.65_f64];
+        let weights_f32 = [0.35_f32, 0.65_f32];
+        let snap = ens.to_cpu_snapshot(weights);
+        let z2 = Tensor::<1>::from_floats(z_vals.as_slice(), &dev).reshape([batch, cfg.dim]);
+        let c2 = Tensor::<1>::from_floats(c_vals.as_slice(), &dev).reshape([batch, cfg.cond_dim]);
+        let burn_lp: Vec<f32> = ens
+            .log_prob_stacked(z2, c2, &weights_f32)
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+        for b in 0..batch {
+            let zb: Vec<f64> = z_vals[b * cfg.dim..(b + 1) * cfg.dim]
+                .iter()
+                .map(|&v| f64::from(v))
+                .collect();
+            let cb: Vec<f64> = c_vals[b * cfg.cond_dim..(b + 1) * cfg.cond_dim]
+                .iter()
+                .map(|&v| f64::from(v))
+                .collect();
+            let cpu_lp = snap.log_prob_z_f64(&zb, &cb);
+            assert!(
+                (f64::from(burn_lp[b]) - cpu_lp).abs() < 2e-3,
+                "row {b}: burn={} cpu64={}",
+                burn_lp[b],
+                cpu_lp
+            );
+        }
+        let mut rng = Substream::new(42, PhaseDomain::Pilot, 0x4D4F_4242, 0);
+        let c0: Vec<f64> = c_vals[..cfg.cond_dim]
+            .iter()
+            .map(|&v| f64::from(v))
+            .collect();
+        let draw = snap.sample_z_f64(&c0, &mut rng);
+        assert_eq!(draw.len(), cfg.dim);
+        assert!(draw.iter().all(|v| v.is_finite()));
     }
 }
