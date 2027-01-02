@@ -13,9 +13,10 @@ use burn::optim::{AdamWConfig, GradientsParams};
 use burn::prelude::*;
 use burn::tensor::activation::{log_softmax, silu, tanh};
 use numenomics_core::rng::{PhaseDomain, Substream};
-use numenomics_core::special::{HALF_LN_2PI, lgamma, log_sum_exp};
-use numenomics_sbi::prism::artifact_v1::{CouplingVisitSpec, NamedTensorBlob};
-use numenomics_sbi::rqs_ref::{rqs_forward_1d, rqs_inverse_1d};
+use numenomics_core::special::{HALF_LN_2PI, lgamma};
+pub use numenomics_sbi::prism::graph_ir_dense::{
+    CpuCouplingBlockSnapshot, CpuCouplingFlowSnapshot, CpuLinearSnapshot,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::rqs::{rqs_forward_1d_f32, rqs_forward_burn, rqs_inverse_burn, rqs_params_per_dim};
@@ -1032,53 +1033,6 @@ pub fn fit_gmm_coupling_flow(
     )
 }
 
-/// Plain backend-free linear layer weights (`weight: [in_dim, out_dim]` matching Burn layout).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct CpuLinearSnapshot {
-    /// Input feature dimension.
-    pub in_dim: usize,
-    /// Output feature dimension.
-    pub out_dim: usize,
-    /// Flattened weight matrix `[in_dim, out_dim]` in row-major order.
-    pub weight: Vec<f64>,
-    /// Bias vector `[out_dim]`.
-    pub bias: Vec<f64>,
-}
-
-impl CpuLinearSnapshot {
-    fn forward_f64(&self, x: &[f64]) -> Vec<f64> {
-        let mut out = if self.bias.len() == self.out_dim {
-            self.bias.clone()
-        } else {
-            vec![0.0; self.out_dim]
-        };
-        for i in 0..self.in_dim {
-            let xi = x[i];
-            let row = &self.weight[i * self.out_dim..(i + 1) * self.out_dim];
-            for o in 0..self.out_dim {
-                out[o] += xi * row[o];
-            }
-        }
-        out
-    }
-
-    fn forward_f32(&self, x: &[f32]) -> Vec<f32> {
-        let mut out: Vec<f32> = if self.bias.len() == self.out_dim {
-            self.bias.iter().map(|&v| v as f32).collect()
-        } else {
-            vec![0.0_f32; self.out_dim]
-        };
-        for i in 0..self.in_dim {
-            let xi = x[i];
-            let row = &self.weight[i * self.out_dim..(i + 1) * self.out_dim];
-            for o in 0..self.out_dim {
-                out[o] += xi * (row[o] as f32);
-            }
-        }
-        out
-    }
-}
-
 fn extract_linear(layer: &Linear) -> CpuLinearSnapshot {
     let [in_dim, out_dim] = layer.weight.dims();
     let w_f32: Vec<f32> = layer.weight.val().into_data().try_to_vec().unwrap();
@@ -1094,168 +1048,19 @@ fn extract_linear(layer: &Linear) -> CpuLinearSnapshot {
     }
 }
 
-/// Plain backend-free coupling block snapshot.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct CpuCouplingBlockSnapshot {
-    /// First MLP layer.
-    pub l0: CpuLinearSnapshot,
-    /// Second residual MLP layer.
-    pub l1: CpuLinearSnapshot,
-    /// Output RQS conditioner layer.
-    pub l2: CpuLinearSnapshot,
-    /// Leading split width.
-    pub dim_a: usize,
-    /// Trailing split width.
-    pub dim_b: usize,
-    /// Number of spline bins.
-    pub n_bins: usize,
-    /// Spline bound.
-    pub bound: f64,
-    /// Whether this block swaps conditioning/transformed partitions.
-    pub swap: bool,
-}
-
-/// Plain backend-free CPU `f64` snapshot of [`GmmCouplingFlow`] for portable `.numsbi/v1` export.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct CpuCouplingFlowSnapshot {
-    /// Parameter dimension.
-    pub dim: usize,
-    /// Conditioning summary dimension.
-    pub cond_dim: usize,
-    /// Coupling blocks.
-    pub blocks: Vec<CpuCouplingBlockSnapshot>,
-    /// Base mixture MLP layer 0.
-    pub base_l0: CpuLinearSnapshot,
-    /// Base mixture MLP layer 1.
-    pub base_l1: CpuLinearSnapshot,
-    /// Number of mixture components.
-    pub n_components: usize,
-    /// Optional Student-$t$ degrees of freedom.
-    pub base_df: Option<f64>,
-}
-
-#[inline]
-fn silu_f64(x: f64) -> f64 {
-    x / (1.0 + (-x).exp())
-}
-
 #[inline]
 fn silu_f32(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
 
-impl CpuCouplingFlowSnapshot {
-    /// Verify every exported weight and bias is finite.
-    #[must_use]
-    pub fn all_weights_finite(&self) -> bool {
-        let chk = |l: &CpuLinearSnapshot| {
-            l.weight.iter().all(|v| v.is_finite()) && l.bias.iter().all(|v| v.is_finite())
-        };
-        chk(&self.base_l0)
-            && chk(&self.base_l1)
-            && self
-                .blocks
-                .iter()
-                .all(|b| chk(&b.l0) && chk(&b.l1) && chk(&b.l2))
-    }
-
-    /// Exact pure-CPU `f64` normalized `log q(u | cond)`.
-    #[must_use]
-    pub fn log_prob_u_f64(&self, u: &[f64], cond: &[f64]) -> f64 {
-        let mut x = u.to_vec();
-        let mut total_ld = 0.0_f64;
-
-        for blk in &self.blocks {
-            let (keep, trans) = if blk.swap {
-                (&x[blk.dim_a..], &x[..blk.dim_a])
-            } else {
-                (&x[..blk.dim_a], &x[blk.dim_a..])
-            };
-            let mut inp = Vec::with_capacity(keep.len() + cond.len());
-            inp.extend_from_slice(keep);
-            inp.extend_from_slice(cond);
-            let h0: Vec<f64> = blk.l0.forward_f64(&inp).into_iter().map(silu_f64).collect();
-            let h1_pre = blk.l1.forward_f64(&h0);
-            let h1: Vec<f64> = h1_pre
-                .iter()
-                .zip(h0.iter())
-                .map(|(&a, &b)| silu_f64(a) + b)
-                .collect();
-            let raw_all: Vec<f64> = blk
-                .l2
-                .forward_f64(&h1)
-                .into_iter()
-                .map(|v| 0.1 * v)
-                .collect();
-            let p = rqs_params_per_dim(blk.n_bins);
-
-            let mut y_trans = vec![0.0_f64; trans.len()];
-            for j in 0..trans.len() {
-                let (yj, ldj) = rqs_forward_1d(
-                    trans[j],
-                    &raw_all[j * p..(j + 1) * p],
-                    blk.n_bins,
-                    blk.bound,
-                );
-                y_trans[j] = yj;
-                total_ld += ldj;
-            }
-            let mut next_x = Vec::with_capacity(self.dim);
-            if blk.swap {
-                next_x.extend_from_slice(&y_trans);
-                next_x.extend_from_slice(keep);
-            } else {
-                next_x.extend_from_slice(keep);
-                next_x.extend_from_slice(&y_trans);
-            }
-            x = next_x;
-        }
-
-        let h: Vec<f64> = self
-            .base_l0
-            .forward_f64(cond)
-            .into_iter()
-            .map(silu_f64)
-            .collect();
-        let raw = self.base_l1.forward_f64(&h);
-        let k = self.n_components;
-        let d = self.dim;
-        let logits = &raw[..k];
-        let lse_pi = log_sum_exp(logits);
-        let d_f = d as f64;
-        let const_term = match self.base_df {
-            Some(df) => {
-                lgamma(f64::midpoint(df, d_f))
-                    - lgamma(0.5 * df)
-                    - 0.5 * d_f * (df * core::f64::consts::PI).ln()
-            }
-            None => -d_f * HALF_LN_2PI,
-        };
-        let mut log_c = Vec::with_capacity(k);
-        for c in 0..k {
-            let mu = &raw[k + c * d..k + (c + 1) * d];
-            let rls = &raw[k + k * d + c * d..k + k * d + (c + 1) * d];
-            let mut sum_ls = 0.0;
-            let mut q = 0.0;
-            for j in 0..d {
-                let ls = f64::from(GMM_LOG_STD_MID)
-                    + f64::from(GMM_LOG_STD_HALF) * (rls[j] / f64::from(GMM_LOG_STD_HALF)).tanh();
-                let e = (x[j] - mu[j]) * (-ls).exp();
-                sum_ls += ls;
-                q += e * e;
-            }
-            let kern = match self.base_df {
-                Some(df) => -0.5 * (df + d_f) * (1.0 + q / df).ln(),
-                None => -0.5 * q,
-            };
-            log_c.push((logits[c] - lse_pi) + const_term - sum_ls + kern);
-        }
-        log_sum_exp(&log_c) + total_ld
-    }
-
+/// Burn-side `f32` intrinsic parity reference extension for [`CpuCouplingFlowSnapshot`].
+pub trait CpuCouplingFlowF32Ext {
     /// CPU `f32` intrinsic reference `log q(u | cond)` used to calibrate `3 * |CPU32 - CPU64|` parity tolerance.
-    #[must_use]
-    pub fn log_prob_u_cpu_f32(&self, u: &[f32], cond: &[f32]) -> f64 {
+    fn log_prob_u_cpu_f32(&self, u: &[f32], cond: &[f32]) -> f64;
+}
+
+impl CpuCouplingFlowF32Ext for CpuCouplingFlowSnapshot {
+    fn log_prob_u_cpu_f32(&self, u: &[f32], cond: &[f32]) -> f64 {
         let mut x = u.to_vec();
         let mut total_ld = 0.0_f32;
         for blk in &self.blocks {
@@ -1345,191 +1150,6 @@ impl CpuCouplingFlowSnapshot {
             log_c.push((raw[c] - lse_pi) + const_term - sum_ls + kern);
         }
         f64::from(lse_f32(&log_c) + total_ld)
-    }
-
-    /// Exact pure-Rust CPU `f64` inverse draw `u ~ q(u | cond)` via `rqs_inverse_1d`.
-    #[must_use]
-    pub fn sample_u_f64(&self, cond: &[f64], rng: &mut Substream) -> Vec<f64> {
-        let h: Vec<f64> = self
-            .base_l0
-            .forward_f64(cond)
-            .into_iter()
-            .map(silu_f64)
-            .collect();
-        let raw = self.base_l1.forward_f64(&h);
-        let k = self.n_components;
-        let d = self.dim;
-        let logits = &raw[..k];
-        let lse_pi = log_sum_exp(logits);
-
-        // Categorical draw over mixture components
-        let u_cat = rng.uniform_f64();
-        let mut cdf = 0.0_f64;
-        let mut comp = k - 1;
-        for (c, &lg) in logits.iter().enumerate() {
-            cdf += (lg - lse_pi).exp();
-            if u_cat <= cdf {
-                comp = c;
-                break;
-            }
-        }
-
-        let mu = &raw[k + comp * d..k + (comp + 1) * d];
-        let rls = &raw[k + k * d + comp * d..k + k * d + (comp + 1) * d];
-        let scale_t = match self.base_df {
-            Some(df) => {
-                let chi2 = sample_chi2_f64(df, rng).max(1e-12);
-                (df / chi2).sqrt()
-            }
-            None => 1.0_f64,
-        };
-        let mut x = vec![0.0_f64; d];
-        for j in 0..d {
-            let ls = f64::from(GMM_LOG_STD_MID)
-                + f64::from(GMM_LOG_STD_HALF) * (rls[j] / f64::from(GMM_LOG_STD_HALF)).tanh();
-            x[j] = mu[j] + ls.exp() * scale_t * rng.normal_f64();
-        }
-
-        // Exact inverse pass through coupling blocks in reverse order
-        for blk in self.blocks.iter().rev() {
-            let (keep, trans) = if blk.swap {
-                (&x[blk.dim_a..], &x[..blk.dim_a])
-            } else {
-                (&x[..blk.dim_a], &x[blk.dim_a..])
-            };
-            let mut inp = Vec::with_capacity(keep.len() + cond.len());
-            inp.extend_from_slice(keep);
-            inp.extend_from_slice(cond);
-            let h0: Vec<f64> = blk.l0.forward_f64(&inp).into_iter().map(silu_f64).collect();
-            let h1_pre = blk.l1.forward_f64(&h0);
-            let h1: Vec<f64> = h1_pre
-                .iter()
-                .zip(h0.iter())
-                .map(|(&a, &b)| silu_f64(a) + b)
-                .collect();
-            let raw_all: Vec<f64> = blk
-                .l2
-                .forward_f64(&h1)
-                .into_iter()
-                .map(|v| 0.1 * v)
-                .collect();
-            let p = rqs_params_per_dim(blk.n_bins);
-            let mut u_trans = vec![0.0_f64; trans.len()];
-            for j in 0..trans.len() {
-                let (uj, _) = rqs_inverse_1d(
-                    trans[j],
-                    &raw_all[j * p..(j + 1) * p],
-                    blk.n_bins,
-                    blk.bound,
-                );
-                u_trans[j] = uj;
-            }
-            let mut prev_x = Vec::with_capacity(self.dim);
-            if blk.swap {
-                prev_x.extend_from_slice(&u_trans);
-                prev_x.extend_from_slice(keep);
-            } else {
-                prev_x.extend_from_slice(keep);
-                prev_x.extend_from_slice(&u_trans);
-            }
-            x = prev_x;
-        }
-        x
-    }
-
-    /// Build `SbiDagFlowRef`-compliant bipartite coupling visit descriptors for `.numsbi/v1`.
-    #[must_use]
-    pub fn coupling_visits(&self) -> Vec<CouplingVisitSpec> {
-        self.blocks
-            .iter()
-            .map(|blk| {
-                let mut mask = vec![false; self.dim];
-                if blk.swap {
-                    for m in &mut mask[..blk.dim_a] {
-                        *m = true;
-                    }
-                } else {
-                    for m in &mut mask[blk.dim_a..] {
-                        *m = true;
-                    }
-                }
-                let mut edges = Vec::new();
-                for (src, &src_trans) in mask.iter().enumerate() {
-                    if !src_trans {
-                        for (dst, &dst_trans) in mask.iter().enumerate() {
-                            if dst_trans {
-                                edges.push((src, dst));
-                            }
-                        }
-                    }
-                }
-                CouplingVisitSpec { mask, edges }
-            })
-            .collect()
-    }
-
-    /// Serialize all flow weights into backend-agnostic `f64` [`NamedTensorBlob`]s for `.numsbi/v1`.
-    #[must_use]
-    pub fn to_named_tensor_blobs(&self) -> Vec<NamedTensorBlob> {
-        let mut blobs = Vec::with_capacity(self.blocks.len() * 6 + 4);
-        for (i, blk) in self.blocks.iter().enumerate() {
-            for (tag, lin) in [("l0", &blk.l0), ("l1", &blk.l1), ("l2", &blk.l2)] {
-                blobs.push(NamedTensorBlob {
-                    name: format!("blocks.{i}.{tag}.weight"),
-                    shape: vec![lin.in_dim, lin.out_dim],
-                    data: lin.weight.clone(),
-                });
-                blobs.push(NamedTensorBlob {
-                    name: format!("blocks.{i}.{tag}.bias"),
-                    shape: vec![lin.out_dim],
-                    data: lin.bias.clone(),
-                });
-            }
-        }
-        for (tag, lin) in [("l0", &self.base_l0), ("l1", &self.base_l1)] {
-            blobs.push(NamedTensorBlob {
-                name: format!("base.{tag}.weight"),
-                shape: vec![lin.in_dim, lin.out_dim],
-                data: lin.weight.clone(),
-            });
-            blobs.push(NamedTensorBlob {
-                name: format!("base.{tag}.bias"),
-                shape: vec![lin.out_dim],
-                data: lin.bias.clone(),
-            });
-        }
-        blobs
-    }
-}
-
-/// Exact Marsaglia-Tsang `Chi2(df) = 2 * Gamma(df / 2, 1)` sampler for any `df > 0`.
-fn sample_chi2_f64(df: f64, rng: &mut Substream) -> f64 {
-    let alpha = 0.5 * df.max(1e-6);
-    2.0 * sample_gamma_unit_f64(alpha, rng)
-}
-
-fn sample_gamma_unit_f64(alpha: f64, rng: &mut Substream) -> f64 {
-    if alpha < 1.0 {
-        let g = sample_gamma_unit_f64(alpha + 1.0, rng);
-        let u = rng.uniform_f64().clamp(1e-15, 1.0);
-        return g * u.powf(1.0 / alpha);
-    }
-    let d = alpha - 1.0 / 3.0;
-    let c = (1.0 / (9.0 * d)).sqrt();
-    loop {
-        let z = rng.normal_f64();
-        let v_cbrt = 1.0 + c * z;
-        if v_cbrt <= 0.0 {
-            continue;
-        }
-        let v = v_cbrt * v_cbrt * v_cbrt;
-        let u = rng.uniform_f64().clamp(1e-15, 1.0);
-        if u < 1.0 - 0.0331 * z * z * z * z {
-            return d * v;
-        }
-        if u.ln() < 0.5 * z * z + d * (1.0 - v + v.ln()) {
-            return d * v;
-        }
     }
 }
 

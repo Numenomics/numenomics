@@ -26,6 +26,9 @@
 use burn::nn::{Initializer, Linear, LinearConfig};
 use burn::prelude::*;
 use numenomics_sbi::prism::artifact_v1::ArtifactCapability;
+pub use numenomics_sbi::prism::graph_ir_dense::{
+    conformal_mobius_forward_f32, conformal_mobius_forward_f64, conformal_mobius_inverse_f64,
+};
 use serde::{Deserialize, Serialize};
 
 /// HardSiLU activation (`x * clamp((x + 3) / 6, 0, 1)`), portable across all Burn backends.
@@ -57,77 +60,6 @@ impl Default for ConformalMobiusConfig {
             max_ball_norm: 0.85,
         }
     }
-}
-
-/// Exact cancellation-free `f64` reference implementation of the `Spin+(D, 1)` conformal
-/// Möbius bijection (`a` must satisfy `||a|| < 1`).
-pub fn conformal_mobius_forward_f64(u: &[f64], a: &[f64]) -> (Vec<f64>, f64) {
-    assert_eq!(u.len(), a.len(), "u and a dimensions must match");
-    assert!(
-        u.iter().all(|v| v.is_finite()),
-        "input u must contain only finite values"
-    );
-    assert!(
-        a.iter().all(|v| v.is_finite()),
-        "Mobius parameter a must contain only finite values"
-    );
-    let d = u.len();
-    let r2: f64 = u.iter().map(|v| v * v).sum();
-    let s = (1.0 + r2).sqrt();
-    let inv_s = 1.0 / s;
-    let x2 = r2 / (1.0 + r2);
-    let a2: f64 = a.iter().map(|v| v * v).sum();
-    assert!(a2 < 1.0, "Mobius parameter ||a||^2 must be strictly < 1");
-    let ax: f64 = u
-        .iter()
-        .zip(a.iter())
-        .map(|(ui, ai)| (ui * inv_s) * ai)
-        .sum();
-    let denom = (1.0 + 2.0 * ax + a2 * x2).max(1e-15);
-    let one_m_a2 = (1.0 - a2).max(1e-15);
-    let c_a = 1.0 + 2.0 * ax + x2;
-    let scale = s / (one_m_a2 * denom).sqrt();
-    let v: Vec<f64> = u
-        .iter()
-        .zip(a.iter())
-        .map(|(ui, ai)| (c_a * ai + one_m_a2 * (ui * inv_s)) * scale)
-        .collect();
-    let log_det = 0.5 * (d as f64 - 2.0) * (one_m_a2.ln() - denom.ln());
-    (v, log_det)
-}
-
-/// Exact inverse of [`conformal_mobius_forward_f64`] (`a -> -a`).
-pub fn conformal_mobius_inverse_f64(v: &[f64], a: &[f64]) -> (Vec<f64>, f64) {
-    let neg_a: Vec<f64> = a.iter().map(|ai| -ai).collect();
-    conformal_mobius_forward_f64(v, &neg_a)
-}
-
-/// CPU `f32` reference of [`conformal_mobius_forward_burn`] for `SbiGpuArtifactRef.lean`
-/// CPU-`f32` vs Burn-`f32` parity probing.
-#[must_use]
-pub fn conformal_mobius_forward_f32(u: &[f32], a: &[f32]) -> (Vec<f32>, f32) {
-    assert_eq!(u.len(), a.len(), "u and a dimensions must match");
-    let d = u.len();
-    let r2: f32 = u.iter().map(|&v| v * v).sum();
-    let one_p_r2 = r2 + 1.0_f32;
-    let s = one_p_r2.sqrt();
-    let x: Vec<f32> = u.iter().map(|&ui| ui / s).collect();
-    let x2 = r2 / one_p_r2;
-
-    let a2: f32 = a.iter().map(|&ai| ai * ai).sum();
-    let ax: f32 = a.iter().zip(x.iter()).map(|(&ai, &xi)| ai * xi).sum();
-    let denom = (2.0_f32 * ax + 1.0_f32 + a2 * x2).max(1e-6_f32);
-    let one_m_a2 = (1.0_f32 - a2).max(1e-6_f32);
-
-    let c_a = 2.0_f32 * ax + 1.0_f32 + x2;
-    let scale = s / (one_m_a2 * denom).sqrt();
-    let v: Vec<f32> = a
-        .iter()
-        .zip(x.iter())
-        .map(|(&ai, &xi)| (c_a * ai + one_m_a2 * xi) * scale)
-        .collect();
-    let ld = 0.5_f32 * (d as f32 - 2.0_f32) * (one_m_a2.ln() - denom.ln());
-    (v, ld)
 }
 
 /// Batched cancellation-free `Spin+(D, 1)` Conformal Möbius bijection on Burn `[B, D]` tensors.

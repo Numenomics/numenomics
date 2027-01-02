@@ -19,6 +19,7 @@ pub mod ar_bar_lomax;
 pub mod artifact_v1;
 pub mod chart_mixture_rqs;
 pub mod encoder;
+pub mod graph_ir_dense;
 pub mod joint_deepsets;
 pub mod joint_dense;
 pub mod local_kde;
@@ -43,6 +44,17 @@ pub use chart_mixture_rqs::{
     PrismLinearGaussian, PrismMdn, PrismMdnConfig,
 };
 pub use encoder::{ObservationSchema, PrismEncoder};
+pub use graph_ir_dense::{
+    CpuCompactMlpMember, CpuCouplingBlockSnapshot, CpuCouplingFlowSnapshot,
+    CpuDualCouplingBlockMember, CpuDualCouplingEnsembleSnapshot, CpuDualCouplingMemberSnapshot,
+    CpuLinearMember, CpuLinearSnapshot, CpuLowRankBaseMember, CpuMobiusMember,
+    CpuRqsEnsembleSnapshot, ExportedDensePosterior, ExportedFlowCore, ExportedStage0,
+    GRAPH_IR_GMM_LOG_STD_HALF, GRAPH_IR_GMM_LOG_STD_MID, GRAPH_IR_SHIFTED_SP_OFFSET,
+    IsotropicRmsScaler, MAX_DIAG_PREC, MIN_DIAG_PREC, SchurConditionalTransform,
+    Stage0RidgeTransport, Stage0SchurTransport, Stage0TransportConfig, SupportBoundSpec,
+    conformal_mobius_forward_f32, conformal_mobius_forward_f64, conformal_mobius_inverse_f64,
+    low_rank_diag_log_prob_f64, low_rank_diag_sample_f64, support_forward_vec, support_inverse_vec,
+};
 pub use joint_deepsets::{CountAwareDeepSets, JointSetMafRqs, JointSetMafRqsConfig};
 pub use joint_dense::{DenseEmbeddingNet, JointDenseMafRqs, JointDenseMafRqsConfig};
 pub use local_kde::{LocalBankKde, LocalKdeQuery};
