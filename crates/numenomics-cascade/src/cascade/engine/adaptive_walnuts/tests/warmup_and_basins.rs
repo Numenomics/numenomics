@@ -758,10 +758,12 @@ fn bdlr_selected_over_dense_under_bimodal_curvature_while_healthy_unimodal_stays
     let promoted_bi = fit_whitened_fisher_damped_metric(&pos_bi, &grad_bi, &diag_bi, &damping, 160)
         .expect("damped dense candidate should still compute before gate");
     assert!(
-        promoted_bi.has_severe_pencil_mismatch(),
-        "bimodal 72-D draws must trip has_severe_pencil_mismatch (max_raw_gen_eig={}, hi_clipped_frac={})",
+        promoted_bi.top_pencil_bimodal_eta2 > 0.99 && promoted_bi.has_severe_pencil_mismatch(),
+        "bimodal 72-D draws must trip has_severe_pencil_mismatch (max_raw_gen_eig={}, hi_clipped_frac={}, eta2={}, gap={})",
         promoted_bi.max_raw_gen_eig,
-        promoted_bi.hi_clipped_frac
+        promoted_bi.hi_clipped_frac,
+        promoted_bi.top_pencil_bimodal_eta2,
+        promoted_bi.top_pencil_interior_gap
     );
     let (m_bi, alpha_bi) = fit_metric_from_pooled_histories(
         &pos_bi, &grad_bi, &diag_bi, true, 160, None, None, None, &damping,
@@ -769,6 +771,130 @@ fn bdlr_selected_over_dense_under_bimodal_curvature_while_healthy_unimodal_stays
     assert!(
         !m_bi.has_dense() && alpha_bi.is_none(),
         "bimodal 72-D pooled draws must defer cleanly to BdLr instead of dense"
+    );
+
+    // 2b. Unimodal 70-D curved ridge (modeled on `v09_births_hsgp`: 3 coupled nonlinear
+    //     parabolic pairs + 64 correlated Gaussian coords): `max_raw_gen_eig > 512`,
+    //     `hi_clipped_frac < 0.25`, and all top offending pencil projections are unimodal
+    //     (`η² < 0.75`, `gap < 0.80`) -> MUST retain Dense (never downgrade to BdLr)!
+    let d_ridge = 70_usize;
+    let n_ridge = 560_usize;
+    let mut pos_ridge = Vec::with_capacity(n_ridge);
+    let mut grad_ridge = Vec::with_capacity(n_ridge);
+    let sigma_ridge = 0.03_f64;
+    let inv_var_ridge = (sigma_ridge * sigma_ridge).recip();
+    for _ in 0..n_ridge {
+        let mut x = vec![0.0_f64; d_ridge];
+        let mut g = vec![0.0_f64; d_ridge];
+        // 3 tight parabolic ridges: x_{2k} ~ N(0, 1), x_{2k+1} | x_{2k} ~ N(x_{2k}^2, 0.03^2)
+        for k in 0..3 {
+            let x0 = rng.normal_f64();
+            let eps = sigma_ridge * rng.normal_f64();
+            let x1 = x0 * x0 + eps;
+            x[2 * k] = x0;
+            x[2 * k + 1] = x1;
+            g[2 * k] = -x0 + 2.0 * x0 * eps * inv_var_ridge;
+            g[2 * k + 1] = -eps * inv_var_ridge;
+        }
+        // Remaining 64 coordinates: correlated unimodal Gaussian blocks.
+        for k in (6..d_ridge).step_by(2) {
+            let z0 = rng.normal_f64();
+            let z1 = rng.normal_f64();
+            x[k] = z0;
+            x[k + 1] = rho * z0 + s_perp * z1;
+            let inv_det = (1.0 - rho * rho).recip();
+            g[k] = -(x[k] - rho * x[k + 1]) * inv_det;
+            g[k + 1] = -(x[k + 1] - rho * x[k]) * inv_det;
+        }
+        pos_ridge.push(x);
+        grad_ridge.push(g);
+    }
+    let ones_ridge = vec![1.0_f64; d_ridge];
+    let diag_ridge = fit_fisher_diagonal_from_history(&pos_ridge, &grad_ridge, &ones_ridge);
+    let promoted_ridge =
+        fit_whitened_fisher_damped_metric(&pos_ridge, &grad_ridge, &diag_ridge, &damping, 160)
+            .expect("unimodal 70-D curved ridge candidate should fit");
+    assert!(
+        promoted_ridge.max_raw_gen_eig > 512.0,
+        "setup precondition: 70-D curved ridge must have max_raw_gen_eig > 512 (got {})",
+        promoted_ridge.max_raw_gen_eig
+    );
+    assert!(
+        promoted_ridge.hi_clipped_frac < 0.25,
+        "setup precondition: 70-D curved ridge must have hi_clipped_frac < 0.25 (got {})",
+        promoted_ridge.hi_clipped_frac
+    );
+    assert!(
+        promoted_ridge.top_pencil_bimodal_eta2 < 0.75
+            && promoted_ridge.top_pencil_interior_gap < 0.80
+            && !promoted_ridge.has_severe_pencil_mismatch(),
+        "unimodal 70-D curved ridge must NOT trip has_severe_pencil_mismatch (eig={}, clip={}, eta2={}, gap={})",
+        promoted_ridge.max_raw_gen_eig,
+        promoted_ridge.hi_clipped_frac,
+        promoted_ridge.top_pencil_bimodal_eta2,
+        promoted_ridge.top_pencil_interior_gap
+    );
+    let (m_ridge, alpha_ridge) = fit_metric_from_pooled_histories(
+        &pos_ridge,
+        &grad_ridge,
+        &diag_ridge,
+        true,
+        160,
+        None,
+        None,
+        None,
+        &damping,
+    );
+    assert!(
+        m_ridge.has_dense() && alpha_ridge.is_some(),
+        "unimodal 70-D curved ridge must retain damped Dense metric instead of downgrading to BdLr"
+    );
+
+    // 2c. Symmetric trimodal 72-D pooled draws on 6 coordinates (`hi_clipped_frac < 0.25`):
+    //     3 equal-weight modes at {-3, 0, +3} with σ = 0.05 have 2-means η² < 0.85, so
+    //     deferral relies on the interior standardized valley gap `>= 0.80` -> MUST defer to BdLr!
+    let mut pos_tri = Vec::with_capacity(n);
+    let mut grad_tri = Vec::with_capacity(n);
+    for t in 0..n {
+        let mode_shift = match t % 3 {
+            0 => -3.0,
+            1 => 0.0,
+            _ => 3.0,
+        };
+        let mut x = vec![0.0_f64; d];
+        let mut g = vec![0.0_f64; d];
+        for j in 0..d {
+            let mu = if j < 6 { mode_shift } else { 0.0 };
+            let s = if j < 6 { sigma_local } else { 1.0 };
+            let dx = s * rng.normal_f64();
+            x[j] = mu + dx;
+            g[j] = if j < 6 { -dx * inv_var_local } else { -dx };
+        }
+        pos_tri.push(x);
+        grad_tri.push(g);
+    }
+    let diag_tri = fit_fisher_diagonal_from_history(&pos_tri, &grad_tri, &ones);
+    let promoted_tri =
+        fit_whitened_fisher_damped_metric(&pos_tri, &grad_tri, &diag_tri, &damping, 160)
+            .expect("trimodal 72-D candidate should compute before gate");
+    assert!(
+        promoted_tri.max_raw_gen_eig > 512.0 && promoted_tri.hi_clipped_frac < 0.25,
+        "setup precondition: trimodal 72-D must test the gap gate with hi_clipped_frac < 0.25 (eig={}, clip={})",
+        promoted_tri.max_raw_gen_eig,
+        promoted_tri.hi_clipped_frac
+    );
+    assert!(
+        promoted_tri.top_pencil_interior_gap >= 0.80 && promoted_tri.has_severe_pencil_mismatch(),
+        "trimodal 72-D draws must trip has_severe_pencil_mismatch via interior valley gap (eta2={}, gap={})",
+        promoted_tri.top_pencil_bimodal_eta2,
+        promoted_tri.top_pencil_interior_gap
+    );
+    let (m_tri, alpha_tri) = fit_metric_from_pooled_histories(
+        &pos_tri, &grad_tri, &diag_tri, true, 160, None, None, None, &damping,
+    );
+    assert!(
+        !m_tri.has_dense() && alpha_tri.is_none(),
+        "trimodal 72-D pooled draws must defer cleanly to BdLr instead of dense"
     );
 
     // 3. Cross-chain log-density disagreement (`window_lp_rhat > 1.25` at d = 40):

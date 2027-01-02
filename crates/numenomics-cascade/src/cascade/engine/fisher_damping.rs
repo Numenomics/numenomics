@@ -75,6 +75,26 @@ pub const DEFAULT_MIN_SHRINKAGE_ALPHA: f64 = 1e-4;
 /// reference path across all low/medium-D targets.
 const FAER_FISHER_MIN_DIM: usize = 64;
 
+/// Generalized-eigenvalue threshold above which the Fisher pencil `(F, B)` is inspected
+/// for 1D multimodal separation along the top offending eigenvectors.
+const PENCIL_MAX_GEN_EIG_THRESH: f64 = 512.0;
+
+/// Fraction of upper-clipped generalized eigenvalues above which the Fisher pencil is
+/// unconditionally treated as severely mismatched (`>= 25%` of dimensions saturated).
+const PENCIL_HI_CLIPPED_FRAC_THRESH: f64 = 0.25;
+
+/// Otsu 1D 2-means between-class variance ratio (`η²`) threshold separating multimodal
+/// projections (`>= 0.85`) from unimodal Gaussian (`≈ 0.64`) or uniform (`≈ 0.75`) ridges.
+const PENCIL_BIMODAL_ETA2_THRESH: f64 = 0.85;
+
+/// Interior standardized valley gap (`Δ_gap`) threshold catching separated `>= 3`-mode
+/// mixtures where 2-means `η²` can remain below `0.85`.
+const PENCIL_INTERIOR_GAP_THRESH: f64 = 0.80;
+
+/// Maximum number of top offending pencil eigenvectors (`λ_i > 512`) projected for the
+/// 1D multimodality gate.
+const PENCIL_MAX_OFFENDING_EIGVECS: usize = 4;
+
 /// Configuration for certified statistical Fisher shrinkage & generalized-eigenvalue
 /// spectral damping (`Cascade.Metrics.FisherDamping`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -252,20 +272,190 @@ pub struct PromotedFisherMetric {
     pub max_raw_gen_eig: f64,
     /// Fraction of raw generalized eigenvalues whose powered value `λ_i^γ` exceeded `hi`.
     pub hi_clipped_frac: f64,
+    /// Maximum Otsu 1D 2-means between-class variance ratio `η² ∈ [0, 1]` across whitened
+    /// position projections onto the top offending pencil eigenvectors (`λ_i > 512`), or `0.0`
+    /// when no eigenvalue exceeded `512` (or when fitted from gradients alone).
+    pub top_pencil_bimodal_eta2: f64,
+    /// Maximum interior standardized valley gap `max_k (z_(k) - z_(k-1)) / sd(z)` (trimmed to
+    /// `[5%, 95%]`) across the top offending pencil eigenvectors (`λ_i > 512`), or `0.0` when
+    /// no eigenvalue exceeded `512` (or when fitted from gradients alone).
+    pub top_pencil_interior_gap: f64,
 }
 
 impl PromotedFisherMetric {
-    /// Returns `true` when the dense Fisher pencil `(F, B)` shows severe bimodal or
-    /// nonlinear curvature mismatch (`Cov(q)` and `Cov(g)^{-1}` disagreeing by orders of
-    /// magnitude and saturating the upper spectral clamp `hi`). For any unimodal affine
-    /// Gaussian (regardless of condition number), `F ≈ B` so all `λ_i ≈ 1` and this is `false`.
+    /// Returns `true` when the dense Fisher pencil `(F, B)` shows severe multimodal or
+    /// pervasive curvature mismatch:
+    /// - any non-finite diagnostic (fail-closed),
+    /// - pervasive upper spectral saturation (`hi_clipped_frac >= 0.25`), or
+    /// - an extreme generalized eigenvalue (`max_raw_gen_eig > 512.0`) whose top offending
+    ///   pencil eigenvector projection exhibits genuine 1D multimodality (Otsu 2-means
+    ///   `top_pencil_bimodal_eta2 >= 0.85` or interior standardized valley gap
+    ///   `top_pencil_interior_gap >= 0.80`).
+    ///
+    /// Strictly unimodal curved ridges with a handful of stiff nonlinear coupling directions
+    /// (`hi_clipped_frac < 0.25`, unimodal projections with `η² < 0.75` and small interior
+    /// gaps) return `false` so dense Fisher damping stays active instead of downgrading to `BdLr`.
     #[must_use]
     pub fn has_severe_pencil_mismatch(&self) -> bool {
         !self.max_raw_gen_eig.is_finite()
             || !self.hi_clipped_frac.is_finite()
-            || self.max_raw_gen_eig > 512.0
-            || self.hi_clipped_frac >= 0.25
+            || !self.top_pencil_bimodal_eta2.is_finite()
+            || !self.top_pencil_interior_gap.is_finite()
+            || self.hi_clipped_frac >= PENCIL_HI_CLIPPED_FRAC_THRESH
+            || (self.max_raw_gen_eig > PENCIL_MAX_GEN_EIG_THRESH
+                && (self.top_pencil_bimodal_eta2 >= PENCIL_BIMODAL_ETA2_THRESH
+                    || self.top_pencil_interior_gap >= PENCIL_INTERIOR_GAP_THRESH))
     }
+}
+
+/// Compute exact Otsu 1D 2-means between-class variance ratio `η² ∈ [0, 1]` and interior
+/// standardized valley gap `Δ_gap = max_k (z_(k) - z_(k-1)) / sd(z)` over trimmed split
+/// indices `k ∈ [ceil(0.05 n).max(2), floor(0.95 n).min(n - 2)]`.
+///
+/// Sorts and normalizes `zs` in place in `O(n log n)` with zero heap allocations and zero
+/// `unsafe`. Both statistics are strictly affine-invariant (`z ↦ a z + b`, `a > 0`):
+/// - Returns `(f64::NAN, f64::NAN)` if any entry is non-finite (fail-closed in
+///   [`PromotedFisherMetric::has_severe_pencil_mismatch`]).
+/// - Returns `(0.0, 0.0)` for insufficient samples (`n < 20`) or zero-variance inputs.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss
+)]
+pub(crate) fn pencil_1d_multimodality(zs: &mut [f64]) -> (f64, f64) {
+    if !simd::all_finite(zs) {
+        return (f64::NAN, f64::NAN);
+    }
+    let n = zs.len();
+    if n < 20 {
+        return (0.0, 0.0);
+    }
+
+    zs.sort_by(f64::total_cmp);
+
+    // Affine-normalize into `[-1, 1]` using midpoint and half-span so mean/variance stay
+    // immune to overflow and underflow across the full finite `f64` range.
+    let z_min = zs[0];
+    let z_max = zs[n - 1];
+    let mid = 0.5 * z_min + 0.5 * z_max;
+    let half_span = 0.5 * z_max - 0.5 * z_min;
+    if !mid.is_finite() || !half_span.is_finite() {
+        return (f64::NAN, f64::NAN);
+    }
+    if half_span <= 0.0 {
+        return (0.0, 0.0);
+    }
+    for z in zs.iter_mut() {
+        *z = (*z - mid) / half_span;
+    }
+
+    let n_f = n as f64;
+    let mean: f64 = zs.iter().sum::<f64>() / n_f;
+    let mut ss = 0.0_f64;
+    let mut total_centered = 0.0_f64;
+    for z in zs.iter_mut() {
+        *z -= mean;
+        total_centered += *z;
+        ss += *z * *z;
+    }
+    let var = ss / n_f;
+    if !var.is_finite() {
+        return (f64::NAN, f64::NAN);
+    }
+    if var <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let sd = var.sqrt();
+
+    let k_min = ((0.05 * n_f).ceil() as usize).max(2);
+    let k_max = ((0.95 * n_f).floor() as usize).min(n - 2);
+    if k_min > k_max {
+        return (0.0, 0.0);
+    }
+
+    let mut sum_left = 0.0_f64;
+    let mut best_eta2 = 0.0_f64;
+    let mut best_gap = 0.0_f64;
+    for k in 1..=k_max {
+        sum_left += zs[k - 1];
+        if k < k_min {
+            continue;
+        }
+        let k_f = k as f64;
+        let rem_f = (n - k) as f64;
+        let p = k_f / n_f;
+        let mu_l = sum_left / k_f;
+        let mu_r = (total_centered - sum_left) / rem_f;
+        let diff = mu_r - mu_l;
+        let eta2 = (p * (1.0 - p) * diff * diff) / var;
+        if eta2.is_finite() && eta2 > best_eta2 {
+            best_eta2 = eta2;
+        }
+        let gap = (zs[k] - zs[k - 1]) / sd;
+        if gap.is_finite() && gap > best_gap {
+            best_gap = gap;
+        }
+    }
+
+    (best_eta2.min(1.0), best_gap)
+}
+
+/// Project whitened position draws `u_flat` (`n x dim`, row-major) onto the top
+/// `<= PENCIL_MAX_OFFENDING_EIGVECS` offending Fisher-pencil eigenvectors (`λ_k > 512`)
+/// and return the maximum `(Otsu η², interior standardized gap)` across them.
+///
+/// Because `l_prec` (`L_u`) is the lower-triangular Cholesky factor of the whitened
+/// position precision `B_u = C_u⁻¹ = L_u L_uᵀ`, whitened position coordinates are
+/// `y_t = L_uᵀ u_t` (`Cov(y) = I`), and the Fisher pencil in `y`-space is
+/// `A = L_u⁻¹ F_v L_u⁻ᵀ = Q diag(λ) Qᵀ`. The projection of draw `t` onto unit pencil
+/// eigenvector `v_k` (column `k` of `Q`) is therefore
+/// `z_t = v_kᵀ y_t = v_kᵀ (L_uᵀ u_t) = (L_u v_k)ᵀ u_t`.
+fn top_pencil_multimodality(
+    raw_gen_eigs: &[f64],
+    q: &[f64],
+    l_prec: &[f64],
+    u_flat: &[f64],
+    n: usize,
+    dim: usize,
+) -> (f64, f64) {
+    let mut offending: Vec<(usize, f64)> = raw_gen_eigs
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(_, lam)| lam > PENCIL_MAX_GEN_EIG_THRESH)
+        .collect();
+    if offending.is_empty() {
+        return (0.0, 0.0);
+    }
+    offending.sort_by(|a, b| b.1.total_cmp(&a.1));
+    offending.truncate(PENCIL_MAX_OFFENDING_EIGVECS);
+
+    let mut w = vec![0.0_f64; dim];
+    let mut zs = vec![0.0_f64; n];
+    let mut max_eta2 = 0.0_f64;
+    let mut max_gap = 0.0_f64;
+
+    for &(col, _) in &offending {
+        for i in 0..dim {
+            let row = &l_prec[i * dim..=i * dim + i];
+            let mut acc = 0.0_f64;
+            for (j, &lij) in row.iter().enumerate() {
+                acc += lij * q[j * dim + col];
+            }
+            w[i] = acc;
+        }
+        for (t, u_row) in u_flat.chunks_exact(dim).enumerate() {
+            zs[t] = simd::dot(&w, u_row);
+        }
+        let (eta2, gap) = pencil_1d_multimodality(&mut zs);
+        if !eta2.is_finite() || !gap.is_finite() {
+            return (f64::NAN, f64::NAN);
+        }
+        max_eta2 = max_eta2.max(eta2);
+        max_gap = max_gap.max(gap);
+    }
+
+    (max_eta2, max_gap)
 }
 
 /// Result of executing [`run_capped_warmup_schedule`] (mirrors `WarmupResult` in Lean).
@@ -843,7 +1033,8 @@ fn gram_cct(c: &[f64], dim: usize) -> Vec<f64> {
 }
 
 /// Shared implementation of [`generalized_damped_metric`] with optional `precision` Gram skip
-/// (used by [`fit_whitened_fisher_damped_metric`], which only consumes `inv_mass` and `damped_eigs`).
+/// (used by [`fit_whitened_fisher_damped_metric`], which only consumes `inv_mass`, `damped_eigs`,
+/// and — only when `max_raw_gen_eig > 512` — the pencil eigenvectors `Q`).
 #[allow(clippy::too_many_lines)]
 fn generalized_damped_metric_impl(
     base_chol_l: &[f64],
@@ -853,7 +1044,7 @@ fn generalized_damped_metric_impl(
     hi: f64,
     gamma: f64,
     compute_precision: bool,
-) -> Option<GeneralizedDampedMetric> {
+) -> Option<(GeneralizedDampedMetric, Vec<f64>)> {
     if dim == 0
         || base_chol_l.len() != dim * dim
         || fisher.len() != dim * dim
@@ -1017,15 +1208,18 @@ fn generalized_damped_metric_impl(
         return None;
     }
 
-    Some(GeneralizedDampedMetric {
-        dim,
-        precision,
-        inv_mass,
-        raw_gen_eigs,
-        damped_eigs,
-        log_det_base,
-        log_det_precision: log_det_base + log_det_damped,
-    })
+    Some((
+        GeneralizedDampedMetric {
+            dim,
+            precision,
+            inv_mass,
+            raw_gen_eigs,
+            damped_eigs,
+            log_det_base,
+            log_det_precision: log_det_base + log_det_damped,
+        },
+        q,
+    ))
 }
 
 /// Compute the pulled-back generalized-eigenvalue spectrally damped precision metric
@@ -1051,6 +1245,7 @@ pub fn generalized_damped_metric(
     gamma: f64,
 ) -> Option<GeneralizedDampedMetric> {
     generalized_damped_metric_impl(base_chol_l, fisher, dim, lo, hi, gamma, true)
+        .map(|(damped, _)| damped)
 }
 
 /// Extract the row-major lower-triangular Cholesky factor `L` of the base SPD precision
@@ -1210,6 +1405,8 @@ pub fn promote_metric_with_fisher_damping(
         max_damped_eig: max_eig,
         max_raw_gen_eig,
         hi_clipped_frac,
+        top_pencil_bimodal_eta2: 0.0,
+        top_pencil_interior_gap: 0.0,
     })
 }
 
@@ -1373,7 +1570,7 @@ pub fn fit_whitened_fisher_damped_metric(
         }
     }
 
-    let damped = generalized_damped_metric_impl(
+    let (damped, q_pencil) = generalized_damped_metric_impl(
         &b_u,
         &shrunk_v.matrix,
         dim,
@@ -1422,6 +1619,16 @@ pub fn fit_whitened_fisher_damped_metric(
     #[allow(clippy::cast_precision_loss)]
     let hi_clipped_frac = hi_clipped as f64 / (dim as f64);
 
+    // Zero-overhead gate on normal targets: only project onto top offending pencil
+    // eigenvectors when `max_raw_gen_eig > 512.0` to separate genuine multimodal clusters
+    // from strictly unimodal curved ridges.
+    let (top_pencil_bimodal_eta2, top_pencil_interior_gap) =
+        if max_raw_gen_eig > PENCIL_MAX_GEN_EIG_THRESH {
+            top_pencil_multimodality(&damped.raw_gen_eigs, &q_pencil, &b_u, &u_flat, n, dim)
+        } else {
+            (0.0, 0.0)
+        };
+
     Some(PromotedFisherMetric {
         metric,
         shrinkage_alpha: shrunk_v.alpha,
@@ -1430,6 +1637,8 @@ pub fn fit_whitened_fisher_damped_metric(
         max_damped_eig: max_eig,
         max_raw_gen_eig,
         hi_clipped_frac,
+        top_pencil_bimodal_eta2,
+        top_pencil_interior_gap,
     })
 }
 
@@ -2347,5 +2556,186 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn pencil_1d_multimodality_separates_unimodal_heavy_tails_from_bimodal_and_trimodal() {
+        let mut rng = sampling::stream(0x0750_0001, PhaseDomain::Pilot, 0, StreamTag::Proposal, 1);
+        let n = 600_usize;
+
+        // 1. Standard Gaussian: theoretical Otsu η² = 2/π ≈ 0.6366, small gap -> unimodal.
+        let mut gauss: Vec<f64> = (0..n).map(|_| rng.normal_f64()).collect();
+        let (eta_g, gap_g) = pencil_1d_multimodality(&mut gauss);
+        assert!(
+            (0.55..0.72).contains(&eta_g) && gap_g < 0.35,
+            "Gaussian must stay unimodal (eta2={eta_g:.4}, gap={gap_g:.4})"
+        );
+
+        // 2. Uniform(0, 1): theoretical Otsu η² = 3/4 = 0.75, tiny gap -> unimodal.
+        let mut unif: Vec<f64> = (0..n).map(|_| rng.uniform_f64()).collect();
+        let (eta_u, gap_u) = pencil_1d_multimodality(&mut unif);
+        assert!(
+            (0.68..0.80).contains(&eta_u) && gap_u < 0.20,
+            "Uniform must stay below 0.85/0.80 gate (eta2={eta_u:.4}, gap={gap_u:.4})"
+        );
+
+        // 3. Heavy-tailed Student-t(df=3) and skewed LogNormal(0, 1) + extreme single outlier
+        //    in the outer 5% tail: MUST NOT trigger false-positive multimodality.
+        let mut stud_t3: Vec<f64> = (0..n)
+            .map(|_| {
+                let z = rng.normal_f64();
+                let chi3 = (0..3).map(|_| rng.normal_f64().powi(2)).sum::<f64>();
+                z / (chi3 / 3.0).sqrt()
+            })
+            .collect();
+        stud_t3[0] = 500.0; // extreme single-draw 99.8th percentile outlier
+        let (eta_t3, gap_t3) = pencil_1d_multimodality(&mut stud_t3);
+        assert!(
+            eta_t3 < PENCIL_BIMODAL_ETA2_THRESH && gap_t3 < PENCIL_INTERIOR_GAP_THRESH,
+            "StudentT(3) + outlier must NOT trigger (eta2={eta_t3:.4}, gap={gap_t3:.4})"
+        );
+
+        let mut lognorm: Vec<f64> = (0..n).map(|_| rng.normal_f64().exp()).collect();
+        let (eta_ln, gap_ln) = pencil_1d_multimodality(&mut lognorm);
+        assert!(
+            eta_ln < PENCIL_BIMODAL_ETA2_THRESH && gap_ln < PENCIL_INTERIOR_GAP_THRESH,
+            "LogNormal(0, 1) must NOT trigger (eta2={eta_ln:.4}, gap={gap_ln:.4})"
+        );
+
+        // 4. 6σ symmetric bimodal: N(-3, 1) + N(+3, 1) -> theoretical η² = 9/10 = 0.90 >= 0.85.
+        let mut bi6: Vec<f64> = (0..n)
+            .map(|t| (if t < n / 2 { -3.0 } else { 3.0 }) + rng.normal_f64())
+            .collect();
+        let (eta_bi6, _) = pencil_1d_multimodality(&mut bi6);
+        assert!(
+            eta_bi6 >= PENCIL_BIMODAL_ETA2_THRESH,
+            "6σ bimodal must trip Otsu η² >= 0.85 (got {eta_bi6:.4})"
+        );
+
+        // 5. 10σ asymmetric 10/90 bimodal: 90% N(0, 1) + 10% N(10, 1) -> triggered.
+        let n_minor = n / 10;
+        let mut bi10_asym: Vec<f64> = (0..n)
+            .map(|t| (if t < n_minor { 10.0 } else { 0.0 }) + rng.normal_f64())
+            .collect();
+        let (eta_asym, gap_asym) = pencil_1d_multimodality(&mut bi10_asym);
+        assert!(
+            eta_asym >= PENCIL_BIMODAL_ETA2_THRESH || gap_asym >= PENCIL_INTERIOR_GAP_THRESH,
+            "10σ 10/90 bimodal must trigger (eta2={eta_asym:.4}, gap={gap_asym:.4})"
+        );
+
+        // 6. Symmetric 3-mode mixture (separated enough for λ > 512): 2-means η² sits near
+        //    0.75 < 0.85, while interior valley gap Δ_gap ≈ 1.15 >= 0.80 catches it cleanly!
+        let mut tri: Vec<f64> = (0..n)
+            .map(|t| {
+                let mu = match t % 3 {
+                    0 => -3.0,
+                    1 => 0.0,
+                    _ => 3.0,
+                };
+                mu + 0.05 * rng.normal_f64()
+            })
+            .collect();
+        let (eta_tri, gap_tri) = pencil_1d_multimodality(&mut tri);
+        assert!(
+            eta_tri < PENCIL_BIMODAL_ETA2_THRESH && gap_tri >= PENCIL_INTERIOR_GAP_THRESH,
+            "symmetric 3-mode must be caught by interior valley gap (eta2={eta_tri:.4}, gap={gap_tri:.4})"
+        );
+
+        // 7. Affine invariance + extreme magnitude safety (no overflow/underflow).
+        let mut bi_big: Vec<f64> = (0..n)
+            .map(|t| {
+                let base = (if t < n / 2 { -3.0 } else { 3.0 }) + 0.1 * rng.normal_f64();
+                1e200 * base + 5e200
+            })
+            .collect();
+        let (eta_big, gap_big) = pencil_1d_multimodality(&mut bi_big);
+        assert!(
+            eta_big.is_finite()
+                && eta_big > 0.99
+                && gap_big.is_finite()
+                && gap_big >= PENCIL_INTERIOR_GAP_THRESH,
+            "1e200 scaled bimodal must remain finite and accurate (eta2={eta_big}, gap={gap_big})"
+        );
+
+        // 8. Constant, small-n, and non-finite inputs: zero panic, fail-closed on non-finite.
+        assert_eq!(pencil_1d_multimodality(&mut []), (0.0, 0.0));
+        assert_eq!(pencil_1d_multimodality(&mut [1.0]), (0.0, 0.0));
+        let mut small = [0.0; 19];
+        for (i, v) in small.iter_mut().enumerate() {
+            *v = if i < 10 { -10.0 } else { 10.0 };
+        }
+        assert_eq!(pencil_1d_multimodality(&mut small), (0.0, 0.0));
+        let mut constant = [42.0; 64];
+        assert_eq!(pencil_1d_multimodality(&mut constant), (0.0, 0.0));
+
+        let mut with_nan = [1.0; 64];
+        with_nan[7] = f64::NAN;
+        let (e_nan, g_nan) = pencil_1d_multimodality(&mut with_nan);
+        assert!(e_nan.is_nan() && g_nan.is_nan());
+
+        let mut with_inf = [1.0; 64];
+        with_inf[3] = f64::INFINITY;
+        let (e_inf, g_inf) = pencil_1d_multimodality(&mut with_inf);
+        assert!(e_inf.is_nan() && g_inf.is_nan());
+    }
+
+    #[test]
+    fn whitened_pencil_projection_recovers_sheared_bimodal_direction() {
+        // Regression guarding the exact precision-Cholesky duality `w = L_u v_k`:
+        // Under strong shear `u_0 = tilde_u_0 + 20 * tilde_u_1`, `u_1 = tilde_u_1`, where
+        // `tilde_u_0` is bimodal (`±3`, `σ = 0.05`) and `tilde_u_1 ~ N(0, 1)`, the wrong
+        // back-solve `L_u^{-T} v_k` projects onto `u_0` (swamped by `20 * tilde_u_1`, η² ≈ 0.61),
+        // whereas `w = L_u v_k` projects onto `tilde_u_0 = u_0 - 20 u_1` (η² > 0.99)!
+        let mut rng = sampling::stream(0x0750_0002, PhaseDomain::Pilot, 1, StreamTag::Proposal, 2);
+        let dim = 8_usize;
+        let n = 400_usize;
+        let sigma = 0.05_f64;
+        let inv_var = (sigma * sigma).recip();
+        let shear = 20.0_f64;
+        let mut pos = Vec::with_capacity(n);
+        let mut grad = Vec::with_capacity(n);
+        for t in 0..n {
+            let mu = if t < n / 2 { -3.0 } else { 3.0 };
+            let dx0 = sigma * rng.normal_f64();
+            let tu0 = mu + dx0;
+            let tu1 = rng.normal_f64();
+            let mut q = vec![0.0_f64; dim];
+            let mut g = vec![0.0_f64; dim];
+            q[0] = tu0 + shear * tu1;
+            q[1] = tu1;
+            let tv0 = -dx0 * inv_var;
+            let tv1 = -tu1;
+            g[0] = tv0;
+            g[1] = -shear * tv0 + tv1;
+            for j in 2..dim {
+                let z = rng.normal_f64();
+                q[j] = z;
+                g[j] = -z;
+            }
+            pos.push(q);
+            grad.push(g);
+        }
+        let diag = vec![1.0_f64; dim];
+        let cfg = FisherDampingConfig::default();
+        let promoted = fit_whitened_fisher_damped_metric(&pos, &grad, &diag, &cfg, 100)
+            .expect("sheared bimodal fit succeeds");
+        assert!(
+            promoted.max_raw_gen_eig > PENCIL_MAX_GEN_EIG_THRESH,
+            "expected max_raw_gen_eig > 512, got {}",
+            promoted.max_raw_gen_eig
+        );
+        assert!(
+            promoted.hi_clipped_frac < PENCIL_HI_CLIPPED_FRAC_THRESH,
+            "setup precondition: only 1/8 eigenvalues clipped (got {})",
+            promoted.hi_clipped_frac
+        );
+        assert!(
+            promoted.top_pencil_bimodal_eta2 > 0.99,
+            "w = L_u v_k must recover sheared bimodal direction (got eta2={}, gap={})",
+            promoted.top_pencil_bimodal_eta2,
+            promoted.top_pencil_interior_gap
+        );
+        assert!(promoted.has_severe_pencil_mismatch());
     }
 }
