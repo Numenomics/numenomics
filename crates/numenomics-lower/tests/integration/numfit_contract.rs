@@ -105,25 +105,7 @@ fn config() -> SampleConfig {
 }
 
 fn fit(source: &str, data: &BoundData) -> (Model, NumFit, Vec<String>) {
-    let model = compile_source(source, &ModuleRegistry::new(), None).expect("compile");
-    let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
-    let hash = plan.model_hash.to_hex();
-    let posterior = ReducedPosterior::bind(plan, data).expect("bind");
-    let cfg = config();
-    let mut out = sample_posterior(&posterior, &cfg, &model.name).expect("sample");
-    let warnings = attach_emits(&model, data, &cfg, &mut out).expect("emits");
-    let fit = NumFit::from_sample_result(
-        &model.name,
-        &hash,
-        source,
-        data.dim_sizes.clone(),
-        String::new(),
-        0,
-        &cfg,
-        &out,
-    )
-    .expect("NumFit");
-    (model, fit, warnings)
+    super::common::fit_model_with_emits(source, data, &config())
 }
 
 fn column(fit: &NumFit, name: &str) -> Vec<f64> {

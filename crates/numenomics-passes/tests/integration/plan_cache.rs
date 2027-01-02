@@ -1,10 +1,11 @@
 //! [`PlanCache`]: hits, eviction order, and what must not share an entry.
 
+use super::common::parse_default_model as model;
 use numenomics_model::{
     Atom, DecisionStatus, ExprKind, Literal, Model, SourceSpan, Stage, Ty, VarKind,
 };
 use numenomics_passes::{CompileOptions, PassError, PlanCache, compile_plan};
-use numenomics_syntax::{ModuleRegistry, compile_source, format_source};
+use numenomics_syntax::format_source;
 use std::sync::Arc;
 
 const SCHOOLS: &str = r"model schools[School](y: real[School]) {
@@ -17,10 +18,6 @@ const SCHOOLS: &str = r"model schools[School](y: real[School]) {
     emit school_mean = alpha
 }
 ";
-
-fn model(src: &str) -> Model {
-    compile_source(src, &ModuleRegistry::new(), None).expect("compile source")
-}
 
 fn prior_model(name: &str) -> Model {
     model(&format!(

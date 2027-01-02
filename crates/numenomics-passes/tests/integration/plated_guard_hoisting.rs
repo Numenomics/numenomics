@@ -2,64 +2,16 @@
 //! per-element `CondBranch` support guards on plated non-Normal/Bernoulli families) and
 //! `Stage::Data` `ArrayMap` constant folding in `ProgramBuilder::call`.
 
-use std::collections::BTreeMap;
-
-use numenomics_model::{Model, Outcome, Posterior};
+use super::common::{fd_grad, ref_unconstrained_lp_checked as ref_unconstrained_lp};
+use numenomics_model::{Model, Outcome};
 use numenomics_passes::{
     BoundData, CompileOptions, ReducedPosterior, ReducedScratch, compile_plan,
 };
-use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
+use numenomics_ref::DataEnv;
 use numenomics_syntax::{ModuleRegistry, compile_source};
 
 fn compile_and_bind(src: &str, name: &str, bound: &BoundData) -> (Model, ReducedPosterior) {
-    let reg = ModuleRegistry::new();
-    let model = compile_source(src, &reg, Some(name)).expect("compile");
-    let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
-    let post = ReducedPosterior::bind(plan, bound).expect("bind");
-    (model, post)
-}
-
-fn ref_unconstrained_lp(
-    model: &Model,
-    post: &ReducedPosterior,
-    data: &DataEnv,
-    q: &[f64],
-) -> Outcome {
-    let Ok((_, jac)) = post.forward_transform(q) else {
-        return Outcome::OutsideSupport;
-    };
-    let Ok(draw) = post.reconstruct(q, 0) else {
-        return Outcome::OutsideSupport;
-    };
-    let param_env = ParamEnv {
-        reals: draw.values,
-        discrete: BTreeMap::new(),
-    };
-    let interp = RefInterpreter::new(model);
-    match interp.eval_log_density(data, &param_env) {
-        Outcome::Finite(lp) => Outcome::Finite(lp + jac),
-        other => other,
-    }
-}
-
-fn fd_grad(post: &ReducedPosterior, q: &[f64], h: f64) -> Vec<f64> {
-    let mut scratch = ReducedScratch::default();
-    let mut dummy = vec![0.0; q.len()];
-    let mut out = vec![0.0; q.len()];
-    let mut qp = q.to_vec();
-    for i in 0..q.len() {
-        qp[i] = q[i] + h;
-        let Outcome::Finite(plus) = post.eval_value_grad(&qp, &mut dummy, &mut scratch) else {
-            panic!("plus eval failed at coord {i}");
-        };
-        qp[i] = q[i] - h;
-        let Outcome::Finite(minus) = post.eval_value_grad(&qp, &mut dummy, &mut scratch) else {
-            panic!("minus eval failed at coord {i}");
-        };
-        qp[i] = q[i];
-        out[i] = (plus - minus) / (2.0 * h);
-    }
-    out
+    super::common::compile_and_bind(src, Some(name), bound)
 }
 
 fn assert_full_parity(

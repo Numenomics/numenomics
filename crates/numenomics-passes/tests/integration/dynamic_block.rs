@@ -99,46 +99,7 @@ model gdsem_heteroscedastic[G1, G2, Obs](
 }
 ";
 
-fn assert_fd_grad_parity(post: &ReducedPosterior, q: &[f64], tol: f64, label: &str) {
-    let d = q.len();
-    let mut eval = post.evaluator();
-    let mut grad = vec![0.0; d];
-    let Outcome::Finite(lp0) = eval.value_grad(q, &mut grad) else {
-        panic!("{label}: expected finite value_grad at {q:?}");
-    };
-    assert!(lp0.is_finite(), "{label}: non-finite lp {lp0}");
-
-    // 4-point Richardson central difference (`O(h^4)` truncation error) for `< 1e-10` verification.
-    let base_eps = 1e-4_f64;
-    let mut q_probe = q.to_vec();
-    let mut g_tmp = vec![0.0; d];
-    for j in 0..d {
-        // Scale step slightly when `|q[j]| >> 1` so `q[j] + h` does not lose precision to ULP(q[j]).
-        let eps = base_eps * (1.0 + 1e-4 * q[j].abs());
-        let mut eval_at = |x_val: f64| -> f64 {
-            q_probe[j] = x_val;
-            let Outcome::Finite(lp) = eval.value_grad(&q_probe, &mut g_tmp) else {
-                panic!("{label}: non-finite probe at coord {j} x={x_val}");
-            };
-            q_probe[j] = q[j];
-            lp
-        };
-        let xp1 = q[j] + eps;
-        let h = xp1 - q[j];
-        let fm2 = eval_at(q[j] - 2.0 * h);
-        let fm1 = eval_at(q[j] - h);
-        let fp1 = eval_at(q[j] + h);
-        let fp2 = eval_at(q[j] + 2.0 * h);
-        let fd = (fm2 - 8.0 * fm1 + 8.0 * fp1 - fp2) / (12.0 * h);
-        let err = (grad[j] - fd).abs();
-        let scale = 1.0 + fd.abs();
-        assert!(
-            err < tol * scale,
-            "{label}: grad[{j}] mismatch: analytic={} fd={fd} err={err:.3e} (tol={tol:.1e})",
-            grad[j]
-        );
-    }
-}
+use super::common::assert_fd_grad_parity;
 
 #[test]
 fn dynamic_block_r2d2m2_multilevel_exact_log_z_takahashi_grad_and_reconstruction() {

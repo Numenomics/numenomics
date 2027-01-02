@@ -50,45 +50,10 @@ model hmm_shared[seq Time, State](y: real[Time]) {
 }
 ";
 
-fn assert_close(actual: f64, expected: f64, tol: f64, label: &str) {
-    assert!(
-        (actual - expected).abs() <= tol,
-        "{label}: actual={actual:.12}, expected={expected:.12}, diff={:.3e} > tol={tol:.1e}",
-        (actual - expected).abs()
-    );
-}
+use super::common::assert_close;
 
 fn check_central_fd_gradients(posterior: &ReducedPosterior, q: &[f64], eps: f64, tol: f64) {
-    let dim = q.len();
-    let mut grad_analytic = vec![0.0_f64; dim];
-    let mut eval = posterior.evaluator();
-    let _val = eval
-        .value_grad(q, &mut grad_analytic)
-        .as_finite()
-        .expect("finite logp");
-
-    let mut dummy_grad = vec![0.0_f64; dim];
-    for coord in 0..dim {
-        let mut q_plus = q.to_vec();
-        let mut q_minus = q.to_vec();
-        q_plus[coord] += eps;
-        q_minus[coord] -= eps;
-        let lp_plus = eval
-            .value_grad(&q_plus, &mut dummy_grad)
-            .as_finite()
-            .expect("finite lp+");
-        let lp_minus = eval
-            .value_grad(&q_minus, &mut dummy_grad)
-            .as_finite()
-            .expect("finite lp-");
-        let grad_fd = (lp_plus - lp_minus) / (2.0 * eps);
-        assert_close(
-            grad_analytic[coord],
-            grad_fd,
-            tol,
-            &format!("analytic vs central FD grad[{coord}]"),
-        );
-    }
+    super::common::check_central_fd_gradients(posterior, q, eps, tol, false);
 }
 
 #[test]

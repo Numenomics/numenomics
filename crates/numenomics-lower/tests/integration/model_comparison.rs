@@ -9,8 +9,7 @@ use numenomics_lower::{
     DEFAULT_POWER_SCALE_ALPHA, NumFit, SampleConfig, compute_loo, loo_compare,
     power_scale_sensitivity, stacking_weights,
 };
-use numenomics_passes::{BoundData, CompileOptions, ReducedPosterior, compile_plan};
-use numenomics_syntax::{ModuleRegistry, compile_source, format_source};
+use numenomics_passes::BoundData;
 
 const SCHOOLS_NUM: &str = r"module demo.schools
 
@@ -53,34 +52,7 @@ const WEAK_NORMAL_NUM: &str = r"model weak_normal[Obs](y: real[Obs]) {
 ";
 
 fn fit_model(source: &str, model_name: &str, bound: &BoundData, cfg: &SampleConfig) -> NumFit {
-    let model = compile_source(source, &ModuleRegistry::new(), Some(model_name))
-        .expect("compile model source");
-    let canonical = format_source(source).expect("format model source");
-    let plan = compile_plan(&model, CompileOptions::default()).expect("compile plan");
-    let model_hash = plan.model_hash.to_hex();
-    let explain_text = plan.explain(&bound.dim_sizes);
-    let n_certs = plan.eliminations.len();
-    let posterior = ReducedPosterior::bind(plan, bound).expect("bind posterior");
-    let output = sample_posterior_checked(&posterior, cfg, model_name);
-    NumFit::from_sample_result(
-        model_name,
-        model_hash,
-        canonical,
-        bound.dim_sizes.clone(),
-        explain_text,
-        n_certs,
-        cfg,
-        &output,
-    )
-    .expect("build NumFit")
-}
-
-fn sample_posterior_checked(
-    posterior: &ReducedPosterior,
-    cfg: &SampleConfig,
-    model_name: &str,
-) -> numenomics_lower::SampleOutput {
-    numenomics_lower::sample_posterior(posterior, cfg, model_name).expect("sample posterior")
+    super::common::fit_model(source, Some(model_name), bound, cfg)
 }
 
 #[test]

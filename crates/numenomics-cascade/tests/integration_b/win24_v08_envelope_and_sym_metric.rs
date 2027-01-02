@@ -17,8 +17,6 @@ use numenomics_cascade::cascade::engine::{
 };
 use numenomics_cascade::target::Target;
 use numenomics_core::rng::{PhaseDomain, Substream};
-use numenomics_diag::ess::bulk_tail_ess;
-use numenomics_diag::rhat::rank_split_rhat;
 use numenomics_kernels::v08_envelope::{
     v06_cond_gauss_affordable, v06_row_exact_hessian_affordable,
 };
@@ -82,6 +80,8 @@ fn make_ar1_gaussian(d: usize, rho: f64, shift: f64) -> impl Target {
         lp
     })
 }
+
+use super::common::min_bulk_ess_and_max_rhat as summarize_chains;
 
 /// Standard Neal's funnel: `v ~ N(0, 3^2)`, `x_i | v ~ N(0, exp(v))` for `i = 1..d-1`.
 fn make_neals_funnel(d: usize) -> impl Target {
@@ -216,31 +216,6 @@ fn make_illcond_tanh_bnn(
         }
         lp
     })
-}
-
-fn summarize_chains(chains: &[Vec<Vec<f64>>]) -> (f64, f64) {
-    if chains.is_empty() || chains[0].is_empty() {
-        return (0.0, f64::NAN);
-    }
-    let d = chains[0][0].len();
-    let mut min_ess = f64::INFINITY;
-    let mut max_rhat = 0.0_f64;
-    for j in 0..d {
-        let per_chain: Vec<Vec<f64>> = chains
-            .iter()
-            .map(|c| c.iter().map(|draw| draw[j]).collect())
-            .collect();
-        let refs: Vec<&[f64]> = per_chain.iter().map(Vec::as_slice).collect();
-        let e = bulk_tail_ess(&refs).ess_bulk;
-        let r = rank_split_rhat(&refs).value;
-        if e.is_finite() {
-            min_ess = min_ess.min(e);
-        }
-        if r.is_finite() {
-            max_rhat = max_rhat.max(r);
-        }
-    }
-    (min_ess, max_rhat)
 }
 
 /// Non-Gaussian / curved target at `D = 300` must NEVER falsely trigger `constant_hessian`

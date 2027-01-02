@@ -4,21 +4,17 @@
 //! the `.mir` is `stanc 2.40 --debug-mir` of the `.stan`, re-wrapped to shorten it. Stan MIR
 //! lifts `a / b` as a bare quotient, native lowering adds domain guards around it.
 
+use super::common::compile_and_bind;
 use numenomics_ir::model_graph::TapeScratch;
 use numenomics_ir::{AffinePeel, DensityScratch, ModelGraph};
 use numenomics_model::Outcome;
-use numenomics_passes::{
-    BoundData, CompileOptions, ReducedPosterior, ReducedScratch, compile_plan,
-};
-use numenomics_syntax::{ModuleRegistry, compile_source};
+use numenomics_passes::{BoundData, ReducedPosterior, ReducedScratch};
 
 const DYADIC_NUM: &str = include_str!("../fixtures/friends_dyadic_network.num");
 const DYADIC_MIR: &str = include_str!("../fixtures/friends_dyadic_network.mir");
 
 fn bind(src: &str, name: &str, data: &BoundData) -> ReducedPosterior {
-    let model = compile_source(src, &ModuleRegistry::new(), Some(name)).expect("compile");
-    let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
-    ReducedPosterior::bind(plan, data).expect("bind")
+    compile_and_bind(src, Some(name), data).1
 }
 
 fn native_graph(src: &str, name: &str, data: &BoundData) -> ModelGraph {

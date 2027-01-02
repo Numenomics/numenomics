@@ -8,81 +8,15 @@
 //! - domain violation / non-finite handling (`N <= 0`, `K_m + C <= 0`) returning `OutsideSupport`
 //!   with zeroed gradient.
 
-use numenomics_model::{FaultKind, Model, Outcome, Posterior};
+use super::common::{central_fd_ref, fd_grad4, ref_unconstrained_lp};
+use numenomics_model::{FaultKind, Outcome, Posterior};
 use numenomics_passes::{BoundData, CompileOptions, ReducedPosterior, compile_plan};
-use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
+use numenomics_ref::DataEnv;
 use numenomics_syntax::{ModuleRegistry, compile_source};
-use std::collections::{BTreeMap, BTreeSet};
-
-fn ref_unconstrained_lp(
-    model: &Model,
-    post: &ReducedPosterior,
-    data: &DataEnv,
-    q: &[f64],
-) -> Outcome {
-    let (_, jac) = post.forward_transform(q).expect("forward_transform");
-    let draw = post.reconstruct(q, 0).expect("reconstruct");
-    let param_env = ParamEnv {
-        reals: draw.values,
-        discrete: BTreeMap::new(),
-    };
-    let interp = RefInterpreter::new(model);
-    match interp.eval_log_density(data, &param_env) {
-        Outcome::Finite(lp) => Outcome::Finite(lp + jac),
-        other => other,
-    }
-}
+use std::collections::BTreeSet;
 
 fn central_fd4_compiled(post: &ReducedPosterior, q: &[f64], h: f64) -> Vec<f64> {
-    let mut ev = post.evaluator();
-    let mut dummy = vec![0.0; q.len()];
-    let mut out = vec![0.0; q.len()];
-    let mut qp = q.to_vec();
-    for i in 0..q.len() {
-        qp[i] = q[i] + h;
-        let Outcome::Finite(p1) = ev.value_grad(&qp, &mut dummy) else {
-            panic!("compiled +h eval failed at coord {i}");
-        };
-        qp[i] = q[i] - h;
-        let Outcome::Finite(m1) = ev.value_grad(&qp, &mut dummy) else {
-            panic!("compiled -h eval failed at coord {i}");
-        };
-        qp[i] = q[i] + 2.0 * h;
-        let Outcome::Finite(p2) = ev.value_grad(&qp, &mut dummy) else {
-            panic!("compiled +2h eval failed at coord {i}");
-        };
-        qp[i] = q[i] - 2.0 * h;
-        let Outcome::Finite(m2) = ev.value_grad(&qp, &mut dummy) else {
-            panic!("compiled -2h eval failed at coord {i}");
-        };
-        qp[i] = q[i];
-        out[i] = (-p2 + 8.0 * p1 - 8.0 * m1 + m2) / (12.0 * h);
-    }
-    out
-}
-
-fn central_fd_ref(
-    model: &Model,
-    post: &ReducedPosterior,
-    data: &DataEnv,
-    q: &[f64],
-    h: f64,
-) -> Vec<f64> {
-    let mut out = vec![0.0; q.len()];
-    let mut qp = q.to_vec();
-    for i in 0..q.len() {
-        qp[i] = q[i] + h;
-        let Outcome::Finite(plus) = ref_unconstrained_lp(model, post, data, &qp) else {
-            panic!("ref +h eval failed at coord {i}");
-        };
-        qp[i] = q[i] - h;
-        let Outcome::Finite(minus) = ref_unconstrained_lp(model, post, data, &qp) else {
-            panic!("ref -h eval failed at coord {i}");
-        };
-        qp[i] = q[i];
-        out[i] = (plus - minus) / (2.0 * h);
-    }
-    out
+    fd_grad4(post, q, h, false)
 }
 
 /// 3-state `ode_rk45_sir` with BOTH active `y0 = [S, I, R]` and active `theta = [beta, gamma, N]`:

@@ -8,11 +8,10 @@
 //!   helpful row-major hints on ragged / mismatched-rank inputs.
 
 use numenomics_lower::{
-    NumFit, PredictData, SampleConfig, attach_emits, compute_loo, loo_compare, posterior_epred,
-    posterior_linpred, posterior_predict, power_scale_sensitivity, sample_posterior,
-    stacking_weights,
+    NumFit, PredictData, SampleConfig, compute_loo, loo_compare, posterior_epred,
+    posterior_linpred, posterior_predict, power_scale_sensitivity, stacking_weights,
 };
-use numenomics_passes::{BoundData, CompileOptions, ReducedPosterior, compile_plan};
+use numenomics_passes::BoundData;
 use numenomics_syntax::{ModuleRegistry, compile_source};
 use serde_json::json;
 
@@ -44,31 +43,13 @@ const DATA_STAGE_DET_MODEL: &str = r"model scaled_linreg[N](x: real[N], y: real[
 ";
 
 fn fit_model(source: &str, data: &BoundData) -> NumFit {
-    let model = compile_source(source, &ModuleRegistry::new(), None).expect("compile");
-    let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
-    let hash = plan.model_hash.to_hex();
-    let explain_text = plan.explain(&data.dim_sizes);
-    let certs = plan.certificate_steps().len();
-    let posterior = ReducedPosterior::bind(plan, data).expect("bind");
     let cfg = SampleConfig {
         n_chains: 2,
         n_warmup: 60,
         n_draws: 50,
         seed: 19,
     };
-    let mut out = sample_posterior(&posterior, &cfg, &model.name).expect("sample");
-    let _ = attach_emits(&model, data, &cfg, &mut out).expect("attach_emits");
-    NumFit::from_sample_result(
-        &model.name,
-        &hash,
-        source,
-        data.dim_sizes.clone(),
-        explain_text,
-        certs,
-        &cfg,
-        &out,
-    )
-    .expect("NumFit")
+    super::common::fit_model_with_emits(source, data, &cfg).1
 }
 
 #[test]

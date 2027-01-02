@@ -4,75 +4,19 @@
 //! 3. User-defined symbolic ODE RHS (`ode_rk45` Lotka-Volterra & stiff `ode_bdf` 2-pool).
 //! 4. Comment-preserving canonical formatter with strict idempotence and hash parity.
 
+use super::common::{
+    assert_close, check_roundtrip_and_compile_with_registry as check_roundtrip_and_compile,
+    exact_linear2_exp, exp_logpdf, expect_finite, normal_logpdf,
+};
 use numenomics_model::{FileId, Outcome};
 use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
 use numenomics_syntax::{CompileError, ModuleRegistry, compile_source, format_source, parse_file};
 use std::collections::BTreeMap;
 use std::f64::consts::TAU;
 
-fn assert_close(actual: f64, expected: f64, tol: f64, label: &str) {
-    let diff = (actual - expected).abs();
-    assert!(
-        diff <= tol,
-        "{label}: actual={actual:.15e}, expected={expected:.15e}, diff={diff:.3e} > tol={tol:.3e}"
-    );
-}
-
-fn expect_finite(outcome: Outcome, label: &str) -> f64 {
-    match outcome {
-        Outcome::Finite(v) => v,
-        other => panic!("{label}: expected Finite, got {other:?}"),
-    }
-}
-
-fn normal_logpdf(x: f64, mu: f64, sigma: f64) -> f64 {
-    let z = (x - mu) / sigma;
-    -0.5 * z * z - sigma.ln() - 0.5 * TAU.ln()
-}
-
-fn exp_logpdf(x: f64, rate: f64) -> f64 {
-    rate.ln() - rate * x
-}
-
 fn logit_normal_logpdf(y: f64, mu: f64, sigma: f64) -> f64 {
     let z = (y / (1.0 - y)).ln();
     -0.5 * ((z - mu) / sigma).powi(2) - sigma.ln() - 0.5 * TAU.ln() - y.ln() - (-y).ln_1p()
-}
-
-/// Exact matrix exponential `exp(t * A) * y0` for a 2×2 matrix `[a00, a01, a10, a11]`
-/// with distinct real eigenvalues.
-fn exact_linear2_exp(mat: [f64; 4], y0: [f64; 2], t: f64) -> [f64; 2] {
-    let [a00, a01, a10, a11] = mat;
-    let trace = a00 + a11;
-    let disc = ((a00 - a11).powi(2) + 4.0 * a01 * a10).sqrt();
-    let l1 = f64::midpoint(trace, disc);
-    let l2 = 0.5 * (trace - disc);
-    let e1 = (l1 * t).exp();
-    let e2 = (l2 * t).exp();
-    let c0 = (l1 * e2 - l2 * e1) / (l1 - l2);
-    let c1 = (e1 - e2) / (l1 - l2);
-    [
-        (c0 + c1 * a00) * y0[0] + (c1 * a01) * y0[1],
-        (c1 * a10) * y0[0] + (c0 + c1 * a11) * y0[1],
-    ]
-}
-
-fn check_roundtrip_and_compile(
-    src: &str,
-    registry: &ModuleRegistry,
-    entry: Option<&str>,
-) -> numenomics_model::Model {
-    let m1 = compile_source(src, registry, entry).expect("compile original");
-    let fmt1 = format_source(src).expect("format pass 1");
-    let fmt2 = format_source(&fmt1).expect("format pass 2");
-    assert_eq!(fmt1, fmt2, "formatter must be strictly idempotent");
-    let m2 = compile_source(&fmt1, registry, entry).expect("compile formatted");
-    assert_eq!(
-        m1.content_hash(),
-        m2.content_hash(),
-        "formatter round-trip must preserve Model::content_hash()"
-    );
-    m1
 }
 
 // ============================================================================

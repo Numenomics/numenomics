@@ -8,54 +8,15 @@
 //!    `| mi(...) | cens(...) | weight(...)`, custom `dist`, formatter round-trip, duplicate &
 //!    conflicting modifier rejection, `RefInterpreter == CompiledDensity`, and FD gradients).
 
+use super::common::ref_unconstrained_lp;
 use numenomics_model::{
     Atom, Bounds, CheckErrorKind, DistFamily, DistModifier, ExprKind, FactorKind, FactorRole,
     KernelId, Literal, Model, Outcome, Posterior, SourceSpan, Stage, Support, Ty, VarKind,
     check_model,
 };
 use numenomics_passes::{BoundData, CompileOptions, ReducedPosterior, compile_plan};
-use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
+use numenomics_ref::DataEnv;
 use numenomics_syntax::{ModuleRegistry, compile_source, format_source, parse_file};
-use std::collections::BTreeMap;
-
-fn fd_grad(post: &ReducedPosterior, q: &[f64], h: f64) -> Vec<f64> {
-    let mut ev = post.evaluator();
-    let mut dummy = vec![0.0; q.len()];
-    let mut out = vec![0.0; q.len()];
-    let mut qp = q.to_vec();
-    for i in 0..q.len() {
-        qp[i] = q[i] + h;
-        let Outcome::Finite(plus) = ev.value_grad(&qp, &mut dummy) else {
-            panic!("plus eval failed at coord {i}");
-        };
-        qp[i] = q[i] - h;
-        let Outcome::Finite(minus) = ev.value_grad(&qp, &mut dummy) else {
-            panic!("minus eval failed at coord {i}");
-        };
-        qp[i] = q[i];
-        out[i] = (plus - minus) / (2.0 * h);
-    }
-    out
-}
-
-fn ref_unconstrained_lp(
-    model: &Model,
-    post: &ReducedPosterior,
-    data: &DataEnv,
-    q: &[f64],
-) -> Outcome {
-    let (_, jac) = post.forward_transform(q).expect("forward_transform");
-    let draw = post.reconstruct(q, 0).expect("reconstruct");
-    let param_env = ParamEnv {
-        reals: draw.values,
-        discrete: BTreeMap::new(),
-    };
-    let interp = RefInterpreter::new(model);
-    match interp.eval_log_density(data, &param_env) {
-        Outcome::Finite(lp) => Outcome::Finite(lp + jac),
-        other => other,
-    }
-}
 
 fn assert_parity_and_fd(
     src: &str,
@@ -64,32 +25,21 @@ fn assert_parity_and_fd(
     data_env: &DataEnv,
     points: &[Vec<f64>],
 ) {
-    let reg = ModuleRegistry::new();
-    let model = compile_source(src, &reg, Some(model_name)).expect("compile");
-    let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
-    let post = ReducedPosterior::bind(plan, bound).expect("bind");
-    let mut ev = post.evaluator();
-
-    for q in points {
-        let mut grad = vec![0.0; q.len()];
-        let Outcome::Finite(compiled_lp) = ev.value_grad(q, &mut grad) else {
-            panic!("expected finite compiled logp at q={q:?}");
-        };
-        let Outcome::Finite(ref_lp) = ref_unconstrained_lp(&model, &post, data_env, q) else {
-            panic!("expected finite ref logp at q={q:?}");
-        };
-        assert!(
-            (compiled_lp - ref_lp).abs() < 1e-10,
-            "{model_name} at {q:?}: compiled={compiled_lp:.12} ref={ref_lp:.12}"
-        );
-        let fd = fd_grad(&post, q, 1e-6);
-        for (i, (&ga, &gf)) in grad.iter().zip(&fd).enumerate() {
-            assert!(
-                (ga - gf).abs() < 1e-6 * (1.0 + gf.abs()),
-                "{model_name} at {q:?} coord {i}: analytic={ga:.10}, fd={gf:.10}"
-            );
-        }
-    }
+    super::common::assert_parity_and_fd(
+        src,
+        model_name,
+        bound,
+        data_env,
+        points,
+        super::common::ParityCheckOpts {
+            val_tol: 1e-10,
+            grad_tol: 1e-6,
+            scale_val_tol: false,
+            value_only_abs_tol: None,
+            adaptive_fd_step: false,
+            grad_lp_floor: 0.0,
+        },
+    );
 }
 
 #[test]

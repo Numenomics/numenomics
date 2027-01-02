@@ -204,7 +204,7 @@ fn gate5_sbc_detects_miscalibration_and_supports_primed_bounds() {
 }
 
 fn compile(source: &str) -> Model {
-    compile_source(source, &ModuleRegistry::new(), None).expect("compile")
+    super::common::parse_model(source, None)
 }
 
 fn primed_cfg(n_sims: usize, bounds: &[(&str, (f64, f64))]) -> SbcConfig {

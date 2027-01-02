@@ -13,19 +13,12 @@
 
 #![allow(clippy::cast_precision_loss, clippy::similar_names)]
 
+use super::common::assert_close;
 use numenomics_model::Posterior;
 use numenomics_passes::{BoundData, CompileOptions, ReducedPosterior, compile_plan};
 use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
 use numenomics_syntax::{ModuleRegistry, compile_source};
 use std::f64::consts::LN_2;
-
-fn assert_close(a: f64, b: f64, tol: f64, label: &str) {
-    assert!(
-        (a - b).abs() <= tol,
-        "{label}: got {a:.12e}, expected {b:.12e} (diff={:.3e}, tol={tol:.1e})",
-        (a - b).abs()
-    );
-}
 
 /// Computes `log |det(A)|` for a square `n x n` row-major matrix via Gaussian elimination with
 /// partial pivoting (independent test-only reference routine).
@@ -88,26 +81,12 @@ fn verify_grad_fd(post: &ReducedPosterior, q: &[f64], label: &str) {
         .as_finite()
         .unwrap_or_else(|| panic!("{label}: expected finite logp"));
     assert!(lp0.is_finite(), "{label}: non-finite logp {lp0}");
-    let h = 1e-6;
-    let mut dummy = vec![0.0; q.len()];
-    for j in 0..q.len() {
-        let mut qp = q.to_vec();
-        let mut qm = q.to_vec();
-        qp[j] += h;
-        qm[j] -= h;
-        let lp_p = eval
-            .value_grad(&qp, &mut dummy)
-            .as_finite()
-            .unwrap_or_else(|| panic!("{label}: value_grad(+h) non-finite at {j}"));
-        let lp_m = eval
-            .value_grad(&qm, &mut dummy)
-            .as_finite()
-            .unwrap_or_else(|| panic!("{label}: value_grad(-h) non-finite at {j}"));
-        let g_fd = (lp_p - lp_m) / (2.0 * h);
+    let g_fd = super::common::fd_grad(post, q, 1e-6);
+    for (j, (&ga, &gf)) in g_analytic.iter().zip(&g_fd).enumerate() {
         assert_close(
-            g_analytic[j],
-            g_fd,
-            1e-6 * (1.0 + g_analytic[j].abs()),
+            ga,
+            gf,
+            1e-6 * (1.0 + ga.abs()),
             &format!("{label} grad[{j}]"),
         );
     }
@@ -165,11 +144,7 @@ fn verify_jacobian_fd(
 }
 
 fn compile_and_bind(src: &str, bound: &BoundData) -> (numenomics_model::Model, ReducedPosterior) {
-    let reg = ModuleRegistry::new();
-    let model = compile_source(src, &reg, None).expect("compile .num");
-    let plan = compile_plan(&model, CompileOptions::default()).expect("compile_plan");
-    let post = ReducedPosterior::bind(plan, bound).expect("bind posterior");
-    (model, post)
+    super::common::compile_and_bind(src, None, bound)
 }
 
 // ============================================================================

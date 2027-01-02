@@ -2,54 +2,18 @@
 //! Statistical Rethinking 2e, BDA3, ROS, Bayesian Workflow, Scholz/Aguilar/Fazio
 //! (`bayesfam`, R2D2M2, GDSEM), `brms`, and `posteriordb`.
 
-use numenomics_model::{CheckErrorKind, DistFamily, FaultKind, Outcome, SourceSpan, check_model};
+use super::common::{
+    assert_close, check_roundtrip_and_compile, exp_logpdf, expect_finite, normal_logpdf,
+};
+use numenomics_model::{CheckErrorKind, DistFamily, FaultKind, Outcome, SourceSpan};
 use numenomics_ref::math::{
     erfc_approx, erfcx_fn, lgamma, lkj_corr_chol_logp, log_bessel_i0, log_diff_exp, log_mix,
     log_sum_exp, scalar_dist_logp, sigmoid, softplus, std_normal_lcdf,
 };
 use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
-use numenomics_syntax::{CompileError, ModuleRegistry, compile_source, format_source};
+use numenomics_syntax::{CompileError, ModuleRegistry, compile_source};
 use std::collections::BTreeMap;
 use std::f64::consts::{LN_2, PI};
-
-fn assert_close(actual: f64, expected: f64, tol: f64, label: &str) {
-    assert!(
-        (actual - expected).abs() <= tol,
-        "{label}: actual={actual:.12}, expected={expected:.12}, diff={:.3e} > tol={tol:.1e}",
-        (actual - expected).abs()
-    );
-}
-
-fn check_roundtrip_and_compile(src: &str, entry: &str) -> numenomics_model::Model {
-    let reg = ModuleRegistry::new();
-    let m1 = compile_source(src, &reg, Some(entry))
-        .unwrap_or_else(|e| panic!("failed to compile `{entry}`: {e}"));
-    let fmt1 = format_source(src).unwrap_or_else(|e| panic!("failed to format `{entry}`: {e}"));
-    let fmt2 = format_source(&fmt1).unwrap_or_else(|e| panic!("failed to reformat `{entry}`: {e}"));
-    assert_eq!(fmt1, fmt2, "formatter not idempotent on `{entry}`");
-
-    let m2 = compile_source(&fmt1, &reg, Some(entry))
-        .unwrap_or_else(|e| panic!("failed to compile formatted `{entry}`: {e}"));
-    assert_eq!(
-        m1.content_hash(),
-        m2.content_hash(),
-        "formatted round-trip changed canonical Model IR hash on `{entry}`"
-    );
-    assert!(check_model(&m1).is_ok(), "Pass 0 check failed on `{entry}`");
-    m1
-}
-
-fn expect_finite(outcome: Outcome, label: &str) -> f64 {
-    match outcome {
-        Outcome::Finite(v) => v,
-        other => panic!("{label}: expected Outcome::Finite, got {other:?}"),
-    }
-}
-
-fn normal_logpdf(x: f64, mu: f64, sigma: f64) -> f64 {
-    let z = (x - mu) / sigma;
-    -0.5 * (2.0 * PI).ln() - sigma.ln() - 0.5 * z * z
-}
 
 fn beta_logpdf(x: f64, a: f64, b: f64) -> f64 {
     lgamma(a + b) - lgamma(a) - lgamma(b) + (a - 1.0) * x.ln() + (b - 1.0) * (-x).ln_1p()
@@ -57,10 +21,6 @@ fn beta_logpdf(x: f64, a: f64, b: f64) -> f64 {
 
 fn gamma_logpdf(x: f64, alpha: f64, beta: f64) -> f64 {
     alpha * beta.ln() - lgamma(alpha) + (alpha - 1.0) * x.ln() - beta * x
-}
-
-fn exp_logpdf(x: f64, rate: f64) -> f64 {
-    rate.ln() - rate * x
 }
 
 // ============================================================================

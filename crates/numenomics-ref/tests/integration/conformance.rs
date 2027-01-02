@@ -1,42 +1,12 @@
 //! Conformance suite: six canonical `.num` models (eight schools, horseshoe,
 //! GLMM, HMM, GP, BNN) + formatter round-trip hash parity + Day-1 trap rejections.
 
+use super::common::{assert_close, check_roundtrip_and_compile, exp_logpdf, normal_logpdf};
 use numenomics_model::{CheckErrorKind, Evaluator, FaultKind, Outcome};
 use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
-use numenomics_syntax::{CompileError, ModuleRegistry, compile_source, format_source};
+use numenomics_syntax::{CompileError, ModuleRegistry, compile_source};
 use std::collections::BTreeMap;
 use std::f64::consts::{LN_2, PI};
-
-fn assert_close(actual: f64, expected: f64, tol: f64, label: &str) {
-    assert!(
-        (actual - expected).abs() <= tol,
-        "{label}: actual={actual:.12}, expected={expected:.12}, diff={:.3e} > tol={tol:.1e}",
-        (actual - expected).abs()
-    );
-}
-
-fn check_roundtrip_and_compile(src: &str, entry: &str) -> numenomics_model::Model {
-    let reg = ModuleRegistry::new();
-    let m1 = compile_source(src, &reg, Some(entry))
-        .unwrap_or_else(|e| panic!("failed to compile `{entry}`: {e}"));
-    let fmt1 = format_source(src).unwrap_or_else(|e| panic!("failed to format `{entry}`: {e}"));
-    let fmt2 = format_source(&fmt1).unwrap_or_else(|e| panic!("failed to reformat `{entry}`: {e}"));
-    assert_eq!(fmt1, fmt2, "formatter not idempotent on `{entry}`");
-
-    let m2 = compile_source(&fmt1, &reg, Some(entry))
-        .unwrap_or_else(|e| panic!("failed to compile formatted `{entry}`: {e}"));
-    assert_eq!(
-        m1.content_hash(),
-        m2.content_hash(),
-        "formatted round-trip changed canonical Model IR hash on `{entry}`"
-    );
-    m1
-}
-
-fn normal_logpdf(x: f64, mu: f64, sigma: f64) -> f64 {
-    let z = (x - mu) / sigma;
-    -0.5 * (2.0 * PI).ln() - sigma.ln() - 0.5 * z * z
-}
 
 fn half_normal_logpdf(x: f64, sigma: f64) -> f64 {
     let z = x / sigma;
@@ -46,10 +16,6 @@ fn half_normal_logpdf(x: f64, sigma: f64) -> f64 {
 fn half_cauchy_logpdf(x: f64, scale: f64) -> f64 {
     let z = x / scale;
     LN_2 - PI.ln() - scale.ln() - (z * z).ln_1p()
-}
-
-fn exp_logpdf(x: f64, rate: f64) -> f64 {
-    rate.ln() - rate * x
 }
 
 fn softplus(x: f64) -> f64 {

@@ -19,8 +19,9 @@
     clippy::too_many_lines
 )]
 
+use super::common::{fd_grad_value_only as central_fd_grad, parse_model};
 use numenomics_core::simd::cholesky_in_place;
-use numenomics_model::{DecisionStatus, Model, Outcome, Posterior};
+use numenomics_model::{DecisionStatus, Outcome, Posterior};
 use numenomics_passes::{
     BoundData, CompileOptions, KroneckerGpDeclineReason, PlanCache, RULE_HELMERT_COLLAPSE,
     RULE_KRONECKER_GP_MARGINAL, RULE_PARTIAL_CENTER, RULE_THIN_QR, ReconstructScratch,
@@ -29,13 +30,7 @@ use numenomics_passes::{
     compile_plan_with_data, estimate_partial_centering_alphas, helmert_conditional_redraw_moments,
     partial_center_one_with_alphas, stan_scaled_thin_qr, thin_qr_reconstruct_beta,
 };
-use numenomics_syntax::{ModuleRegistry, compile_source};
 use std::f64::consts::PI;
-
-fn parse_model(src: &str, entry: &str) -> Model {
-    compile_source(src, &ModuleRegistry::new(), Some(entry))
-        .unwrap_or_else(|e| panic!("failed to compile `{entry}`: {e:?}"))
-}
 
 fn eval_val_grad(post: &ReducedPosterior, q: &[f64]) -> (f64, Vec<f64>) {
     let mut g = vec![0.0_f64; q.len()];
@@ -44,29 +39,6 @@ fn eval_val_grad(post: &ReducedPosterior, q: &[f64]) -> (f64, Vec<f64>) {
         Outcome::Finite(lp) => (lp, g),
         other => panic!("expected Finite outcome, got {other:?}"),
     }
-}
-
-fn central_fd_grad(post: &ReducedPosterior, q: &[f64], eps: f64) -> Vec<f64> {
-    let mut fd = vec![0.0_f64; q.len()];
-    let mut q_plus = q.to_vec();
-    let mut q_minus = q.to_vec();
-    let mut scratch = ReducedScratch::default();
-    for i in 0..q.len() {
-        q_plus[i] = q[i] + eps;
-        q_minus[i] = q[i] - eps;
-        let lp_p = match post.eval_value(&q_plus, &mut scratch) {
-            Outcome::Finite(v) => v,
-            other => panic!("FD +eps failed at {i}: {other:?}"),
-        };
-        let lp_m = match post.eval_value(&q_minus, &mut scratch) {
-            Outcome::Finite(v) => v,
-            other => panic!("FD -eps failed at {i}: {other:?}"),
-        };
-        fd[i] = (lp_p - lp_m) / (2.0 * eps);
-        q_plus[i] = q[i];
-        q_minus[i] = q[i];
-    }
-    fd
 }
 
 fn make_correlated_design(n: usize, p: usize, rho: f64) -> Vec<f64> {

@@ -8,6 +8,7 @@
 //! - Comprehensive negative controls verifying explicit `DenseGpDeclineReason` diagnostics
 //! - Strict soundness gate: `enable_dense_gp: false` default invariance & `PlanCache` isolation
 
+use super::common::parse_model;
 use numenomics_core::simd::cholesky_in_place;
 use numenomics_model::{
     DecisionStatus, DistFamily, GpKernel, KernelKind, Model, Posterior, PsdStatus,
@@ -23,7 +24,6 @@ use numenomics_passes::{
     analyze_dense_gp, compile_plan,
 };
 use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
-use numenomics_syntax::{ModuleRegistry, compile_source};
 use std::collections::BTreeSet;
 use std::f64::consts::PI;
 
@@ -31,11 +31,6 @@ const FIXTURE_GP_RBF_CENTERED: &str = include_str!("../fixtures/gp_rbf_centered.
 const FIXTURE_GP_CHOL_CENTERED: &str = include_str!("../fixtures/gp_chol_centered.num");
 const FIXTURE_GP_CHOL_NONCENTERED: &str = include_str!("../fixtures/gp_chol_noncentered.num");
 const FIXTURE_GP_INDEXED_HETERO: &str = include_str!("../fixtures/gp_indexed_heteroscedastic.num");
-
-fn parse_model(src: &str, entry: &str) -> Model {
-    compile_source(src, &ModuleRegistry::new(), Some(entry))
-        .unwrap_or_else(|e| panic!("failed to compile `{entry}`: {e:?}"))
-}
 
 fn expect_single_decline(src: &str, entry: &str) -> DenseGpDeclineReason {
     let model = parse_model(src, entry);

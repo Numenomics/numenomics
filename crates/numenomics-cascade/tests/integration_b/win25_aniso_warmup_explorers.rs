@@ -32,7 +32,6 @@ use numenomics_algo::nuts::{
 use numenomics_cascade::cascade::engine::scout::{ScoutConfig, run_parallel_scout};
 use numenomics_cascade::cascade::engine::{CascadeConfig, CascadeKernel, run_cascade};
 use numenomics_cascade::target::{FnTarget, Target};
-use numenomics_core::oracle::{DensityEvaluator, EvalOutcome, GradEvaluator, OracleError};
 use numenomics_core::special::log_sum_exp;
 use numenomics_diag::ess::bulk_tail_ess;
 use numenomics_diag::rhat::rank_split_rhat;
@@ -259,6 +258,8 @@ fn ar1_gauss(d: usize, rho: f64, quartic_eps: f64) -> impl Target {
     )
 }
 
+use super::common::TargetGradEval;
+
 /// Neal's Funnel in `d` dimensions: `v = x[0] ~ N(0, 3^2)`, `x[1..] | v ~ N(0, exp(v))`.
 fn neals_funnel(d: usize) -> impl Target {
     let n_children = (d - 1) as f64;
@@ -411,49 +412,8 @@ fn student_t_mix(d: usize) -> impl Target {
     )
 }
 
-fn max_rhat(chains: &[Vec<Vec<f64>>], d: usize) -> f64 {
-    let mut best = 0.0_f64;
-    for j in 0..d {
-        let cols: Vec<Vec<f64>> = chains
-            .iter()
-            .map(|c| c.iter().map(|row| row[j]).collect())
-            .collect();
-        let refs: Vec<&[f64]> = cols.iter().map(Vec::as_slice).collect();
-        let rh = rank_split_rhat(&refs).value;
-        if rh.is_finite() {
-            best = best.max(rh);
-        }
-    }
-    best
-}
-
-struct TargetGradEval<'a, T: Target>(&'a T);
-impl<T: Target> DensityEvaluator for TargetGradEval<'_, T> {
-    fn dim(&self) -> usize {
-        self.0.dim()
-    }
-    fn log_density(&mut self, q: &[f64]) -> Result<EvalOutcome<f64>, OracleError> {
-        let lp = self.0.log_density(q);
-        if lp.is_finite() {
-            Ok(EvalOutcome::Finite(lp))
-        } else {
-            Ok(EvalOutcome::OutsideSupport)
-        }
-    }
-}
-impl<T: Target> GradEvaluator for TargetGradEval<'_, T> {
-    fn log_density_grad(
-        &mut self,
-        q: &[f64],
-        grad: &mut [f64],
-    ) -> Result<EvalOutcome<f64>, OracleError> {
-        let lp = self.0.log_density_grad(q, grad);
-        if lp.is_finite() && grad.iter().all(|v| v.is_finite()) {
-            Ok(EvalOutcome::Finite(lp))
-        } else {
-            Ok(EvalOutcome::OutsideSupport)
-        }
-    }
+fn max_rhat(chains: &[Vec<Vec<f64>>], _d: usize) -> f64 {
+    super::common::max_rhat_finite(chains)
 }
 
 #[test]

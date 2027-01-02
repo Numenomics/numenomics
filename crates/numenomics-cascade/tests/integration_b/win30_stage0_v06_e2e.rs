@@ -14,8 +14,6 @@ use numenomics_cascade::cascade::engine::{CascadeConfig, run_cascade_with_model}
 use numenomics_cascade::target::Target;
 use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_core::rng::{PhaseDomain, Substream};
-use numenomics_diag::ess::bulk_tail_ess;
-use numenomics_diag::rhat::rank_split_rhat;
 use numenomics_ir::graph::{
     Expr, FactorGraph, FactorKind, LinearGaussianSpec, NoiseKind, OffsetKind,
 };
@@ -320,27 +318,7 @@ fn build_logistic_regression(n: usize, p: usize, seed: u64) -> FactorGraph {
     g
 }
 
-fn min_bulk_ess_and_max_rhat(chains: &[Vec<Vec<f64>>]) -> (f64, f64) {
-    let d = chains[0][0].len();
-    let mut min_ess = f64::INFINITY;
-    let mut max_rhat = 0.0_f64;
-    for k in 0..d {
-        let cols: Vec<Vec<f64>> = chains
-            .iter()
-            .map(|ch| ch.iter().map(|draw| draw[k]).collect())
-            .collect();
-        let refs: Vec<&[f64]> = cols.iter().map(Vec::as_slice).collect();
-        let ess = bulk_tail_ess(&refs).ess_bulk;
-        let rhat = rank_split_rhat(&refs).value;
-        if ess.is_finite() {
-            min_ess = min_ess.min(ess);
-        }
-        if rhat.is_finite() {
-            max_rhat = max_rhat.max(rhat);
-        }
-    }
-    (min_ess, max_rhat)
-}
+use super::common::min_bulk_ess_and_max_rhat;
 
 fn posterior_mean_sd(chains: &[Vec<Vec<f64>>]) -> (Vec<f64>, Vec<f64>) {
     let d = chains[0][0].len();

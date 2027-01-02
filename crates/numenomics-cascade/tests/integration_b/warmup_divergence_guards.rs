@@ -11,45 +11,9 @@
     clippy::needless_range_loop
 )]
 
-use std::sync::{Arc, Mutex};
-
-use numenomics_cascade::cascade::engine::{CascadeConfig, Trace, TraceSink, run_cascade};
+use super::common::{RecordingTrace, max_rhat};
+use numenomics_cascade::cascade::engine::{CascadeConfig, Trace, run_cascade};
 use numenomics_cascade::target::{FnTarget, Target};
-use numenomics_diag::rhat::rank_split_rhat;
-use serde_json::Value;
-
-#[derive(Clone, Default)]
-struct RecordingTrace {
-    events: Arc<Mutex<Vec<(String, Value)>>>,
-}
-
-impl TraceSink for RecordingTrace {
-    fn event(&self, name: &str, data: Value) {
-        self.events.lock().unwrap().push((name.to_owned(), data));
-    }
-
-    fn history(&self, _stage: &str, _chain: usize, _positions: &[Vec<f64>], _grads: &[Vec<f64>]) {}
-}
-
-impl RecordingTrace {
-    fn events(&self) -> Vec<(String, Value)> {
-        self.events.lock().unwrap().clone()
-    }
-}
-
-fn max_rhat(chains: &[Vec<Vec<f64>>]) -> f64 {
-    let d = chains[0][0].len();
-    let mut worst = 0.0_f64;
-    for j in 0..d {
-        let cols: Vec<Vec<f64>> = chains
-            .iter()
-            .map(|ch| ch.iter().map(|x| x[j]).collect())
-            .collect();
-        let refs: Vec<&[f64]> = cols.iter().map(Vec::as_slice).collect();
-        worst = worst.max(rank_split_rhat(&refs).value);
-    }
-    worst
-}
 
 /// Hierarchical funnel with a deep spurious local trap (`-40` nats) so Phase-0 scout finds
 /// two converged modes, `explore_basins` confirms a single surviving basin (`explored_unimodal`),

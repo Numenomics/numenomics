@@ -50,13 +50,7 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn assert_close(actual: f64, expected: f64, tol: f64, label: &str) {
-    assert!(
-        (actual - expected).abs() <= tol,
-        "{label}: actual={actual:.12}, expected={expected:.12}, diff={:.3e} > tol={tol:.1e}",
-        (actual - expected).abs()
-    );
-}
+use super::common::assert_close;
 
 fn normal_logpdf(x: f64, mu: f64, sd: f64) -> f64 {
     let z = (x - mu) / sd;

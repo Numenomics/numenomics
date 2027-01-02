@@ -4,6 +4,7 @@
 //! 2. `PointwiseLogLik` exact sum parity (`< 1e-12`) against `RefInterpreter` observed log-lik,
 //!    plus `PriorPredictive` and `Condition` (`do` intervention) smoke verification.
 
+use super::common::{SplitMix64, assert_close};
 use numenomics_lower::{
     Condition, NUMFIT_SCHEMA_VERSION, NumFit, PointwiseLogLik, PredictData, PriorPredictive,
     SampleConfig, predict_out_of_sample, sample_posterior,
@@ -13,7 +14,6 @@ use numenomics_passes::{BoundData, CompileOptions, ReducedPosterior, compile_pla
 use numenomics_ref::{DataEnv, RefInterpreter};
 use numenomics_syntax::{ModuleRegistry, compile_source, format_source};
 use std::collections::BTreeMap;
-use std::f64::consts::PI;
 
 const SCHOOLS_NUM: &str = r"
 module demo.schools
@@ -31,46 +31,6 @@ model schools[School, Obs](school: index[School][Obs], y: real[Obs]) {
     emit school_mean = alpha
 }
 ";
-
-#[derive(Debug)]
-struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    const fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    fn next_open01(&mut self) -> f64 {
-        let bits = (self.next_u64() >> 11) + 1;
-        #[allow(clippy::cast_precision_loss)]
-        let u = bits as f64 / ((1_u64 << 53) as f64 + 1.0);
-        u
-    }
-
-    fn next_normal(&mut self) -> f64 {
-        let u1 = self.next_open01();
-        let u2 = self.next_open01();
-        (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
-    }
-}
-
-fn assert_close(actual: f64, expected: f64, tol: f64, label: &str) {
-    assert!(
-        (actual - expected).abs() <= tol,
-        "{label}: actual={actual:.12}, expected={expected:.12}, diff={:.3e} > tol={tol:.1e}",
-        (actual - expected).abs()
-    );
-}
 
 #[test]
 fn gate3_schools_10003_to_3_cascade_nuts_end_to_end() {

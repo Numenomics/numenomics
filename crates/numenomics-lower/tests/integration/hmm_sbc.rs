@@ -5,6 +5,7 @@
 //! 2. Compile and gradient-evaluation speed budget benchmark for `demo.schools` at
 //!    `G = 1,000, N = 5,000` (`1,003 -> 3` via Pass 4 `LogQuad`).
 
+use super::common::SplitMix64;
 use numenomics_cert::verify_certificate;
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_lower::{
@@ -16,7 +17,6 @@ use numenomics_ref::{DataEnv, ParamEnv};
 use numenomics_syntax::{ModuleRegistry, compile_source};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
-use std::f64::consts::PI;
 use std::time::{Duration, Instant};
 
 const HMM_ORDERED_NUM: &str = r"
@@ -54,38 +54,6 @@ model schools[School, Obs](school: index[School][Obs], y: real[Obs]) {
 ";
 
 const SEED_MIX: u64 = 0x9E37_79B9_7F4A_7C15;
-
-#[derive(Debug)]
-struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    const fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    fn next_open01(&mut self) -> f64 {
-        let bits = (self.next_u64() >> 11) + 1;
-        #[allow(clippy::cast_precision_loss)]
-        let u = bits as f64 / ((1_u64 << 53) as f64 + 1.0);
-        u
-    }
-
-    fn next_normal(&mut self) -> f64 {
-        let u1 = self.next_open01();
-        let u2 = self.next_open01();
-        (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
-    }
-}
 
 struct HmmPriorDraw {
     pi: [f64; 2],

@@ -3,6 +3,7 @@
 //! The reduced marginal is checked against the zero-shared-kernel reference interpreter through
 //! Bayes' identity `p(y | h) = p(y, a | h) / p(a | y, h)`, which holds at every `a`.
 
+use super::common::{assert_close, parse_default_model as compile};
 use numenomics_cert::{
     CertError, CertWitness, ObsIndexSpec, ObsScaleSpec, RewriteCertificate, classify_obs_scale,
     verify_certificate,
@@ -15,7 +16,6 @@ use numenomics_passes::{
     BoundData, CompileOptions, CompiledPlan, ReducedPosterior, compile_plan, reconstruction_seed,
 };
 use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
-use numenomics_syntax::{ModuleRegistry, compile_source};
 use std::f64::consts::PI;
 
 /// Four groups, the third empty, with unsorted membership.
@@ -55,10 +55,6 @@ model homoscedastic[Group, Obs](g: index[Group][Obs], y: real[Obs]) {
 }
 ";
 
-fn compile(source: &str) -> Model {
-    compile_source(source, &ModuleRegistry::new(), None).expect("compile")
-}
-
 fn plan(model: &Model) -> CompiledPlan {
     compile_plan(model, CompileOptions::default()).expect("plan")
 }
@@ -78,14 +74,6 @@ fn ref_env(data: &BoundData) -> DataEnv {
         reals: data.reals.clone(),
         ints: data.ints.clone(),
     }
-}
-
-fn assert_close(actual: f64, expected: f64, tol: f64, label: &str) {
-    assert!(
-        (actual - expected).abs() <= tol,
-        "{label}: actual={actual:.15e}, expected={expected:.15e}, diff={:.3e} > {tol:.1e}",
-        (actual - expected).abs()
-    );
 }
 
 fn value(posterior: &ReducedPosterior, q: &[f64]) -> f64 {
