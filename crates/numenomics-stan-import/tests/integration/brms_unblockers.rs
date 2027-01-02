@@ -17,6 +17,7 @@ use numenomics_core::special::{lgamma, normal_lccdf, student_t_lccdf};
 use numenomics_model::{Outcome, Posterior};
 use numenomics_passes::{
     BoundData, CompileOptions, ReducedPosterior, ReducedScratch, compile_plan,
+    compile_plan_for_data,
 };
 use numenomics_ref::{DataEnv, ParamEnv};
 use std::f64::consts::{LN_2, PI};
@@ -1289,8 +1290,11 @@ model {
     );
 }
 
-/// Astra R1 P1 #3: Shifted `for (i in start:end)` loop must verify destination dimension equals
-/// `end - start + 1` (never invent an extra `K`-th assignment on `vector[K] v; for (i in 2:K)`).
+/// Astra R1 P1 #3 + Issue #418: Shifted `for (i in start:end)` loop must reject statically
+/// impossible destination dimensions (e.g. `vector[K]` with `for (i in 2:K)`), reject
+/// non-`transformed data` unproven data dims, and when `Kc` is a `data` integer dimension in
+/// unconditional `transformed data`, emit an inferred-constraint warning + runtime data guard
+/// that rejects inconsistent `(K, Kc)` bindings in both `RefInterpreter` and `ReducedPosterior`.
 #[test]
 fn astra_r1_shifted_loop_rejects_mismatched_destination_dim() {
     // Mismatched `vector[K]` with `for (i in 2:K)` leaves `v[K]` unassigned in Stan -> must refuse!
@@ -1305,8 +1309,21 @@ parameters { real a; }
 model { a ~ normal(sum(v), 1); }
 ",
     );
-    // Unproven independent data dim `Kc` (not proven equal to `K - 1`) -> must refuse!
+    // Non-`transformed data` unproven independent data dim `Kc` -> must still refuse!
     refused(
+        r"
+data { int<lower=2> K; int<lower=1> Kc; }
+parameters { real a; }
+transformed parameters {
+  vector[Kc] v;
+  for (i in 2:K) v[i - 1] = a + i;
+}
+model { a ~ normal(sum(v), 1); }
+",
+    );
+    // Independent `data` integer dim `Kc` in `transformed data` -> infers `Kc == K - 1`,
+    // emits warning + data-only runtime guard, exact when consistent, rejected when mismatched!
+    let inferred = import(
         r"
 data { int<lower=2> K; int<lower=1> Kc; }
 transformed data {
@@ -1317,7 +1334,36 @@ parameters { real a; }
 model { a ~ normal(sum(v), 1); }
 ",
     );
-    // Proven `int Kc = K - 1;` matches `2:K` length -> accepted and exact!
+    assert!(
+        inferred
+            .warnings
+            .iter()
+            .any(|w| w.contains("inferred data dimension constraint `Kc == K - 1`")),
+        "expected inferred dim constraint warning, got: {:?}",
+        inferred.warnings
+    );
+    let data_ok = DataEnv::new().with_dim("K", 4).with_dim("Kc", 3);
+    let lp_ok = log_density(&inferred, &data_ok, &ParamEnv::new().with_real("a", 9.0));
+    assert!((lp_ok - normal_lpdf(9.0, 9.0, 1.0)).abs() < 1e-12);
+    for bad_kc in [2_usize, 4] {
+        let bad_ref = DataEnv::new().with_dim("K", 4).with_dim("Kc", bad_kc);
+        let out_ref = numenomics_ref::RefInterpreter::new(&inferred.model)
+            .eval_log_density(&bad_ref, &ParamEnv::new().with_real("a", 9.0));
+        assert!(
+            !matches!(out_ref, Outcome::Finite(v) if v.is_finite()),
+            "RefInterpreter must reject mismatched Kc={bad_kc} for K=4, got {out_ref:?}"
+        );
+        let bad_bound = BoundData::new().with_dim("K", 4).with_dim("Kc", bad_kc);
+        let plan = compile_plan(&inferred.model, CompileOptions::default()).unwrap();
+        if let Ok(post) = ReducedPosterior::bind(plan, &bad_bound) {
+            let out = post.eval_value(&[9.0], &mut ReducedScratch::default());
+            assert!(
+                !matches!(out, Outcome::Finite(v) if v.is_finite()),
+                "ReducedPosterior must reject mismatched Kc={bad_kc} for K=4, got {out:?}"
+            );
+        }
+    }
+    // Proven pre-2.19 `int Kc = K - 1;` matches `2:K` length -> accepted and exact!
     let ok = import(
         r"
 data { int<lower=2> K; }
@@ -1789,4 +1835,802 @@ fn threaded_glm_rejects_nonlocal_or_effectful_callbacks() {
             "{from} -> {to}: {construct}"
         );
     }
+}
+
+fn inv_logit(x: f64) -> f64 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+fn ordered_logistic_lpmf_1based(y: usize, eta: f64, cuts: &[f64]) -> f64 {
+    let k = y - 1;
+    let m = cuts.len();
+    if k == 0 {
+        (1.0 - inv_logit(eta - cuts[0])).ln()
+    } else if k == m {
+        inv_logit(eta - cuts[m - 1]).ln()
+    } else {
+        (inv_logit(eta - cuts[k - 1]) - inv_logit(eta - cuts[k])).ln()
+    }
+}
+
+/// Verifies `compile_plan_for_data` (including data-aware passes like thin-QR) matches
+/// `expected_unconstrained_logp(q)` and central finite-difference gradients on every coordinate.
+#[track_caller]
+fn verify_compiled_for_data_exact_and_fd(
+    imported: &numenomics_stan_import::ImportedStan,
+    bound_data: &BoundData,
+    q: &[f64],
+    expected_unconstrained_logp: impl Fn(&[f64]) -> f64,
+    tol_lp: f64,
+) {
+    let plan = compile_plan_for_data(&imported.model, CompileOptions::default(), Some(bound_data))
+        .unwrap_or_else(|e| panic!("compile_plan_for_data failed: {e}\n{}", imported.num_source));
+    let post = ReducedPosterior::bind(plan, bound_data).unwrap_or_else(|e| {
+        panic!(
+            "ReducedPosterior::bind (for_data) failed: {e}\n{}",
+            imported.num_source
+        )
+    });
+    assert_eq!(post.layout().total_dim, q.len());
+    let mut scratch = ReducedScratch::default();
+    let mut grad = vec![0.0_f64; q.len()];
+    let Outcome::Finite(compiled_lp) = post.eval_value_grad(q, &mut grad, &mut scratch) else {
+        panic!(
+            "CompiledDensity (for_data) eval_value_grad failed\n{}",
+            imported.num_source
+        );
+    };
+    let expected = expected_unconstrained_logp(q);
+    assert!(
+        (compiled_lp - expected).abs() <= tol_lp * (1.0 + expected.abs()),
+        "compile_plan_for_data logp ({compiled_lp:.15}) != exact ({expected:.15}), diff={:e}\n{}",
+        (compiled_lp - expected).abs(),
+        imported.num_source
+    );
+    let h = 1e-6_f64;
+    for j in 0..q.len() {
+        let mut qp = q.to_vec();
+        let mut qm = q.to_vec();
+        qp[j] += h;
+        qm[j] -= h;
+        let Outcome::Finite(lp_p) = post.eval_value(&qp, &mut scratch) else {
+            panic!("+h eval failed (for_data)");
+        };
+        let Outcome::Finite(lp_m) = post.eval_value(&qm, &mut scratch) else {
+            panic!("-h eval failed (for_data)");
+        };
+        let fd_compiled = (lp_p - lp_m) / (2.0 * h);
+        let fd_exact =
+            (expected_unconstrained_logp(&qp) - expected_unconstrained_logp(&qm)) / (2.0 * h);
+        let scale = 1.0 + fd_exact.abs();
+        assert!(
+            (grad[j] - fd_compiled).abs() < 1e-5 * scale,
+            "for_data AD grad[{j}]={} != compiled FD {}\n{}",
+            grad[j],
+            fd_compiled,
+            imported.num_source
+        );
+        assert!(
+            (grad[j] - fd_exact).abs() < 1e-5 * scale,
+            "for_data AD grad[{j}]={} != exact FD {}\n{}",
+            grad[j],
+            fd_exact,
+            imported.num_source
+        );
+    }
+}
+
+/// Issue #418 Case 1: Verbatim `brms 2.24.1` (`Ch04:b4.3`: `height ~ 1 + weight`, `gaussian()`)
+/// with `int<lower=1> Kc;` declared in `data {}` and shifted centering loop `for (i in 2:K)`.
+#[test]
+fn brms_418_case1_ch04_b4_3_shifted_data_kc() {
+    let stan = r"
+data {
+  int<lower=1> N;  // total number of observations
+  vector[N] Y;  // response variable
+  int<lower=1> K;  // number of population-level effects
+  matrix[N, K] X;  // population-level design matrix
+  int<lower=1> Kc;  // number of population-level effects after centering
+  int prior_only;  // should the likelihood be ignored?
+}
+transformed data {
+  matrix[N, Kc] Xc;  // centered version of X without an intercept
+  vector[Kc] means_X;  // column means of X before centering
+  for (i in 2:K) {
+    means_X[i - 1] = mean(X[, i]);
+    Xc[, i - 1] = X[, i] - means_X[i - 1];
+  }
+}
+parameters {
+  vector[Kc] b;  // regression coefficients
+  real Intercept;  // temporary intercept for centered predictors
+  real<lower=0> sigma;  // dispersion parameter
+}
+transformed parameters {
+  real lprior = 0;  // prior contributions to the log posterior
+  lprior += student_t_lpdf(Intercept | 3, 154.6, 8.2);
+  lprior += student_t_lpdf(sigma | 3, 0, 8.2)
+    - 1 * student_t_lccdf(0 | 3, 0, 8.2);
+}
+model {
+  // likelihood including constants
+  if (!prior_only) {
+    target += normal_id_glm_lpdf(Y | Xc, Intercept, b, sigma);
+  }
+  // priors including constants
+  target += lprior;
+}
+generated quantities {
+  // actual population-level intercept
+  real b_Intercept = Intercept - dot_product(means_X, b);
+}
+";
+    let imported = import(stan);
+    assert!(
+        imported
+            .warnings
+            .iter()
+            .any(|w| w.contains("inferred data dimension constraint `Kc == K - 1`")),
+        "expected inferred constraint warning, got: {:?}",
+        imported.warnings
+    );
+    // Both `K` and `Kc` remain declared dynamic dims in the compiled model header so
+    // concrete Stan/brms JSON payloads containing both `K` and `Kc` bind seamlessly.
+    let dim_names: Vec<&str> = imported
+        .model
+        .dims
+        .iter()
+        .map(|d| d.name.as_str())
+        .collect();
+    assert!(dim_names.contains(&"K"), "missing dim K in {dim_names:?}");
+    assert!(dim_names.contains(&"Kc"), "missing dim Kc in {dim_names:?}");
+
+    let y = vec![151.7, 139.7, 136.5, 156.8, 145.4, 163.8];
+    let x = vec![
+        1.0, 47.8, 0.2, //
+        1.0, 36.5, -0.5, //
+        1.0, 31.9, 0.8, //
+        1.0, 53.0, -0.1, //
+        1.0, 41.3, 0.4, //
+        1.0, 62.9, -0.8,
+    ];
+    let mean1 = (0..6).map(|n| x[n * 3 + 1]).sum::<f64>() / 6.0;
+    let mean2 = (0..6).map(|n| x[n * 3 + 2]).sum::<f64>() / 6.0;
+    let xc: Vec<[f64; 2]> = (0..6)
+        .map(|n| [x[n * 3 + 1] - mean1, x[n * 3 + 2] - mean2])
+        .collect();
+
+    for prior_only in [0_i64, 1_i64] {
+        let bound_data = BoundData::new()
+            .with_dim("N", 6)
+            .with_dim("K", 3)
+            .with_dim("Kc", 2)
+            .with_reals("Y", y.clone())
+            .with_reals("X", x.clone())
+            .with_ints("prior_only", vec![prior_only]);
+        let ref_data = DataEnv::new()
+            .with_dim("N", 6)
+            .with_dim("K", 3)
+            .with_dim("Kc", 2)
+            .with_reals("Y", y.clone())
+            .with_reals("X", x.clone())
+            .with_ints("prior_only", vec![prior_only]);
+
+        let exact_constrained = |b: [f64; 2], intercept: f64, sigma: f64| -> f64 {
+            let mut lp = student_t_lpdf(intercept, 3.0, 154.6, 8.2)
+                + student_t_lpdf(sigma, 3.0, 0.0, 8.2)
+                + LN_2;
+            if prior_only == 0 {
+                for n in 0..6 {
+                    lp += normal_lpdf(y[n], intercept + xc[n][0] * b[0] + xc[n][1] * b[1], sigma);
+                }
+            }
+            lp
+        };
+
+        let b = [0.9, -1.2];
+        let intercept = 152.0;
+        let sigma = 5.4;
+        let params = ParamEnv::new()
+            .with_reals("b", b.to_vec())
+            .with_real("Intercept", intercept)
+            .with_real("sigma", sigma);
+        let ref_lp = log_density(&imported, &ref_data, &params);
+        let exp_lp = exact_constrained(b, intercept, sigma);
+        assert!(
+            (ref_lp - exp_lp).abs() < 1e-12 * (1.0 + exp_lp.abs()),
+            "Case 1 prior_only={prior_only}: ref ({ref_lp:.15}) != exact ({exp_lp:.15})\n{}",
+            imported.num_source
+        );
+
+        let plan = compile_plan(&imported.model, CompileOptions::default()).unwrap();
+        let post = ReducedPosterior::bind(plan, &bound_data).unwrap();
+        let mut idx_map = std::collections::BTreeMap::new();
+        for v in &post.layout().vars {
+            idx_map.insert(v.name.as_str(), (v.offset, v.len));
+        }
+        let mut q = vec![0.0; post.layout().total_dim];
+        let (bo, bl) = idx_map["b"];
+        assert_eq!(bl, 2);
+        q[bo..bo + bl].copy_from_slice(&b);
+        q[idx_map["Intercept"].0] = intercept;
+        q[idx_map["sigma"].0] = sigma.ln();
+
+        let eval_exact = |qv: &[f64]| -> f64 {
+            let bv = &qv[bo..bo + 2];
+            let iv = qv[idx_map["Intercept"].0];
+            let ls = qv[idx_map["sigma"].0];
+            exact_constrained([bv[0], bv[1]], iv, ls.exp()) + ls
+        };
+        verify_compiled_exact_and_fd(&imported, &bound_data, &q, eval_exact, 1e-11);
+        verify_compiled_for_data_exact_and_fd(&imported, &bound_data, &q, eval_exact, 1e-11);
+
+        // Inconsistent Kc (1 or 3 when K = 3) must reject even for prior_only = 1!
+        for bad_kc in [1_usize, 3] {
+            let bad_bound = BoundData::new()
+                .with_dim("N", 6)
+                .with_dim("K", 3)
+                .with_dim("Kc", bad_kc)
+                .with_reals("Y", y.clone())
+                .with_reals("X", x.clone())
+                .with_ints("prior_only", vec![prior_only]);
+            let plan = compile_plan(&imported.model, CompileOptions::default()).unwrap();
+            if let Ok(bad_post) = ReducedPosterior::bind(plan, &bad_bound) {
+                let out = bad_post.eval_value(
+                    &vec![0.0; bad_post.layout().total_dim],
+                    &mut ReducedScratch::default(),
+                );
+                assert!(
+                    !matches!(out, Outcome::Finite(v) if v.is_finite()),
+                    "Case 1 must reject inconsistent Kc={bad_kc} (prior_only={prior_only}), got {out:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Issue #418 Case 2: Verbatim `brms 2.24.1` ordinal/cumulative regression (`Ch12:b12.5`:
+/// `response ~ 1 + action + intention + contact`, `family = cumulative()`) with
+/// `int<lower=1> Kc;` in `data {}` and unshifted centering loop `for (i in 1:K)`.
+#[test]
+fn brms_418_case2_ch12_b12_5_ordinal_unshifted_data_kc() {
+    let stan = r"
+data {
+  int<lower=1> N;  // total number of observations
+  array[N] int Y;  // response variable
+  int<lower=2> nthres;  // number of thresholds
+  int<lower=1> K;  // number of population-level effects
+  matrix[N, K] X;  // population-level design matrix
+  int<lower=1> Kc;  // number of population-level effects after centering
+  int prior_only;  // should the likelihood be ignored?
+}
+transformed data {
+  matrix[N, Kc] Xc;  // centered version of X
+  vector[Kc] means_X;  // column means of X before centering
+  for (i in 1:K) {
+    means_X[i] = mean(X[, i]);
+    Xc[, i] = X[, i] - means_X[i];
+  }
+}
+parameters {
+  vector[Kc] b;  // regression coefficients
+  ordered[nthres] Intercept;  // temporary thresholds for centered predictors
+}
+transformed parameters {
+  real disc = 1;  // discrimination parameters
+  real lprior = 0;  // prior contributions to the log posterior
+  lprior += student_t_lpdf(Intercept | 3, 0, 2.5);
+  lprior += normal_lpdf(b | 0, 1);
+}
+model {
+  // likelihood including constants
+  if (!prior_only) {
+    vector[N] mu = rep_vector(0.0, N);
+    mu += Xc * b;
+    for (n in 1:N) {
+      target += ordered_logistic_lpmf(Y[n] | mu[n], Intercept);
+    }
+  }
+  // priors including constants
+  target += lprior;
+}
+generated quantities {
+  // compute actual thresholds
+  vector[nthres] b_Intercept = Intercept + dot_product(means_X, b);
+}
+";
+    let imported = import(stan);
+    assert!(
+        imported
+            .warnings
+            .iter()
+            .any(|w| w.contains("inferred data dimension constraint `Kc == K`")),
+        "expected inferred constraint warning, got: {:?}",
+        imported.warnings
+    );
+
+    // N=6 observations, Y in 1..=4 (nthres=3), K=3 predictors (action, intention, contact), Kc=3.
+    let y: Vec<i64> = vec![1, 2, 3, 4, 2, 3];
+    let x = vec![
+        0.0, 0.0, 0.0, //
+        1.0, 0.0, 0.0, //
+        0.0, 1.0, 0.0, //
+        1.0, 1.0, 1.0, //
+        0.0, 1.0, 1.0, //
+        1.0, 0.0, 1.0,
+    ];
+    let means: [f64; 3] = std::array::from_fn(|j| (0..6).map(|n| x[n * 3 + j]).sum::<f64>() / 6.0);
+    let xc: Vec<[f64; 3]> = (0..6)
+        .map(|n| std::array::from_fn(|j| x[n * 3 + j] - means[j]))
+        .collect();
+
+    for prior_only in [0_i64, 1_i64] {
+        let bound_data = BoundData::new()
+            .with_dim("N", 6)
+            .with_dim("nthres", 3)
+            .with_dim("K", 3)
+            .with_dim("Kc", 3)
+            .with_ints("Y", y.clone())
+            .with_reals("X", x.clone())
+            .with_ints("prior_only", vec![prior_only]);
+        let ref_data = DataEnv::new()
+            .with_dim("N", 6)
+            .with_dim("nthres", 3)
+            .with_dim("K", 3)
+            .with_dim("Kc", 3)
+            .with_ints("Y", y.clone())
+            .with_reals("X", x.clone())
+            .with_ints("prior_only", vec![prior_only]);
+
+        let exact_constrained = |b: [f64; 3], cuts: [f64; 3]| -> f64 {
+            let mut lp = cuts
+                .iter()
+                .map(|&c| student_t_lpdf(c, 3.0, 0.0, 2.5))
+                .sum::<f64>()
+                + b.iter().map(|&bi| normal_lpdf(bi, 0.0, 1.0)).sum::<f64>();
+            if prior_only == 0 {
+                for n in 0..6 {
+                    let eta = xc[n][0] * b[0] + xc[n][1] * b[1] + xc[n][2] * b[2];
+                    lp += ordered_logistic_lpmf_1based(usize::try_from(y[n]).unwrap(), eta, &cuts);
+                }
+            }
+            lp
+        };
+
+        let softplus = |x: f64| {
+            if x > 0.0 {
+                x + (-x).exp().ln_1p()
+            } else {
+                x.exp().ln_1p()
+            }
+        };
+        let ordered_forward_3 = |u0: f64, u1: f64, u2: f64| -> ([f64; 3], f64) {
+            let g1 = softplus(u1);
+            let g2 = softplus(u2);
+            let cum = [0.0, g1, g1 + g2];
+            let shift = u0 - (cum[0] + cum[1] + cum[2]) / 3.0;
+            let cuts = [cum[0] + shift, cum[1] + shift, cum[2] + shift];
+            let log_jac = -softplus(-u1) - softplus(-u2);
+            (cuts, log_jac)
+        };
+        let b = [-0.45, 0.7, -0.3];
+        let u_cuts = [-0.1, -0.5, 0.4];
+        let (cuts, _) = ordered_forward_3(u_cuts[0], u_cuts[1], u_cuts[2]);
+        let params = ParamEnv::new()
+            .with_reals("b", b.to_vec())
+            .with_reals("Intercept", cuts.to_vec());
+        let ref_lp = log_density(&imported, &ref_data, &params);
+        let exp_lp = exact_constrained(b, cuts);
+        assert!(
+            (ref_lp - exp_lp).abs() < 1e-12 * (1.0 + exp_lp.abs()),
+            "Case 2 prior_only={prior_only}: ref ({ref_lp:.15}) != exact ({exp_lp:.15})\n{}",
+            imported.num_source
+        );
+
+        let plan = compile_plan(&imported.model, CompileOptions::default()).unwrap();
+        let post = ReducedPosterior::bind(plan, &bound_data).unwrap();
+        let mut idx_map = std::collections::BTreeMap::new();
+        for v in &post.layout().vars {
+            idx_map.insert(v.name.as_str(), (v.offset, v.len));
+        }
+        let mut q = vec![0.0; post.layout().total_dim];
+        let (bo, bl) = idx_map["b"];
+        let (io, il) = idx_map["Intercept"];
+        assert_eq!((bl, il), (3, 3));
+        q[bo..bo + 3].copy_from_slice(&b);
+        q[io..io + 3].copy_from_slice(&u_cuts);
+
+        let eval_exact = |qv: &[f64]| -> f64 {
+            let bv = [qv[bo], qv[bo + 1], qv[bo + 2]];
+            let (c, log_jac) = ordered_forward_3(qv[io], qv[io + 1], qv[io + 2]);
+            exact_constrained(bv, c) + log_jac
+        };
+        verify_compiled_exact_and_fd(&imported, &bound_data, &q, eval_exact, 1e-11);
+        verify_compiled_for_data_exact_and_fd(&imported, &bound_data, &q, eval_exact, 1e-11);
+
+        // Inconsistent Kc (2 or 4 when K = 3) must reject!
+        for bad_kc in [2_usize, 4] {
+            let bad_bound = BoundData::new()
+                .with_dim("N", 6)
+                .with_dim("nthres", 3)
+                .with_dim("K", 3)
+                .with_dim("Kc", bad_kc)
+                .with_ints("Y", y.clone())
+                .with_reals("X", x.clone())
+                .with_ints("prior_only", vec![prior_only]);
+            let plan = compile_plan(&imported.model, CompileOptions::default()).unwrap();
+            if let Ok(bad_post) = ReducedPosterior::bind(plan, &bad_bound) {
+                let out = bad_post.eval_value(
+                    &vec![0.0; bad_post.layout().total_dim],
+                    &mut ReducedScratch::default(),
+                );
+                assert!(
+                    !matches!(out, Outcome::Finite(v) if v.is_finite()),
+                    "Case 2 must reject inconsistent Kc={bad_kc}, got {out:?}"
+                );
+            }
+        }
+    }
+
+    // Also verify K = 1, Kc = 1 single-predictor ordinal regression works cleanly.
+    let bound_k1 = BoundData::new()
+        .with_dim("N", 4)
+        .with_dim("nthres", 2)
+        .with_dim("K", 1)
+        .with_dim("Kc", 1)
+        .with_ints("Y", vec![1, 2, 3, 2])
+        .with_reals("X", vec![0.0, 1.0, 2.0, 1.0])
+        .with_ints("prior_only", vec![0]);
+    let plan_k1 =
+        compile_plan_for_data(&imported.model, CompileOptions::default(), Some(&bound_k1)).unwrap();
+    let post_k1 = ReducedPosterior::bind(plan_k1, &bound_k1).unwrap();
+    let mut grad_k1 = vec![0.0; post_k1.layout().total_dim];
+    let out_k1 = post_k1.eval_value_grad(
+        &[0.3, -0.5, 0.2],
+        &mut grad_k1,
+        &mut ReducedScratch::default(),
+    );
+    assert!(
+        matches!(out_k1, Outcome::Finite(v) if v.is_finite()),
+        "K=1, Kc=1 ordinal model should evaluate finitely, got {out_k1:?}"
+    );
+}
+
+/// Issue #418: Distributional / multi-formula `brms` model with independent `(K, Kc)`,
+/// `(K_sigma, Kc_sigma)`, unshifted `(K_hu, Kc_hu)`, and general `start >= 3` `(K_s, Kc_s)`
+/// loops in the same `transformed data {}` block (no hardcoded `"Kc"` identifier!).
+#[test]
+fn brms_418_distributional_multi_formula_pairs_and_general_start() {
+    let stan = r"
+data {
+  int<lower=1> N;
+  vector[N] Y;
+  int<lower=1> K;
+  matrix[N, K] X;
+  int<lower=1> Kc;
+  int<lower=1> K_sigma;
+  matrix[N, K_sigma] X_sigma;
+  int<lower=1> Kc_sigma;
+  int<lower=1> K_hu;
+  matrix[N, K_hu] X_hu;
+  int<lower=1> Kc_hu;
+  int<lower=3> K_s;
+  int<lower=1> Kc_s;
+  int prior_only;
+}
+transformed data {
+  matrix[N, Kc] Xc;
+  vector[Kc] means_X;
+  for (i in 2:K) {
+    means_X[i - 1] = mean(X[, i]);
+    Xc[, i - 1] = X[, i] - means_X[i - 1];
+  }
+  matrix[N, Kc_sigma] Xc_sigma;
+  vector[Kc_sigma] means_X_sigma;
+  for (i in 2:K_sigma) {
+    means_X_sigma[i - 1] = mean(X_sigma[, i]);
+    Xc_sigma[, i - 1] = X_sigma[, i] - means_X_sigma[i - 1];
+  }
+  matrix[N, Kc_hu] Xc_hu;
+  vector[Kc_hu] means_X_hu;
+  for (i in 1:K_hu) {
+    means_X_hu[i] = mean(X_hu[, i]);
+    Xc_hu[, i] = X_hu[, i] - means_X_hu[i];
+  }
+  vector[Kc_s] weights_s;
+  for (i in 3:K_s) {
+    weights_s[i - 2] = i;
+  }
+}
+parameters {
+  vector[Kc] b;
+  real Intercept;
+  vector[Kc_sigma] b_sigma;
+  real Intercept_sigma;
+  vector[Kc_hu] b_hu;
+}
+transformed parameters {
+  real lprior = 0;
+  lprior += normal_lpdf(b | 0, 2);
+  lprior += normal_lpdf(Intercept | 0, 5);
+  lprior += normal_lpdf(b_sigma | 0, 1);
+  lprior += normal_lpdf(Intercept_sigma | 0, 1);
+  lprior += normal_lpdf(b_hu | 0, 1);
+}
+model {
+  if (!prior_only) {
+    vector[N] mu = Intercept + Xc * b + Xc_hu * b_hu + 0.01 * sum(weights_s);
+    vector[N] sigma = exp(Intercept_sigma + Xc_sigma * b_sigma);
+    target += normal_lpdf(Y | mu, sigma);
+  }
+  target += lprior;
+}
+generated quantities {
+  real b_Intercept = Intercept - dot_product(means_X, b);
+  real b_sigma_Intercept = Intercept_sigma - dot_product(means_X_sigma, b_sigma);
+}
+";
+    let imported = import(stan);
+    for expected_warn in [
+        "inferred data dimension constraint `Kc == K - 1`",
+        "inferred data dimension constraint `Kc_sigma == K_sigma - 1`",
+        "inferred data dimension constraint `Kc_hu == K_hu`",
+        "inferred data dimension constraint `Kc_s == K_s - 2`",
+    ] {
+        assert!(
+            imported.warnings.iter().any(|w| w.contains(expected_warn)),
+            "missing warning `{expected_warn}` in {:?}",
+            imported.warnings
+        );
+    }
+
+    let y = vec![1.1, -0.5, 2.3, 0.4];
+    let x = vec![
+        1.0, 0.5, -1.0, //
+        1.0, -0.3, 0.4, //
+        1.0, 1.2, 0.6, //
+        1.0, -0.6, 0.0,
+    ]; // 4 x 3 -> Kc = 2
+    let x_sig = vec![
+        1.0, -0.5, //
+        1.0, 0.5, //
+        1.0, 1.5, //
+        1.0, -1.5,
+    ]; // 4 x 2 -> Kc_sigma = 1
+    let x_hu = vec![
+        0.2, -0.4, //
+        -0.6, 0.8, //
+        0.4, 0.2, //
+        0.0, -0.6,
+    ]; // 4 x 2 -> Kc_hu = 2
+    // K_s = 4 -> Kc_s = 2 -> weights_s = [3.0, 4.0], sum = 7.0.
+    let bound_data = BoundData::new()
+        .with_dim("N", 4)
+        .with_dim("K", 3)
+        .with_dim("Kc", 2)
+        .with_dim("K_sigma", 2)
+        .with_dim("Kc_sigma", 1)
+        .with_dim("K_hu", 2)
+        .with_dim("Kc_hu", 2)
+        .with_dim("K_s", 4)
+        .with_dim("Kc_s", 2)
+        .with_reals("Y", y.clone())
+        .with_reals("X", x.clone())
+        .with_reals("X_sigma", x_sig.clone())
+        .with_reals("X_hu", x_hu.clone())
+        .with_ints("prior_only", vec![0]);
+
+    let mean_x1 = (0..4).map(|n| x[n * 3 + 1]).sum::<f64>() / 4.0;
+    let mean_x2 = (0..4).map(|n| x[n * 3 + 2]).sum::<f64>() / 4.0;
+    let mean_xs = (0..4).map(|n| x_sig[n * 2 + 1]).sum::<f64>() / 4.0;
+    let mean_hu0 = (0..4).map(|n| x_hu[n * 2]).sum::<f64>() / 4.0;
+    let mean_hu1 = (0..4).map(|n| x_hu[n * 2 + 1]).sum::<f64>() / 4.0;
+
+    let plan = compile_plan(&imported.model, CompileOptions::default()).unwrap();
+    let post = ReducedPosterior::bind(plan, &bound_data).unwrap();
+    let mut idx_map = std::collections::BTreeMap::new();
+    for v in &post.layout().vars {
+        idx_map.insert(v.name.as_str(), (v.offset, v.len));
+    }
+    let mut q = vec![0.0; post.layout().total_dim];
+    q[idx_map["b"].0..idx_map["b"].0 + 2].copy_from_slice(&[0.6, -0.4]);
+    q[idx_map["Intercept"].0] = 0.5;
+    q[idx_map["b_sigma"].0] = 0.25;
+    q[idx_map["Intercept_sigma"].0] = -0.1;
+    q[idx_map["b_hu"].0..idx_map["b_hu"].0 + 2].copy_from_slice(&[-0.3, 0.2]);
+
+    let eval_exact = |qv: &[f64]| -> f64 {
+        let bv = &qv[idx_map["b"].0..idx_map["b"].0 + 2];
+        let iv = qv[idx_map["Intercept"].0];
+        let bs = qv[idx_map["b_sigma"].0];
+        let is = qv[idx_map["Intercept_sigma"].0];
+        let bh = &qv[idx_map["b_hu"].0..idx_map["b_hu"].0 + 2];
+        let mut lp = normal_lpdf(bv[0], 0.0, 2.0)
+            + normal_lpdf(bv[1], 0.0, 2.0)
+            + normal_lpdf(iv, 0.0, 5.0)
+            + normal_lpdf(bs, 0.0, 1.0)
+            + normal_lpdf(is, 0.0, 1.0)
+            + normal_lpdf(bh[0], 0.0, 1.0)
+            + normal_lpdf(bh[1], 0.0, 1.0);
+        for n in 0..4 {
+            let mu = iv
+                + (x[n * 3 + 1] - mean_x1) * bv[0]
+                + (x[n * 3 + 2] - mean_x2) * bv[1]
+                + (x_hu[n * 2] - mean_hu0) * bh[0]
+                + (x_hu[n * 2 + 1] - mean_hu1) * bh[1]
+                + 0.01 * 7.0;
+            let sig = (is + (x_sig[n * 2 + 1] - mean_xs) * bs).exp();
+            lp += normal_lpdf(y[n], mu, sig);
+        }
+        lp
+    };
+    verify_compiled_exact_and_fd(&imported, &bound_data, &q, eval_exact, 1e-11);
+    verify_compiled_for_data_exact_and_fd(&imported, &bound_data, &q, eval_exact, 1e-11);
+}
+
+/// Issue #418 negative controls: conflicting data dimension constraints MUST fail closed at
+/// import time, while consistent repeated loops over the same `(K, Kc)` pair succeed cleanly.
+#[test]
+fn brms_418_conflicting_dim_constraints_fail_closed() {
+    // 1. Direct conflict: `for (i in 2:K)` (Kc == K - 1) and `for (i in 1:K)` (Kc == K).
+    let (c1, _, _) = refused(
+        r"
+data {
+  int<lower=1> N;
+  int<lower=1> K;
+  matrix[N, K] X;
+  int<lower=1> Kc;
+}
+transformed data {
+  matrix[N, Kc] Xc1;
+  vector[Kc] m1;
+  for (i in 2:K) {
+    m1[i - 1] = mean(X[, i]);
+    Xc1[, i - 1] = X[, i] - m1[i - 1];
+  }
+  matrix[N, Kc] Xc2;
+  vector[Kc] m2;
+  for (i in 1:K) {
+    m2[i] = mean(X[, i]);
+    Xc2[, i] = X[, i] - m2[i];
+  }
+}
+parameters { vector[Kc] b; }
+model { b ~ std_normal(); }
+",
+    );
+    assert!(
+        c1.contains("conflicting data dimension constraint"),
+        "expected conflict refusal, got: {c1}"
+    );
+
+    // 2. Reversed order: `for (i in 1:K)` then `for (i in 2:K)` on the same `Kc`.
+    let (c2, _, _) = refused(
+        r"
+data {
+  int<lower=1> K;
+  int<lower=1> Kc;
+}
+transformed data {
+  vector[Kc] a;
+  vector[Kc] b;
+  for (i in 1:K) a[i] = i;
+  for (i in 2:K) b[i - 1] = i;
+}
+parameters { real theta; }
+model { theta ~ normal(sum(a) + sum(b), 1); }
+",
+    );
+    assert!(
+        c2.contains("conflicting data dimension constraint"),
+        "expected conflict refusal, got: {c2}"
+    );
+
+    // 3. Two distinct source dims for the same `Kc` (`Kc == K - 1` vs `Kc == M - 1`).
+    let (c3, _, _) = refused(
+        r"
+data {
+  int<lower=2> K;
+  int<lower=2> M;
+  int<lower=1> Kc;
+}
+transformed data {
+  vector[Kc] a;
+  vector[Kc] b;
+  for (i in 2:K) a[i - 1] = i;
+  for (i in 2:M) b[i - 1] = i;
+}
+parameters { real theta; }
+model { theta ~ normal(sum(a) + sum(b), 1); }
+",
+    );
+    assert!(
+        c3.contains("conflicting data dimension constraint"),
+        "expected conflict refusal, got: {c3}"
+    );
+
+    // 4. Cyclic contradiction: `Kc == K - 1` then `K == Kc`.
+    let (c4, _, _) = refused(
+        r"
+data {
+  int<lower=2> K;
+  int<lower=1> Kc;
+}
+transformed data {
+  vector[Kc] a;
+  vector[K] b;
+  for (i in 2:K) a[i - 1] = i;
+  for (i in 1:Kc) b[i] = i;
+}
+parameters { real theta; }
+model { theta ~ normal(sum(a) + sum(b), 1); }
+",
+    );
+    assert!(
+        c4.contains("conflicting data dimension constraint"),
+        "expected conflict refusal, got: {c4}"
+    );
+
+    // 5. Static target dimension cannot be inferred equal to a dynamic data dim.
+    refused(
+        r"
+data { int<lower=2> K; }
+transformed data {
+  vector[3] v;
+  for (i in 2:K) v[i - 1] = i;
+}
+parameters { real theta; }
+model { theta ~ normal(sum(v), 1); }
+",
+    );
+
+    // 6. Conditional `if` guard in `transformed data` must not infer an unconditional dim equality.
+    refused(
+        r"
+data { int<lower=2> K; int<lower=1> Kc; int flag; }
+transformed data {
+  vector[Kc] v;
+  if (flag) {
+    for (i in 2:K) v[i - 1] = i;
+  }
+}
+parameters { real theta; }
+model { theta ~ normal(sum(v), 1); }
+",
+    );
+
+    // 7. Positive control: two separate loops inferring the SAME constraint `Kc == K - 1`
+    //    succeed cleanly and emit only one inferred-constraint warning.
+    let same = import(
+        r"
+data {
+  int<lower=1> N;
+  int<lower=1> K;
+  matrix[N, K] X;
+  int<lower=1> Kc;
+}
+transformed data {
+  vector[Kc] means_X;
+  matrix[N, Kc] Xc;
+  for (i in 2:K) {
+    means_X[i - 1] = mean(X[, i]);
+  }
+  for (i in 2:K) {
+    Xc[, i - 1] = X[, i] - means_X[i - 1];
+  }
+}
+parameters { vector[Kc] b; }
+model { b ~ normal(means_X, 1); target += sum(Xc * b) * 0.0; }
+",
+    );
+    let warn_count = same
+        .warnings
+        .iter()
+        .filter(|w| w.contains("inferred data dimension constraint `Kc == K - 1`"))
+        .count();
+    assert_eq!(
+        warn_count, 1,
+        "expected deduplicated single warning, got: {:?}",
+        same.warnings
+    );
 }

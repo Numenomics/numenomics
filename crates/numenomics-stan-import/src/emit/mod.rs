@@ -381,6 +381,9 @@ pub(super) struct Emitter {
     /// Local residual bindings `err = y - loc` (parameter-free data `y`) eligible for exact
     /// location-family rewrite `err ~ d(m, ...)` -> `observe y ~ d(loc + m, ...)`.
     pub(super) residuals: BTreeMap<String, (Expr, Expr)>,
+    /// Inferred data dimension equalities (`D_target == LinearForm`) from unconditional
+    /// `transformed data` container-build loops, checked for global consistency.
+    pub(super) inferred_dim_eqs: BTreeMap<crate::expr::Dim, crate::dims::LinearForm>,
     /// Variables without a `.num` form. Using one is an error, so those left
     /// when the model is complete are unused.
     pub(super) omitted: Vec<(String, StanImportError)>,
@@ -479,6 +482,7 @@ pub(crate) fn emit_num(
         idents,
         gq_names,
         residuals: BTreeMap::new(),
+        inferred_dim_eqs: BTreeMap::new(),
         omitted: Vec::new(),
         warnings: Vec::new(),
     };
