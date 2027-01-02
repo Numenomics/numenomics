@@ -1,9 +1,9 @@
-use super::syntax::strip_parens;
+use super::syntax::{literal_int_index, strip_parens};
 use super::{
     CDF_FAMILIES, Density, Emitter, Factor, Frame, Leaf, LeafKind, Modifier, Param, Res, Role,
     Support, check_counted, plates, repeated,
 };
-use crate::ast::{StanBinOp, StanExpr, StanUnOp};
+use crate::ast::{StanBinOp, StanExpr, StanIndex, StanProgram, StanStmt, StanUnOp};
 use crate::dims::DimTable;
 use crate::dists::{self, Category};
 use crate::expr::{BinOp, Dim, Expr, Node, Plate, Scalar, Tri, VarKind};
@@ -287,6 +287,7 @@ impl Emitter {
                         category,
                         density,
                     },
+                    slice_prior: None,
                     ..leaf
                 }])
             }
@@ -296,6 +297,7 @@ impl Emitter {
                 self.facts.check(&gated).map_err(at)?;
                 Ok(vec![Leaf {
                     kind: LeafKind::Potential(gated),
+                    slice_prior: None,
                     ..leaf
                 }])
             }
@@ -351,16 +353,19 @@ impl Emitter {
                         support,
                         density: None,
                     },
+                    slice_prior: None,
                 };
                 let pot_leaf = Leaf {
                     line: leaf.line,
                     frames: leaf.frames,
                     kind: LeafKind::Potential(gated),
+                    slice_prior: None,
                 };
                 Ok(vec![flat_leaf, pot_leaf])
             }
             other => Ok(vec![Leaf {
                 kind: other,
+                slice_prior: None,
                 ..leaf
             }]),
         }
@@ -589,7 +594,12 @@ impl Emitter {
 
     pub(super) fn leaf(&self, new: Vec<Frame>, kind: LeafKind, line: usize) -> Leaf {
         let frames = self.loops.iter().cloned().chain(new).collect();
-        Leaf { line, frames, kind }
+        Leaf {
+            line,
+            frames,
+            kind,
+            slice_prior: None,
+        }
     }
 
     /// Opens one plate per batch dimension of a vectorized statement.
@@ -929,6 +939,7 @@ impl Emitter {
         let new = self.batch_frames(&target.ty.dims()[..batch], line)?;
         let batch_plates = plates(&new);
         let slice_cond = slice_mask(&target_slices, &batch_plates).map_err(at)?;
+        let target_flat_order = target.ty.flat_order();
         let event_dims = target.ty.dims().split_off(batch);
         let target = target.at_plates(&batch_plates).map_err(at)?;
         let mut drawn = Vec::with_capacity(args.len());
@@ -952,6 +963,13 @@ impl Emitter {
                 }
                 arg_base
             } else if arg_base.ty.rank() == rank + batch {
+                if target_flat_order != arg_base.ty.flat_order() {
+                    return refuse(
+                        format!("shape of argument {} of {raw_dist}", index + 1),
+                        "flattened arguments must match the outcome's flatten order (`to_vector` of a matrix is column-major while `to_vector` of an array of vectors is row-major)",
+                    )
+                    .map_err(at);
+                }
                 if arg_slices.is_empty() && target_slices.is_empty() {
                     arg_base.at_plates(&batch_plates).map_err(at)?
                 } else {
@@ -1031,17 +1049,22 @@ impl Emitter {
                 }
             }
         };
-        let density = Density {
+        let mut density = Density {
             family,
             args: drawn,
             mi: None,
             modifier,
         };
 
-        if let Some(param) = param
-            && self.if_guards.is_empty()
+        if let Some(param) = param.clone()
             && slice_cond.is_none()
             && !matches!(density.modifier, Modifier::Cens(..))
+            && (self.if_guards.is_empty()
+                || (!self.declared.contains(&param.name)
+                    && !self.unconditional_prior_params.contains(&param.name)
+                    && matches!(param.support, Support::Real)
+                    && matches!(density.modifier, Modifier::None)
+                    && self.loops.is_empty()))
         {
             let is_intrinsic_param = param.support.intrinsic_rank() > 0;
             let subs: &[Option<Expr>] = match &target.node {
@@ -1055,12 +1078,43 @@ impl Emitter {
                 _ => false,
             }) && !subs[leading..].iter().any(Option::is_some);
             if plain_plate_index || is_intrinsic_param {
+                if let Some(guard) = self.active_guard().map_err(at)? {
+                    let skip = guard.simplify_not();
+                    density.mi = Some(combine_mi(density.mi, skip).map_err(at)?);
+                }
                 let mut leaf = self.latent(&param, target, density, line)?;
                 leaf.frames.extend(new);
                 return Ok(vec![leaf]);
             }
         }
         if target.depends_on_param() {
+            let slice_prior = if self.if_guards.is_empty()
+                && self.loops.is_empty()
+                && slice_cond.is_none()
+                && matches!(density.modifier, Modifier::None)
+                && density.family == DistFamily::Normal
+                && density.args.len() == 2
+                && density.args[0].is_literal(0.0)
+                && density.args[1].is_literal(1.0)
+                && let Some(ref p) = param
+                && matches!(p.support, Support::Real)
+                && p.ty.dims().len() == 2
+                && p.ty.dims()[0] != p.ty.dims()[1]
+                && let Node::Index { base, subs } = &target.node
+                && matches!(&base.node, Node::Var { name, kind: VarKind::Param, .. } if name == &p.name)
+                && subs.len() == 2
+                && let Some(idx0) = subs[0].as_ref().and_then(Expr::const_int)
+                && let Ok(slice_1based) = usize::try_from(idx0)
+                && slice_1based >= 1
+                && let Some(Some(Node::Plate(pl))) = subs[1].as_ref().map(|e| Some(&e.node))
+                && new.len() == 1
+                && new[0].plate == *pl
+                && pl.dim == p.ty.dims()[1]
+            {
+                Some((p.name.clone(), slice_1based))
+            } else {
+                None
+            };
             if matches!(density.modifier, Modifier::None | Modifier::Weight(_))
                 && let Ok(mut lp_expr) = crate::functions::lpdf(
                     dist,
@@ -1087,7 +1141,9 @@ impl Emitter {
                         Expr::map("select", vec![guard, lp_expr, Expr::real(0.0)]).map_err(at)?;
                 }
                 self.facts.check(&lp_expr).map_err(at)?;
-                return Ok(vec![self.leaf(new, LeafKind::Potential(lp_expr), line)]);
+                let mut leaf = self.leaf(new, LeafKind::Potential(lp_expr), line);
+                leaf.slice_prior = slice_prior;
+                return Ok(vec![leaf]);
             }
             return refuse(
                 "sampling statement on a transformed parameter",
@@ -1274,6 +1330,9 @@ impl Emitter {
     /// A zero-centered symmetric prior on a positive parameter is the
     /// normalized half distribution, with or without an explicit `T[0, ]`.
     fn fold_half(&mut self, param: &Param, density: &mut Density, line: usize) {
+        if density.mi.is_some() {
+            return;
+        }
         let foldable = match &density.modifier {
             Modifier::None => true,
             // The half density adds `w * log(2)`, a constant only for a fixed `w`.
@@ -1354,6 +1413,96 @@ impl Emitter {
             density,
         };
         Ok(self.leaf(new, kind, line))
+    }
+
+    /// Consolidates contiguous 1-based unconditional `std_normal` slice priors
+    /// (`z_1[1]`, ..., `z_1[K]`) on an undeclared 2D `Support::Real` parameter `z_1: real[M, N]`
+    /// into a single declarative 2D `plate i in M { plate j in N { z_1[i, j] ~ normal(0, 1) } }`.
+    ///
+    /// Fires when either:
+    /// - `M` has static size `K`, OR
+    /// - `M` is a data dimension and every reference to `z_1` in the Stan program indexes
+    ///   axis 0 by a constant integer literal in `1..=K`, in which case a globally consistency-
+    ///   checked data guard `M == K` is emitted.
+    pub(super) fn consolidate_slice_priors(
+        &mut self,
+        program: &StanProgram,
+        first_param_leaf: usize,
+    ) -> Res<()> {
+        let candidates: Vec<Param> = self.params.clone();
+        for param in candidates {
+            if self.declared.contains(&param.name) || !matches!(param.support, Support::Real) {
+                continue;
+            }
+            let dims = param.ty.dims();
+            if dims.len() != 2 || dims[0] == dims[1] {
+                continue;
+            }
+            let dim_m = &dims[0];
+            let mut matched: Vec<(usize, usize, usize)> = Vec::new();
+            for (idx, leaf) in self.leaves.iter().enumerate() {
+                if let Some((ref name, slice_1based)) = leaf.slice_prior
+                    && name == &param.name
+                {
+                    matched.push((idx, slice_1based, leaf.line));
+                }
+            }
+            if matched.is_empty() {
+                continue;
+            }
+            let k = matched.len();
+            let mut slices: Vec<usize> = matched.iter().map(|&(_, s, _)| s).collect();
+            slices.sort_unstable();
+            if !slices.iter().enumerate().all(|(i, &s)| s == i + 1) {
+                continue;
+            }
+            let first_line = matched
+                .iter()
+                .map(|&(_, _, l)| l)
+                .min()
+                .unwrap_or(param.line);
+            let needs_guard = if self.scope.dims.static_size(dim_m) == Some(k) {
+                false
+            } else if self.scope.dims.is_data_dim(dim_m)
+                && param_axis0_indices_within(program, &param.name, k)
+            {
+                true
+            } else {
+                continue;
+            };
+            if needs_guard {
+                let k_i64 = i64::try_from(k).expect("slice count fits i64");
+                self.infer_const_data_dim_constraint(dim_m, k_i64, first_line)?;
+            }
+
+            let remove_indices: BTreeSet<usize> = matched.iter().map(|&(idx, _, _)| idx).collect();
+            let mut kept = Vec::with_capacity(self.leaves.len() - remove_indices.len() + 1);
+            for (idx, leaf) in std::mem::take(&mut self.leaves).into_iter().enumerate() {
+                if !remove_indices.contains(&idx) {
+                    kept.push(leaf);
+                }
+            }
+            self.leaves = kept;
+
+            let target = Expr::new(
+                Node::Var {
+                    name: param.name.clone(),
+                    kind: VarKind::Param,
+                    range: param.support.range(),
+                },
+                param.ty.clone(),
+            );
+            let density = Density {
+                family: DistFamily::Normal,
+                args: vec![Expr::int(0), Expr::int(1)],
+                mi: None,
+                modifier: Modifier::None,
+            };
+            let latent_leaf = self.latent(&param, target, density, first_line)?;
+            let insert_pos = first_param_leaf.min(self.leaves.len());
+            self.leaves.insert(insert_pos, latent_leaf);
+        }
+        Ok(())
     }
 }
 
@@ -1824,5 +1973,166 @@ fn split_weight(expr: &StanExpr) -> Option<WeightedDensity<'_>> {
             Some(found)
         }
         _ => None,
+    }
+}
+
+/// Returns `true` iff every occurrence of parameter `name` across `transformed parameters`,
+/// `model`, and `generated quantities` is indexed on axis 0 by a constant integer literal in
+/// `1..=max_k` (never referenced whole or indexed outside `1..=max_k`).
+fn param_axis0_indices_within(program: &StanProgram, name: &str, max_k: usize) -> bool {
+    let max_i64 = i64::try_from(max_k).unwrap_or(i64::MAX);
+    let check_block = |stmts: &[StanStmt]| {
+        stmts
+            .iter()
+            .all(|s| stmt_axis0_indices_within(s, name, max_i64))
+    };
+    check_block(&program.transformed_parameters)
+        && check_block(&program.model)
+        && check_block(&program.generated_quantities)
+}
+
+fn stmt_axis0_indices_within(stmt: &StanStmt, name: &str, max_k: i64) -> bool {
+    let check_idx = |i: &StanIndex| index_axis0_indices_within(i, name, max_k);
+    match stmt {
+        StanStmt::Decl(d) => d
+            .init
+            .as_ref()
+            .is_none_or(|e| expr_axis0_indices_within(e, name, max_k)),
+        StanStmt::Assign {
+            target,
+            indices,
+            value,
+            ..
+        }
+        | StanStmt::IndexPlusEq {
+            target,
+            indices,
+            value,
+            ..
+        } => {
+            target != name
+                && indices.iter().all(check_idx)
+                && expr_axis0_indices_within(value, name, max_k)
+        }
+        StanStmt::Sample {
+            target,
+            args,
+            trunc,
+            ..
+        } => {
+            expr_axis0_indices_within(target, name, max_k)
+                && args
+                    .iter()
+                    .all(|a| expr_axis0_indices_within(a, name, max_k))
+                && trunc.as_ref().is_none_or(|t| {
+                    t.lower
+                        .as_ref()
+                        .is_none_or(|e| expr_axis0_indices_within(e, name, max_k))
+                        && t.upper
+                            .as_ref()
+                            .is_none_or(|e| expr_axis0_indices_within(e, name, max_k))
+                })
+        }
+        StanStmt::CheckGrainsize { expr, .. } | StanStmt::TargetPlusEq { expr, .. } => {
+            expr_axis0_indices_within(expr, name, max_k)
+        }
+        StanStmt::VarPlusEq {
+            name: var, expr, ..
+        } => var != name && expr_axis0_indices_within(expr, name, max_k),
+        StanStmt::For {
+            start, end, body, ..
+        } => {
+            expr_axis0_indices_within(start, name, max_k)
+                && expr_axis0_indices_within(end, name, max_k)
+                && body
+                    .iter()
+                    .all(|s| stmt_axis0_indices_within(s, name, max_k))
+        }
+        StanStmt::If {
+            cond,
+            then_body,
+            else_body,
+            ..
+        } => {
+            expr_axis0_indices_within(cond, name, max_k)
+                && then_body
+                    .iter()
+                    .all(|s| stmt_axis0_indices_within(s, name, max_k))
+                && else_body
+                    .iter()
+                    .all(|s| stmt_axis0_indices_within(s, name, max_k))
+        }
+        StanStmt::Unsupported { body, .. } => body
+            .iter()
+            .all(|s| stmt_axis0_indices_within(s, name, max_k)),
+    }
+}
+
+fn index_axis0_indices_within(idx: &StanIndex, name: &str, max_k: i64) -> bool {
+    match idx {
+        StanIndex::At(e) => expr_axis0_indices_within(e, name, max_k),
+        StanIndex::All => true,
+        StanIndex::Range { start, end } => {
+            start
+                .as_ref()
+                .is_none_or(|e| expr_axis0_indices_within(e, name, max_k))
+                && end
+                    .as_ref()
+                    .is_none_or(|e| expr_axis0_indices_within(e, name, max_k))
+        }
+    }
+}
+
+fn expr_axis0_indices_within(expr: &StanExpr, name: &str, max_k: i64) -> bool {
+    match expr {
+        StanExpr::Num(_) => true,
+        StanExpr::Ident(n) => n != name,
+        StanExpr::Paren(inner)
+        | StanExpr::Transpose(inner)
+        | StanExpr::Unary { expr: inner, .. } => expr_axis0_indices_within(inner, name, max_k),
+        StanExpr::Binary { lhs, rhs, .. } => {
+            expr_axis0_indices_within(lhs, name, max_k)
+                && expr_axis0_indices_within(rhs, name, max_k)
+        }
+        StanExpr::Call { args, .. } | StanExpr::Literal { elements: args, .. } => args
+            .iter()
+            .all(|a| expr_axis0_indices_within(a, name, max_k)),
+        StanExpr::DistCall { value, args, .. } => {
+            expr_axis0_indices_within(value, name, max_k)
+                && args
+                    .iter()
+                    .all(|a| expr_axis0_indices_within(a, name, max_k))
+        }
+        StanExpr::Ternary {
+            cond,
+            then,
+            otherwise,
+        } => {
+            expr_axis0_indices_within(cond, name, max_k)
+                && expr_axis0_indices_within(then, name, max_k)
+                && expr_axis0_indices_within(otherwise, name, max_k)
+        }
+        StanExpr::Index { base, indices } => {
+            if let StanExpr::Ident(n) = strip_parens(base)
+                && n == name
+            {
+                let Some(StanIndex::At(first)) = indices.first() else {
+                    return false;
+                };
+                let Some(idx_val) = literal_int_index(first) else {
+                    return false;
+                };
+                if idx_val < 1 || idx_val > max_k {
+                    return false;
+                }
+                return indices
+                    .iter()
+                    .all(|i| index_axis0_indices_within(i, name, max_k));
+            }
+            expr_axis0_indices_within(base, name, max_k)
+                && indices
+                    .iter()
+                    .all(|i| index_axis0_indices_within(i, name, max_k))
+        }
     }
 }

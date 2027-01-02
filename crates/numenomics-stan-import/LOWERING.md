@@ -104,9 +104,25 @@ Stan is 1-based and `.num` is 0-based.
 indexed *structurally*: `X * beta` → `X[i] @ beta`, `alpha[g]` → `alpha[g[i]]`,
 `mean(x)` stays `mean(x)`.
 
-- `to_vector(Z) ~ dist(...)` with `matrix[K, J] Z` → plates over `K` and `J`.
-  A square `matrix[K, K]` parameter is `Unsupported`: a `.num` plate stack
-  cannot hold one dimension twice.
+- `to_vector(Z) ~ dist(...)` with `matrix[K, J] Z` (column-major) or
+  `array[K] vector[J] Z` / `array[K] row_vector[J] Z` (row-major) → plates over
+  `K` and `J`. Flatten order (`ColMajor` vs `RowMajor`) is tracked so
+  exchangeable scalar-parameter priors (`std_normal()`, `normal(0, 1)`) and
+  reductions work for both, while elementwise operations or batched density
+  arguments refuse mixed-origin `to_vector(array_of_vec)` vs `to_vector(matrix)`
+  pairings instead of silently mis-pairing entries. A square `matrix[K, K]`
+  parameter is `Unsupported`: a `.num` plate stack cannot hold one dimension
+  twice.
+- Unconditional `std_normal` / `normal(0, 1)` slice priors on contiguous
+  1-based slices `z[1] .. z[K]` of an unconstrained 2D parameter
+  (`array[M] vector[N] z` or `matrix[M, N] z` with `M != N`, e.g., `brms`'s
+  single-term `target += std_normal_lupdf(z_1[1])`) consolidate into a
+  declarative 2D `plate` `normal(0, 1)` prior whenever all references to `z`
+  index axis 0 by literals in `1..=K`. When `M` is a data dimension, the
+  importer checks global consistency against inferred dimension constraints and
+  emits a runtime data-only guard `M == K` (failing closed if runtime data
+  supplies `M != K`). Non-contiguous slices, non-`std_normal` sibling slices,
+  or conditional slice priors/uses decline consolidation cleanly.
 - `std_normal()` → `normal(0, 1)`.
 - `normal_id_glm(X, a, b, s)` and the other `_glm` forms → the plain
   distribution at `a + X * b`.
@@ -217,8 +233,15 @@ forms emit the exact `-k * d_lccdf(0 | ...)` normalizer.
   `brms`'s `if (!prior_only) { ... }`) gate observed likelihoods with
   `| mi(!cond)` and potentials with `select(cond, expr, 0.0)`, merge conditional
   assignments to outer locals via `select(cond, then_val, else_val)`, and fold
-  compile-time constant conditions directly. Parameter-dependent or loop-indexed
-  `if` conditions remain `Unsupported`.
+  compile-time constant conditions directly. An unconstrained `Support::Real`
+  whole-parameter density inside such a guard (such as `brms` measurement-error
+  `normal_id_glm_lpdf(Yl | Xc, Intercept, b, sigma)` inside `if (!prior_only)`)
+  lowers to a declarative latent factor with `| mi(!cond)` whenever that
+  parameter has no unconditional prior elsewhere in `transformed parameters` or
+  `model`; when an unconditional prior exists (e.g., `if (flag) x ~ normal(0, 1); x ~ normal(0, 2);`),
+  the guarded branch falls back to a `select`-gated `potential` so the
+  unconditional statement keeps the primary declaration. Parameter-dependent or
+  loop-indexed `if` conditions remain `Unsupported`.
 - 1D missing-value scatter updates (`vector[N] Yl = Y; Yl[Jmi] = Ymi;`) lower to
   declarative `.num` `scatter(Y, Jmi, Ymi)` (preserving exact `O(N)` reverse-mode
   gradients w.r.t. `Ymi` and zero sensitivity to dummy observed entries at `Jmi`),

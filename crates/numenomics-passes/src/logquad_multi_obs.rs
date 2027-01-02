@@ -62,6 +62,8 @@ pub struct MultiObsBlockDiagElimination {
     pub prior_mean: ExprId,
     /// Prior standard deviation expression `tau_g`.
     pub prior_sd: ExprId,
+    /// Optional `Stage::Data` missingness indicator expression on the latent prior factor.
+    pub prior_missing_mask: Option<ExprId>,
     /// Certified affine-Gaussian observation factors (`M >= 1`).
     pub obs_factors: Vec<MultiObsFactor>,
     /// Replacement marginal factor ID in `post`.
@@ -101,13 +103,15 @@ pub fn eliminate_multi_obs_block_diag_logquad(
         }
         let plate_dim = var.ty.dims[0];
 
-        let Some((prior_factor, prior_mean, prior_sd)) = find_prior_normal(pre, var.id, plate_dim)
+        let Some((prior_factor, prior_mean, prior_sd, prior_missing_mask)) =
+            find_prior_normal(pre, var.id, plate_dim)
         else {
             continue;
         };
 
         if expr_uses_var(pre, prior_mean, var.id)
             || expr_uses_var(pre, prior_sd, var.id)
+            || prior_missing_mask.is_some_and(|m| expr_uses_var(pre, m, var.id))
             || !is_positive_expr(pre, prior_sd)
             || support_bounds_use_var(pre, var.id)
             || pre
@@ -142,13 +146,26 @@ pub fn eliminate_multi_obs_block_diag_logquad(
             continue;
         }
 
+        // When the prior carries a `| mi(mask)` guard, require at least one unmasked unit-slope
+        // `DirectPlate` observation factor guaranteeing strictly positive posterior precision `W_g > 0`.
+        if prior_missing_mask.is_some()
+            && !matched_obs.iter().any(|c| {
+                c.obs_index == ObsIndexSpec::DirectPlate
+                    && c.missing_mask.is_none()
+                    && c.slope.is_none()
+            })
+        {
+            continue;
+        }
+
         // Single unmasked unit-slope observations (`y ~ normal(alpha, sd)` or `alpha + offset`)
         // are owned by `eliminate_block_diag_logquad` (or intentionally fall through to Pass 5
         // for nested hierarchical priors and foreign-indexed scales). This pass handles:
         //   - M >= 2 observation factors (e.g. measurement-error models),
-        //   - any observation factor carrying a `Stage::Data` `| mi(mask)` modifier, or
+        //   - a `Stage::Data` `| mi(mask)` modifier on the prior or any observation factor, or
         //   - any observation factor with a non-unit affine slope (`s * alpha[idx]`).
         let needs_multi_obs_or_masked = matched_obs.len() >= 2
+            || prior_missing_mask.is_some()
             || matched_obs
                 .iter()
                 .any(|c| c.missing_mask.is_some() || c.slope.is_some());
@@ -183,6 +200,9 @@ pub fn eliminate_multi_obs_block_diag_logquad(
         let mut scope = Vec::new();
         collect_expr_vars(pre, prior_mean, &mut scope);
         collect_expr_vars(pre, prior_sd, &mut scope);
+        if let Some(pmask) = prior_missing_mask {
+            collect_expr_vars(pre, pmask, &mut scope);
+        }
 
         let mut witness_obs = Vec::with_capacity(matched_obs.len());
         let mut wrapper_obs = Vec::with_capacity(matched_obs.len());
@@ -331,6 +351,12 @@ pub fn eliminate_multi_obs_block_diag_logquad(
             });
         }
 
+        if let Some(pmask) = prior_missing_mask {
+            marg_args.push(pmask);
+            prec_args.push(pmask);
+            lin_args.push(pmask);
+        }
+
         scope.sort_unstable();
         scope.dedup();
 
@@ -374,6 +400,7 @@ pub fn eliminate_multi_obs_block_diag_logquad(
             prior_factor_id: prior_factor.id,
             prior_mean,
             prior_sd,
+            prior_missing_mask,
             obs_factors: witness_obs,
             marginal_factor_id: next_factor_id,
             reconstruct_precision,
@@ -447,6 +474,7 @@ pub fn eliminate_multi_obs_block_diag_logquad(
             prior_factor_id: prior_factor.id,
             prior_mean,
             prior_sd,
+            prior_missing_mask,
             obs_factors: wrapper_obs,
             marginal_factor_id: next_factor_id,
             certificate: cert,
@@ -461,11 +489,23 @@ fn find_prior_normal(
     d: &Density<Constrained>,
     var: VarId,
     plate_dim: DimId,
-) -> Option<(&Factor, ExprId, ExprId)> {
+) -> Option<(&Factor, ExprId, ExprId, Option<ExprId>)> {
     for factor in &d.factors {
-        if factor.plates != [plate_dim] || factor.modifier.is_some() {
+        if factor.plates != [plate_dim] {
             continue;
         }
+        let prior_missing_mask = match &factor.modifier {
+            None => None,
+            Some(DistModifier::Mi { is_missing }) => {
+                if expr_uses_var(d, *is_missing, var)
+                    || !is_strictly_data_mask(d, *is_missing, plate_dim)
+                {
+                    continue;
+                }
+                Some(*is_missing)
+            }
+            Some(_) => continue,
+        };
         if let FactorKind::Dist {
             family: DistFamily::Normal,
             value,
@@ -475,7 +515,7 @@ fn find_prior_normal(
             && args.len() == 2
             && extract_plate_gather_var(d, *value, plate_dim) == Some(var)
         {
-            return Some((factor, args[0], args[1]));
+            return Some((factor, args[0], args[1], prior_missing_mask));
         }
     }
     None
@@ -642,6 +682,81 @@ fn extract_affine_mean(
     None
 }
 
+pub(crate) fn expr_has_any_plate_index(d: &Density<Constrained>, expr: ExprId) -> bool {
+    fn walk(
+        d: &Density<Constrained>,
+        expr: ExprId,
+        bound: &mut Vec<DimId>,
+        visited: &mut Vec<VarId>,
+    ) -> bool {
+        let Some(node) = d.exprs.get(expr) else {
+            return false;
+        };
+        match &node.kind {
+            ExprKind::Atom {
+                atom: Atom::PlateIndex(p),
+                ..
+            } => !bound.contains(p),
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            } => {
+                if visited.contains(vid) {
+                    return false;
+                }
+                visited.push(*vid);
+                let has = d
+                    .deterministic_vars
+                    .iter()
+                    .find(|v| v.id == *vid)
+                    .and_then(|v| v.init)
+                    .is_some_and(|init| walk(d, init, bound, visited));
+                visited.pop();
+                has
+            }
+            ExprKind::Atom { .. } => false,
+            ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
+                args.iter().any(|&a| walk(d, a, bound, visited))
+            }
+            ExprKind::Gather { source, index, .. } => {
+                walk(d, *source, bound, visited) || walk(d, *index, bound, visited)
+            }
+            ExprKind::Reduce { dims, arg, .. } => {
+                let prev = bound.len();
+                bound.extend_from_slice(dims);
+                let has = walk(d, *arg, bound, visited);
+                bound.truncate(prev);
+                has
+            }
+            ExprKind::Contract { inputs, .. } => {
+                inputs.iter().any(|&(e, _)| walk(d, e, bound, visited))
+            }
+            ExprKind::LinOp(op) => {
+                let mut es = Vec::new();
+                op.collect_exprs(&mut es);
+                es.into_iter().any(|e| walk(d, e, bound, visited))
+            }
+            ExprKind::Scan {
+                seq_dim,
+                init,
+                body,
+                ..
+            } => {
+                if walk(d, *init, bound, visited) {
+                    return true;
+                }
+                bound.push(*seq_dim);
+                let has = walk(d, *body, bound, visited);
+                bound.pop();
+                has
+            }
+        }
+    }
+    let mut bound = Vec::new();
+    let mut visited = Vec::new();
+    walk(d, expr, &mut bound, &mut visited)
+}
+
 fn match_indexed_var(
     d: &Density<Constrained>,
     expr: ExprId,
@@ -718,7 +833,7 @@ fn extract_plate_gather_var(d: &Density<Constrained>, expr: ExprId, dim: DimId) 
     (p == dim).then_some(vid)
 }
 
-fn build_offset_expr(
+pub(crate) fn build_offset_expr(
     post: &mut Density<Constrained>,
     offsets: &[(bool, ExprId)],
     span: SourceSpan,
@@ -752,7 +867,11 @@ fn build_offset_expr(
     }
 }
 
-fn expr_plate_indices_subset(d: &Density<Constrained>, expr: ExprId, allowed_plate: DimId) -> bool {
+pub(crate) fn expr_plate_indices_subset(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    allowed_plate: DimId,
+) -> bool {
     fn walk(
         d: &Density<Constrained>,
         expr: ExprId,
@@ -838,7 +957,11 @@ fn expr_plate_indices_subset(d: &Density<Constrained>, expr: ExprId, allowed_pla
     walk(d, expr, allowed_plate, &mut bound, &mut visited)
 }
 
-fn is_strictly_data_mask(d: &Density<Constrained>, expr: ExprId, obs_plate: DimId) -> bool {
+pub(crate) fn is_strictly_data_mask(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    obs_plate: DimId,
+) -> bool {
     fn is_data_only(
         d: &Density<Constrained>,
         expr: ExprId,

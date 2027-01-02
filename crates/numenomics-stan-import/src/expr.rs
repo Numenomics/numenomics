@@ -43,6 +43,15 @@ pub(crate) enum Tri {
     Cholesky,
 }
 
+/// Element ordering of a flattened 2D container produced by Stan's `to_vector(...)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FlatOrder {
+    /// `to_vector(matrix[R, C])`: column-major order in Stan.
+    ColMajor,
+    /// `to_vector(array[R] vector[C])` / `to_vector(array[R] row_vector[C])`: row-major order in Stan.
+    RowMajor,
+}
+
 /// Stan element type inside any `array` dimensions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Shape {
@@ -50,8 +59,8 @@ pub(crate) enum Shape {
     Vector(Dim),
     RowVector(Dim),
     Matrix(Dim, Dim),
-    /// `to_vector(matrix)`: one Stan axis over two `.num` dimensions.
-    Flat(Dim, Dim),
+    /// `to_vector(matrix)` or `to_vector(array[R] vector[C])`: one Stan axis over two `.num` dimensions.
+    Flat(Dim, Dim, FlatOrder),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,7 +104,7 @@ impl Ty {
         match &self.shape {
             Shape::Scalar => {}
             Shape::Vector(d) | Shape::RowVector(d) => dims.push(d.clone()),
-            Shape::Matrix(r, c) | Shape::Flat(r, c) => dims.extend([r.clone(), c.clone()]),
+            Shape::Matrix(r, c) | Shape::Flat(r, c, _) => dims.extend([r.clone(), c.clone()]),
         }
         dims
     }
@@ -107,6 +116,13 @@ impl Ty {
                 Shape::Vector(_) | Shape::RowVector(_) => 1,
                 Shape::Matrix(..) | Shape::Flat(..) => 2,
             }
+    }
+
+    pub(crate) const fn flat_order(&self) -> Option<FlatOrder> {
+        match self.shape {
+            Shape::Flat(_, _, order) => Some(order),
+            _ => None,
+        }
     }
 
     pub(crate) fn is_scalar(&self) -> bool {
@@ -145,10 +161,10 @@ impl Ty {
         ty.shape = match (ty.shape, axis - ty.array.len(), with) {
             (Shape::Vector(_), _, Some(d)) => Shape::Vector(d.clone()),
             (Shape::RowVector(_), _, Some(d)) => Shape::RowVector(d.clone()),
-            (Shape::Matrix(r, _) | Shape::Flat(r, _), 1, None) => Shape::Vector(r),
-            (Shape::Matrix(_, c) | Shape::Flat(_, c), _, None) => Shape::RowVector(c),
-            (Shape::Matrix(r, _) | Shape::Flat(r, _), 1, Some(d)) => Shape::Matrix(r, d.clone()),
-            (Shape::Matrix(_, c) | Shape::Flat(_, c), _, Some(d)) => Shape::Matrix(d.clone(), c),
+            (Shape::Matrix(r, _) | Shape::Flat(r, _, _), 1, None) => Shape::Vector(r),
+            (Shape::Matrix(_, c) | Shape::Flat(_, c, _), _, None) => Shape::RowVector(c),
+            (Shape::Matrix(r, _) | Shape::Flat(r, _, _), 1, Some(d)) => Shape::Matrix(r, d.clone()),
+            (Shape::Matrix(_, c) | Shape::Flat(_, c, _), _, Some(d)) => Shape::Matrix(d.clone(), c),
             _ => Shape::Scalar,
         };
         ty
@@ -895,7 +911,11 @@ impl Expr {
             }
             ([], Shape::Flat(..)) => return Ok(self),
             ([], Shape::Matrix(r, c)) => {
-                ty.shape = Shape::Flat(r.clone(), c.clone());
+                ty.shape = Shape::Flat(r.clone(), c.clone(), FlatOrder::ColMajor);
+                return Ok(Self::new(Node::Flat(Box::new(self)), ty));
+            }
+            ([r], Shape::Vector(c) | Shape::RowVector(c)) => {
+                ty.shape = Shape::Flat(r.clone(), c.clone(), FlatOrder::RowMajor);
                 return Ok(Self::new(Node::Flat(Box::new(self)), ty));
             }
             _ => {
@@ -1207,7 +1227,7 @@ impl Expr {
         if self.ty.is_scalar() || plates.is_empty() {
             return Ok(self);
         }
-        if let Shape::Flat(r, c) = &self.ty.shape {
+        if let Shape::Flat(r, c, _) = &self.ty.shape {
             let [row, col] = plates else {
                 return refuse(
                     "mismatched sizes",
@@ -1745,12 +1765,10 @@ fn elementwise(args: Vec<Expr>, scalar: Scalar, make: impl FnOnce(Vec<Expr>) -> 
     ty.simplex = false;
     for other in &containers[1..] {
         let (a, b) = (ty.dims(), other.ty.dims());
-        if a.len() != b.len()
-            || matches!(ty.shape, Shape::Flat(..)) != matches!(other.ty.shape, Shape::Flat(..))
-        {
+        if a.len() != b.len() || ty.flat_order() != other.ty.flat_order() {
             return refuse(
                 "mismatched shapes",
-                "elementwise operands must both be scalars or have the same shape",
+                "elementwise operands must both be scalars or have the same shape and flatten order",
             );
         }
         for (x, y) in a.iter().zip(&b) {

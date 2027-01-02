@@ -1869,7 +1869,7 @@ fn counted_dims(function: &str, ty: &Ty) -> Result<Vec<Dim>, Refusal> {
         Shape::Scalar => return refuse(function, "it applies to vectors and matrices"),
         Shape::Vector(d) if rows => vec![d.clone()],
         Shape::RowVector(d) if !rows => vec![d.clone()],
-        Shape::Flat(r, c) if rows => vec![r.clone(), c.clone()],
+        Shape::Flat(r, c, _) if rows => vec![r.clone(), c.clone()],
         Shape::Vector(_) | Shape::RowVector(_) | Shape::Flat(..) => Vec::new(),
         Shape::Matrix(r, c) => vec![if rows { r.clone() } else { c.clone() }],
     })

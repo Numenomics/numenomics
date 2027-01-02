@@ -19,6 +19,7 @@ pub mod logquad;
 pub mod logquad_multi_obs;
 pub mod logquad_mv;
 pub mod logquad_nc;
+pub mod logquad_nc_2d;
 mod lower_density;
 pub mod non_center;
 pub mod plan;
@@ -75,6 +76,9 @@ pub use logquad_nc::{
     BlockDiagNcMvElimination, NonCenteredMvTerm, eliminate_non_centered_block_diag_logquad,
     eliminate_non_centered_block_diag_mv,
 };
+pub use logquad_nc_2d::{
+    BlockDiagNc2dElimination, NonCentered2dTerm, eliminate_non_centered_2d_block_diag,
+};
 pub use non_center::{
     NonCenterRewrite, PartialCenterRewrite, check_partial_centering_production_gate,
     estimate_partial_centering_alphas, non_center_one, non_center_one_with_reserved,
@@ -91,22 +95,25 @@ pub use numenomics_cert::{
     KERNEL_CONJUGATE_GAMMA_POISSON_RECONSTRUCT, KERNEL_DENSE_GP_MARGINAL, KERNEL_DENSE_GP_MATHERON,
     KERNEL_DYNAMIC_BLOCK_MARGINAL, KERNEL_DYNAMIC_BLOCK_RECONSTRUCT, KERNEL_KRONECKER_GP_MARGINAL,
     KERNEL_KRONECKER_GP_RECONSTRUCT, KERNEL_LOGQUAD_MULTI_OBS_COND_LINEAR,
-    KERNEL_LOGQUAD_MULTI_OBS_COND_PREC, KERNEL_LOGQUAD_MULTI_OBS_MARGINAL, KroneckerGpWitness,
-    LogQuadBlockDiagMvWitness, LogQuadBlockDiagWitness, LogQuadMultiObsBlockDiagWitness,
+    KERNEL_LOGQUAD_MULTI_OBS_COND_PREC, KERNEL_LOGQUAD_MULTI_OBS_MARGINAL,
+    KERNEL_LOGQUAD_NC_2D_COND_LINEAR, KERNEL_LOGQUAD_NC_2D_COND_PREC,
+    KERNEL_LOGQUAD_NC_2D_MARGINAL, KroneckerGpWitness, LogQuadBlockDiagMvWitness,
+    LogQuadBlockDiagWitness, LogQuadMultiObsBlockDiagWitness, LogQuadNonCentered2dBlockDiagWitness,
     LogQuadNonCenteredBlockDiagMvWitness, LogQuadNonCenteredBlockDiagWitness,
-    MultiObsFactorWitness, NonCenterWitness, NonCenteredMvTermWitness, ObsIndexSpec,
-    PartialCenterWitness, RULE_CIRCULANT_GP_WHITEN, RULE_FP_STABILIZE, RULE_HELMERT_COLLAPSE,
-    RULE_HELMERT_ZERO_MEAN, RULE_HMM_MARGINAL, RULE_KRONECKER_GP_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG,
-    RULE_LOGQUAD_BLOCK_DIAG_MV, RULE_LOGQUAD_MULTI_OBS_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG,
+    MultiObsFactorWitness, NonCenterWitness, NonCentered2dCoupling, NonCentered2dTermWitness,
+    NonCenteredMvTermWitness, ObsIndexSpec, PartialCenterWitness, RULE_CIRCULANT_GP_WHITEN,
+    RULE_FP_STABILIZE, RULE_HELMERT_COLLAPSE, RULE_HELMERT_ZERO_MEAN, RULE_HMM_MARGINAL,
+    RULE_KRONECKER_GP_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV,
+    RULE_LOGQUAD_MULTI_OBS_BLOCK_DIAG, RULE_LOGQUAD_NC_2D_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG,
     RULE_LOGQUAD_NC_BLOCK_DIAG_MV, RULE_NON_CENTER, RULE_PARTIAL_CENTER, RULE_THIN_QR,
     RewriteCertificate, THEOREM_CIRCULANT_GP_WHITEN, THEOREM_DENSE_GP_MARGINAL,
     THEOREM_DYNAMIC_BLOCK_MARGINAL, THEOREM_FP_STABILIZE, THEOREM_HELMERT_COLLAPSE,
     THEOREM_HELMERT_ZERO_MEAN, THEOREM_HMM_MARGINAL, THEOREM_KRONECKER_GP_MARGINAL,
     THEOREM_LOGQUAD_BLOCK_DIAG, THEOREM_LOGQUAD_BLOCK_DIAG_MV,
-    THEOREM_LOGQUAD_MULTI_OBS_BLOCK_DIAG, THEOREM_LOGQUAD_NC_BLOCK_DIAG,
-    THEOREM_LOGQUAD_NC_BLOCK_DIAG_MV, THEOREM_NON_CENTER, THEOREM_PARTIAL_CENTER, THEOREM_THIN_QR,
-    ThinQrWitness, dense_gp_positivity_obligation, emit_dense_gp_positivity_cert,
-    verify_certificate,
+    THEOREM_LOGQUAD_MULTI_OBS_BLOCK_DIAG, THEOREM_LOGQUAD_NC_2D_BLOCK_DIAG,
+    THEOREM_LOGQUAD_NC_BLOCK_DIAG, THEOREM_LOGQUAD_NC_BLOCK_DIAG_MV, THEOREM_NON_CENTER,
+    THEOREM_PARTIAL_CENTER, THEOREM_THIN_QR, ThinQrWitness, dense_gp_positivity_obligation,
+    emit_dense_gp_positivity_cert, verify_certificate,
 };
 pub use numenomics_ir::ModelGraph;
 pub use plan::{

@@ -29,7 +29,8 @@ mod wave1c_tests;
 
 pub(crate) use dynamic_block::{DynamicBlockReconBlock, DynamicBlockReconEvaluator};
 pub(crate) use recon::{
-    ConjugateReconBlock, ConjugateReconEvaluator, MultiObsReconEvaluator, NcReconEvaluator,
+    ConjugateReconBlock, ConjugateReconEvaluator, MultiObsReconEvaluator, Nc2dReconEvaluator,
+    NcReconEvaluator,
 };
 
 use self::dynamic_block::build_dynamic_block_plan;
@@ -120,6 +121,9 @@ pub(crate) struct LoweredDensity {
     /// Optional compiled evaluator for Pass 4 multi-observation affine-Gaussian conditional
     /// moments `(mean_g, sd_g)` (supports arbitrary offsets, slopes, per-group priors, and masks).
     pub(crate) multi_obs_recon: Option<MultiObsReconEvaluator>,
+    /// Optional compiled evaluator for Pass 4 2D non-centered `BlockDiag(M)` conditional
+    /// reconstruction `(mean_g[0..M], chol_lower_g)`.
+    pub(crate) nc_2d_recon: Option<Nc2dReconEvaluator>,
     /// Optional compiled evaluator for Pass 4 dynamic sparse Gaussian conditional sampling.
     pub(crate) dynamic_block_recon: Option<DynamicBlockReconEvaluator>,
     /// Optional compiled evaluator for Pass 4 non-Gaussian conjugate posterior redraw parameters.
@@ -494,6 +498,51 @@ pub(crate) fn lower_post_constrained(
         Some(MultiObsReconEvaluator { blocks, map })
     };
 
+    // 5c2. When Pass 4 2D non-centered `BlockDiag(M)` eliminations are present, compile a direct
+    //      constrained-space conditional moments & lower-Cholesky map `theta -> [(mean_g, C_g)...]`.
+    let nc_2d_recon = if plan.nc_2d_eliminations.is_empty() {
+        None
+    } else {
+        let mut nc2d_ctx = LowerCtx::new(
+            density,
+            &plan.model,
+            &dim_sizes,
+            data,
+            total_constrained_dim,
+            false,
+        )?;
+        for lv in &lowered_vars {
+            let slots: Vec<Expr> = (lv.c_offset..lv.c_offset + lv.c_len)
+                .map(Expr::slot)
+                .collect();
+            nc2d_ctx.vars.insert(
+                lv.id,
+                SymTensor::from_vec(lv.dims.clone(), lv.shape.clone(), slots),
+            );
+        }
+        for &idx in &det_topo_order {
+            let dv = &density.deterministic_vars[idx];
+            let _ = nc2d_ctx.lower_det_var(dv, &nc_by_centered, &pc_by_centered, &qr_by_beta)?;
+        }
+        let mut blocks = Vec::with_capacity(plan.nc_2d_eliminations.len());
+        let mut out_exprs = Vec::new();
+        for elim in &plan.nc_2d_eliminations {
+            let feature_count = dim_sizes[&elim.feature_dim];
+            let group_count = dim_sizes[&elim.group_dim];
+            let off = out_exprs.len();
+            let moment_exprs = nc2d_ctx.lower_nc_2d_moments(elim, data)?;
+            out_exprs.extend(moment_exprs);
+            blocks.push((
+                elim.eliminated_name.clone(),
+                off,
+                feature_count,
+                group_count,
+            ));
+        }
+        let map = nc2d_ctx.builder.finish_vector_map(&out_exprs)?;
+        Some(Nc2dReconEvaluator { blocks, map })
+    };
+
     // 5d. When Pass 4 dynamic sparse Gaussian block eliminations are present, build their
     //     AMD-ordered `SparseGaussianPlan`s once and compile a direct constrained-space
     //     parameter map `theta -> [(q_lower, b)...]` for exact `L^T` conditional back-sampling.
@@ -636,6 +685,12 @@ pub(crate) fn lower_post_constrained(
         ctx.lower_multi_obs_marginal(elim, data)?;
     }
 
+    // 6b2. Lower exact marginalized log-densities for every Pass 4 2D non-centered `BlockDiag(M)`
+    //      elimination (`brms` `z_1[M_1, N_1]` uncorrelated and correlated varying slopes).
+    for elim in &plan.nc_2d_eliminations {
+        ctx.lower_nc_2d_marginal(elim, data)?;
+    }
+
     // 6c. Lower exact marginalized log-densities for every Pass 4 dynamic sparse Gaussian block
     //     elimination using `ArrayMap::GaussMarginal` (exact Takahashi selected-inverse VJP).
     for (elim, bound) in plan
@@ -665,6 +720,7 @@ pub(crate) fn lower_post_constrained(
         forward_map,
         nc_recon,
         multi_obs_recon,
+        nc_2d_recon,
         dynamic_block_recon,
         conjugate_recon,
         total_u_dim: total_unconstrained_dim,

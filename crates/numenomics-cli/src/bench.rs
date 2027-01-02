@@ -160,6 +160,7 @@ fn run_bench(args: &BenchArgs) -> Result<BenchReceipt, String> {
         && opt_plan.multi_obs_eliminations.is_empty()
         && opt_plan.mv_eliminations.is_empty()
         && opt_plan.nc_mv_eliminations.is_empty()
+        && opt_plan.nc_2d_eliminations.is_empty()
         && opt_plan.dense_gp_eliminations.is_empty()
         && opt_plan.kronecker_gp_eliminations.is_empty()
         && opt_plan.dynamic_block_eliminations.is_empty()

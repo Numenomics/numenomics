@@ -3,6 +3,7 @@
 mod conjugate;
 mod dynamic_hmm;
 mod gp;
+mod logquad_nc_2d;
 mod reparam;
 
 use super::{CertError, verify_certificate};

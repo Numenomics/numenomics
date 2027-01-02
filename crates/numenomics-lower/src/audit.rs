@@ -1933,6 +1933,28 @@ fn place_gaussian_latents(
         }
     }
 
+    for (block, nc_2d) in plan.nc_2d_eliminations.iter().enumerate() {
+        let (m, group_count, groups) = posterior.conditional_nc_2d_factors(q, block)?;
+        let mut z_flat = vec![0.0_f64; m * group_count];
+        for (g, (mean, chol)) in groups.into_iter().enumerate() {
+            let mut eps: Vec<f64> = (0..m).map(|j| standardized(g * m + j)).collect();
+            for j in 0..m {
+                log_cond += chol[j * m + j].ln() - half_ln_two_pi - 0.5 * eps[j] * eps[j];
+            }
+            for r in (0..m).rev() {
+                let mut rhs = eps[r];
+                for c in (r + 1)..m {
+                    rhs -= chol[c * m + r] * eps[c];
+                }
+                eps[r] = rhs / chol[r * m + r];
+            }
+            for r in 0..m {
+                z_flat[r * group_count + g] = mean[r] + eps[r];
+            }
+        }
+        params.reals.insert(nc_2d.eliminated_name.clone(), z_flat);
+    }
+
     for (block, gp) in plan.dense_gp_eliminations.iter().enumerate() {
         let (mean, factor_f, log_det_half) = posterior.conditional_dense_gp_factor(q, block)?;
         let n = mean.len();

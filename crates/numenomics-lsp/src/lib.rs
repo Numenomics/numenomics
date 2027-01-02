@@ -863,6 +863,17 @@ fn format_var_hover(
                 "\n\n⚡ Automatically eliminated by Pass 4 (LogQuad MultiObs({}), Proved@{short_hash})\n- Exact conditional reconstruction enabled",
                 elim.obs_factors.len()
             );
+        } else if let Some(elim) = plan
+            .nc_2d_eliminations
+            .iter()
+            .find(|e| e.eliminated_var == var.id)
+        {
+            let short_hash = &elim.certificate.digest.to_hex()[..6];
+            let _ = write!(
+                out,
+                "\n\n⚡ Automatically eliminated by Pass 4 (LogQuad Nc2d BlockDiag({}), Proved@{short_hash})\n- Exact conditional Cholesky reconstruction enabled",
+                elim.feature_dim_name
+            );
         } else if let Some(gp) = plan
             .dense_gp_eliminations
             .iter()

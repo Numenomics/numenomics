@@ -643,6 +643,9 @@ fn analyze_compiled_plan(
             logquad_ids.insert(t.eliminated_var);
         }
     }
+    for e in &compiled.nc_2d_eliminations {
+        logquad_ids.insert(e.eliminated_var);
+    }
     if !logquad_ids.is_empty() {
         stage_specs.push((PlanElimPass::LogQuad, logquad_ids));
     }

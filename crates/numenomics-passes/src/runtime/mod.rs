@@ -238,11 +238,14 @@ pub struct ReconstructScratch {
     forward_prog: ProgramScratch,
     nc_prog: ProgramScratch,
     multi_obs_prog: ProgramScratch,
+    nc_2d_prog: ProgramScratch,
     dynamic_block_prog: ProgramScratch,
     conjugate_prog: ProgramScratch,
     emits_prog: ProgramScratch,
     values: Vec<f64>,
     multi_obs_moments: Vec<f64>,
+    nc_2d_params: Vec<f64>,
+    nc_2d_eps: Vec<f64>,
     dynamic_block_params: Vec<f64>,
     dynamic_block_z: Vec<f64>,
     dynamic_block_x_perm: Vec<f64>,
@@ -310,6 +313,7 @@ pub struct FlatReconstructPlan {
     nc_block_offsets: Vec<usize>,
     block_offsets: Vec<usize>,
     multi_obs_offsets: Vec<usize>,
+    nc_2d_offsets: Vec<usize>,
     mv_block_offsets: Vec<usize>,
     nc_mv_block_offsets: Vec<usize>,
     dense_gp_block_offsets: Vec<usize>,
@@ -488,6 +492,11 @@ impl ReducedPosterior {
                 certified_pass34_factors.insert(w.marginal_factor_id);
             }
         }
+        for nc_2d in &plan.nc_2d_eliminations {
+            if let CertWitness::LogQuadNonCentered2dBlockDiag(w) = &nc_2d.certificate.witness {
+                certified_pass34_factors.insert(w.marginal_factor_id);
+            }
+        }
         for gp in &plan.dense_gp_eliminations {
             if let CertWitness::DenseGp(w) = &gp.certificate.witness {
                 certified_pass34_factors.insert(w.marginal_factor_id);
@@ -522,6 +531,7 @@ impl ReducedPosterior {
         let can_try_specialized = plan.post_constrained.deterministic_vars.len()
             == plan.non_centerings.len()
             && plan.multi_obs_eliminations.is_empty()
+            && plan.nc_2d_eliminations.is_empty()
             && plan.dynamic_block_eliminations.is_empty()
             && plan.conjugate_eliminations.is_empty()
             && plan.kronecker_gp_eliminations.is_empty()
@@ -1396,6 +1406,73 @@ impl ReducedPosterior {
         recon.eval_moments(theta, block_idx)
     }
 
+    /// Evaluates exact conditional posterior `(mean_g, chol_lower_g)` per group for Pass 4 2D
+    /// non-centered `BlockDiag(M)` block `block_idx` at unconstrained coordinates `q`.
+    ///
+    /// Returns `(feature_count, group_count, per_group)` where each group entry is
+    /// `(mean: Vec<f64> [len M], chol_lower: Vec<f64> [row-major M × M lower triangular])`
+    /// satisfying `C_g C_g^T = P_g >= I_M`.
+    ///
+    /// # Errors
+    /// Returns an error string if `q` has wrong length, lies outside support, or `block_idx` is out of range.
+    #[allow(clippy::type_complexity)]
+    pub fn conditional_nc_2d_factors(
+        &self,
+        q: &[f64],
+        block_idx: usize,
+    ) -> Result<(usize, usize, Vec<(Vec<f64>, Vec<f64>)>), String> {
+        let (theta, _) = self.unconstrain_to_constrained(q)?;
+        self.conditional_nc_2d_factors_from_theta(&theta, block_idx)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn conditional_nc_2d_factors_from_theta(
+        &self,
+        theta: &[f64],
+        block_idx: usize,
+    ) -> Result<(usize, usize, Vec<(Vec<f64>, Vec<f64>)>), String> {
+        let recon = self
+            .compiled_general
+            .as_ref()
+            .and_then(|l| l.nc_2d_recon.as_ref())
+            .ok_or_else(|| format!("nc-2d block {block_idx} out of range"))?;
+        let &(ref name, off, m, group_count) = recon
+            .blocks
+            .get(block_idx)
+            .ok_or_else(|| format!("nc-2d block {block_idx} out of range"))?;
+        let mut flat = vec![0.0_f64; recon.map.out_dim()];
+        let mut prog = ProgramScratch::default();
+        recon.eval_flat_with_scratch(theta, &mut flat, &mut prog)?;
+        let tri_len = m * (m + 1) / 2;
+        let stride = m + tri_len;
+        let mut out = Vec::with_capacity(group_count);
+        for g in 0..group_count {
+            let base = off + g * stride;
+            let mean = flat[base..base + m].to_vec();
+            let mut chol = vec![0.0_f64; m * m];
+            let mut k = base + m;
+            for r in 0..m {
+                for c in 0..=r {
+                    let v = flat[k];
+                    k += 1;
+                    if !v.is_finite() || (r == c && v <= 0.0) {
+                        return Err(format!(
+                            "invalid conditional Cholesky factor for `{name}` group {g}: entry ({r},{c})={v}"
+                        ));
+                    }
+                    chol[r * m + c] = v;
+                }
+            }
+            if mean.iter().any(|v| !v.is_finite()) {
+                return Err(format!(
+                    "non-finite conditional mean for `{name}` group {g}"
+                ));
+            }
+            out.push((mean, chol));
+        }
+        Ok((m, group_count, out))
+    }
+
     /// Returns the total eliminated latent dimension of dynamic sparse Gaussian block `block_idx`.
     ///
     /// # Errors
@@ -1817,6 +1894,27 @@ impl ReducedPosterior {
             }
         }
 
+        // 2m2. Pass 4 2D non-centered BlockDiag(M) blocks.
+        let mut nc_2d_offsets = Vec::with_capacity(self.plan.nc_2d_eliminations.len());
+        if !self.plan.nc_2d_eliminations.is_empty() {
+            let recon = self
+                .compiled_general
+                .as_ref()
+                .and_then(|l| l.nc_2d_recon.as_ref())
+                .ok_or_else(|| "missing compiled nc-2d reconstruction evaluator".to_owned())?;
+            for (b_idx, elim) in self.plan.nc_2d_eliminations.iter().enumerate() {
+                let &(_, _, feature_count, group_count) = recon
+                    .blocks
+                    .get(b_idx)
+                    .ok_or_else(|| format!("nc-2d block {b_idx} out of range"))?;
+                let off = cursor;
+                let len = feature_count * group_count;
+                cursor += len;
+                nc_2d_offsets.push(off);
+                var_ranges.insert(elim.eliminated_name.clone(), (off, len));
+            }
+        }
+
         // 2a. Pass 4 MV blocks.
         let mut mv_block_offsets = Vec::with_capacity(self.mv_blocks.len());
         for blk in &self.mv_blocks {
@@ -2050,6 +2148,7 @@ impl ReducedPosterior {
             nc_block_offsets,
             block_offsets,
             multi_obs_offsets,
+            nc_2d_offsets,
             mv_block_offsets,
             nc_mv_block_offsets,
             dense_gp_block_offsets,
@@ -2185,6 +2284,66 @@ impl ReducedPosterior {
                     }
                     let z = rng.normal_f64();
                     *d = mean + sd * z;
+                }
+            }
+        }
+
+        // 2m2. Exact Cholesky conditional reconstruction for every 2D non-centered BlockDiag(M) block.
+        if !self.plan.nc_2d_eliminations.is_empty() {
+            let recon = self
+                .compiled_general
+                .as_ref()
+                .and_then(|l| l.nc_2d_recon.as_ref())
+                .ok_or_else(|| "nc-2d block 0 out of range".to_owned())?;
+            if scratch.nc_2d_params.len() != recon.map.out_dim() {
+                scratch.nc_2d_params.resize(recon.map.out_dim(), 0.0);
+            }
+            recon.eval_flat_with_scratch(
+                theta,
+                &mut scratch.nc_2d_params,
+                &mut scratch.nc_2d_prog,
+            )?;
+            for (b_idx, &abs_off) in plan.nc_2d_offsets.iter().enumerate() {
+                let &(ref name, p_off, m, group_count) = recon
+                    .blocks
+                    .get(b_idx)
+                    .ok_or_else(|| format!("nc-2d block {b_idx} out of range"))?;
+                let mut rng = ReconstructedBlock::GaussianNc2d.stream(seed, b_idx);
+                let rel = abs_off - plan.theta_buf_len;
+                let dst = &mut rest[rel..rel + m * group_count];
+                let tri_len = m * (m + 1) / 2;
+                let stride = m + tri_len;
+                scratch.nc_2d_eps.resize(m, 0.0);
+                for g in 0..group_count {
+                    let base = p_off + g * stride;
+                    let mean_slice = &scratch.nc_2d_params[base..base + m];
+                    let chol_packed = &scratch.nc_2d_params[base + m..base + stride];
+                    for e in &mut scratch.nc_2d_eps {
+                        *e = rng.normal_f64();
+                    }
+                    // Back-solve `C_g^T delta = eps` in-place (lower-packed `C_g` entry `(r, c)` is at `r*(r+1)/2 + c`).
+                    for r in (0..m).rev() {
+                        let diag = chol_packed[r * (r + 1) / 2 + r];
+                        if !diag.is_finite() || diag <= 0.0 {
+                            return Err(format!(
+                                "invalid conditional Cholesky diag for `{name}` group {g}: {diag}"
+                            ));
+                        }
+                        let mut rhs = scratch.nc_2d_eps[r];
+                        for c in (r + 1)..m {
+                            rhs -= chol_packed[c * (c + 1) / 2 + r] * scratch.nc_2d_eps[c];
+                        }
+                        scratch.nc_2d_eps[r] = rhs / diag;
+                    }
+                    for r in 0..m {
+                        let val = mean_slice[r] + scratch.nc_2d_eps[r];
+                        if !val.is_finite() {
+                            return Err(format!(
+                                "non-finite conditional draw for `{name}[{r}, {g}]`"
+                            ));
+                        }
+                        dst[r * group_count + g] = val;
+                    }
                 }
             }
         }
@@ -3159,6 +3318,31 @@ impl Posterior for ReducedPosterior {
             draw.values.insert(elim.eliminated_name.clone(), samples);
         }
 
+        // 2m2. Exact Cholesky conditional reconstruction for every 2D non-centered BlockDiag(M) block
+        for (b_idx, elim) in self.plan.nc_2d_eliminations.iter().enumerate() {
+            let mut rng = ReconstructedBlock::GaussianNc2d.stream(seed, b_idx);
+            let (m, group_count, groups) =
+                self.conditional_nc_2d_factors_from_theta(&theta, b_idx)?;
+            let mut samples = vec![0.0_f64; m * group_count];
+            let mut eps = vec![0.0_f64; m];
+            for (g, (mean, chol)) in groups.into_iter().enumerate() {
+                for e in &mut eps {
+                    *e = rng.normal_f64();
+                }
+                for r in (0..m).rev() {
+                    let mut rhs = eps[r];
+                    for c in (r + 1)..m {
+                        rhs -= chol[c * m + r] * eps[c];
+                    }
+                    eps[r] = rhs / chol[r * m + r];
+                }
+                for r in 0..m {
+                    samples[r * group_count + g] = mean[r] + eps[r];
+                }
+            }
+            draw.values.insert(elim.eliminated_name.clone(), samples);
+        }
+
         // 2a. Exact Cholesky conditional reconstruction for every multivariate BlockDiag(k) block
         for (b_idx, blk) in self.mv_blocks.iter().enumerate() {
             let mut rng = ReconstructedBlock::GaussianMv.stream(seed, b_idx);
@@ -3347,6 +3531,7 @@ enum ReconstructedBlock {
     KroneckerGp = 9,
     Helmert = 10,
     HelmertZeroMean = 11,
+    GaussianNc2d = 12,
 }
 
 /// Samples `ln(X)` where `X ~ Gamma(shape, rate = 1)` using exact Marsaglia–Tsang for

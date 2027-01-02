@@ -34,18 +34,21 @@ use self::hmm::verify_hmm_marginal;
 use self::logquad::{
     verify_logquad_block_diag, verify_logquad_block_diag_mv, verify_logquad_multi_obs_block_diag,
 };
-use self::logquad_nc::{verify_logquad_nc_block_diag, verify_logquad_nc_block_diag_mv};
+use self::logquad_nc::{
+    verify_logquad_nc_2d_block_diag, verify_logquad_nc_block_diag, verify_logquad_nc_block_diag_mv,
+};
 use self::reparam::{verify_non_center, verify_partial_center, verify_thin_qr};
 use crate::cert::{
     CertWitness, RULE_CIRCULANT_GP_WHITEN, RULE_DENSE_GP_MARGINAL, RULE_DYNAMIC_BLOCK_MARGINAL,
     RULE_FP_STABILIZE, RULE_HELMERT_COLLAPSE, RULE_HELMERT_ZERO_MEAN, RULE_HMM_MARGINAL,
     RULE_KRONECKER_GP_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV,
-    RULE_LOGQUAD_MULTI_OBS_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG_MV,
-    RULE_NON_CENTER, RULE_PARTIAL_CENTER, RULE_THIN_QR, RewriteCertificate,
-    THEOREM_CIRCULANT_GP_WHITEN, THEOREM_DENSE_GP_MARGINAL, THEOREM_DYNAMIC_BLOCK_MARGINAL,
-    THEOREM_FP_STABILIZE, THEOREM_HELMERT_COLLAPSE, THEOREM_HELMERT_ZERO_MEAN,
-    THEOREM_HMM_MARGINAL, THEOREM_KRONECKER_GP_MARGINAL, THEOREM_LOGQUAD_BLOCK_DIAG,
-    THEOREM_LOGQUAD_BLOCK_DIAG_MV, THEOREM_LOGQUAD_MULTI_OBS_BLOCK_DIAG,
+    RULE_LOGQUAD_MULTI_OBS_BLOCK_DIAG, RULE_LOGQUAD_NC_2D_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG,
+    RULE_LOGQUAD_NC_BLOCK_DIAG_MV, RULE_NON_CENTER, RULE_PARTIAL_CENTER, RULE_THIN_QR,
+    RewriteCertificate, THEOREM_CIRCULANT_GP_WHITEN, THEOREM_DENSE_GP_MARGINAL,
+    THEOREM_DYNAMIC_BLOCK_MARGINAL, THEOREM_FP_STABILIZE, THEOREM_HELMERT_COLLAPSE,
+    THEOREM_HELMERT_ZERO_MEAN, THEOREM_HMM_MARGINAL, THEOREM_KRONECKER_GP_MARGINAL,
+    THEOREM_LOGQUAD_BLOCK_DIAG, THEOREM_LOGQUAD_BLOCK_DIAG_MV,
+    THEOREM_LOGQUAD_MULTI_OBS_BLOCK_DIAG, THEOREM_LOGQUAD_NC_2D_BLOCK_DIAG,
     THEOREM_LOGQUAD_NC_BLOCK_DIAG, THEOREM_LOGQUAD_NC_BLOCK_DIAG_MV, THEOREM_NON_CENTER,
     THEOREM_PARTIAL_CENTER, THEOREM_THIN_QR,
 };
@@ -179,6 +182,17 @@ pub fn verify_certificate(
                 });
             }
             verify_logquad_nc_block_diag_mv(pre, post, w)
+        }
+        CertWitness::LogQuadNonCentered2dBlockDiag(w) => {
+            if cert.rule_id != RULE_LOGQUAD_NC_2D_BLOCK_DIAG
+                || cert.theorem != THEOREM_LOGQUAD_NC_2D_BLOCK_DIAG
+            {
+                return Err(CertError::UnknownTheorem {
+                    rule: cert.rule_id.clone(),
+                    theorem: cert.theorem.clone(),
+                });
+            }
+            verify_logquad_nc_2d_block_diag(pre, post, w)
         }
         CertWitness::LogQuadMultiObsBlockDiag(w) => {
             if cert.rule_id != RULE_LOGQUAD_MULTI_OBS_BLOCK_DIAG
