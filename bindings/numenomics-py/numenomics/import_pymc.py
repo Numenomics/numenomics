@@ -1130,6 +1130,9 @@ class _PyMcTranslator:
                 "bool",
             }
         )
+        root_dt = str(getattr(var, "dtype", ""))
+        if root_dt and root_dt not in _SAFE_DTYPES:
+            return False
         stack = [var]
         seen: set[int] = set()
         found_leaf = False
@@ -1145,14 +1148,18 @@ class _PyMcTranslator:
             if cname is not None and self.registry.get(cname) is cur:
                 return False
             dt = str(getattr(cur, "dtype", ""))
-            if dt and dt not in _SAFE_DTYPES:
-                return False
             owner = getattr(cur, "owner", None)
             if owner is None:
+                # Bare float32 scalar/array constants (e.g. PyTensor 2.x `autocast_float(1.0)`
+                # inside `pm.gp.HSGP`) upcast losslessly into float64 subgraphs.
+                if dt and dt not in _SAFE_DTYPES and dt != "float32":
+                    return False
                 if _constant_data(cur) is None:
                     return False
                 found_leaf = True
             else:
+                if dt and dt not in _SAFE_DTYPES:
+                    return False
                 op_cls = type(owner.op).__name__.lower()
                 if "random" in op_cls or op_cls in ("scan", "sharedvariable"):
                     return False
@@ -1754,10 +1761,17 @@ class _PyMcTranslator:
             return tree
         if op == "switch" and len(args) == 3:
             return _call("select", *args)
-        if op == "maximum" and len(args) == 2:
-            return _call("select", _call("ge", args[0], args[1]), args[0], args[1])
-        if op == "minimum" and len(args) == 2:
-            return _call("select", _call("le", args[0], args[1]), args[0], args[1])
+        if op in ("maximum", "minimum") and len(args) == 2:
+            # Match PyTensor `Maximum`/`Minimum`: propagate NaN from EITHER operand and route
+            # tie gradients (`a == b`) to the first operand `a` (`ge` / `le`).
+            a, b = args
+            cmp_op = "ge" if op == "maximum" else "le"
+            res: Any = _call("select", _call(cmp_op, a, b), a, b)
+            if not (_is_scalar(b) and not math.isnan(float(b))):
+                res = _call("select", _call("ne", b, b), b, res)
+            if not (_is_scalar(a) and not math.isnan(float(a))):
+                res = _call("select", _call("ne", a, a), a, res)
+            return res
         if op in _BINARY_OPS and len(args) == 2:
             return _call(op, *args)
         if op in ("matmul", "dot") and len(args) == 2:
@@ -1917,6 +1931,18 @@ class _PyMcTranslator:
                 mean_node = self._try_normalize_mean(var, inputs[0], inputs[1])
                 if mean_node is not None:
                     return self._in_dtype(var, mean_node)
+            if scalar == "log" and len(inputs) == 1:
+                # Recognize PyMC 5.x expanded `log(sum(exp(u), axis=...))` BEFORE reducing so
+                # positional axes (non-trailing / repeated-dim `log_sum_exp_axes`) are preserved!
+                sum_v = _strip_new_axes(inputs[0])
+                sum_in = _apply_of(sum_v, "Sum")
+                if sum_in is not None:
+                    exp_v = _strip_new_axes(sum_in[0])
+                    exp_in = _apply_of(exp_v, "Exp")
+                    if exp_in is not None:
+                        return self._in_dtype(
+                            var, self._normalize_reduce(sum_v.owner.op, exp_in[0], "log_sum_exp")
+                        )
             # Pure-constant HSGP elemwise graph (e.g. Switch(Gt(ARange(20), 0), 2, 1))
             if self._is_pure_const_pytensor(var) and var.ndim >= 1:
                 cval = self._eval_pure_const_pytensor(var)
@@ -2862,8 +2888,13 @@ class _PyMcTranslator:
             pos_cursor[0] += 1
             return val
 
-        # Pattern 1: `Subtensor{start=1:}(Scan.out)` -> `scan_all` (all `n_steps` outputs)
+        # Pattern 1: `Subtensor{start=1:}(Scan.out)` -> `scan_all` (ONLY for `sit_sot` outputs whose
+        # row 0 is the initial carry; `nit_sot` outputs have no init row so `[1:]` is a real slice!).
         if isinstance(entry, slice) and getattr(base_var, "owner", None) is not None and type(base_var.owner.op).__name__.lower() == "scan":
+            n_sit = len(base_var.owner.op.info.sit_sot_in_slices)
+            oi = base_var.owner.outputs.index(base_var)
+            if oi >= n_sit:
+                return None
             cur = [1]
             st_v = _take_single(entry.start, inputs, cur)
             sp_v = _take_single(entry.stop, inputs, cur)
@@ -2875,13 +2906,13 @@ class _PyMcTranslator:
                 return self._normalize_scan(base_var, want_final_only=False, dropped_init_row=True)
             return None
 
-        # Pattern 2: `Subtensor{i=-1}(Subtensor{start=1:}(Scan.out))` -> `scan` (final carry!)
+        # Pattern 2: `Subtensor{i=k}(Subtensor{start=1:}(Scan.out))` (ONLY for `sit_sot` outputs!)
         if not isinstance(entry, slice):
             idx_var = inputs[1 + entry] if isinstance(entry, int) else inputs[1]
             idx_c = self._eval_const_array(idx_var)
             if idx_c is not None and getattr(idx_c, "ndim", 0) == 0:
                 idx_i = int(idx_c.item() if hasattr(idx_c, "item") else idx_c)
-                # Check if `base_var` is `Subtensor{start=1:}(Scan.out)`
+                # Check if `base_var` is `Subtensor{start=1:}(Scan.sit_sot_out)`
                 if (
                     getattr(base_var, "owner", None) is not None
                     and type(base_var.owner.op).__name__.lower() == "subtensor"
@@ -2892,6 +2923,8 @@ class _PyMcTranslator:
                     if (
                         getattr(inner_scan, "owner", None) is not None
                         and type(inner_scan.owner.op).__name__.lower() == "scan"
+                        and inner_scan.owner.outputs.index(inner_scan)
+                        < len(inner_scan.owner.op.info.sit_sot_in_slices)
                     ):
                         sl = base_var.owner.op.idx_list[0]
                         cur2 = [1]
@@ -4973,6 +5006,11 @@ class _PyMcTranslator:
                 _visit(base)
                 for e in elems:
                     _visit(e)
+            elif node.op == "slice_axis":
+                base = node.args[0]
+                if isinstance(base, PyMcExpr) and base.op != "ref" and self._is_top_level_bindable(base):
+                    force_hoist.add(_pymc_cse_key(base))
+                _visit(base)
             elif node.op == "concat":
                 _, part_sizes, *parts = node.args
                 node_rank = len(self._dims_of(node))

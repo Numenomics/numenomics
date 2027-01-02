@@ -1205,12 +1205,27 @@ class TestNumPyroScanLowering(unittest.TestCase):
                 obs=jnp.array(0.0),
             )
 
+        def concat_leaking_int64_to_int32_cast(idx_arr):
+            x = numpyro.sample("x", dist.Normal(0.0, 1.0))
+            narrowed = idx_arr.astype(jnp.int32)
+            joined = jnp.concatenate([narrowed, jnp.array([3], dtype=jnp.int32)], axis=0)
+            numpyro.sample(
+                "y",
+                dist.Normal(x + jnp.sum(joined.astype(jnp.float64)), 1.0),
+                obs=jnp.array(0.0),
+            )
+
         self.assert_rejected(side_effect_scan, pattern="effect|debug|scan")
         self.assert_rejected(cond_in_scan, pattern="cond")
         self.assert_rejected(rank2_multi_carry_scan, pattern="multi-carry|rank")
         self.assert_rejected(bad_dynamic_slice, pattern="dynamic_slice")
         self.assert_rejected(
             escaping_int64_to_int32_cast,
+            (jnp.array([1, 2], dtype=jnp.int64),),
+            pattern="narrowing|cast",
+        )
+        self.assert_rejected(
+            concat_leaking_int64_to_int32_cast,
             (jnp.array([1, 2], dtype=jnp.int64),),
             pattern="narrowing|cast",
         )

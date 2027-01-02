@@ -2169,113 +2169,136 @@ pub fn erfcx_fn(x: f64) -> f64 {
 /// Exponentially scaled modified Bessel function of the first kind `ive(v, x) = exp(-|x|) * I_v(x)`
 /// for finite integer order `v` (`|v| <= 10_000`).
 ///
-/// Uses an independent log-anchored positive Taylor series for small/moderate `|x|`,
-/// Miller's backward recurrence for intermediate `|x|`, and Hankel's asymptotic series
-/// for large `|x|`.
+/// Uses a completely independent `O(1)` 64-point trapezoidal quadrature along Debye's
+/// steepest-descent contour (`Im(x cos z - i nu z) = 0`), sharing no Taylor, Miller,
+/// Hankel, or Olver code with `numenomics-core`.
 #[must_use]
 #[allow(clippy::too_many_lines)]
 pub fn bessel_ive(v: f64, x: f64) -> f64 {
+    const N_PTS: u32 = 64;
+
     if !v.is_finite() || v.fract() != 0.0 || v.abs() > 10_000.0 || x.is_nan() {
         return f64::NAN;
     }
     #[allow(clippy::cast_possible_truncation)]
-    let n = v as i32;
-    let nu = n.unsigned_abs();
+    let order = v as i32;
+    let nu = order.unsigned_abs();
     let ax = x.abs();
     let val = if ax == 0.0 {
         if nu == 0 { 1.0 } else { 0.0 }
     } else if !ax.is_finite() {
         0.0
+    } else if nu == 0 {
+        if ax > 1e14 {
+            let u_max = 10.0_f64;
+            let du = u_max / f64::from(N_PTS);
+            let inv_12x = (12.0 * ax).recip();
+            let mut sum = 0.5_f64;
+            for idx in 1..N_PTS {
+                let u_val = f64::from(idx) * du;
+                let u2 = u_val * u_val;
+                sum += (-0.5 * u2 * (1.0 - u2 * inv_12x)).exp();
+            }
+            (sum * du) / (PI * ax.sqrt())
+        } else {
+            let a_max = if ax <= 20.0 {
+                PI
+            } else {
+                PI.min(2.0 * (20.0 / ax).sqrt().min(1.0).asin())
+            };
+            let step = a_max / f64::from(N_PTS);
+            let mut sum = 0.5_f64;
+            for idx in 1..N_PTS {
+                let sa = (0.5 * f64::from(idx) * step).sin();
+                sum += (-2.0 * ax * sa * sa).exp();
+            }
+            let sa_end = (0.5 * a_max).sin();
+            sum += 0.5 * (-2.0 * ax * sa_end * sa_end).exp();
+            sum * step / PI
+        }
     } else {
         let nf = f64::from(nu);
-        if ax > 80.0_f64.max(2.5 * nf * nf) {
-            let inv_8x = (8.0 * ax).recip();
-            let four_n2 = 4.0 * nf * nf;
-            let mut term = 1.0_f64;
-            let mut total = 1.0_f64;
-            let mut prev = f64::INFINITY;
-            for k in 1_u32..=60 {
-                let kf = f64::from(k);
-                let odd = 2.0 * kf - 1.0;
-                term *= -(four_n2 - odd * odd) * inv_8x / kf;
-                let at = term.abs();
-                if at > prev {
-                    break;
-                }
-                total += term;
-                prev = at;
-                if at <= total.abs() * 1e-16 {
-                    break;
-                }
-            }
-            total / (2.0 * PI * ax).sqrt()
-        } else if ax <= 20.0 || ax < 0.7 * nf {
-            let half_x = 0.5 * ax;
-            let log_half_x = half_x.ln();
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let k_peak = (0.5 * ((nf * nf + ax * ax).sqrt() - nf)).max(0.0) as u32;
-            let kpf = f64::from(k_peak);
-            let log_peak =
-                -ax + (nf + 2.0 * kpf) * log_half_x - lgamma(kpf + 1.0) - lgamma(nf + kpf + 1.0);
-            if log_peak < -745.0 {
-                0.0
-            } else {
-                let half_sq = half_x * half_x;
-                let mut sum = 1.0_f64;
-                let mut term = 1.0_f64;
-                let mut k = k_peak;
-                for _ in 0..500 {
-                    k += 1;
-                    let kf = f64::from(k);
-                    term *= half_sq / (kf * (nf + kf));
-                    sum += term;
-                    if term <= sum * 1e-16 {
-                        break;
-                    }
-                }
-                term = 1.0;
-                k = k_peak;
-                while k > 0 {
-                    let kf = f64::from(k);
-                    term *= (kf * (nf + kf)) / half_sq;
-                    k -= 1;
-                    sum += term;
-                    if term <= sum * 1e-16 {
-                        break;
-                    }
-                }
-                log_peak.exp() * sum
-            }
+        let ratio_z = ax / nf;
+        let (h0, sqrt_r) = if ratio_z <= 1.0 {
+            let r_z = 1.0_f64.hypot(ratio_z);
+            let h0 = nf * ((r_z + ratio_z).recip() + (ratio_z / (1.0 + r_z)).ln());
+            (h0, nf.sqrt() * r_z.sqrt())
         } else {
-            let base = nf.max(ax.ceil());
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let m_start = (base + (80.0 * base).sqrt().ceil()) as u32 + 40;
-            let inv_x2 = 2.0 / ax;
-            let mut y_next = 0.0_f64;
-            let mut y_curr = 1.0_f64;
-            let mut y_n = 0.0_f64;
-            let mut norm_sum = 0.0_f64;
-            for k in (1..=m_start).rev() {
-                if k == nu {
-                    y_n = y_curr;
-                }
-                norm_sum += 2.0 * y_curr;
-                let y_prev = f64::from(k) * inv_x2 * y_curr + y_next;
-                y_next = y_curr;
-                y_curr = y_prev;
-                if y_curr > 1e100 {
-                    const SCALE: f64 = 1e-100;
-                    y_curr *= SCALE;
-                    y_next *= SCALE;
-                    y_n *= SCALE;
-                    norm_sum *= SCALE;
+            let u_inv = ratio_z.recip();
+            let r_u = 1.0_f64.hypot(u_inv);
+            let h0 = nf * (u_inv / (r_u + 1.0) - u_inv.asinh());
+            (h0, ax.sqrt() * r_u.sqrt())
+        };
+        if h0 < -745.0 {
+            0.0
+        } else if sqrt_r > 1e7 {
+            let t_max = 10.0_f64;
+            let dt = t_max / f64::from(N_PTS);
+            let saddle_p = if sqrt_r < 1e150 {
+                nf / (sqrt_r * sqrt_r)
+            } else {
+                0.0
+            };
+            let c4 = (1.0 - 3.0 * saddle_p * saddle_p) / 24.0;
+            let inv_sqrt_r = sqrt_r.recip();
+            let inv_r = inv_sqrt_r * inv_sqrt_r;
+            let mut sum = 0.5_f64;
+            for idx in 1..N_PTS {
+                let theta = f64::from(idx) * dt;
+                let t2 = theta * theta;
+                sum += (-0.5 * t2 + c4 * t2 * t2 * inv_r).exp();
+            }
+            h0.exp() * (sum * dt) / (PI * sqrt_r)
+        } else {
+            let rad_sq = sqrt_r * sqrt_r;
+            let pi_lim = PI * (1.0 - 1e-12);
+            let a_max = if rad_sq <= 20.0 {
+                pi_lim
+            } else {
+                pi_lim.min(10.0 / sqrt_r)
+            };
+            let h_step = a_max / f64::from(N_PTS);
+            let sb0 = nf / ax;
+            let cb0 = 1.0_f64.hypot(sb0);
+            let q0 = 1.0_f64.hypot(ratio_z);
+            let mut sum = 0.5_f64;
+            for idx in 1..N_PTS {
+                let angle = f64::from(idx) * h_step;
+                let sa = angle.sin();
+                let ratio = angle / sa;
+                let dh = if sb0 >= 1.0 {
+                    let s_inv = ratio_z / ratio;
+                    let qs = 1.0_f64.hypot(s_inv);
+                    let acot_m1 = if angle < 1e-3 {
+                        let a2 = angle * angle;
+                        -a2 * (1.0 / 3.0 + a2 * (1.0 / 45.0 + a2 * (2.0 / 945.0)))
+                    } else {
+                        (angle * angle.cos() - sa) / sa
+                    };
+                    let dq = (s_inv - ratio_z) * (s_inv + ratio_z) / (qs + q0);
+                    let term1 = acot_m1 * qs + dq;
+                    let db = ratio.ln() + (dq / (1.0 + q0)).ln_1p();
+                    nf * (term1 - db)
+                } else {
+                    let sb = sb0 * ratio;
+                    let cb = 1.0_f64.hypot(sb);
+                    let a_m_sin = if angle < 1e-3 {
+                        let a2 = angle * angle;
+                        angle * a2 * (1.0 / 6.0 - a2 * (1.0 / 120.0 - a2 / 5040.0))
+                    } else {
+                        angle - sa
+                    };
+                    let dsb = sb0 * (a_m_sin / sa);
+                    let dcb = dsb * (sb + sb0) / (cb + cb0);
+                    let db = (dsb * cb0 - dcb * sb0).asinh();
+                    let s_half = (0.5 * angle).sin();
+                    ax * (-2.0 * s_half * s_half * cb + dcb) - nf * db
+                };
+                if dh > -745.0 {
+                    sum += dh.exp();
                 }
             }
-            if nu == 0 {
-                y_n = y_curr;
-            }
-            norm_sum += y_curr;
-            y_n / norm_sum
+            h0.exp() * (sum * h_step / PI)
         }
     };
     if x < 0.0 && (nu & 1) == 1 { -val } else { val }

@@ -944,4 +944,79 @@ model bessel_frac() {
         err_frac.contains("integer order"),
         "unexpected error for fractional order: {err_frac}"
     );
+
+    // P2(c): both-constant invalid order must fail closed instead of folding to NaN!
+    for bad_const_src in [
+        r"
+model bessel_const_frac() {
+    x ~ normal(0.0, 1.0)
+    potential(x) += bessel_ive(1.5, 2.0)
+}
+",
+        r"
+model bessel_const_oob() {
+    x ~ normal(0.0, 1.0)
+    potential(x) += bessel_ive(10001.0, 2.0)
+}
+",
+    ] {
+        let ast_bad = parse_file(bad_const_src, numenomics_model::FileId(0)).expect("parse bad");
+        let model_bad = lower_file(&ast_bad, &ModuleRegistry::new(), None).expect("lower bad");
+        let plan_bad = compile_plan(&model_bad, CompileOptions::default()).expect("plan bad");
+        let err_bad = ReducedPosterior::bind(plan_bad, &BoundData::new())
+            .expect_err("both-constant invalid bessel_ive order must fail closed");
+        assert!(
+            err_bad.contains("integer order"),
+            "unexpected error for both-constant invalid order: {err_bad}"
+        );
+    }
+
+    // P1 + P2(g): independent Debye steepest-descent RefInterpreter vs Olver/Miller/Hankel CompiledDensity
+    // across moderate and large (order, x) up to (10000, 1e8) and x=1e308.
+    let ref_pairs: &[(i64, f64)] = &[
+        (0, 1e308),
+        (30, 25.0),
+        (50, 100.0),
+        (100, 500.0),
+        (1_000, 2.5e6),
+        (10_000, 1e8),
+    ];
+    let src_data_x = r"
+model bessel_large(order: int, xval: real) {
+    theta ~ normal(0.0, 1.0)
+    potential(theta) += bessel_ive(order, xval + 0.0 * theta)
+}
+";
+    let ast_lg = parse_file(src_data_x, numenomics_model::FileId(0)).expect("parse lg");
+    let model_lg = lower_file(&ast_lg, &ModuleRegistry::new(), None).expect("lower lg");
+    let plan_lg = compile_plan(&model_lg, CompileOptions::default()).expect("plan lg");
+    for &(order, xval) in ref_pairs {
+        let mut bd = BoundData::new();
+        bd.ints.insert("order".to_owned(), vec![order]);
+        bd.reals.insert("xval".to_owned(), vec![xval]);
+        let post = ReducedPosterior::bind(plan_lg.clone(), &bd).expect("bind lg");
+        let mut ev = post.evaluator();
+        let mut g = [0.0_f64];
+        let Outcome::Finite(cv) = ev.value_grad(&[0.0], &mut g) else {
+            panic!("compiled non-finite at ({order}, {xval:e})");
+        };
+        let data_env = DataEnv {
+            dim_sizes: BTreeMap::new(),
+            reals: BTreeMap::from([("xval".to_owned(), vec![xval])]),
+            ints: BTreeMap::from([("order".to_owned(), vec![order])]),
+        };
+        let Outcome::Finite(rv) = RefInterpreter::new(&model_lg).eval_log_density(
+            &data_env,
+            &ParamEnv {
+                reals: BTreeMap::from([("theta".to_owned(), vec![0.0])]),
+                discrete: BTreeMap::new(),
+            },
+        ) else {
+            panic!("ref non-finite at ({order}, {xval:e})");
+        };
+        assert!(
+            (cv - rv).abs() <= 1e-11 * rv.abs().max(1.0),
+            "independent ref vs compiled mismatch at ({order}, {xval:e}): comp={cv:.15}, ref={rv:.15}"
+        );
+    }
 }

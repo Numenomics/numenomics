@@ -56,10 +56,10 @@ pub enum UnOp {
     Lgamma,
     /// `x^n`.
     PowI(i32),
-    /// Exponentially scaled modified Bessel function `exp(-|x|) * I_n(x)` for integer order `n`.
-    BesselIve(i32),
     /// Branchless positive-finite domain witness: `0.0` iff `x > 0 && x.is_finite()`, else `NaN`.
     AssertPosFinite,
+    /// Exponentially scaled modified Bessel function `exp(-|x|) * I_n(x)` for integer order `n`.
+    BesselIve(i32),
 }
 
 /// Binary operations.

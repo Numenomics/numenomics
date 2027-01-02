@@ -547,16 +547,28 @@ impl Real for Interval {
         self.lgamma_enclosure()
     }
     fn bessel_ive(&self, n: i32) -> Self {
+        if self.lo.is_nan() || self.hi.is_nan() {
+            return Self::ENTIRE;
+        }
         let nu = n.unsigned_abs();
         if self.lo >= 0.0 {
             let (flo, dlo, _) = special::bessel_ive_int_derivs(n, self.lo);
+            if self.lo >= self.hi {
+                let lo = special_down(flo).max(0.0);
+                let hi = special_up(flo).min(1.0);
+                return Self::sanitize(lo, hi);
+            }
             let (fhi, dhi, _) = special::bessel_ive_int_derivs(n, self.hi);
-            if nu == 0 || (dlo <= 0.0 && dhi <= 0.0) {
+            // `ive(0, x)` is strictly decreasing on `[0, +inf)`; for `nu >= 1`, `ive(nu, x)` is
+            // unimodal on `[0, +inf)` with `f'(x) > 0` for `0 < x < x*` and `f'(x) < 0` for `x > x*`.
+            if nu == 0 || (self.lo > 0.0 && dlo < 0.0) {
                 let lo = special_down(fhi).max(0.0);
                 let hi = special_up(flo).min(1.0);
                 return Self::sanitize(lo, hi);
             }
-            if dlo >= 0.0 && dhi >= 0.0 {
+            // Strictly increasing ONLY if `hi` is finite with strictly positive derivative
+            // (`dhi == 0.0` at huge/infinite `hi` indicates underflow past the peak, not monotone growth!).
+            if self.hi.is_finite() && dhi > 0.0 && fhi >= flo {
                 let lo = special_down(flo).max(0.0);
                 let hi = special_up(fhi).min(1.0);
                 return Self::sanitize(lo, hi);
@@ -564,10 +576,17 @@ impl Real for Interval {
             let lo = special_down(flo.min(fhi)).max(0.0);
             return Self::sanitize(lo, 1.0);
         }
+        if self.hi <= 0.0 {
+            let pos = Self::sanitize(-self.hi, -self.lo).bessel_ive(n);
+            return if (nu & 1) == 0 { pos } else { -pos };
+        }
+        // Interval straddles `0.0`: split into `[-lo, 0]` and `[0, hi]` and take exact hull.
+        let pos = Self::sanitize(0.0, self.hi).bessel_ive(n);
+        let neg_mag = Self::sanitize(0.0, -self.lo).bessel_ive(n);
         if (nu & 1) == 0 {
-            Self::sanitize(0.0, 1.0)
+            Self::sanitize(pos.lo.min(neg_mag.lo), pos.hi.max(neg_mag.hi))
         } else {
-            Self::sanitize(-1.0, 1.0)
+            Self::sanitize((-neg_mag.hi).min(pos.lo), pos.hi.max(-neg_mag.lo))
         }
     }
     fn polygamma(&self, n: u32) -> Self {
@@ -973,6 +992,54 @@ mod tests {
                 let truth = if q == RayQuantity::Value { val } else { slope };
                 let e = m.enclose(s, s).unwrap();
                 assert!(e.contains(truth), "{q:?} s={s} {e:?} {truth}");
+            }
+        }
+    }
+
+    #[test]
+    fn bessel_ive_interval_enclosure_soundness() {
+        // P0 regression: `[0, +inf]` and `[0, 1e300]` for nu >= 1 must enclose the unimodal peak!
+        let intervals = [
+            Interval {
+                lo: 0.0,
+                hi: f64::INFINITY,
+            },
+            Interval { lo: 0.0, hi: 1e300 },
+            Interval { lo: 0.0, hi: 10.0 },
+            Interval {
+                lo: 5.0,
+                hi: f64::INFINITY,
+            },
+            Interval::ENTIRE,
+            Interval {
+                lo: -10.0,
+                hi: 10.0,
+            },
+            Interval { lo: -5.0, hi: -0.5 },
+            Interval { lo: -5.0, hi: 0.0 },
+            Interval { lo: 0.5, hi: 2.0 },
+            Interval { lo: 0.0, hi: 0.0 },
+        ];
+        let samples = [
+            -1e10_f64, -100.0, -10.0, -5.0, -2.5, -1.5, -0.5, -0.1, 0.0, 0.1, 0.5, 1.0, 1.545, 2.0,
+            5.0, 10.0, 25.0, 100.0, 1e6, 1e100,
+        ];
+        for n in [0_i32, 1, 2, 5, -1, -2] {
+            for iv in intervals {
+                let enc = iv.bessel_ive(n);
+                assert!(
+                    enc.lo <= enc.hi && !enc.lo.is_nan() && !enc.hi.is_nan(),
+                    "n={n}, iv={iv:?}: malformed enclosure {enc:?}"
+                );
+                for &x in &samples {
+                    if iv.contains(x) {
+                        let y = special::bessel_ive_int(n, x);
+                        assert!(
+                            enc.contains(y),
+                            "n={n}, iv={iv:?}, x={x}: y={y:e} outside enc={enc:?}"
+                        );
+                    }
+                }
             }
         }
     }

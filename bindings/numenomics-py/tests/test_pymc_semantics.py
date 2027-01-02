@@ -1680,6 +1680,96 @@ class TestPotentialParetoAndOps(ModelTestCase):
             self.assertAlmostEqual(lp_num, lp_ref, places=11)
             self.assertTrue(np.allclose(g_num, g_ref, rtol=1e-11, atol=1e-11), (g_num, g_ref))
 
+    @unittest.skipIf(pm is None, "pymc is not installed")
+    def test_nit_sot_slice_one_onward_and_maximum_minimum_nan_tie_parity(self) -> None:
+        import pytensor
+        import pytensor.tensor as pt
+        from numenomics import ppl_log_density
+
+        bench = self._find_num_bench()
+        xs_seq = np.array([1.2, -0.4, 0.8, -1.1], dtype=np.float64)
+
+        # P1 (#3): explicit `ys[1:]` and `ys[1:][1]` on a `nit_sot` scan output must DROP `ys[0]`,
+        # never mis-lower as dropping a non-existent `sit_sot` initial-state row!
+        with pm.Model() as m_nit:
+            a = pm.Normal("a", 0.0, 1.0)
+            b = pm.Normal("b", 0.0, 1.0)
+            outs, _ = pytensor.scan(
+                fn=lambda x_t, c, p: (c * p + x_t, c * 2.0 + x_t * x_t),
+                sequences=[pt.as_tensor_variable(xs_seq)],
+                outputs_info=[a, None],
+                non_sequences=[b],
+            )
+            _, ys = outs
+            pm.Potential("slice_sum", pt.sum(ys[1:]) + 0.5 * ys[1:][1])
+
+        b_nit = from_pymc(m_nit, name="pymc_nit_sot_slice")
+        self.assertTrue(b_nit.check()["ok"])
+        aud_nit = b_nit.audit(b_nit.extracted_data)
+        self.assertTrue(aud_nit["passed"] and aud_nit["grad_passed"], aud_nit)
+        pt_nit = {"a": 0.45, "b": -0.35}
+        lp_nit_ref = float(m_nit.compile_logp(jacobian=False)(pt_nit))
+        g_nit_ref = np.asarray(m_nit.compile_dlogp(jacobian=False)(pt_nit), dtype=float).reshape(-1)
+        doc_nit = json.loads(
+            ppl_log_density(
+                b_nit.export_num(),
+                json.dumps(b_nit.extracted_data),
+                json.dumps(pt_nit),
+            )
+        )
+        self.assertEqual(doc_nit["status"], "finite", doc_nit)
+        self.assertAlmostEqual(float(doc_nit["log_density"]), lp_nit_ref, places=11)
+        if bench is not None:
+            lp_num, g_num = self._probe_num_bench(bench, b_nit, [pt_nit["a"], pt_nit["b"]])
+            self.assertAlmostEqual(lp_num, lp_nit_ref, places=11)
+            self.assertTrue(np.allclose(g_num, g_nit_ref, rtol=1e-11, atol=1e-11), (g_num, g_nit_ref))
+
+        # P1 (#4): `pt.maximum` / `pt.minimum` exact tie-gradient routing (`a == b`) AND NaN propagation.
+        with pm.Model() as m_mm:
+            a = pm.Normal("a", 0.0, 2.0)
+            b = pm.Normal("b", 0.0, 2.0)
+            pm.Potential("max_term", pt.maximum(a, b))
+            pm.Potential("min_term", 0.25 * pt.minimum(a, b))
+
+        b_mm = from_pymc(m_mm, name="pymc_max_min_tie")
+        self.assertTrue(b_mm.check()["ok"])
+        aud_mm = b_mm.audit(b_mm.extracted_data)
+        self.assertTrue(aud_mm["passed"] and aud_mm["grad_passed"], aud_mm)
+        if bench is not None:
+            # At tie `a == b = 0.7`, PyTensor routes BOTH max and min tie gradients to `a`.
+            pt_tie = {"a": 0.7, "b": 0.7}
+            lp_tie_ref = float(m_mm.compile_logp(jacobian=False)(pt_tie))
+            g_tie_ref = np.asarray(m_mm.compile_dlogp(jacobian=False)(pt_tie), dtype=float).reshape(-1)
+            lp_tie_num, g_tie_num = self._probe_num_bench(bench, b_mm, [0.7, 0.7])
+            self.assertAlmostEqual(lp_tie_num, lp_tie_ref, places=11)
+            self.assertTrue(
+                np.allclose(g_tie_num, g_tie_ref, rtol=1e-11, atol=1e-11),
+                (g_tie_num, g_tie_ref),
+            )
+        # NaN in EITHER operand (first OR second) of `pt.maximum` / `pt.minimum` must propagate
+        # NaN (OutsideSupport), never drop!
+        for label, build_nan_expr in [
+            ("max_lhs_nan", lambda a, b: pt.maximum(pt.log(a), b)),
+            ("max_rhs_nan", lambda a, b: pt.maximum(b, pt.log(a))),
+            ("min_lhs_nan", lambda a, b: pt.minimum(pt.log(a), b)),
+            ("min_rhs_nan", lambda a, b: pt.minimum(b, pt.log(a))),
+        ]:
+            with self.subTest(label=label):
+                with pm.Model() as m_nan:
+                    a = pm.Normal("a", 0.0, 2.0)
+                    b = pm.Normal("b", 0.0, 2.0)
+                    pm.Potential("nan_term", build_nan_expr(a, b))
+                b_nan = from_pymc(m_nan, name=f"pymc_{label}")
+                self.assertTrue(b_nan.check()["ok"])
+                doc_nan = json.loads(
+                    ppl_log_density(
+                        b_nan.export_num(),
+                        json.dumps(b_nan.extracted_data),
+                        json.dumps({"a": -1.0, "b": 2.0}),
+                    )
+                )
+                self.assertNotEqual(doc_nan["status"], "finite", (label, doc_nan))
+
 
 if __name__ == "__main__":
     unittest.main()

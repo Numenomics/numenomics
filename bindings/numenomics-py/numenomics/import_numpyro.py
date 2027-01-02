@@ -2161,6 +2161,10 @@ class _NumPyroTranslator:
         # ---- Concatenate (gather index builder OR axis-0 / general tensor concatenation)
         if prim == "concatenate":
             dim = int(params["dimension"])
+            concat_cast_err = next(
+                (n.gather_only_cast_error for n in ins if n.gather_only_cast_error is not None),
+                None,
+            )
             if (
                 out_dtype.kind == "i"
                 and dim == len(out_shape) - 1
@@ -2177,8 +2181,11 @@ class _NumPyroTranslator:
                         dims=ins[0].dims[:-1] + (None,),
                         dtype=out_dtype,
                         concat_parts=tuple(ins),
+                        gather_only_cast_error=concat_cast_err,
                     )
                 ]
+            if concat_cast_err is not None:
+                raise UnsupportedNumPyroModelError(concat_cast_err)
             if all(n.const_val is not None for n in ins):
                 cval = np.concatenate([n.const_val for n in ins], axis=dim)
                 return [self._const_node(np.asarray(cval, dtype=out_dtype))]

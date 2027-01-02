@@ -11489,9 +11489,6 @@ impl<'a> LowerCtx<'a> {
 
     /// Evaluates `bessel_ive(v, x) = exp(-|x|) * I_v(x)` for a statically constant integer order `v`.
     fn bessel_ive_expr(v: &Expr, x: &Expr) -> Result<Expr, String> {
-        if let (Some(cv), Some(cx)) = (v.as_const(), x.as_const()) {
-            return Ok(Expr::c(numenomics_core::special::bessel_ive(cv, cx)));
-        }
         let Some(cv) = v.as_const() else {
             return Err(
                 "MapOp::BesselIve requires a statically constant integer order `v`".to_owned(),
@@ -11504,6 +11501,9 @@ impl<'a> LowerCtx<'a> {
         }
         #[allow(clippy::cast_possible_truncation)]
         let n = cv as i32;
+        if let Some(cx) = x.as_const() {
+            return Ok(Expr::c(numenomics_core::special::bessel_ive_int(n, cx)));
+        }
         Ok(x.clone().apply(UnOp::BesselIve(n)))
     }
 
