@@ -628,6 +628,21 @@ fn parse_supports(val: &Value, d_theta: usize) -> Result<Vec<ParamSupport>, Stri
                 return Err(format!("unknown support tag `{s}` at supports[{j}]"));
             }
         } else if let Some(obj) = item.as_object() {
+            let has_bounded = obj.contains_key("bounded");
+            let has_lower = obj.contains_key("lower");
+            let has_upper = obj.contains_key("upper");
+            let known_count =
+                usize::from(has_bounded) + usize::from(has_lower) + usize::from(has_upper);
+            if known_count != obj.len() || known_count == 0 {
+                return Err(format!(
+                    "unsupported or unknown keys in supports[{j}] (expected bounded, lower, upper, or lower+upper)"
+                ));
+            }
+            if has_bounded && (has_lower || has_upper) {
+                return Err(format!(
+                    "ambiguous support object at supports[{j}]: `bounded` cannot be combined with `lower`/`upper`"
+                ));
+            }
             if let Some(b) = obj.get("bounded") {
                 let pair = b
                     .as_array()
@@ -639,6 +654,11 @@ fn parse_supports(val: &Value, d_theta: usize) -> Result<Vec<ParamSupport>, Stri
                     lo: parse_finite_f64(&pair[0], &format!("supports[{j}].bounded[0]"))?,
                     hi: parse_finite_f64(&pair[1], &format!("supports[{j}].bounded[1]"))?,
                 }
+            } else if let (Some(lo), Some(hi)) = (obj.get("lower"), obj.get("upper")) {
+                ParamSupport::Bounded {
+                    lo: parse_finite_f64(lo, &format!("supports[{j}].lower"))?,
+                    hi: parse_finite_f64(hi, &format!("supports[{j}].upper"))?,
+                }
             } else if let Some(lo) = obj.get("lower") {
                 ParamSupport::LowerBounded {
                     lo: parse_finite_f64(lo, &format!("supports[{j}].lower"))?,
@@ -648,9 +668,7 @@ fn parse_supports(val: &Value, d_theta: usize) -> Result<Vec<ParamSupport>, Stri
                     hi: parse_finite_f64(hi, &format!("supports[{j}].upper"))?,
                 }
             } else {
-                return Err(format!(
-                    "unsupported object at supports[{j}] (expected bounded, lower, or upper)"
-                ));
+                unreachable!()
             }
         } else {
             return Err(format!(
@@ -687,15 +705,40 @@ fn infer_schema_flag(
     Ok(SbiSchemaFlag::Dense)
 }
 
-fn load_artifact_raw(path: &Path) -> Result<NumsbiArtifactV1, String> {
-    let text = fs::read_to_string(path)
-        .map_err(|e| format!("failed to read artifact `{}`: {e}", path.display()))?;
+/// Encode a float preserving extended non-finite values via `portfolio::ext_f64` tags
+/// (`"inf"`, `"-inf"`, `"nan"`) rather than silently collapsing them to JSON `null`.
+fn json_ext_f64(v: f64) -> Value {
+    if v.is_finite() {
+        json!(v)
+    } else if v.is_nan() {
+        json!("nan")
+    } else if v.is_sign_positive() {
+        json!("inf")
+    } else {
+        json!("-inf")
+    }
+}
+
+fn load_artifact_checked(path: &Path) -> Result<NumsbiArtifactV1, (&'static str, String)> {
+    let text = fs::read_to_string(path).map_err(|e| {
+        (
+            "NUMSBI_IO_ERROR",
+            format!("failed to read artifact `{}`: {e}", path.display()),
+        )
+    })?;
     serde_json::from_str(&text).map_err(|e| {
-        format!(
-            "failed to parse `.numsbi/v1` JSON `{}`: {e}",
-            path.display()
+        (
+            "NUMSBI_INVALID_JSON",
+            format!(
+                "failed to parse `.numsbi/v1` JSON `{}`: {e}",
+                path.display()
+            ),
         )
     })
+}
+
+fn load_artifact_raw(path: &Path) -> Result<NumsbiArtifactV1, String> {
+    load_artifact_checked(path).map_err(|(_, msg)| msg)
 }
 
 fn split_error_code(err: &SbiError) -> (String, String) {
@@ -950,9 +993,9 @@ fn cmd_fit(args: &SbiFitArgs) -> Result<String, String> {
             "n_calibration": summary.n_calibration,
             "active_members": summary.active_members,
             "member_weights": summary.member_weights,
-            "cal_mean_log_prob": summary.calibration.cal_mean_log_prob,
-            "cal_energy_score": summary.calibration.cal_energy_score,
-            "conformal_hpd_threshold": summary.calibration.conformal_hpd_threshold,
+            "cal_mean_log_prob": json_ext_f64(summary.calibration.cal_mean_log_prob),
+            "cal_energy_score": json_ext_f64(summary.calibration.cal_energy_score),
+            "conformal_hpd_threshold": json_ext_f64(summary.calibration.conformal_hpd_threshold),
         });
         serde_json::to_string_pretty(&out_doc).map_err(|e| e.to_string())
     } else {
@@ -987,7 +1030,33 @@ fn cmd_fit(args: &SbiFitArgs) -> Result<String, String> {
 }
 
 fn cmd_verify(args: &SbiVerifyArgs) -> Result<String, String> {
-    let artifact = load_artifact_raw(&args.artifact)?;
+    let artifact = match load_artifact_checked(&args.artifact) {
+        Ok(a) => a,
+        Err((code, message)) => {
+            if args.json {
+                let doc = json!({
+                    "status": "REJECTED",
+                    "schema": Value::Null,
+                    "artifact_id": Value::Null,
+                    "model_id": Value::Null,
+                    "payload_kind": Value::Null,
+                    "capability": Value::Null,
+                    "backend": Value::Null,
+                    "arch": Value::Null,
+                    "precision": Value::Null,
+                    "errors": [{
+                        "code": code,
+                        "message": message,
+                    }],
+                });
+                return Err(serde_json::to_string_pretty(&doc).unwrap_or(message));
+            }
+            return Err(format!(
+                "REJECTED `{}`: [{code}] {message}",
+                args.artifact.display()
+            ));
+        }
+    };
     let p = &artifact.provenance;
     let payload_kind = payload_kind_label(&artifact.payload);
     match artifact.verify_contract() {
@@ -1332,19 +1401,21 @@ fn cmd_log_prob(args: &SbiLogProbArgs) -> Result<String, String> {
         .log_prob_batch(&flat_thetas, n_q)
         .map_err(|e| format!("log_prob_batch failed: {e}"))?;
     let mut in_hpd = Vec::with_capacity(n_q);
-    for i in 0..n_q {
+    for (i, &lp) in lps.iter().enumerate() {
         let th = &flat_thetas[i * d..(i + 1) * d];
-        in_hpd.push(
-            cond.in_conformal_hpd_set(th)
-                .map_err(|e| format!("conformal HPD check failed at query {i}: {e}"))?,
-        );
+        // Explicitly exclude out-of-support or non-finite queries even if conformal_hpd_threshold == +inf
+        if !prism.support().is_in_strict_support(th) || !lp.is_finite() {
+            in_hpd.push(false);
+        } else {
+            in_hpd.push(
+                cond.in_conformal_hpd_set(th)
+                    .map_err(|e| format!("conformal HPD check failed at query {i}: {e}"))?,
+            );
+        }
     }
 
     if args.json {
-        let lp_json: Vec<Value> = lps
-            .iter()
-            .map(|&v| if v.is_finite() { json!(v) } else { Value::Null })
-            .collect();
+        let lp_json: Vec<Value> = lps.iter().map(|&v| json_ext_f64(v)).collect();
         let doc = json!({
             "ok": true,
             "capability": "NormalizedPosterior",
@@ -1353,7 +1424,7 @@ fn cmd_log_prob(args: &SbiLogProbArgs) -> Result<String, String> {
             "out_of_support_count": out_of_support_count,
             "log_probs": lp_json,
             "in_conformal_hpd": in_hpd,
-            "ood_score": cond.ood_score(),
+            "ood_score": json_ext_f64(cond.ood_score()),
             "is_ood": cond.is_ood(),
         });
         serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())
@@ -1382,13 +1453,18 @@ fn cmd_compare(args: &SbiCompareArgs) -> Result<String, String> {
 
     let mut model_names = Vec::with_capacity(models_arr.len());
     for (k, m) in models_arr.iter().enumerate() {
-        // Fail closed if any candidate declares capability == PosteriorSampler
-        if let Some(cap) = m.get("capability").and_then(Value::as_str)
-            && !cap.eq_ignore_ascii_case("NormalizedPosterior")
-        {
-            return Err(format!(
-                "NUMSBI_CAPABILITY_VIOLATION: candidate model {k} declares capability `{cap}`; model comparison requires NormalizedPosterior"
-            ));
+        // Fail closed on any present capability declaration that is not "NormalizedPosterior"
+        if let Some(cap_val) = m.get("capability") {
+            let Some(cap) = cap_val.as_str() else {
+                return Err(format!(
+                    "NUMSBI_CAPABILITY_VIOLATION: candidate model {k} has non-string capability ({cap_val}); model comparison requires \"NormalizedPosterior\""
+                ));
+            };
+            if !cap.eq_ignore_ascii_case("NormalizedPosterior") {
+                return Err(format!(
+                    "NUMSBI_CAPABILITY_VIOLATION: candidate model {k} declares capability `{cap}`; model comparison requires NormalizedPosterior"
+                ));
+            }
         }
         let name = m
             .get("name")
@@ -1594,17 +1670,17 @@ fn cmd_diagnose(args: &SbiDiagnoseArgs) -> Result<String, String> {
             "n_calibration": s.n_calibration,
             "active_members": s.active_members,
             "member_weights": s.member_weights,
-            "stacked_selection_nll": s.stacked_selection_nll,
+            "stacked_selection_nll": json_ext_f64(s.stacked_selection_nll),
             "calibration": {
-                "conformal_alpha": cal.conformal_alpha,
-                "conformal_hpd_threshold": cal.conformal_hpd_threshold,
-                "cal_mean_log_prob": cal.cal_mean_log_prob,
-                "cal_energy_score": cal.cal_energy_score,
-                "ood_median_dist": cal.ood_median_dist,
-                "ood_q95_threshold": cal.ood_q95_threshold,
+                "conformal_alpha": json_ext_f64(cal.conformal_alpha),
+                "conformal_hpd_threshold": json_ext_f64(cal.conformal_hpd_threshold),
+                "cal_mean_log_prob": json_ext_f64(cal.cal_mean_log_prob),
+                "cal_energy_score": json_ext_f64(cal.cal_energy_score),
+                "ood_median_dist": json_ext_f64(cal.ood_median_dist),
+                "ood_q95_threshold": json_ext_f64(cal.ood_q95_threshold),
             },
             "observation": obs_ood.map(|(score, flag)| json!({
-                "ood_score": score,
+                "ood_score": json_ext_f64(score),
                 "is_ood": flag,
             })),
         });
@@ -1798,7 +1874,62 @@ mod tests {
         assert_eq!(lp_v["saturation_count"], json!(0));
         assert_eq!(lp_v["out_of_support_count"], json!(1));
         assert!(lp_v["log_probs"][0].is_f64());
-        assert!(lp_v["log_probs"][2].is_null());
+        assert_eq!(lp_v["log_probs"][2], json!("-inf"));
+        assert_eq!(lp_v["in_conformal_hpd"][2], json!(false));
+
+        // 5b. Out-of-support query still yields in_conformal_hpd == false even when threshold is +inf,
+        // and diagnose --json preserves extended non-finite calibration floats via "inf"/"-inf" tags
+        let mut inf_art: Value =
+            serde_json::from_str(&fs::read_to_string(&art_path).unwrap()).unwrap();
+        inf_art["payload"]["Prism"]["summary"]["calibration"]["conformal_hpd_threshold"] =
+            json!("inf");
+        inf_art["payload"]["Prism"]["summary"]["calibration"]["cal_mean_log_prob"] = json!("-inf");
+        let inf_art_path = dir.join("inf_cal.numsbi.json");
+        fs::write(&inf_art_path, serde_json::to_string(&inf_art).unwrap()).unwrap();
+        let lp_inf_out = run_cli(&s(&[
+            "sbi",
+            "log-prob",
+            inf_art_path.to_str().unwrap(),
+            "--obs",
+            obs_path.to_str().unwrap(),
+            "--theta",
+            theta_path.to_str().unwrap(),
+            "--json",
+        ]))
+        .expect("log-prob with +inf threshold must succeed");
+        let lp_inf_v: Value = serde_json::from_str(&lp_inf_out).unwrap();
+        assert_eq!(lp_inf_v["in_conformal_hpd"][2], json!(false));
+
+        let diag_inf_out = run_cli(&s(&[
+            "sbi",
+            "diagnose",
+            inf_art_path.to_str().unwrap(),
+            "--json",
+        ]))
+        .expect("diagnose with extended floats must succeed");
+        let diag_inf_v: Value = serde_json::from_str(&diag_inf_out).unwrap();
+        assert_eq!(
+            diag_inf_v["calibration"]["conformal_hpd_threshold"],
+            json!("inf")
+        );
+        assert_eq!(
+            diag_inf_v["calibration"]["cal_mean_log_prob"],
+            json!("-inf")
+        );
+
+        // 5c. Malformed JSON in `sbi verify --json` emits structured REJECTED receipt
+        let malformed_path = dir.join("malformed.numsbi.json");
+        fs::write(&malformed_path, "{ not valid json").unwrap();
+        let mal_err = run_cli(&s(&[
+            "sbi",
+            "verify",
+            malformed_path.to_str().unwrap(),
+            "--json",
+        ]))
+        .expect_err("malformed JSON must be rejected");
+        let mal_v: Value = serde_json::from_str(&mal_err).unwrap();
+        assert_eq!(mal_v["status"], json!("REJECTED"));
+        assert_eq!(mal_v["errors"][0]["code"], json!("NUMSBI_INVALID_JSON"));
 
         // 6. Log-prob fails closed on support-boundary saturation (1e-20 inside (0,1) clamps logit)
         let sat_path = dir.join("theta_sat.json");
@@ -1965,6 +2096,63 @@ mod tests {
         assert_eq!(ood_v["bf_suppressed"], json!(true));
         assert!(ood_v["log_bayes_factors"].is_null());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sbi_cli_validates_support_objects_and_malformed_compare_capabilities() {
+        // 1. {lower, upper} combines into Bounded; ambiguous or unknown keys fail closed
+        let sups = parse_supports(
+            &json!([
+                "unbounded",
+                {"lower": -1.0, "upper": 2.5},
+                {"lower": 0.0},
+                {"upper": 5.0},
+            ]),
+            4,
+        )
+        .expect("valid supports including lower+upper must parse");
+        assert_eq!(sups[1], ParamSupport::Bounded { lo: -1.0, hi: 2.5 });
+        assert!(parse_supports(&json!([{"bounded": [0.0, 1.0], "lower": 0.0}]), 1).is_err());
+        assert!(parse_supports(&json!([{"lower": 0.0, "extra": 1.0}]), 1).is_err());
+        assert!(parse_supports(&json!([{}]), 1).is_err());
+
+        // 2. Non-string / non-NormalizedPosterior capability declarations in `compare` fail closed
+        let dir = tmp_dir("compare_cap");
+        let obs_path = dir.join("obs.json");
+        fs::write(&obs_path, r#"{"y":[0.0]}"#).unwrap();
+        for bad_cap in [
+            json!(null),
+            json!(false),
+            json!({}),
+            json!("PosteriorSampler"),
+        ] {
+            let p = dir.join("bad_models.json");
+            fs::write(
+                &p,
+                serde_json::to_string(&json!({
+                    "models": [
+                        {"name": "m0", "capability": bad_cap, "y": [[0.0], [1.0]]},
+                        {"name": "m1", "y": [[2.0], [3.0]]},
+                    ]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let err = run_cli(&s(&[
+                "sbi",
+                "compare",
+                "--data",
+                p.to_str().unwrap(),
+                "--obs",
+                obs_path.to_str().unwrap(),
+            ]))
+            .expect_err("malformed capability must fail closed");
+            assert!(
+                err.contains("NUMSBI_CAPABILITY_VIOLATION"),
+                "expected NUMSBI_CAPABILITY_VIOLATION, got: {err}"
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }
