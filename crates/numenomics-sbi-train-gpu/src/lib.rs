@@ -31,6 +31,8 @@
 //!   `Muon`, `C-AdamW`, `SODA`, guarded `Val_inner` L-BFGS).
 //! - [`robust_dense`]: Train-only median/IQR + `asinh` scaler and proximal L2,1 group-lasso shrinkage.
 //! - [`parity`]: `ParityEvidence` and `GradParityReceipt` builders aligned with `SbiGpuArtifactRef.lean`.
+//! - [`trainer`]: End-to-end portable Burn trainer (`fit_and_export`) -> `.numsbi/v1` exporter ->
+//!   pure-Rust CPU `f64` posterior evaluator.
 
 pub mod ar_simformer;
 pub mod arch_router;
@@ -52,6 +54,7 @@ pub mod rqs;
 pub mod set_transformer;
 pub mod spectral_seq;
 pub mod stage0_transport;
+pub mod trainer;
 pub mod uhfm;
 
 pub use ar_simformer::{ArSimformerConfig, ArSimformerTokenAttn};
@@ -60,8 +63,10 @@ pub use arch_router::{
     GpuSbiObsModality, GpuSbiRoutingRequest, RQS_SPLINE_MAX_DIM, select_gpu_sbi_architecture,
 };
 pub use batched_ensemble::{
-    BatchedDualCouplingConfig, BatchedDualCouplingEnsemble, IsotropicRmsScaler,
-    fit_log_score_stacking_weights_f64, scale_shared_context_grad, shifted_softplus_arcsinh_burn,
+    BatchedDualCouplingConfig, BatchedDualCouplingEnsemble, CpuCompactMlpMember,
+    CpuDualCouplingBlockMember, CpuDualCouplingEnsembleSnapshot, CpuDualCouplingMemberSnapshot,
+    CpuLinearMember, IsotropicRmsScaler, fit_log_score_stacking_weights_f64,
+    scale_shared_context_grad, shifted_softplus_arcsinh_burn,
 };
 pub use conformal_mobius::{
     ConformalMobiusConfig, ConformalMobiusLayer, conformal_mobius_forward_burn,
@@ -101,5 +106,10 @@ pub use set_transformer::{
 pub use spectral_seq::{SpectralSequenceConfig, SpectralSequenceEncoder};
 pub use stage0_transport::{
     SchurConditionalTransform, Stage0SchurTransport, Stage0TransportConfig,
+};
+pub use trainer::{
+    ExportedDensePosterior, ExportedFlowCore, FitExportOutput, FitExportReport, HeldoutEvalMetrics,
+    SupportBoundSpec, TrainDataset, TrainOptions, default_driver_build_id, default_gpu_arch,
+    default_train_backend, fit_and_export,
 };
 pub use uhfm::{UhfmConfig, UhfmFlowMap, UhfmPredictionKind, semigroup_warmup_weight};
