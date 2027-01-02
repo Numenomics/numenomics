@@ -226,7 +226,7 @@ pub(crate) fn cholesky_solve_vec(l: &[f64], d: usize, b: &[f64]) -> Vec<f64> {
 pub(crate) fn solve_lower_mat(l: &[f64], d: usize, b: &[f64], k: usize) -> Vec<f64> {
     let mut x = vec![0.0; d * k];
     for i in 0..d {
-        let piv = l[i * d + i].max(1e-12);
+        let piv = l[i * d + i].max(1e-150);
         for c in 0..k {
             let mut rhs = b[i * k + c];
             for j in 0..i {

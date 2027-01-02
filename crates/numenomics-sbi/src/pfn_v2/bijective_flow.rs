@@ -124,6 +124,9 @@ impl BoundedTailBijectiveFlow {
             });
         }
         let mut x = z_in.to_vec();
+        if !x.iter().all(|v| v.is_finite()) {
+            return Ok((vec![f64::INFINITY; d], 0.0));
+        }
         let mut x_rot = vec![0.0; d];
         let mut inp = vec![0.0; d + self.d_ctx];
         let mut log_det = 0.0_f64;
@@ -136,6 +139,9 @@ impl BoundedTailBijectiveFlow {
                     sum += x[row] * layer.q_orth[row * d + col];
                 }
                 x_rot[col] = sum;
+            }
+            if !x_rot.iter().all(|v| v.is_finite()) {
+                return Ok((vec![f64::INFINITY; d], 0.0));
             }
             for j in 0..d {
                 inp[j] = (x_rot[j] * layer.mask[j]).asinh();
@@ -159,6 +165,9 @@ impl BoundedTailBijectiveFlow {
                 let t = 6.0 * (st[d + j] / 6.0).tanh() * inv_m;
                 x[j] = x_rot[j] * m + inv_m * (x_rot[j] * s.exp() + t);
                 log_det += s;
+            }
+            if !x.iter().all(|v| v.is_finite()) {
+                return Ok((vec![f64::INFINITY; d], 0.0));
             }
         }
         Ok((x, log_det))
@@ -785,13 +794,33 @@ impl FrozenPfnV2 {
                 actual: theta.len(),
             });
         }
+        if !theta.iter().all(|v| v.is_finite()) {
+            return Err(invalid("non-finite query point theta"));
+        }
         let diff: Vec<f64> = (0..d).map(|i| theta[i] - mu_fiber[i]).collect();
+        if !diff.iter().all(|v| v.is_finite()) {
+            return Ok(f64::NEG_INFINITY);
+        }
         let z = solve_lower_vec(chol_fiber, d, &diff);
+        if !z.iter().all(|v| v.is_finite()) {
+            return Ok(f64::NEG_INFINITY);
+        }
         let (u, log_det_flow) = self.flow.forward_to_base(&z, ctx_vec)?;
+        if !u.iter().all(|v| v.is_finite()) || !log_det_flow.is_finite() {
+            return Ok(f64::NEG_INFINITY);
+        }
         let tau = self.base_tau;
-        let u2: f64 = u.iter().map(|&v| v * v).sum();
-        let log_base =
-            -0.5 * ((d as f64) * (2.0 * PI).ln() + u2 / (tau * tau)) - (d as f64) * tau.ln();
+        let z2: f64 = u
+            .iter()
+            .map(|&v| {
+                let z_i = v / tau;
+                z_i * z_i
+            })
+            .sum();
+        if !z2.is_finite() {
+            return Ok(f64::NEG_INFINITY);
+        }
+        let log_base = -0.5 * ((d as f64) * (2.0 * PI).ln() + z2) - (d as f64) * tau.ln();
         Ok(log_base + log_det_flow - log_det_l)
     }
 }
