@@ -20,12 +20,20 @@
 //! - [`low_rank_base`]: Low-rank + diagonal precision Gaussian base (`Lambda = D + U U^T`, Woodbury exact `log_prob` & sampling).
 //! - [`huginn_loop`]: Weight-tied Huginn Prelude-Core-Coda recurrent coupling flow & `Sequence1D`-gated Gilbert-damped RoPE.
 //! - [`mask_encoder`]: Mask-invariant coordinate-token encoder strictly invariant to unobserved `NaN`/`±inf` entries.
+//! - [`conformal_mobius`]: Exact $O(D)$ cancellation-free `Spin+(D, 1)` Conformal Möbius Bijection (`NormalizedPosterior`).
+//! - [`batched_ensemble`]: Portable `M`-member batched `bmm` compact `DualCoupling` ensemble,
+//!   isotropic RMS observation standardizer, unbounded `shifted_softplus(arcsinh)` scale, and
+//!   inner-val log-score stacking (`NormalizedPosterior`).
+//! - [`ar_simformer`]: Causal Parameter-Token Self-Attention 1D Gaussian Mixture Flow (`NormalizedPosterior`).
 //! - [`ema`]: Post-hoc `EDM2` power-law EMA (`gamma_1 = 16.9721986`, `gamma_2 = 5.2537650`).
 //! - [`optimizers`]: Parameter-group-routed GPU optimizer building blocks (single & shape-batched
 //!   `Muon`, `C-AdamW`, `SODA`, guarded `Val_inner` L-BFGS).
 //! - [`robust_dense`]: Train-only median/IQR + `asinh` scaler and proximal L2,1 group-lasso shrinkage.
 //! - [`parity`]: `ParityEvidence` and `GradParityReceipt` builders aligned with `SbiGpuArtifactRef.lean`.
 
+pub mod ar_simformer;
+pub mod batched_ensemble;
+pub mod conformal_mobius;
 pub mod ema;
 pub mod gmm_coupling;
 pub mod hierarchical;
@@ -44,6 +52,15 @@ pub mod spectral_seq;
 pub mod stage0_transport;
 pub mod uhfm;
 
+pub use ar_simformer::{ArSimformerConfig, ArSimformerTokenAttn};
+pub use batched_ensemble::{
+    BatchedDualCouplingConfig, BatchedDualCouplingEnsemble, IsotropicRmsScaler,
+    fit_log_score_stacking_weights_f64, shifted_softplus_arcsinh_burn,
+};
+pub use conformal_mobius::{
+    ConformalMobiusConfig, ConformalMobiusLayer, conformal_mobius_forward_burn,
+    conformal_mobius_forward_f64, conformal_mobius_inverse_f64,
+};
 pub use ema::{EDM2_GAMMA_SHARP, EDM2_GAMMA_SMOOTH, PowerLawEma, edm2_beta};
 pub use gmm_coupling::{
     CpuCouplingFlowSnapshot, GmmCouplingConfig, GmmCouplingFlow, GmmCouplingTrainReport,
