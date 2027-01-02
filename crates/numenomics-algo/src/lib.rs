@@ -10,9 +10,12 @@
 
 mod math;
 
+#[cfg(feature = "cascade-opt")]
 pub mod cascade_opt;
+#[cfg(feature = "cascade-pde")]
 pub mod cascade_pde;
 pub mod cascade_pdmp;
+#[cfg(feature = "cascade-sbi")]
 pub mod cascade_sbi;
 pub mod coalescence;
 pub mod crown_os;

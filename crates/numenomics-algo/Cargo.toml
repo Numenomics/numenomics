@@ -14,8 +14,11 @@ keywords.workspace = true
 categories.workspace = true
 
 [features]
-default = ["parallel"]
+default = ["parallel", "cascade-sbi", "cascade-pde", "cascade-opt"]
 parallel = ["dep:rayon"]
+cascade-sbi = []
+cascade-pde = []
+cascade-opt = []
 
 [dependencies]
 faer.workspace = true

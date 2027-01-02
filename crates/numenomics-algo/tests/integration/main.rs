@@ -7,4 +7,5 @@ mod phase2_algo_tests;
 mod win16_aegis_pde_pdmp_tests;
 mod win20_algo_blas3_parity;
 mod win34_curl_crown_stein_parity;
+#[cfg(feature = "cascade-sbi")]
 mod win35_cascade_sbi_perf_parity;

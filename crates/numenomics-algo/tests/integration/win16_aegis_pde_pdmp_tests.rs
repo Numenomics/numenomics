@@ -10,13 +10,16 @@
 
 use std::time::Instant;
 
+#[cfg(feature = "cascade-pde")]
 use faer::Mat;
+#[cfg(feature = "cascade-pde")]
 use numenomics_algo::cascade_pde::{CascadePdeSolver, CascadePdeSpec, PdeKind, PdeParams, expm};
 use numenomics_algo::cascade_pdmp::{
     SparseLogisticSubsampleOracle, StickyZigZagConfig, run_sticky_zigzag,
 };
 use numenomics_core::rng::{PhaseDomain, Substream};
 
+#[cfg(feature = "cascade-pde")]
 fn make_fp_spec(d: usize) -> CascadePdeSpec {
     let mut a = vec![0.0; d * d];
     let mut sigma = vec![0.0; d * d];
@@ -99,45 +102,48 @@ fn build_logistic_highd_problem() -> LogisticProblem {
 #[test]
 #[ignore = "Release benchmark harness (run explicitly with --release -- --ignored --nocapture)"]
 fn bench_win16_all() {
-    println!("\n=== 1. cascade_pde expm & FokkerPlanck (10 timestamps) ===");
-    for &n in &[64_usize, 128] {
-        let a = Mat::from_fn(n, n, |i, j| {
-            if i == j {
-                -0.8
-            } else if i + 1 == j {
-                0.2
-            } else if j + 1 == i {
-                -0.15
-            } else {
-                0.01 / ((i as f64 - j as f64).abs() + 1.0)
+    #[cfg(feature = "cascade-pde")]
+    {
+        println!("\n=== 1. cascade_pde expm & FokkerPlanck (10 timestamps) ===");
+        for &n in &[64_usize, 128] {
+            let a = Mat::from_fn(n, n, |i, j| {
+                if i == j {
+                    -0.8
+                } else if i + 1 == j {
+                    0.2
+                } else if j + 1 == i {
+                    -0.15
+                } else {
+                    0.01 / ((i as f64 - j as f64).abs() + 1.0)
+                }
+            });
+            let iters = if n == 64 { 5 } else { 2 };
+            let t0 = Instant::now();
+            let mut tr = 0.0;
+            for _ in 0..iters {
+                let e = expm(&a);
+                tr = (0..n).map(|i| e[(i, i)]).sum::<f64>();
             }
-        });
-        let iters = if n == 64 { 5 } else { 2 };
-        let t0 = Instant::now();
-        let mut tr = 0.0;
-        for _ in 0..iters {
-            let e = expm(&a);
-            tr = (0..n).map(|i| e[(i, i)]).sum::<f64>();
+            let ms = t0.elapsed().as_secs_f64() * 1e3 / f64::from(iters);
+            println!("expm({n:>3}x{n:>3}): {ms:>9.3} ms (trace={tr:.12})");
         }
-        let ms = t0.elapsed().as_secs_f64() * 1e3 / f64::from(iters);
-        println!("expm({n:>3}x{n:>3}): {ms:>9.3} ms (trace={tr:.12})");
-    }
 
-    for &d in &[32_usize, 64] {
-        let spec = make_fp_spec(d);
-        let t0 = Instant::now();
-        let mut solver = CascadePdeSolver::fit(spec, |x: &[f64]| {
-            -0.5 * x.iter().map(|v| v * v).sum::<f64>()
-        })
-        .unwrap();
-        let ts: Vec<f64> = (1..=10).map(|k| 0.1 * f64::from(k)).collect();
-        let xs = vec![0.1_f64; ts.len() * d];
-        let vals = solver.evaluate_batch(&xs, &ts);
-        let ms = t0.elapsed().as_secs_f64() * 1e3;
-        println!(
-            "CascadePdeSolver FokkerPlanck d={d:>2} (10 ts): {ms:>9.3} ms (v0={:.10}, v9={:.10})",
-            vals[0], vals[9]
-        );
+        for &d in &[32_usize, 64] {
+            let spec = make_fp_spec(d);
+            let t0 = Instant::now();
+            let mut solver = CascadePdeSolver::fit(spec, |x: &[f64]| {
+                -0.5 * x.iter().map(|v| v * v).sum::<f64>()
+            })
+            .unwrap();
+            let ts: Vec<f64> = (1..=10).map(|k| 0.1 * f64::from(k)).collect();
+            let xs = vec![0.1_f64; ts.len() * d];
+            let vals = solver.evaluate_batch(&xs, &ts);
+            let ms = t0.elapsed().as_secs_f64() * 1e3;
+            println!(
+                "CascadePdeSolver FokkerPlanck d={d:>2} (10 ts): {ms:>9.3} ms (v0={:.10}, v9={:.10})",
+                vals[0], vals[9]
+            );
+        }
     }
 
     println!("\n=== 3. SparseLogisticSubsampleOracle d=965, N=48250 (fit_map_reference) ===");
@@ -183,6 +189,7 @@ fn bench_win16_all() {
 
 const RELEASE: bool = !cfg!(debug_assertions);
 
+#[cfg(feature = "cascade-pde")]
 #[test]
 fn cascade_pde_stiff_nonsymmetric_and_ill_conditioned() {
     // 1. expm inverse and semigroup identities on stiff non-symmetric matrices across d = 1, 2, 16, 32.

@@ -8,6 +8,7 @@
     clippy::needless_range_loop
 )]
 
+#[cfg(feature = "cascade-opt")]
 use numenomics_algo::cascade_opt::{CascadeOptConfig, FnGradOracle, FnOracle, cascade_minimize};
 use numenomics_algo::polished_inla::{
     PartitionMode, PolishedInlaConfig, run_polished_inla_hessian,
@@ -202,6 +203,7 @@ fn polished_inla_serial_parallel_bit_identical_and_bad_conditions() {
 // 2. CascadeOpt End-to-End Parity & Bad Conditions
 // ============================================================================
 
+#[cfg(feature = "cascade-opt")]
 #[test]
 fn cascade_opt_end_to_end_grad_and_cmaes() {
     faer::set_global_parallelism(faer::Par::Seq);
