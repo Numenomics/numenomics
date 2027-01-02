@@ -44,6 +44,8 @@ def _decode_ext_f64(val: Any) -> float:
 def _to_json_array(arr: Any) -> Any:
     if isinstance(arr, np.ndarray):
         return arr.tolist()
+    if isinstance(arr, Mapping):
+        return {str(k): _to_json_array(v) for k, v in arr.items()}
     if isinstance(arr, (list, tuple)):
         return [_to_json_array(x) for x in arr]
     if isinstance(arr, np.generic):
@@ -65,23 +67,61 @@ def _encode_log_ratios(log_ratios: Sequence[float] | np.ndarray) -> list[Any]:
     return out
 
 
-def _coerce_artifact_json(artifact: str | Path | Mapping[str, Any]) -> str:
+def _rejected_receipt(code: str, message: str) -> dict[str, Any]:
+    return {
+        "status": "REJECTED",
+        "schema": None,
+        "artifact_id": None,
+        "model_id": None,
+        "payload_kind": None,
+        "capability": None,
+        "backend": None,
+        "arch": None,
+        "precision": None,
+        "errors": [{"code": code, "message": message}],
+    }
+
+
+def _looks_like_file_path(text: str) -> bool:
+    stripped = text.lstrip()
+    if not stripped or stripped[0] in '{["':
+        return False
+    if "\n" in text or "\r" in text or len(text) > 4096:
+        return False
+    return "/" in text or "\\" in text or stripped.endswith(".json")
+
+
+def _load_artifact_text(artifact: str | Path | Mapping[str, Any]) -> tuple[str | None, dict[str, Any] | None]:
+    """Return `(raw_json, None)` or `(None, structured_rejected_receipt)` consistently across backends."""
     if isinstance(artifact, Path):
-        return artifact.read_text(encoding="utf-8")
+        try:
+            return artifact.read_text(encoding="utf-8"), None
+        except OSError as exc:
+            return None, _rejected_receipt(
+                "NUMSBI_IO_ERROR", f"failed to read artifact `{artifact}`: {exc}"
+            )
     if isinstance(artifact, Mapping):
-        return json.dumps(artifact)
+        return json.dumps(_to_json_array(artifact)), None
     if isinstance(artifact, str):
-        stripped = artifact.lstrip()
-        if not stripped.startswith("{"):
+        if _looks_like_file_path(artifact):
             p = Path(artifact)
-            if p.is_file():
-                return p.read_text(encoding="utf-8")
-        return artifact
-    raise TypeError(f"expected path, JSON string, or mapping for artifact, got {type(artifact).__name__}")
+            try:
+                return p.read_text(encoding="utf-8"), None
+            except OSError as exc:
+                return None, _rejected_receipt(
+                    "NUMSBI_IO_ERROR", f"failed to read artifact `{artifact}`: {exc}"
+                )
+        return artifact, None
+    raise TypeError(
+        f"expected path, JSON string, or mapping for artifact, got {type(artifact).__name__}"
+    )
 
 
 def _run_sbi_cli(args: list[str], *, allow_nonzero_json: bool = False) -> dict[str, Any]:
-    raw = ppl._run_cli(["sbi", *args], allow_nonzero_json=allow_nonzero_json)
+    try:
+        raw = ppl._run_cli(["sbi", *args], allow_nonzero_json=allow_nonzero_json)
+    except RuntimeError as exc:
+        raise ValueError(str(exc)) from exc
     return json.loads(raw)
 
 
@@ -90,21 +130,19 @@ def verify_artifact(
 ) -> dict[str, Any]:
     """Verify a `.numsbi/v1` artifact offline against `NumsbiArtifactV1::verify_contract()`.
 
-    Accepts a file path, raw JSON string, or parsed dict, returning a structured receipt
-    (`status: "ACCEPTED" | "REJECTED"`, `errors: [{code, message}]`) symmetric with
+    Accepts a file path, raw JSON string, or Mapping (including `UserDict`), returning a structured
+    receipt (`status: "ACCEPTED" | "REJECTED"`, `errors: [{code, message}]`) symmetric with
     `numenomics sbi verify --json` and `plan_validator check-sbi`.
     """
-    native = _native_sbi()
-    if native is not None:
-        raw_json = _coerce_artifact_json(artifact)
-        receipt = json.loads(native.sbi_verify_json(raw_json))
+    raw_json, io_rejection = _load_artifact_text(artifact)
+    if io_rejection is not None:
+        receipt = io_rejection
     else:
-        if isinstance(artifact, Path) or (
-            isinstance(artifact, str) and not artifact.lstrip().startswith("{") and Path(artifact).is_file()
-        ):
-            receipt = _run_sbi_cli(["verify", str(artifact), "--json"], allow_nonzero_json=True)
+        assert raw_json is not None
+        native = _native_sbi()
+        if native is not None:
+            receipt = json.loads(native.sbi_verify_json(raw_json))
         else:
-            raw_json = _coerce_artifact_json(artifact)
             with tempfile.TemporaryDirectory(prefix="numenomics_sbi_") as td:
                 art_path = Path(td) / "artifact.numsbi.json"
                 art_path.write_text(raw_json, encoding="utf-8")
@@ -123,8 +161,17 @@ class Prism:
     def __init__(self, artifact_json: str, *, _verified: bool = False) -> None:
         self._artifact_json = artifact_json
         if not _verified:
-            verify_artifact(artifact_json, raise_on_reject=True)
+            receipt = verify_artifact(artifact_json, raise_on_reject=True)
+            if receipt.get("payload_kind") != "Prism":
+                raise ValueError(
+                    f"NUMSBI_UNSUPPORTED_PAYLOAD: Prism requires payload_kind == 'Prism', "
+                    f"got {receipt.get('payload_kind')!r}"
+                )
         self._doc: dict[str, Any] = json.loads(artifact_json)
+        if "Prism" not in self._doc.get("payload", {}):
+            raise ValueError(
+                "NUMSBI_UNSUPPORTED_PAYLOAD: Prism requires a `Prism` payload"
+            )
 
     @property
     def provenance(self) -> dict[str, Any]:

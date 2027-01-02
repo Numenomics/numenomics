@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import UserDict
 import json
 import math
 import tempfile
@@ -91,10 +92,53 @@ class TestNumenomicsSbi(unittest.TestCase):
         with self.assertRaises(ValueError):
             Prism.from_json(json.dumps(bad_doc))
 
-        # Malformed JSON yields structured REJECTED receipt
+        # Malformed JSON yields structured REJECTED receipt (including long `[`-prefixed strings)
         mal_rec = verify_artifact("{ not valid json")
         self.assertEqual(mal_rec["status"], "REJECTED")
         self.assertEqual(mal_rec["errors"][0]["code"], "NUMSBI_INVALID_JSON")
+
+        long_bracket = "[" + ("x" * 5000)
+        long_rec = verify_artifact(long_bracket)
+        self.assertEqual(long_rec["status"], "REJECTED")
+        self.assertEqual(long_rec["errors"][0]["code"], "NUMSBI_INVALID_JSON")
+
+        # Missing Path and missing path-like str return structured NUMSBI_IO_ERROR consistently
+        missing_path = Path("/nonexistent/numenomics_sbi_missing_artifact.numsbi.json")
+        self.assertEqual(verify_artifact(missing_path)["errors"][0]["code"], "NUMSBI_IO_ERROR")
+        self.assertEqual(verify_artifact(str(missing_path))["errors"][0]["code"], "NUMSBI_IO_ERROR")
+
+        # Valid Mapping subclasses (UserDict) normalize cleanly
+        self.assertEqual(verify_artifact(UserDict(prism.to_dict()))["status"], "ACCEPTED")
+
+        # Contract-valid GraphIr artifact passes verify_artifact but is rejected by Prism.from_json
+        graph_ir_doc = {
+            "provenance": prism.provenance,
+            "payload": {
+                "GraphIr": {
+                    "topology": "FilledGraphAutoregressiveFlow",
+                    "param_dim": 2,
+                    "causal_edges": [[0, 1]],
+                    "coupling_visits": [],
+                    "required_inversion_depth": 1,
+                    "inversion_depth_executed": 1,
+                    "config_json": "{}",
+                    "tensors": [{"name": "w", "shape": [2], "data": [1.0, 2.0]}],
+                }
+            },
+        }
+        graph_rec = verify_artifact(graph_ir_doc)
+        self.assertEqual(graph_rec["status"], "ACCEPTED")
+        self.assertEqual(graph_rec["payload_kind"], "GraphIr")
+        with self.assertRaisesRegex(ValueError, "NUMSBI_UNSUPPORTED_PAYLOAD"):
+            Prism.from_json(json.dumps(graph_ir_doc))
+
+        # Invalid fit/sample/diagnose inputs raise ValueError consistently (never raw RuntimeError)
+        with self.assertRaises(ValueError):
+            Prism.fit(np.zeros((4, 1)), np.zeros((4, 1)), epochs=0)
+        with self.assertRaises(ValueError):
+            prism.sample(np.array([0.55, 0.1]), draws=8)
+        with self.assertRaises(ValueError):
+            prism.diagnose(np.array([0.55, 0.1]))
 
         # PosteriorSampler fails closed on log_prob and prior_shift_resample
         sampler_doc = prism.to_dict()
