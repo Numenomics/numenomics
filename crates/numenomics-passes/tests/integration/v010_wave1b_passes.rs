@@ -3420,6 +3420,7 @@ model hzm_r1[K](y: real[K]) {
             stage: Stage::Param,
         },
         init: Some(bad_u_ref),
+        internal: false,
         span: SourceSpan::SYNTHETIC,
     });
     let mut adv_decisions = Vec::new();

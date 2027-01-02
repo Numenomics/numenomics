@@ -216,6 +216,7 @@ fn forged_dummy_var(id: VarId, name: &str, kind: VarKind, stage: Stage) -> VarDe
             stage,
         },
         init: None,
+        internal: false,
         span: SourceSpan::SYNTHETIC,
     }
 }

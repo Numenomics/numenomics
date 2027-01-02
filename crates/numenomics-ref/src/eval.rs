@@ -34,7 +34,7 @@ use numenomics_model::{
     VEC_LIKE_KERNEL, VarId, VarKind, VarLayout, expr_uses_plate_index, infer_expr_dims,
     is_ode_kernel, parse_user_algebra_kernel, parse_user_ode_kernel, project_broadcast_flat_index,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Direct, zero-shared-kernel Reference Interpreter for [`Model`].
 #[derive(Debug, Clone, Copy)]
@@ -499,197 +499,159 @@ impl<'a> EvalContext<'a> {
     /// # Errors
     /// Returns [`Outcome::Fault`] if required dimensions, data, or parameters are missing,
     /// mismatched, out of index bounds, or non-finite.
-    #[allow(clippy::too_many_lines)]
     pub fn build(model: &'a Model, data: &DataEnv, params: &ParamEnv) -> Result<Self, Outcome> {
+        let mut ctx = Self::build_for_data(model, data, None)?;
+        ctx.bind_params(params, None)?;
+        Ok(ctx)
+    }
+
+    /// Builds an evaluation context binding only `VarKind::Data` variables (filtered to
+    /// `data_vars` when `Some`, or all data variables when `None`).
+    ///
+    /// Call [`Self::bind_params`] to bind or update parameter values across multiple draws
+    /// without re-validating or reallocating data tensors and `Stage::Data` deterministics.
+    ///
+    /// # Errors
+    /// Returns [`Outcome::Fault`] if required dimensions or requested data variables are
+    /// missing, mismatched, or out of index bounds.
+    #[allow(clippy::too_many_lines)]
+    pub fn build_for_data(
+        model: &'a Model,
+        data: &DataEnv,
+        data_vars: Option<&BTreeSet<VarId>>,
+    ) -> Result<Self, Outcome> {
         let dim_sizes = resolve_dim_sizes(model, data)?;
         let mut vars = BTreeMap::new();
 
         for var in &model.vars {
+            if var.kind != VarKind::Data {
+                continue;
+            }
+            if let Some(filter) = data_vars
+                && !filter.contains(&var.id)
+            {
+                continue;
+            }
             let shape: Vec<usize> = var.ty.dims.iter().map(|d| dim_sizes[d]).collect();
             let expected_len: usize = shape
                 .iter()
                 .product::<usize>()
                 .max(usize::from(shape.is_empty()));
-            match var.kind {
-                VarKind::Data => {
-                    let tensor = match var.ty.dtype {
-                        Dtype::Index(target_dim) => {
-                            let raw = data.ints.get(&var.name).ok_or_else(|| Outcome::Fault {
+            let tensor = match var.ty.dtype {
+                Dtype::Index(target_dim) => {
+                    let raw = data.ints.get(&var.name).ok_or_else(|| Outcome::Fault {
+                        site: var.span,
+                        kind: FaultKind::MissingBinding,
+                        message: format!("missing index data `{}`", var.name),
+                    })?;
+                    if raw.len() != expected_len {
+                        return Err(Outcome::Fault {
+                            site: var.span,
+                            kind: FaultKind::DimensionMismatch,
+                            message: format!(
+                                "data `{}` expected {expected_len} elements, got {}",
+                                var.name,
+                                raw.len()
+                            ),
+                        });
+                    }
+                    // RFC §8 Rule 4: bounds checked once at data load via typed IndexMap!
+                    let limit = dim_sizes[&target_dim];
+                    for &idx in raw {
+                        #[allow(clippy::cast_possible_wrap)]
+                        if idx < 0 || idx >= limit as i64 {
+                            return Err(Outcome::Fault {
                                 site: var.span,
-                                kind: FaultKind::MissingBinding,
-                                message: format!("missing index data `{}`", var.name),
-                            })?;
-                            if raw.len() != expected_len {
-                                return Err(Outcome::Fault {
-                                    site: var.span,
-                                    kind: FaultKind::DimensionMismatch,
-                                    message: format!(
-                                        "data `{}` expected {expected_len} elements, got {}",
-                                        var.name,
-                                        raw.len()
-                                    ),
-                                });
-                            }
-                            // RFC §8 Rule 4: bounds checked once at data load via typed IndexMap!
-                            let limit = dim_sizes[&target_dim];
-                            for &idx in raw {
-                                #[allow(clippy::cast_possible_wrap)]
-                                if idx < 0 || idx >= limit as i64 {
-                                    return Err(Outcome::Fault {
-                                        site: var.span,
-                                        kind: FaultKind::IndexOutOfBounds,
-                                        message: format!(
-                                            "IndexMap `{}` entry {idx} out of bounds for dim {target_dim:?} (size {limit})",
-                                            var.name
-                                        ),
-                                    });
-                                }
-                            }
-                            Tensor::from_i64(var.ty.dims.clone(), shape, raw)
+                                kind: FaultKind::IndexOutOfBounds,
+                                message: format!(
+                                    "IndexMap `{}` entry {idx} out of bounds for dim {target_dim:?} (size {limit})",
+                                    var.name
+                                ),
+                            });
                         }
-                        Dtype::Int => {
-                            let raw = data.ints.get(&var.name).ok_or_else(|| Outcome::Fault {
-                                site: var.span,
-                                kind: FaultKind::MissingBinding,
-                                message: format!("missing integer data `{}`", var.name),
-                            })?;
-                            if raw.len() != expected_len {
-                                return Err(Outcome::Fault {
-                                    site: var.span,
-                                    kind: FaultKind::DimensionMismatch,
-                                    message: format!(
-                                        "data `{}` expected {expected_len} elements, got {}",
-                                        var.name,
-                                        raw.len()
-                                    ),
-                                });
-                            }
-                            Tensor::from_i64(var.ty.dims.clone(), shape, raw)
-                        }
-                        Dtype::Bool => {
-                            let bools: Vec<bool> = if let Some(raw_i) = data.ints.get(&var.name) {
-                                if raw_i.len() != expected_len {
-                                    return Err(Outcome::Fault {
-                                        site: var.span,
-                                        kind: FaultKind::DimensionMismatch,
-                                        message: format!(
-                                            "data `{}` expected {expected_len} elements, got {}",
-                                            var.name,
-                                            raw_i.len()
-                                        ),
-                                    });
-                                }
-                                raw_i.iter().map(|&v| v != 0).collect()
-                            } else if let Some(raw_f) = data.reals.get(&var.name) {
-                                if raw_f.len() != expected_len {
-                                    return Err(Outcome::Fault {
-                                        site: var.span,
-                                        kind: FaultKind::DimensionMismatch,
-                                        message: format!(
-                                            "data `{}` expected {expected_len} elements, got {}",
-                                            var.name,
-                                            raw_f.len()
-                                        ),
-                                    });
-                                }
-                                raw_f.iter().map(|&v| v != 0.0).collect()
-                            } else {
-                                return Err(Outcome::Fault {
-                                    site: var.span,
-                                    kind: FaultKind::MissingBinding,
-                                    message: format!("missing boolean data `{}`", var.name),
-                                });
-                            };
-                            Tensor {
-                                dims: var.ty.dims.clone(),
-                                shape,
-                                data: bools.into_iter().map(Scalar::Bool).collect(),
-                            }
-                        }
-                        Dtype::Real => {
-                            let raw = data.reals.get(&var.name).ok_or_else(|| Outcome::Fault {
-                                site: var.span,
-                                kind: FaultKind::MissingBinding,
-                                message: format!("missing real data `{}`", var.name),
-                            })?;
-                            if raw.len() != expected_len {
-                                return Err(Outcome::Fault {
-                                    site: var.span,
-                                    kind: FaultKind::DimensionMismatch,
-                                    message: format!(
-                                        "data `{}` expected {expected_len} elements, got {}",
-                                        var.name,
-                                        raw.len()
-                                    ),
-                                });
-                            }
-                            Tensor::from_f64(var.ty.dims.clone(), shape, raw)
-                        }
-                    };
-                    vars.insert(var.id, tensor);
+                    }
+                    Tensor::from_i64(var.ty.dims.clone(), shape, raw)
                 }
-                VarKind::Param => {
-                    if let Support::Finite(_) = var.ty.support {
-                        let raw = params
-                            .discrete
-                            .get(&var.name)
-                            .ok_or_else(|| Outcome::Fault {
-                                site: var.span,
-                                kind: FaultKind::MissingBinding,
-                                message: format!("missing discrete latent `{}`", var.name),
-                            })?;
-                        if raw.len() != expected_len {
+                Dtype::Int => {
+                    let raw = data.ints.get(&var.name).ok_or_else(|| Outcome::Fault {
+                        site: var.span,
+                        kind: FaultKind::MissingBinding,
+                        message: format!("missing integer data `{}`", var.name),
+                    })?;
+                    if raw.len() != expected_len {
+                        return Err(Outcome::Fault {
+                            site: var.span,
+                            kind: FaultKind::DimensionMismatch,
+                            message: format!(
+                                "data `{}` expected {expected_len} elements, got {}",
+                                var.name,
+                                raw.len()
+                            ),
+                        });
+                    }
+                    Tensor::from_i64(var.ty.dims.clone(), shape, raw)
+                }
+                Dtype::Bool => {
+                    let bools: Vec<bool> = if let Some(raw_i) = data.ints.get(&var.name) {
+                        if raw_i.len() != expected_len {
                             return Err(Outcome::Fault {
                                 site: var.span,
                                 kind: FaultKind::DimensionMismatch,
                                 message: format!(
-                                    "discrete latent `{}` expected {expected_len} elements, got {}",
+                                    "data `{}` expected {expected_len} elements, got {}",
                                     var.name,
-                                    raw.len()
+                                    raw_i.len()
                                 ),
                             });
                         }
-                        #[allow(clippy::cast_possible_wrap)]
-                        let ints: Vec<i64> = raw.iter().map(|&u| u as i64).collect();
-                        vars.insert(var.id, Tensor::from_i64(var.ty.dims.clone(), shape, &ints));
+                        raw_i.iter().map(|&v| v != 0).collect()
+                    } else if let Some(raw_f) = data.reals.get(&var.name) {
+                        if raw_f.len() != expected_len {
+                            return Err(Outcome::Fault {
+                                site: var.span,
+                                kind: FaultKind::DimensionMismatch,
+                                message: format!(
+                                    "data `{}` expected {expected_len} elements, got {}",
+                                    var.name,
+                                    raw_f.len()
+                                ),
+                            });
+                        }
+                        raw_f.iter().map(|&v| v != 0.0).collect()
                     } else {
-                        let raw = params.reals.get(&var.name).ok_or_else(|| Outcome::Fault {
+                        return Err(Outcome::Fault {
                             site: var.span,
                             kind: FaultKind::MissingBinding,
-                            message: format!("missing parameter `{}`", var.name),
-                        })?;
-                        if raw.len() != expected_len {
-                            return Err(Outcome::Fault {
-                                site: var.span,
-                                kind: FaultKind::DimensionMismatch,
-                                message: format!(
-                                    "parameter `{}` expected {expected_len} elements, got {}",
-                                    var.name,
-                                    raw.len()
-                                ),
-                            });
-                        }
-                        for &v in raw {
-                            if !v.is_finite() {
-                                return Err(Outcome::Fault {
-                                    site: var.span,
-                                    kind: if v.is_nan() {
-                                        FaultKind::NaN
-                                    } else {
-                                        FaultKind::Infinity
-                                    },
-                                    message: format!(
-                                        "non-finite parameter value in `{}`",
-                                        var.name
-                                    ),
-                                });
-                            }
-                        }
-                        vars.insert(var.id, Tensor::from_f64(var.ty.dims.clone(), shape, raw));
+                            message: format!("missing boolean data `{}`", var.name),
+                        });
+                    };
+                    Tensor {
+                        dims: var.ty.dims.clone(),
+                        shape,
+                        data: bools.into_iter().map(Scalar::Bool).collect(),
                     }
                 }
-                VarKind::Deterministic | VarKind::Local => {}
-            }
+                Dtype::Real => {
+                    let raw = data.reals.get(&var.name).ok_or_else(|| Outcome::Fault {
+                        site: var.span,
+                        kind: FaultKind::MissingBinding,
+                        message: format!("missing real data `{}`", var.name),
+                    })?;
+                    if raw.len() != expected_len {
+                        return Err(Outcome::Fault {
+                            site: var.span,
+                            kind: FaultKind::DimensionMismatch,
+                            message: format!(
+                                "data `{}` expected {expected_len} elements, got {}",
+                                var.name,
+                                raw.len()
+                            ),
+                        });
+                    }
+                    Tensor::from_f64(var.ty.dims.clone(), shape, raw)
+                }
+            };
+            vars.insert(var.id, tensor);
         }
 
         Ok(Self {
@@ -700,6 +662,92 @@ impl<'a> EvalContext<'a> {
             slice_coords: BTreeMap::new(),
             allow_log_zero: false,
         })
+    }
+
+    /// Binds or updates `VarKind::Param` values in place (filtered to `param_vars` when `Some`,
+    /// or all model parameters when `None`).
+    ///
+    /// # Errors
+    /// Returns [`Outcome::Fault`] if any requested parameter is missing, mismatched in length,
+    /// or contains a non-finite value.
+    pub fn bind_params(
+        &mut self,
+        params: &ParamEnv,
+        param_vars: Option<&BTreeSet<VarId>>,
+    ) -> Result<(), Outcome> {
+        for var in &self.model.vars {
+            if var.kind != VarKind::Param {
+                continue;
+            }
+            if let Some(filter) = param_vars
+                && !filter.contains(&var.id)
+            {
+                continue;
+            }
+            let shape: Vec<usize> = var.ty.dims.iter().map(|d| self.dim_sizes[d]).collect();
+            let expected_len: usize = shape
+                .iter()
+                .product::<usize>()
+                .max(usize::from(shape.is_empty()));
+            if let Support::Finite(_) = var.ty.support {
+                let raw = params
+                    .discrete
+                    .get(&var.name)
+                    .ok_or_else(|| Outcome::Fault {
+                        site: var.span,
+                        kind: FaultKind::MissingBinding,
+                        message: format!("missing discrete latent `{}`", var.name),
+                    })?;
+                if raw.len() != expected_len {
+                    return Err(Outcome::Fault {
+                        site: var.span,
+                        kind: FaultKind::DimensionMismatch,
+                        message: format!(
+                            "discrete latent `{}` expected {expected_len} elements, got {}",
+                            var.name,
+                            raw.len()
+                        ),
+                    });
+                }
+                #[allow(clippy::cast_possible_wrap)]
+                let ints: Vec<i64> = raw.iter().map(|&u| u as i64).collect();
+                self.vars
+                    .insert(var.id, Tensor::from_i64(var.ty.dims.clone(), shape, &ints));
+            } else {
+                let raw = params.reals.get(&var.name).ok_or_else(|| Outcome::Fault {
+                    site: var.span,
+                    kind: FaultKind::MissingBinding,
+                    message: format!("missing parameter `{}`", var.name),
+                })?;
+                if raw.len() != expected_len {
+                    return Err(Outcome::Fault {
+                        site: var.span,
+                        kind: FaultKind::DimensionMismatch,
+                        message: format!(
+                            "parameter `{}` expected {expected_len} elements, got {}",
+                            var.name,
+                            raw.len()
+                        ),
+                    });
+                }
+                for &v in raw {
+                    if !v.is_finite() {
+                        return Err(Outcome::Fault {
+                            site: var.span,
+                            kind: if v.is_nan() {
+                                FaultKind::NaN
+                            } else {
+                                FaultKind::Infinity
+                            },
+                            message: format!("non-finite parameter value in `{}`", var.name),
+                        });
+                    }
+                }
+                self.vars
+                    .insert(var.id, Tensor::from_f64(var.ty.dims.clone(), shape, raw));
+            }
+        }
+        Ok(())
     }
 
     /// Validates all declared parameter support constraints.
@@ -943,6 +991,23 @@ impl<'a> EvalContext<'a> {
     pub fn eval_deterministics(&mut self) -> Result<(), Outcome> {
         for var in &self.model.vars {
             if var.kind == VarKind::Deterministic
+                && let Some(init_id) = var.init
+            {
+                let val = self.eval_expr(init_id)?;
+                self.vars.insert(var.id, val);
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluates only the specified [`VarKind::Deterministic`] variables in the supplied order.
+    ///
+    /// # Errors
+    /// Returns [`Outcome`] if evaluating any requested deterministic initializer fails.
+    pub fn eval_deterministics_subset(&mut self, var_ids: &[VarId]) -> Result<(), Outcome> {
+        for &vid in var_ids {
+            if let Some(var) = self.model.var(vid)
+                && var.kind == VarKind::Deterministic
                 && let Some(init_id) = var.init
             {
                 let val = self.eval_expr(init_id)?;

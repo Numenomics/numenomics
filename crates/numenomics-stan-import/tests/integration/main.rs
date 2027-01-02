@@ -7,6 +7,7 @@ mod brms_unblockers;
 mod common;
 mod generated_quantities;
 mod issue_195;
+mod issue_480;
 mod lpmf_and_2d_recurrences;
 mod soundness;
 mod stan_import_conformance;

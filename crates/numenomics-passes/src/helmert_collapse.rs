@@ -475,6 +475,7 @@ fn build_certified_helmert_collapse(
         kind: VarKind::Param,
         ty: mu_decl.ty.clone(),
         init: None,
+        internal: false,
         span: mu_decl.span,
     };
     let mut u_zs_ty = u_decl.ty.clone();
@@ -485,6 +486,7 @@ fn build_certified_helmert_collapse(
         kind: VarKind::Param,
         ty: u_zs_ty,
         init: None,
+        internal: false,
         span: u_decl.span,
     };
 

@@ -206,6 +206,7 @@ pub fn non_center_one_with_reserved(
         kind: VarKind::Param,
         ty: var.ty.clone(),
         init: None,
+        internal: false,
         span: var.span,
     };
 
@@ -1000,6 +1001,7 @@ fn build_partial_center_rewrite(
         kind: VarKind::Param,
         ty: var.ty.clone(),
         init: None,
+        internal: false,
         span: var.span,
     };
 
@@ -1483,6 +1485,7 @@ fn build_brms_non_centered_partial_center_rewrite(
         kind: VarKind::Param,
         ty: var.ty.clone(),
         init: None,
+        internal: false,
         span: var.span,
     };
 

@@ -1114,6 +1114,7 @@ fn verify_conjugate_unit_design_col_and_mi_mask_accepts_valid_and_rejects_mutant
             stage: Stage::Data,
         },
         init: None,
+        internal: false,
         span: sp,
     });
     let real_mask_expr = pre_real_mask.exprs.push(

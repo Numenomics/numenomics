@@ -1640,6 +1640,7 @@ impl<'m> PlateCopy<'m> {
                     stage: Stage::Data,
                 },
                 init: None,
+                internal: false,
                 span: dim.span,
             },
         );

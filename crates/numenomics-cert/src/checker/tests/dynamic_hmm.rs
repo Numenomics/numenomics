@@ -174,6 +174,7 @@ fn dynamic_block_markov_and_mi_mask_accepts_valid_and_rejects_mutants() {
             kind: VarKind::Param,
             ty: pos_ty.clone(),
             init: None,
+            internal: false,
             span: sp,
         },
         VarDecl {
@@ -182,6 +183,7 @@ fn dynamic_block_markov_and_mi_mask_accepts_valid_and_rejects_mutants() {
             kind: VarKind::Param,
             ty: pos_ty,
             init: None,
+            internal: false,
             span: sp,
         },
         VarDecl {
@@ -195,6 +197,7 @@ fn dynamic_block_markov_and_mi_mask_accepts_valid_and_rejects_mutants() {
                 stage: Stage::Param,
             },
             init: None,
+            internal: false,
             span: sp,
         },
         VarDecl {
@@ -208,6 +211,7 @@ fn dynamic_block_markov_and_mi_mask_accepts_valid_and_rejects_mutants() {
                 stage: Stage::Data,
             },
             init: None,
+            internal: false,
             span: sp,
         },
         VarDecl {
@@ -221,6 +225,7 @@ fn dynamic_block_markov_and_mi_mask_accepts_valid_and_rejects_mutants() {
                 stage: Stage::Data,
             },
             init: None,
+            internal: false,
             span: sp,
         },
     ]);
@@ -404,6 +409,7 @@ fn dynamic_block_markov_and_mi_mask_accepts_valid_and_rejects_mutants() {
                 stage: Stage::Data,
             },
             init: Some(miss_t),
+            internal: false,
             span: sp,
         });
         let alias_ref = m_pre.exprs.push(
@@ -762,6 +768,7 @@ fn verify_hmm_marginal_non_normal_and_missing_mask_mutants() {
                 stage: Stage::Param,
             },
             init: None,
+            internal: false,
             span: sp,
         },
         VarDecl {
@@ -775,6 +782,7 @@ fn verify_hmm_marginal_non_normal_and_missing_mask_mutants() {
                 stage: Stage::Param,
             },
             init: None,
+            internal: false,
             span: sp,
         },
         VarDecl {
@@ -788,6 +796,7 @@ fn verify_hmm_marginal_non_normal_and_missing_mask_mutants() {
                 stage: Stage::Param,
             },
             init: None,
+            internal: false,
             span: sp,
         },
         VarDecl {
@@ -801,6 +810,7 @@ fn verify_hmm_marginal_non_normal_and_missing_mask_mutants() {
                 stage: Stage::Param,
             },
             init: None,
+            internal: false,
             span: sp,
         },
     ];
@@ -817,6 +827,7 @@ fn verify_hmm_marginal_non_normal_and_missing_mask_mutants() {
                 stage: Stage::Data,
             },
             init: None,
+            internal: false,
             span: sp,
         },
         VarDecl {
@@ -830,6 +841,7 @@ fn verify_hmm_marginal_non_normal_and_missing_mask_mutants() {
                 stage: Stage::Data,
             },
             init: None,
+            internal: false,
             span: sp,
         },
     ];
@@ -1060,6 +1072,7 @@ fn verify_hmm_marginal_non_normal_and_missing_mask_mutants() {
                 stage: Stage::Param,
             },
             init: Some(z_ref),
+            internal: false,
             span: sp,
         });
         let mut m_post = post_poisson.clone();
@@ -1089,6 +1102,7 @@ fn verify_hmm_marginal_non_normal_and_missing_mask_mutants() {
                 stage: Stage::Param,
             },
             init: None,
+            internal: false,
             span: sp,
         });
         let cat_data = vec![VarDecl {
@@ -1102,6 +1116,7 @@ fn verify_hmm_marginal_non_normal_and_missing_mask_mutants() {
                 stage: Stage::Data,
             },
             init: None,
+            internal: false,
             span: sp,
         }];
         let mut m_cat = Model::new("hmm_cat", None, sp);

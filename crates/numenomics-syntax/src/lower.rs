@@ -525,9 +525,10 @@ impl<'a> Lowerer<'a> {
                     name,
                     ty,
                     value,
+                    is_local,
                     span,
                 } => {
-                    self.lower_bind(name, ty.as_ref(), value, *span, scope)?;
+                    self.lower_bind(name, ty.as_ref(), value, *is_local, *span, scope)?;
                 }
                 Stmt::Plate {
                     var,
@@ -1225,6 +1226,7 @@ impl<'a> Lowerer<'a> {
         name: &str,
         ty_ann: Option<&TypeExpr>,
         value: &Expr,
+        is_local: bool,
         span: SourceSpan,
         scope: &mut Scope,
     ) -> Result<(), LowerError> {
@@ -1271,11 +1273,12 @@ impl<'a> Lowerer<'a> {
         };
 
         let qualified_name = scope.qualify(name);
-        let var_id = self.model.add_var(
+        let var_id = self.model.add_var_with_internal(
             qualified_name,
             VarKind::Deterministic,
             var_ty,
             Some(lowered.id),
+            is_local,
             span,
         );
         if let Some(mask) = lowered.missing_mask {
@@ -3904,5 +3907,76 @@ fn expr_references_any(expr: &Expr, names: &BTreeSet<&str>) -> bool {
                     .is_some_and(|ts_arr| ts_arr.iter().any(|e| expr_references_any(e, names)))
                 || expr_references_any(residual, names)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{ModuleRegistry, compile_source, format_source};
+    use numenomics_model::VarKind;
+
+    #[test]
+    fn let_local_binding_parses_formats_idempotently_and_marks_internal() {
+        let src = r"model local_det[N](x: real[N], y: real[N]) {
+    alpha ~ normal(0, 5)
+    beta ~ normal(0, 2)
+    sigma: positive ~ exponential(1)
+    let mu = alpha + beta * x
+    slope_twice = 2 * beta
+    plate i in N {
+        observe y[i] ~ normal(mu[i], sigma)
+    }
+}
+";
+        let formatted = format_source(src).expect("format");
+        assert!(
+            formatted.contains("let mu = alpha + beta * x"),
+            "formatted output must keep `let`:\n{formatted}"
+        );
+        assert!(
+            formatted.contains("slope_twice = 2 * beta")
+                && !formatted.contains("let slope_twice ="),
+            "formatted output must keep public binding without `let`:\n{formatted}"
+        );
+        assert_eq!(
+            format_source(&formatted).expect("reformat"),
+            formatted,
+            "formatting with `let` must be idempotent"
+        );
+
+        let model = compile_source(&formatted, &ModuleRegistry::new(), None).expect("compile");
+        let mu = model.var_by_name("mu").expect("mu var");
+        assert_eq!(mu.kind, VarKind::Deterministic);
+        assert!(mu.internal, "`let mu` must set VarDecl::internal = true");
+
+        let slope_twice = model.var_by_name("slope_twice").expect("slope_twice var");
+        assert_eq!(slope_twice.kind, VarKind::Deterministic);
+        assert!(
+            !slope_twice.internal,
+            "public binding must keep VarDecl::internal = false"
+        );
+
+        // Changing `let mu` to public `mu` must produce a distinct Model content hash.
+        let public_src = formatted.replace("let mu =", "mu =");
+        let public_model =
+            compile_source(&public_src, &ModuleRegistry::new(), None).expect("compile public");
+        assert_ne!(
+            model.content_hash(),
+            public_model.content_hash(),
+            "internal vs public deterministic visibility must be reflected in Model::content_hash()"
+        );
+    }
+
+    #[test]
+    fn contextual_let_still_allows_identifier_named_let() {
+        let src = r"model legacy_let() {
+    let ~ normal(0, 1)
+    emit twice = 2 * let
+}
+";
+        let model = compile_source(src, &ModuleRegistry::new(), None).expect("compile");
+        let v = model.var_by_name("let").expect("param named `let`");
+        assert_eq!(v.kind, VarKind::Param);
+        assert!(!v.internal);
     }
 }

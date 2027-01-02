@@ -48,7 +48,7 @@ use numenomics_ir::graph::Expr;
 use numenomics_ir::{CompiledDensity, ProgramScratch};
 use numenomics_model::{
     Atom, BijectorKind, Density, DimId, DistModifier, ExprId, ExprKind, FactorId, FactorKind,
-    Model, Support, VarId, VarKind,
+    Model, Stage, Support, VarDecl, VarId, VarKind,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -1247,9 +1247,43 @@ pub(crate) fn eval_data_stage_var_matrix(
     })
 }
 
+/// Whether a deterministic variable should be materialized as a public posterior quantity
+/// by [`compile_emits_evaluator`] (matching Stan `transformed parameters` and user-level `.num`
+/// `Stage::Param` bindings, while excluding `.num` `let` / Stan `model {}` internal locals and
+/// constant `Stage::Static` / `Stage::Data` deterministics).
+fn is_public_emitted_det(dv: &VarDecl) -> bool {
+    !dv.internal
+        && dv.ty.stage >= Stage::Param
+        && dv.init.is_some()
+        && dv.ty.dims.len() <= 1
+        && !matches!(dv.ty.support, Support::Spd(_))
+}
+
+fn collect_public_det_ids(
+    model: &Model,
+    density: &Density<numenomics_model::Constrained>,
+    include_stan_tp: bool,
+) -> BTreeSet<VarId> {
+    if !include_stan_tp {
+        return BTreeSet::new();
+    }
+    let param_names: BTreeSet<&str> = model
+        .vars
+        .iter()
+        .filter(|v| v.kind == VarKind::Param && !matches!(v.ty.support, Support::Finite(_)))
+        .map(|v| v.name.as_str())
+        .collect();
+    density
+        .deterministic_vars
+        .iter()
+        .filter(|dv| is_public_emitted_det(dv) && !param_names.contains(dv.name.as_str()))
+        .map(|dv| dv.id)
+        .collect()
+}
+
 /// Compiles a pure-Rust [`EmitsEvaluator`] for deterministic `model.emits` (and, when
-/// `include_stan_tp` is `true`, scalar/1D non-SPD `deterministic_vars` matching Stan
-/// `transformed parameters`) given full original constrained continuous parameters.
+/// `include_stan_tp` is `true`, public scalar/1D non-SPD `Stage::Param` `deterministic_vars`
+/// matching Stan `transformed parameters`) given full original constrained continuous parameters.
 /// Returns `Ok(None)` if no outputs are requested.
 ///
 /// # Errors
@@ -1269,11 +1303,8 @@ pub(crate) fn compile_emits_evaluator(
         return Ok(None);
     }
     let density = model.to_constrained_density();
-    let has_scalar_or_vec_det = include_stan_tp
-        && density.deterministic_vars.iter().any(|dv| {
-            dv.init.is_some() && dv.ty.dims.len() <= 1 && !matches!(dv.ty.support, Support::Spd(_))
-        });
-    if non_rng_emits.is_empty() && !has_scalar_or_vec_det {
+    let public_det_ids = collect_public_det_ids(model, &density, include_stan_tp);
+    if non_rng_emits.is_empty() && public_det_ids.is_empty() {
         return Ok(None);
     }
     let dim_sizes = resolve_all_dims(model, data)?;
@@ -1281,7 +1312,6 @@ pub(crate) fn compile_emits_evaluator(
     let mut param_order = Vec::new();
     let mut total_dim = 0usize;
     let mut param_slices: Vec<ParamSlice> = Vec::new();
-    let mut existing_names: BTreeSet<String> = BTreeSet::new();
     for v in &model.vars {
         if v.kind != VarKind::Param || matches!(v.ty.support, Support::Finite(_)) {
             continue;
@@ -1292,17 +1322,19 @@ pub(crate) fn compile_emits_evaluator(
             .product::<usize>()
             .max(usize::from(shape.is_empty()));
         param_order.push((v.name.clone(), len));
-        existing_names.insert(v.name.clone());
         param_slices.push((v.id, v.ty.dims.clone(), shape, total_dim, len));
         total_dim += len;
     }
 
-    let needed_det_vars = if include_stan_tp {
-        None
-    } else {
-        let roots: Vec<ExprId> = non_rng_emits.iter().map(|e| e.expr).collect();
-        Some(collect_referenced_vars(model, &roots))
-    };
+    let mut roots: Vec<ExprId> = non_rng_emits.iter().map(|e| e.expr).collect();
+    for dv in &density.deterministic_vars {
+        if public_det_ids.contains(&dv.id)
+            && let Some(init) = dv.init
+        {
+            roots.push(init);
+        }
+    }
+    let needed_det_vars = collect_referenced_vars(model, &roots);
 
     let mut ctx = LowerCtx::new(&density, model, &dim_sizes, data, total_dim, false)?;
     for (vid, dims, shape, off, len) in param_slices {
@@ -1314,19 +1346,14 @@ pub(crate) fn compile_emits_evaluator(
     let mut det_tensors: Vec<(String, SymTensor)> = Vec::new();
     for &idx in &det_topo_order {
         let dv = &density.deterministic_vars[idx];
-        if let Some(needed) = &needed_det_vars
-            && !needed.contains(&dv.id)
-        {
+        let is_public = public_det_ids.contains(&dv.id);
+        if !is_public && !needed_det_vars.contains(&dv.id) {
             continue;
         }
         if let Some(init) = dv.init
             && let Ok(t) = ctx.lower_expr(init)
         {
-            if include_stan_tp
-                && dv.ty.dims.len() <= 1
-                && !matches!(dv.ty.support, Support::Spd(_))
-                && !existing_names.contains(&dv.name)
-            {
+            if is_public {
                 det_tensors.push((dv.name.clone(), t.clone()));
             }
             ctx.vars.insert(dv.id, t);

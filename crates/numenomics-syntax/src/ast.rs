@@ -302,7 +302,7 @@ pub enum Stmt {
         /// Source span.
         span: SourceSpan,
     },
-    /// Deterministic binding or submodel call: `x = expr` or `a = submodel[Dim](args)`.
+    /// Deterministic binding or submodel call: `x = expr`, `let x = expr`, or `a = submodel[Dim](args)`.
     Bind {
         /// Bound variable name.
         name: String,
@@ -310,6 +310,9 @@ pub enum Stmt {
         ty: Option<TypeExpr>,
         /// Right-hand expression (may be a submodel instantiation).
         value: Expr,
+        /// Whether declared as a model-local internal binding (`let name = expr`), excluded
+        /// from public posterior draws and summaries.
+        is_local: bool,
         /// Source span.
         span: SourceSpan,
     },

@@ -985,12 +985,14 @@ impl Emitter {
             range,
         };
         let var = Expr::new(node, value.ty.clone());
+        let is_local = matches!(self.block, Block::Model | Block::TransformedData);
         self.leaves.push(Leaf {
             line,
             frames: Vec::new(),
             kind: LeafKind::Bind {
                 name: name.to_owned(),
                 value,
+                is_local,
             },
             slice_prior: None,
         });

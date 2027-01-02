@@ -192,6 +192,10 @@ pub(super) enum LeafKind {
     Bind {
         name: String,
         value: Expr,
+        /// `true` for Stan `model {}` and `transformed data {}` locals (emitted as `.num` `let`
+        /// so they are never materialized or summarized as public posterior quantities); `false`
+        /// for Stan `transformed parameters {}`.
+        is_local: bool,
     },
     /// Declares a parameter with its prior (`None` for Stan's improper `flat()`).
     Latent {

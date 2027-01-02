@@ -228,6 +228,7 @@ fn hostile_gate_p0_3_p0_4_p1_2_cert_verifier_tamper_controls() {
             stage: Stage::Param,
         },
         init: None,
+        internal: false,
         span: sp,
     };
     valid_hc_post.state_vars[2] = VarDecl {
@@ -241,6 +242,7 @@ fn hostile_gate_p0_3_p0_4_p1_2_cert_verifier_tamper_controls() {
             stage: Stage::Param,
         },
         init: None,
+        internal: false,
         span: sp,
     };
     let mu_eff_ref = valid_hc_post.exprs.push(
@@ -491,6 +493,7 @@ fn hostile_gate_p0_3_p0_4_p1_2_cert_verifier_tamper_controls() {
             kind: VarKind::Param,
             ty: base_pre.state_vars[2].ty.clone(),
             init: None,
+            internal: false,
             span: sp,
         };
         let z_ref = pc_post.exprs.push(
@@ -995,6 +998,7 @@ fn verify_thin_qr_rejects_tampered_theta_stage_or_init() {
             stage: Stage::Param,
         },
         init: None,
+        internal: false,
         span: sp,
     };
     let q_ast_e = post.exprs.push(
@@ -1050,6 +1054,7 @@ fn verify_thin_qr_rejects_tampered_theta_stage_or_init() {
             stage: Stage::Param,
         },
         init: Some(beta_init),
+        internal: false,
         span: sp,
     });
     post.factors[1].kind = FactorKind::Dist {
@@ -1438,6 +1443,7 @@ fn verify_thin_qr_deterministic_stage_data_xc_and_fail_closed_tamper_controls() 
                     stage: Stage::Param,
                 },
                 init: None,
+                internal: false,
                 span: sp,
             };
             let xc_mat = if use_transpose_in_kernels {
@@ -1520,6 +1526,7 @@ fn verify_thin_qr_deterministic_stage_data_xc_and_fail_closed_tamper_controls() 
                     stage: Stage::Param,
                 },
                 init: Some(b_init),
+                internal: false,
                 span: sp,
             });
             post.factors[2].kind = FactorKind::Dist {
@@ -1863,6 +1870,7 @@ fn helmert_zero_mean_certificate_tamper_and_soundness_checks() {
             stage: Stage::Param,
         },
         init: None,
+        internal: false,
         span: sp,
     };
     let u_zs_ref = post.exprs.push(
@@ -2053,6 +2061,7 @@ fn helmert_zero_mean_certificate_tamper_and_soundness_checks() {
             stage: Stage::Param,
         },
         init: Some(bad_ref_pre),
+        internal: false,
         span: sp,
     };
     dims_det_pre.deterministic_vars.push(leak_det_decl.clone());
@@ -2323,6 +2332,7 @@ fn verify_partial_center_from_non_centered_accepts_valid_and_rejects_mutants() {
         kind: VarKind::Param,
         ty: pre.state_vars[1].ty.clone(),
         init: None,
+        internal: false,
         span: sp,
     };
     let zeta_ref = post.exprs.push(
