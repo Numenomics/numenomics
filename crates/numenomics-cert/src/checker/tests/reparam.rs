@@ -556,6 +556,9 @@ fn hostile_gate_p0_3_p0_4_p1_2_cert_verifier_tamper_controls() {
             loc: zero,
             scale: sigma_ref,
             alpha_bits: a_bits,
+            from_non_centered: false,
+            unit_leading_dim: None,
+            scaled_det_var: None,
         };
         let cert = RewriteCertificate::seal(
             RULE_PARTIAL_CENTER,
@@ -2137,5 +2140,383 @@ fn helmert_zero_mean_certificate_tamper_and_soundness_checks() {
         )
         .is_err(),
         "verify_helmert_zero_mean MUST reject uncentered Atom::Ref(u) with nonempty dims in likelihood"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines, clippy::similar_names)]
+fn verify_partial_center_from_non_centered_accepts_valid_and_rejects_mutants() {
+    use numenomics_model::{KernelId, Size, Ty, VarDecl};
+    let sp = SourceSpan::SYNTHETIC;
+    let mut m = Model::new("brms_pc_cert", None, sp);
+    let m1_dim = m.add_dim("M_1", Size::Static(1), DimKind::Seq, sp);
+    let n1_dim = m.add_dim("N_1", Size::Static(3), DimKind::Set, sp);
+    let zero_r = m.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Real(0.0)),
+            dims: vec![],
+        },
+        sp,
+    );
+    let one_r = m.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Real(1.0)),
+            dims: vec![],
+        },
+        sp,
+    );
+    let zero_i = m.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Int(0)),
+            dims: vec![],
+        },
+        sp,
+    );
+    let sd_var = m.add_var(
+        "sd_1",
+        VarKind::Param,
+        Ty {
+            dtype: Dtype::Real,
+            dims: vec![m1_dim],
+            support: Support::Lower(zero_r),
+            stage: Stage::Param,
+        },
+        None,
+        sp,
+    );
+    let z_var = m.add_var(
+        "z_1",
+        VarKind::Param,
+        Ty {
+            dtype: Dtype::Real,
+            dims: vec![m1_dim, n1_dim],
+            support: Support::Real,
+            stage: Stage::Param,
+        },
+        None,
+        sp,
+    );
+    let sd_ref = m.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(sd_var),
+            dims: vec![],
+        },
+        sp,
+    );
+    let sd_0 = m.exprs.push(
+        ExprKind::Gather {
+            source: sd_ref,
+            dim: m1_dim,
+            axis: 0,
+            index: zero_i,
+        },
+        sp,
+    );
+    let z_ref = m.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(z_var),
+            dims: vec![],
+        },
+        sp,
+    );
+    let z_0 = m.exprs.push(
+        ExprKind::Gather {
+            source: z_ref,
+            dim: m1_dim,
+            axis: 0,
+            index: zero_i,
+        },
+        sp,
+    );
+    let r_init = m.exprs.push(
+        ExprKind::Map {
+            op: MapOp::Mul,
+            args: vec![sd_0, z_0],
+        },
+        sp,
+    );
+    let r_var = m.add_var(
+        "r_1_1",
+        VarKind::Deterministic,
+        Ty {
+            dtype: Dtype::Real,
+            dims: vec![n1_dim],
+            support: Support::Real,
+            stage: Stage::Param,
+        },
+        Some(r_init),
+        sp,
+    );
+    let m1_idx = m.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::PlateIndex(m1_dim),
+            dims: vec![],
+        },
+        sp,
+    );
+    let n1_idx = m.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::PlateIndex(n1_dim),
+            dims: vec![],
+        },
+        sp,
+    );
+    let sd_i = m.exprs.push(
+        ExprKind::Gather {
+            source: sd_ref,
+            dim: m1_dim,
+            axis: 0,
+            index: m1_idx,
+        },
+        sp,
+    );
+    let z_i = m.exprs.push(
+        ExprKind::Gather {
+            source: z_ref,
+            dim: m1_dim,
+            axis: 0,
+            index: m1_idx,
+        },
+        sp,
+    );
+    let z_ij = m.exprs.push(
+        ExprKind::Gather {
+            source: z_i,
+            dim: n1_dim,
+            axis: 0,
+            index: n1_idx,
+        },
+        sp,
+    );
+    m.factors.push(Factor {
+        id: FactorId(0),
+        plates: vec![m1_dim],
+        kind: FactorKind::Dist {
+            family: DistFamily::Exponential,
+            value: sd_i,
+            args: vec![one_r],
+            role: FactorRole::Latent,
+        },
+        modifier: None,
+        span: sp,
+    });
+    m.factors.push(Factor {
+        id: FactorId(1),
+        plates: vec![m1_dim, n1_dim],
+        kind: FactorKind::Dist {
+            family: DistFamily::Normal,
+            value: z_ij,
+            args: vec![zero_r, one_r],
+            role: FactorRole::Latent,
+        },
+        modifier: None,
+        span: sp,
+    });
+
+    let pre = m.to_constrained_density();
+    let alphas = [0.2_f64, 0.5, 0.8];
+    let pc_var = VarId(99);
+    let mut post = pre.clone();
+    post.state_vars[1] = VarDecl {
+        id: pc_var,
+        name: "z_1_pc".to_owned(),
+        kind: VarKind::Param,
+        ty: pre.state_vars[1].ty.clone(),
+        init: None,
+        span: sp,
+    };
+    let zeta_ref = post.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(pc_var),
+            dims: vec![],
+        },
+        sp,
+    );
+    let zeta_0 = post.exprs.push(
+        ExprKind::Gather {
+            source: zeta_ref,
+            dim: m1_dim,
+            axis: 0,
+            index: zero_i,
+        },
+        sp,
+    );
+    let inv_sd0 = post.exprs.push(
+        ExprKind::Map {
+            op: MapOp::Inv,
+            args: vec![sd_0],
+        },
+        sp,
+    );
+    let mut a_exprs = Vec::new();
+    let mut om_exprs = Vec::new();
+    let mut a_bits = Vec::new();
+    for &a in &alphas {
+        a_bits.push(a.to_bits());
+        a_exprs.push(post.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(a)),
+                dims: vec![],
+            },
+            sp,
+        ));
+        om_exprs.push(post.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(1.0 - a)),
+                dims: vec![],
+            },
+            sp,
+        ));
+    }
+    let mut r_args = vec![zero_r, sd_0, zeta_0];
+    r_args.extend_from_slice(&a_exprs);
+    let r_post_init = post.exprs.push(
+        ExprKind::Call {
+            kernel: KernelId::new(PARTIAL_CENTER_FWD_KERNEL),
+            args: r_args,
+        },
+        sp,
+    );
+    post.deterministic_vars[0].init = Some(r_post_init);
+
+    let mut z_args = vec![zero_r, inv_sd0, zeta_ref];
+    z_args.extend_from_slice(&om_exprs);
+    let z_post_init = post.exprs.push(
+        ExprKind::Call {
+            kernel: KernelId::new(PARTIAL_CENTER_FWD_KERNEL),
+            args: z_args,
+        },
+        sp,
+    );
+    let mut z_det = pre.state_vars[1].clone();
+    z_det.kind = VarKind::Deterministic;
+    z_det.init = Some(z_post_init);
+    post.deterministic_vars.push(z_det);
+
+    let mut prior_args = vec![zeta_ref, sd_0];
+    prior_args.extend_from_slice(&a_exprs);
+    let prior_e = post.exprs.push(
+        ExprKind::Call {
+            kernel: KernelId::new(PARTIAL_CENTER_PRIOR_KERNEL),
+            args: prior_args,
+        },
+        sp,
+    );
+    post.factors.retain(|f| f.id != FactorId(1));
+    let mut scope = vec![sd_var, pc_var];
+    scope.sort_unstable();
+    post.factors.push(Factor {
+        id: FactorId(2),
+        plates: vec![],
+        kind: FactorKind::Potential {
+            expr: prior_e,
+            scope,
+            role: PotentialRole::Raw,
+        },
+        modifier: None,
+        span: sp,
+    });
+
+    let valid_w = PartialCenterWitness {
+        centered_var: z_var,
+        partial_var: pc_var,
+        plate_dim: n1_dim,
+        prior_factor_id: FactorId(1),
+        partial_prior_factor_id: FactorId(2),
+        loc: zero_r,
+        scale: sd_0,
+        alpha_bits: a_bits,
+        from_non_centered: true,
+        unit_leading_dim: Some(m1_dim),
+        scaled_det_var: Some(r_var),
+    };
+    let seal = |pr: &Density<Constrained>, po: &Density<Constrained>, w: &PartialCenterWitness| {
+        RewriteCertificate::seal(
+            RULE_PARTIAL_CENTER,
+            THEOREM_PARTIAL_CENTER,
+            pr.model_hash,
+            pr.content_hash(),
+            po.content_hash(),
+            CertWitness::PartialCenter(w.clone()),
+        )
+    };
+
+    // Valid non-centered 2D brms partial-centering witness passes.
+    verify_certificate(&pre, &post, &seal(&pre, &post, &valid_w))
+        .expect("valid non-centered PartialCenterWitness must pass");
+
+    // Mutant A: `unit_leading_dim` with static size 2 != 1 -> REJECTED!
+    let mut pre_m2 = pre.clone();
+    pre_m2.dims[0].size = Size::Static(2);
+    let mut post_m2 = post.clone();
+    post_m2.dims[0].size = Size::Static(2);
+    assert!(
+        verify_certificate(&pre_m2, &post_m2, &seal(&pre_m2, &post_m2, &valid_w)).is_err(),
+        "verify_partial_center MUST reject unit_leading_dim with static size != 1"
+    );
+
+    // Mutant B: wrong `scaled_det_var` pre init (`sd_0 + z_0` instead of `sd_0 * z_0`) -> REJECTED!
+    let mut pre_bad_r = pre.clone();
+    let bad_r_pre = pre_bad_r.exprs.push(
+        ExprKind::Map {
+            op: MapOp::Add,
+            args: vec![sd_0, z_0],
+        },
+        sp,
+    );
+    pre_bad_r.deterministic_vars[0].init = Some(bad_r_pre);
+    let mut post_bad_r = post.clone();
+    let _ = post_bad_r.exprs.push(
+        ExprKind::Map {
+            op: MapOp::Add,
+            args: vec![sd_0, z_0],
+        },
+        sp,
+    );
+    assert!(
+        verify_certificate(
+            &pre_bad_r,
+            &post_bad_r,
+            &seal(&pre_bad_r, &post_bad_r, &valid_w)
+        )
+        .is_err(),
+        "verify_partial_center MUST reject scaled_det_var whose pre init is not scale * z([0])"
+    );
+
+    // Mutant C: wrong `scaled_det_var` post init (`sd_0 * zeta_0` instead of `partial_center.fwd`) -> REJECTED!
+    let mut post_bad_r_post = post.clone();
+    let bad_r_post = post_bad_r_post.exprs.push(
+        ExprKind::Map {
+            op: MapOp::Mul,
+            args: vec![sd_0, zeta_0],
+        },
+        sp,
+    );
+    post_bad_r_post.deterministic_vars[0].init = Some(bad_r_post);
+    assert!(
+        verify_certificate(
+            &pre,
+            &post_bad_r_post,
+            &seal(&pre, &post_bad_r_post, &valid_w)
+        )
+        .is_err(),
+        "verify_partial_center MUST reject tampered scaled_det_var post init"
+    );
+
+    // Mutant D: missing `MapOp::Inv(scale)` in `z_1` binding (bare `scale` instead of `inv(scale)`) -> REJECTED!
+    let mut post_no_inv = post;
+    let mut bad_z_args = vec![zero_r, sd_0, zeta_ref];
+    bad_z_args.extend_from_slice(&om_exprs);
+    let bad_z_init = post_no_inv.exprs.push(
+        ExprKind::Call {
+            kernel: KernelId::new(PARTIAL_CENTER_FWD_KERNEL),
+            args: bad_z_args,
+        },
+        sp,
+    );
+    post_no_inv.deterministic_vars.last_mut().unwrap().init = Some(bad_z_init);
+    assert!(
+        verify_certificate(&pre, &post_no_inv, &seal(&pre, &post_no_inv, &valid_w)).is_err(),
+        "verify_partial_center MUST reject non-centered binding missing MapOp::Inv(scale)"
     );
 }

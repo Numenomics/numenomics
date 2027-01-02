@@ -517,7 +517,40 @@ pub(super) fn verify_partial_center(
         }
     }
 
-    // 2. Centered var must be unconstrained Real[plate_dim] in `pre.state_vars`.
+    if !w.from_non_centered {
+        if w.unit_leading_dim.is_some() || w.scaled_det_var.is_some() {
+            return Err(invalid(
+                "centered partial-center witness must have unit_leading_dim=None and scaled_det_var=None"
+                    .into(),
+            ));
+        }
+    } else if let Some(m_dim) = w.unit_leading_dim {
+        if m_dim == w.plate_dim {
+            return Err(invalid(
+                "unit_leading_dim must be distinct from plate_dim".into(),
+            ));
+        }
+        let m_decl = pre
+            .dims
+            .iter()
+            .find(|d| d.id == m_dim)
+            .ok_or_else(|| invalid("unit_leading_dim not found in pre.dims".into()))?;
+        if let numenomics_model::Size::Static(m) = m_decl.size
+            && m != 1
+        {
+            return Err(invalid(format!(
+                "unit_leading_dim `{}` has static size {m} != 1",
+                m_decl.name
+            )));
+        }
+    }
+
+    let expected_dims: Vec<DimId> = match w.unit_leading_dim {
+        Some(m_dim) => vec![m_dim, w.plate_dim],
+        None => vec![w.plate_dim],
+    };
+
+    // 2. Centered (or non-centered `z`) var must be unconstrained Real over `expected_dims`.
     let centered = pre
         .state_vars
         .iter()
@@ -525,10 +558,10 @@ pub(super) fn verify_partial_center(
         .ok_or_else(|| invalid("centered_var not found in pre.state_vars".into()))?;
     if centered.ty.dtype != Dtype::Real
         || centered.ty.support != Support::Real
-        || centered.ty.dims.as_slice() != [w.plate_dim]
+        || centered.ty.dims != expected_dims
     {
         return Err(invalid(
-            "centered_var must be Real[plate_dim] with Support::Real".into(),
+            "centered_var must be Real[expected_dims] with Support::Real".into(),
         ));
     }
 
@@ -545,24 +578,61 @@ pub(super) fn verify_partial_center(
         ));
     }
 
-    // 4. Prior factor matches unmodified `theta[g] ~ normal(loc, scale)`.
+    // 4. Prior factor matches unmodified `theta[g] ~ normal(loc, scale)` (centered) or
+    //    `z[g] ~ normal(0, 1)` / `z[i, j] ~ normal(0, 1)` (non-centered).
     let prior = find_factor(&pre.factors, w.prior_factor_id)
         .ok_or_else(|| CertError::InvalidPriorFactor("prior factor not found".into()))?;
-    match &prior.kind {
-        FactorKind::Dist {
-            family: DistFamily::Normal,
-            value,
-            args,
-            role: FactorRole::Latent,
-        } if prior.modifier.is_none()
-            && prior.plates.as_slice() == [w.plate_dim]
-            && args.as_slice() == [w.loc, w.scale]
-            && is_plate_gather(pre, *value, w.centered_var, w.plate_dim) => {}
-        _ => {
-            return Err(CertError::InvalidPriorFactor(
-                "must be unmodified Latent Normal over Gather(centered_var, plate_dim, PlateIndex)"
-                    .into(),
+    if w.from_non_centered {
+        let target_matches = |value: ExprId| match w.unit_leading_dim {
+            None => is_plate_gather(pre, value, w.centered_var, w.plate_dim),
+            Some(m_dim) => is_plate_gather_2d(pre, value, w.centered_var, m_dim, w.plate_dim),
+        };
+        match &prior.kind {
+            FactorKind::Dist {
+                family: DistFamily::Normal,
+                value,
+                args,
+                role: FactorRole::Latent,
+            } if prior.modifier.is_none()
+                && prior.plates == expected_dims
+                && args.len() == 2
+                && is_const_num(pre, args[0], 0.0)
+                && is_const_num(pre, args[1], 1.0)
+                && target_matches(*value) => {}
+            _ => {
+                return Err(CertError::InvalidPriorFactor(
+                    "non-centered partial_center prior must be unmodified Latent Normal(0, 1) over z"
+                        .into(),
+                ));
+            }
+        }
+        if !is_const_num(pre, w.loc, 0.0) {
+            return Err(invalid(
+                "non-centered partial_center witness loc must be constant 0.0".into(),
             ));
+        }
+        if expr_has_plate_index(pre, w.scale) {
+            return Err(invalid(
+                "non-centered partial_center witness scale must be plate-free".into(),
+            ));
+        }
+    } else {
+        match &prior.kind {
+            FactorKind::Dist {
+                family: DistFamily::Normal,
+                value,
+                args,
+                role: FactorRole::Latent,
+            } if prior.modifier.is_none()
+                && prior.plates.as_slice() == [w.plate_dim]
+                && args.as_slice() == [w.loc, w.scale]
+                && is_plate_gather(pre, *value, w.centered_var, w.plate_dim) => {}
+            _ => {
+                return Err(CertError::InvalidPriorFactor(
+                    "must be unmodified Latent Normal over Gather(centered_var, plate_dim, PlateIndex)"
+                        .into(),
+                ));
+            }
         }
     }
 
@@ -570,6 +640,8 @@ pub(super) fn verify_partial_center(
     if expr_refs_var(pre, w.loc, w.centered_var)
         || expr_refs_var(pre, w.scale, w.centered_var)
         || support_bounds_ref_var(pre, w.centered_var)
+        || w.scaled_det_var
+            .is_some_and(|r_vid| expr_refs_var(pre, w.scale, r_vid))
     {
         return Err(CertError::LeakedVariableReference(w.centered_var));
     }
@@ -590,7 +662,7 @@ pub(super) fn verify_partial_center(
                 || post_v.ty.dtype != Dtype::Real
                 || post_v.ty.support != Support::Real
                 || post_v.ty.stage != Stage::Param
-                || post_v.ty.dims.as_slice() != [w.plate_dim]
+                || post_v.ty.dims != expected_dims
                 || post_v.init.is_some()
                 || post_v.name.trim().is_empty()
                 || pre
@@ -611,19 +683,71 @@ pub(super) fn verify_partial_center(
         return Err(CertError::SurvivingStateMismatch);
     }
 
-    // 7. `post.deterministic_vars` appends `centered_var = partial_center.fwd(loc, scale, z, alpha...)`.
+    // 7. `post.deterministic_vars` preserves `pre.deterministic_vars` (optionally simplifying
+    //    `scaled_det_var = scale * z([0])` -> `partial_center.fwd(0, scale, zeta([0]), alpha...)`
+    //    when `from_non_centered == true`) and appends the deterministic reconstruction binding
+    //    for `centered_var`.
     if post.deterministic_vars.len() != pre.deterministic_vars.len() + 1 {
         return Err(invalid(
             "post.deterministic_vars must equal pre plus the partial-centering binding".into(),
         ));
     }
+    let mut saw_scaled_det = false;
     for (pre_d, post_d) in pre.deterministic_vars.iter().zip(&post.deterministic_vars) {
-        if pre_d != post_d {
+        if w.from_non_centered && Some(pre_d.id) == w.scaled_det_var {
+            saw_scaled_det = true;
+            if pre_d.kind != VarKind::Deterministic
+                || pre_d.ty.dtype != Dtype::Real
+                || pre_d.ty.dims.as_slice() != [w.plate_dim]
+                || post_d.id != pre_d.id
+                || post_d.name != pre_d.name
+                || post_d.kind != pre_d.kind
+                || post_d.ty != pre_d.ty
+            {
+                return Err(invalid(
+                    "scaled_det_var metadata altered or invalid during non-centered partial centering"
+                        .into(),
+                ));
+            }
+            let Some(pre_init) = pre_d.init else {
+                return Err(invalid("scaled_det_var missing pre init".into()));
+            };
+            let Some(post_init) = post_d.init else {
+                return Err(invalid("scaled_det_var missing post init".into()));
+            };
+            if !is_scaled_z_product(pre, pre_init, w.scale, w.centered_var, w.unit_leading_dim) {
+                return Err(invalid(
+                    "scaled_det_var pre init must equal `scale * z` (or `scale * z[0]`)".into(),
+                ));
+            }
+            let post_ok = matches!(
+                post.exprs.get(post_init).map(|n| &n.kind),
+                Some(ExprKind::Call { kernel, args })
+                    if kernel.0 == PARTIAL_CENTER_FWD_KERNEL
+                        && args.len() == 3 + w.alpha_bits.len()
+                        && is_const_num(post, args[0], 0.0)
+                        && args[1] == w.scale
+                        && is_z_slice_expr(post, args[2], w.partial_var, w.unit_leading_dim)
+                        && check_alpha_const_args(post, &args[3..], &w.alpha_bits)
+            );
+            if !post_ok {
+                return Err(invalid(
+                    "scaled_det_var post init must equal partial_center.fwd(0, scale, partial_var([0]), alpha...)"
+                        .into(),
+                ));
+            }
+        } else if pre_d != post_d {
             return Err(invalid(
                 "existing deterministic variable altered during partial centering".into(),
             ));
         }
     }
+    if w.scaled_det_var.is_some() && !saw_scaled_det {
+        return Err(invalid(
+            "scaled_det_var not found in pre.deterministic_vars".into(),
+        ));
+    }
+
     let binding = post
         .deterministic_vars
         .last()
@@ -641,32 +765,72 @@ pub(super) fn verify_partial_center(
     let Some(init_expr) = binding.init else {
         return Err(invalid("partial-centering binding missing init".into()));
     };
-    let (post_loc, post_scale) = match post.exprs.get(init_expr).map(|n| &n.kind) {
-        Some(ExprKind::Call { kernel, args })
-            if kernel.0 == PARTIAL_CENTER_FWD_KERNEL
-                && args.len() == 3 + w.alpha_bits.len()
-                && is_direct_var_ref(post, args[2], w.partial_var)
-                && check_alpha_const_args(post, &args[3..], &w.alpha_bits) =>
-        {
-            (args[0], args[1])
-        }
-        _ => {
+    let post_scale = if w.from_non_centered {
+        let one_minus_bits: Vec<u64> = w
+            .alpha_bits
+            .iter()
+            .map(|&b| (1.0 - f64::from_bits(b)).to_bits())
+            .collect();
+        let inv_scale = match post.exprs.get(init_expr).map(|n| &n.kind) {
+            Some(ExprKind::Call { kernel, args })
+                if kernel.0 == PARTIAL_CENTER_FWD_KERNEL
+                    && args.len() == 3 + w.alpha_bits.len()
+                    && is_const_num(post, args[0], 0.0)
+                    && is_direct_var_ref(post, args[2], w.partial_var)
+                    && check_alpha_const_args(post, &args[3..], &one_minus_bits) =>
+            {
+                args[1]
+            }
+            _ => {
+                return Err(invalid(
+                    "non-centered deterministic init must call partial_center.fwd(0, inv(scale), partial_var, 1-alpha...)"
+                        .into(),
+                ));
+            }
+        };
+        let inv_ok = matches!(
+            post.exprs.get(inv_scale).map(|n| &n.kind),
+            Some(ExprKind::Map {
+                op: MapOp::Inv,
+                args,
+            }) if args.as_slice() == [w.scale]
+        );
+        if !inv_ok {
             return Err(invalid(
-                "deterministic init must call partial_center.fwd(loc, scale, partial_var, alpha...)"
+                "non-centered partial-centering binding scale must be MapOp::Inv(witness.scale)"
                     .into(),
             ));
         }
+        w.scale
+    } else {
+        let (post_loc, post_scale) = match post.exprs.get(init_expr).map(|n| &n.kind) {
+            Some(ExprKind::Call { kernel, args })
+                if kernel.0 == PARTIAL_CENTER_FWD_KERNEL
+                    && args.len() == 3 + w.alpha_bits.len()
+                    && is_direct_var_ref(post, args[2], w.partial_var)
+                    && check_alpha_const_args(post, &args[3..], &w.alpha_bits) =>
+            {
+                (args[0], args[1])
+            }
+            _ => {
+                return Err(invalid(
+                    "deterministic init must call partial_center.fwd(loc, scale, partial_var, alpha...)"
+                        .into(),
+                ));
+            }
+        };
+        if check_lifted_plate_expr(pre, post, w.loc, post_loc, w.plate_dim).is_none() {
+            return Err(invalid(
+                "partial-centering loc is not a valid plate-free lifting of witness loc".into(),
+            ));
+        }
+        if check_lifted_plate_expr(pre, post, w.scale, post_scale, w.plate_dim).is_none() {
+            return Err(invalid(
+                "partial-centering scale is not a valid plate-free lifting of witness scale".into(),
+            ));
+        }
+        post_scale
     };
-    if check_lifted_plate_expr(pre, post, w.loc, post_loc, w.plate_dim).is_none() {
-        return Err(invalid(
-            "partial-centering loc is not a valid plate-free lifting of witness loc".into(),
-        ));
-    }
-    if check_lifted_plate_expr(pre, post, w.scale, post_scale, w.plate_dim).is_none() {
-        return Err(invalid(
-            "partial-centering scale is not a valid plate-free lifting of witness scale".into(),
-        ));
-    }
 
     // 8. `post.factors` replaces `prior_factor_id` with `partial_prior_factor_id`.
     ensure_fresh_factor_id(pre, w.partial_prior_factor_id, "partial_prior_factor_id")?;
@@ -706,6 +870,79 @@ pub(super) fn verify_partial_center(
     }
 
     Ok(())
+}
+
+fn is_plate_gather_2d(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    var: VarId,
+    m_dim: DimId,
+    plate_dim: DimId,
+) -> bool {
+    let Some(ExprKind::Gather {
+        source: outer_src,
+        dim: g_plate,
+        axis: 0,
+        index: idx_j,
+    }) = d.exprs.get(expr).map(|n| &n.kind)
+    else {
+        return false;
+    };
+    if *g_plate != plate_dim
+        || !matches!(
+            d.exprs.get(*idx_j).map(|n| &n.kind),
+            Some(ExprKind::Atom {
+                atom: Atom::PlateIndex(p),
+                ..
+            }) if *p == plate_dim
+        )
+    {
+        return false;
+    }
+    is_plate_gather(d, *outer_src, var, m_dim)
+}
+
+fn is_z_slice_expr(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    var: VarId,
+    unit_leading_dim: Option<DimId>,
+) -> bool {
+    match unit_leading_dim {
+        None => is_direct_var_ref(d, expr, var),
+        Some(m_dim) => matches!(
+            d.exprs.get(expr).map(|n| &n.kind),
+            Some(ExprKind::Gather {
+                source,
+                dim,
+                axis: 0,
+                index,
+            }) if *dim == m_dim
+                && is_direct_var_ref(d, *source, var)
+                && is_const_num(d, *index, 0.0)
+        ),
+    }
+}
+
+fn is_scaled_z_product(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    scale: ExprId,
+    var: VarId,
+    unit_leading_dim: Option<DimId>,
+) -> bool {
+    let Some(ExprKind::Map {
+        op: MapOp::Mul,
+        args,
+    }) = d.exprs.get(expr).map(|n| &n.kind)
+    else {
+        return false;
+    };
+    if args.len() != 2 {
+        return false;
+    }
+    (args[0] == scale && is_z_slice_expr(d, args[1], var, unit_leading_dim))
+        || (args[1] == scale && is_z_slice_expr(d, args[0], var, unit_leading_dim))
 }
 
 fn check_alpha_const_args(d: &Density<Constrained>, args: &[ExprId], alpha_bits: &[u64]) -> bool {
