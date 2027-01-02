@@ -1251,6 +1251,7 @@ mod tests {
                 },
             },
             init: None,
+            internal: false,
             span: SourceSpan::SYNTHETIC,
         }
     }

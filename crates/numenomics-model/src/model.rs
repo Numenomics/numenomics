@@ -46,6 +46,11 @@ pub struct VarDecl {
     pub ty: Ty,
     /// Defining expression for `Deterministic` variables (or `None` for `Data` / `Param` / `Local`).
     pub init: Option<ExprId>,
+    /// Whether this variable is a model-local / internal binding (e.g., `.num` `let x = ...` or a
+    /// Stan `model {}` / `transformed data` local) that participates in density evaluation and
+    /// compiler passes, but is excluded from public posterior draws and summaries.
+    #[serde(default)]
+    pub internal: bool,
     /// Source provenance span.
     pub span: SourceSpan,
 }
@@ -60,6 +65,7 @@ impl VarDecl {
         if let Some(expr) = self.init {
             enc.write_u32(expr.0);
         }
+        enc.write_bool(self.internal);
     }
 }
 
@@ -242,7 +248,7 @@ impl Model {
         id
     }
 
-    /// Appends a variable declaration and returns its [`VarId`].
+    /// Appends a public variable declaration (`internal = false`) and returns its [`VarId`].
     #[allow(clippy::cast_possible_truncation)]
     pub fn add_var(
         &mut self,
@@ -252,6 +258,20 @@ impl Model {
         init: Option<ExprId>,
         span: SourceSpan,
     ) -> VarId {
+        self.add_var_with_internal(name, kind, ty, init, false, span)
+    }
+
+    /// Appends a variable declaration with explicit `internal` visibility and returns its [`VarId`].
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn add_var_with_internal(
+        &mut self,
+        name: impl Into<String>,
+        kind: VarKind,
+        ty: Ty,
+        init: Option<ExprId>,
+        internal: bool,
+        span: SourceSpan,
+    ) -> VarId {
         let id = VarId(self.vars.len() as u32);
         self.vars.push(VarDecl {
             id,
@@ -259,6 +279,7 @@ impl Model {
             kind,
             ty,
             init,
+            internal,
             span,
         });
         id

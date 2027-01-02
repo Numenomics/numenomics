@@ -995,10 +995,15 @@ model {
 }
 ";
     let imp_iso = import(gp_iso_stan);
+    let compact_iso: String = imp_iso
+        .num_source
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
     assert!(
-        imp_iso.num_source.contains("cholesky(rbf(")
-            && (imp_iso.num_source.contains("diag(1e-12, N)")
-                || imp_iso.num_source.contains("diag(0.000000000001, N)")),
+        compact_iso.contains("cholesky(rbf(")
+            && (compact_iso.contains("diag(1e-12,N)")
+                || compact_iso.contains("diag(0.000000000001,N)")),
         "expected cholesky(rbf(...) + diag(1e-12, N)) in emitted .num:\n{}",
         imp_iso.num_source
     );

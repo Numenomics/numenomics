@@ -841,6 +841,7 @@ pub fn circulant_gp_one_with_data(
                 stage: Stage::Param,
             },
             init: None,
+            internal: false,
             span: v.span,
         };
         for sv in &mut post.state_vars {
@@ -953,6 +954,7 @@ pub fn circulant_gp_one_with_data(
                 kind: VarKind::Deterministic,
                 ty: v.ty.clone(),
                 init: Some(init_expr),
+                internal: false,
                 span: v.span,
             },
         );

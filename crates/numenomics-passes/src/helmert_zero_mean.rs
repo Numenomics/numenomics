@@ -393,6 +393,7 @@ fn build_certified_helmert_zero_mean(
         kind: VarKind::Param,
         ty: u_zs_ty,
         init: None,
+        internal: false,
         span: u_decl.span,
     };
 

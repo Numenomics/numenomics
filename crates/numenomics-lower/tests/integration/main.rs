@@ -9,6 +9,7 @@ mod hmm_sbc;
 mod issue_216_prior_predictive;
 mod issue_217_regressions;
 mod issue_269_270;
+mod issue_480;
 mod model_comparison;
 mod numfit_contract;
 mod pass4_dense_gp_audit;

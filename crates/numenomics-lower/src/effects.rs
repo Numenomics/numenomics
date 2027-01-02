@@ -1200,6 +1200,23 @@ pub(crate) fn try_eval_deterministics(model: &Model, env: &mut EffectEnv<'_>) {
     }
 }
 
+pub(crate) fn try_eval_deterministics_subset(
+    model: &Model,
+    env: &mut EffectEnv<'_>,
+    var_ids: &[VarId],
+) {
+    for &vid in var_ids {
+        if let Some(var) = model.var(vid)
+            && var.kind == VarKind::Deterministic
+            && !env.vars().contains_key(&var.id)
+            && let Some(init) = var.init
+            && let Ok(t) = env.eval_expr(init)
+        {
+            env.vars_mut().insert(var.id, t);
+        }
+    }
+}
+
 pub(crate) struct EffectEnv<'a> {
     ctx: EvalContext<'a>,
     /// Seed for `*_rng` generated-quantity calls; `None` where a model must stay
@@ -1283,15 +1300,23 @@ impl<'a> EffectEnv<'a> {
         Ok(Self::new(model, dim_sizes, vars))
     }
 
-    pub(crate) fn build(
+    pub(crate) fn build_for_data(
         model: &'a Model,
         data: &DataEnv,
-        params: &ParamEnv,
+        data_vars: Option<&BTreeSet<VarId>>,
     ) -> Result<Self, Outcome> {
         Ok(Self {
-            ctx: EvalContext::build(model, data, params)?,
+            ctx: EvalContext::build_for_data(model, data, data_vars)?,
             rng_seed: None,
         })
+    }
+
+    pub(crate) fn bind_params(
+        &mut self,
+        params: &ParamEnv,
+        param_vars: Option<&BTreeSet<VarId>>,
+    ) -> Result<(), Outcome> {
+        self.ctx.bind_params(params, param_vars)
     }
 
     pub(crate) const fn set_allow_log_zero(&mut self, allow: bool) {

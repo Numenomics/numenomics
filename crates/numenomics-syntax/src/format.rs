@@ -801,8 +801,15 @@ impl<'a> Formatter<'a> {
                 self.out.push('\n');
             }
             Stmt::Bind {
-                name, ty, value, ..
+                name,
+                ty,
+                value,
+                is_local,
+                ..
             } => {
+                if *is_local {
+                    self.out.push_str("let ");
+                }
                 self.out.push_str(name);
                 if let Some(t) = ty {
                     self.out.push_str(": ");

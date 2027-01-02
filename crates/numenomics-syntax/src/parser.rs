@@ -580,6 +580,11 @@ impl Parser {
             TokenKind::Emit => this.parse_emit_stmt(),
             TokenKind::Return => this.parse_return_stmt(),
             TokenKind::Potential => this.parse_potential_stmt(),
+            TokenKind::Ident(ref s)
+                if s == "let" && matches!(this.peek_at(1).kind, TokenKind::Ident(_)) =>
+            {
+                this.parse_local_bind_stmt()
+            }
             TokenKind::Ident(_) => this.parse_sample_or_bind_stmt(),
             _ => {
                 let tok = this.peek();
@@ -719,6 +724,26 @@ impl Parser {
         Ok(Stmt::Potential { scope, expr, span })
     }
 
+    fn parse_local_bind_stmt(&mut self) -> Result<Stmt, ParseError> {
+        let (_, kw_span) = self.expect_ident("`let`")?;
+        let (name, _) = self.expect_ident("local variable name")?;
+        let ty = if self.eat(&TokenKind::Colon).is_some() {
+            Some(self.parse_type_expr()?)
+        } else {
+            None
+        };
+        self.expect(&TokenKind::Eq, "`=`")?;
+        let value = self.parse_expr()?;
+        let span = kw_span.merge(value.span);
+        Ok(Stmt::Bind {
+            name,
+            ty,
+            value,
+            is_local: true,
+            span,
+        })
+    }
+
     fn parse_sample_or_bind_stmt(&mut self) -> Result<Stmt, ParseError> {
         let (name, start) = self.expect_ident("variable name")?;
         let mut indices = Vec::new();
@@ -768,6 +793,7 @@ impl Parser {
                 name,
                 ty,
                 value,
+                is_local: false,
                 span,
             })
         } else {

@@ -180,6 +180,7 @@ fn valid_dense_gp_fixture() -> (
         kind: VarKind::Param,
         ty: pos_ty.clone(),
         init: None,
+        internal: false,
         span: sp,
     });
     model.vars.push(VarDecl {
@@ -188,6 +189,7 @@ fn valid_dense_gp_fixture() -> (
         kind: VarKind::Param,
         ty: pos_ty.clone(),
         init: None,
+        internal: false,
         span: sp,
     });
     model.vars.push(VarDecl {
@@ -196,6 +198,7 @@ fn valid_dense_gp_fixture() -> (
         kind: VarKind::Param,
         ty: pos_ty,
         init: None,
+        internal: false,
         span: sp,
     });
     model.vars.push(VarDecl {
@@ -209,6 +212,7 @@ fn valid_dense_gp_fixture() -> (
             stage: Stage::Param,
         },
         init: None,
+        internal: false,
         span: sp,
     });
     model.vars.push(VarDecl {
@@ -222,6 +226,7 @@ fn valid_dense_gp_fixture() -> (
             stage: Stage::Data,
         },
         init: None,
+        internal: false,
         span: sp,
     });
     model.vars.push(VarDecl {
@@ -235,6 +240,7 @@ fn valid_dense_gp_fixture() -> (
             stage: Stage::Data,
         },
         init: None,
+        internal: false,
         span: sp,
     });
     model.vars.push(VarDecl {
@@ -248,6 +254,7 @@ fn valid_dense_gp_fixture() -> (
             stage: Stage::Param,
         },
         init: Some(k_init_e),
+        internal: false,
         span: sp,
     });
 
@@ -511,6 +518,7 @@ fn dense_gp_accepts_valid_and_rejects_all_5_contract_mutant_violations() {
                 stage: Stage::Param,
             },
             init: None,
+            internal: false,
             span: sp,
         });
         let j_param_e = m_pre.exprs.push(
@@ -773,6 +781,7 @@ fn dense_gp_accepts_valid_and_rejects_all_5_contract_mutant_violations() {
                 stage: Stage::Data,
             },
             init: None,
+            internal: false,
             span: sp,
         });
         let se_ref = m_pre.exprs.push(
@@ -1094,6 +1103,7 @@ fn dense_gp_accepts_valid_and_rejects_all_5_contract_mutant_violations() {
                 stage: Stage::Data,
             },
             init: None,
+            internal: false,
             span: sp,
         });
         let j_vec_e = m_pre.exprs.push(
@@ -1197,6 +1207,7 @@ fn dense_gp_accepts_valid_and_rejects_all_5_contract_mutant_violations() {
                 stage: Stage::Param,
             },
             init: None,
+            internal: false,
             span: sp,
         });
         let j_param_e = m_pre.exprs.push(
@@ -1217,6 +1228,7 @@ fn dense_gp_accepts_valid_and_rejects_all_5_contract_mutant_violations() {
                 stage: Stage::Data, // even with forged Stage::Data metadata on the alias!
             },
             init: Some(j_param_e),
+            internal: false,
             span: sp,
         });
         let j_alias_e = m_pre.exprs.push(
@@ -1452,6 +1464,7 @@ fn build_valid_circulant_gp_1d() -> (
                 stage: Stage::Data,
             },
             init: None,
+            internal: false,
             span: sp,
         },
         VarDecl {
@@ -1465,6 +1478,7 @@ fn build_valid_circulant_gp_1d() -> (
                 stage: Stage::Param,
             },
             init: None,
+            internal: false,
             span: sp,
         },
         VarDecl {
@@ -1478,6 +1492,7 @@ fn build_valid_circulant_gp_1d() -> (
                 stage: Stage::Param,
             },
             init: None,
+            internal: false,
             span: sp,
         },
         VarDecl {
@@ -1491,6 +1506,7 @@ fn build_valid_circulant_gp_1d() -> (
                 stage: Stage::Param,
             },
             init: None,
+            internal: false,
             span: sp,
         },
         VarDecl {
@@ -1504,6 +1520,7 @@ fn build_valid_circulant_gp_1d() -> (
                 stage: Stage::Data,
             },
             init: None,
+            internal: false,
             span: sp,
         },
     ]);
@@ -1554,6 +1571,7 @@ fn build_valid_circulant_gp_1d() -> (
             stage: Stage::Param,
         },
         init: None,
+        internal: false,
         span: sp,
     };
     let w_ref = post.exprs.push(
@@ -1618,6 +1636,7 @@ fn build_valid_circulant_gp_1d() -> (
             stage: Stage::Param,
         },
         init: Some(call_expr),
+        internal: false,
         span: sp,
     });
     let plate_m = post.exprs.push(
@@ -1860,6 +1879,7 @@ fn circulant_gp_tcb_accepts_valid_and_rejects_mutants() {
                 stage: Stage::Param,
             },
             init: Some(neg_one),
+            internal: false,
             span: SourceSpan::SYNTHETIC,
         });
         let det_ref = m_pre.exprs.push(

@@ -297,7 +297,17 @@ impl Body<'_> {
         }
         let r = &self.renderer;
         let line = match &leaf.kind {
-            LeafKind::Bind { name, value } => format!("{name} = {}", r.value(value)),
+            LeafKind::Bind {
+                name,
+                value,
+                is_local,
+            } => {
+                if *is_local {
+                    format!("let {name} = {}", r.value(value))
+                } else {
+                    format!("{name} = {}", r.value(value))
+                }
+            }
             LeafKind::Latent {
                 target,
                 support,

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use numenomics_cascade::cascade::engine::CascadeDiagnostics;
-use numenomics_model::{Model, Posterior, Size, Support, VarKind};
+use numenomics_model::{Model, Posterior, Size, Stage, Support, VarKind};
 use numenomics_passes::{BoundData, CompiledPlan, ReconstructScratch, ReducedPosterior};
 use rayon::prelude::*;
 use serde_json::Value;
@@ -457,6 +457,8 @@ pub(super) fn build_output_slots(
     if include_stan_tp {
         for var in &plan.model.vars {
             if var.kind == VarKind::Deterministic
+                && !var.internal
+                && var.ty.stage >= Stage::Param
                 && var.ty.dims.len() <= 1
                 && !matches!(var.ty.support, Support::Spd(_))
                 && !seen_vars.contains(&var.name)

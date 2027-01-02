@@ -846,6 +846,7 @@ mod tests {
                 support: Support::Interval(zero, one),
             },
             init: None,
+            internal: false,
             span: SourceSpan::SYNTHETIC,
         };
         let v_lower = VarDecl {
@@ -859,6 +860,7 @@ mod tests {
                 support: Support::Lower(zero),
             },
             init: None,
+            internal: false,
             span: SourceSpan::SYNTHETIC,
         };
         let v_upper = VarDecl {
@@ -872,6 +874,7 @@ mod tests {
                 support: Support::Upper(one),
             },
             init: None,
+            internal: false,
             span: SourceSpan::SYNTHETIC,
         };
         m_bounds.vars = vec![v_interval.clone(), v_lower.clone(), v_upper.clone()];
@@ -917,6 +920,7 @@ mod tests {
                     support: mk(d),
                 },
                 init: None,
+                internal: false,
                 span: SourceSpan::SYNTHETIC,
             };
             m.vars.push(v.clone());

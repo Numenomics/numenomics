@@ -1789,9 +1789,11 @@ fn json_as_f64(val: &Value, ctx: &str) -> Result<f64, String> {
 
 /// Whether a reconstructed draw variable belongs in public [`NumFit`] draws and summaries.
 ///
-/// Keeps constrained model parameters, parameter-dependent deterministics (`Stage >= Param`),
-/// and user `emit` quantities, while filtering out Pass 5 internal non-centering auxiliaries
-/// (not declared in `model`) and constant `Stage::Static`/`Stage::Data` deterministics.
+/// Keeps constrained model parameters, public parameter-dependent deterministics
+/// (`!var.internal && Stage >= Param`), and user `emit` quantities, while filtering out Pass 5
+/// internal non-centering auxiliaries (not declared in `model`), model-local internal bindings
+/// (`.num` `let` / Stan `model {}` locals), and constant `Stage::Static`/`Stage::Data`
+/// deterministics.
 #[must_use]
 pub fn is_public_fit_quantity(model: &Model, name: &str) -> bool {
     if model.emits.iter().any(|e| e.name == name) {
@@ -1800,7 +1802,7 @@ pub fn is_public_fit_quantity(model: &Model, name: &str) -> bool {
     match model.var_by_name(name) {
         Some(var) => match var.kind {
             VarKind::Param => true,
-            VarKind::Deterministic => var.ty.stage >= Stage::Param,
+            VarKind::Deterministic => !var.internal && var.ty.stage >= Stage::Param,
             VarKind::Data | VarKind::Local => false,
         },
         None => false,

@@ -1296,6 +1296,7 @@ fn build_certified_thin_qr(
         kind: VarKind::Param,
         ty: beta_decl.ty.clone(),
         init: None,
+        internal: false,
         span: beta_decl.span,
     };
 
