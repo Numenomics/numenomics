@@ -93,6 +93,8 @@ from .ppl import (
     tanh,
     zeros,
 )
+from . import sbi
+from .sbi import Prism, compare_models, verify_artifact
 from .tabular import TabularDataResult, is_tabular, prepare_tabular_data
 
 __all__ = [
@@ -125,6 +127,7 @@ __all__ = [
     "Pareto",
     "PoissonLog",
     "Positive",
+    "Prism",
     "PyMcData",
     "PyMcDeterministic",
     "PyMcExpr",
@@ -141,6 +144,7 @@ __all__ = [
     "UnsupportedNumPyroModelError",
     "Upper",
     "__version__",
+    "compare_models",
     "diag",
     "dot",
     "exp",
@@ -161,10 +165,12 @@ __all__ = [
     "rbf",
     "sample_jax",
     "sample_num",
+    "sbi",
     "select",
     "sigmoid",
     "tanh",
     "to_arviz",
+    "verify_artifact",
     "zeros",
 ]
 
@@ -194,6 +200,13 @@ try:
         run_jet_sheaf_golden,
         run_nuts_golden,
         run_stan_nuts,
+        sbi_compare_json,
+        sbi_diagnose_json,
+        sbi_fit_json,
+        sbi_log_prob_json,
+        sbi_prior_shift_json,
+        sbi_sample_json,
+        sbi_verify_json,
     )
 
     __all__ += [
@@ -221,6 +234,13 @@ try:
         "run_jet_sheaf_golden",
         "run_nuts_golden",
         "run_stan_nuts",
+        "sbi_compare_json",
+        "sbi_diagnose_json",
+        "sbi_fit_json",
+        "sbi_log_prob_json",
+        "sbi_prior_shift_json",
+        "sbi_sample_json",
+        "sbi_verify_json",
     ]
 except ImportError:
     # Allow pure-Python model construction + export_num() without a built wheel.

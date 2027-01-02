@@ -58,6 +58,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyDict};
 use serde_json::{Value, json};
 
+mod sbi_py;
+
 /// Export a column-major `[n_draws, n_chains, n_params]` `Arc<[f64]>` as a **read-only**
 /// (`WRITEABLE = False`) zero-copy NumPy `ndarray` backed by a dedicated `PyCapsule` owner.
 fn arc_draws_to_readonly_numpy<'py>(
@@ -1696,5 +1698,12 @@ fn _numenomics(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(ppl_priorsense, m)?)?;
     m.add_function(wrap_pyfunction!(ppl_bind_tabular, m)?)?;
     m.add_function(wrap_pyfunction!(ppl_bind_tabular_predict, m)?)?;
+    m.add_function(wrap_pyfunction!(sbi_py::sbi_fit_json, m)?)?;
+    m.add_function(wrap_pyfunction!(sbi_py::sbi_verify_json, m)?)?;
+    m.add_function(wrap_pyfunction!(sbi_py::sbi_sample_json, m)?)?;
+    m.add_function(wrap_pyfunction!(sbi_py::sbi_prior_shift_json, m)?)?;
+    m.add_function(wrap_pyfunction!(sbi_py::sbi_log_prob_json, m)?)?;
+    m.add_function(wrap_pyfunction!(sbi_py::sbi_compare_json, m)?)?;
+    m.add_function(wrap_pyfunction!(sbi_py::sbi_diagnose_json, m)?)?;
     Ok(())
 }

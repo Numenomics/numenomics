@@ -1,0 +1,192 @@
+"""End-to-end tests for pure-Rust `numenomics.sbi` Python bindings (native & CLI fallback)."""
+
+from __future__ import annotations
+
+from collections import UserDict
+import json
+import math
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+from numenomics import Prism, compare_models, ppl, sbi, verify_artifact
+
+
+def _has_sbi_backend() -> bool:
+    if sbi._native_sbi() is not None:
+        return True
+    try:
+        ppl._find_cli_binary()
+        return True
+    except RuntimeError:
+        return False
+
+
+class TestNumenomicsSbi(unittest.TestCase):
+    def setUp(self) -> None:
+        if not _has_sbi_backend():
+            self.skipTest("neither compiled `_numenomics` SBI extension nor `numenomics` CLI binary found")
+
+    def test_fit_verify_sample_prior_shift_log_prob_diagnose_and_fail_closed(self) -> None:
+        prism = Prism.from_simulator(
+            prior_fn=lambda n, rng: rng.uniform(0.1, 0.9, size=(n, 1)),
+            simulator_fn=lambda th, rng: th + 0.12 * rng.standard_normal(th.shape),
+            n_sim=80,
+            supports=[{"bounded": [0.0, 1.0]}],
+            epochs=6,
+            hidden=12,
+            seed=7,
+        )
+        receipt = prism.verify()
+        self.assertEqual(receipt["status"], "ACCEPTED")
+        self.assertEqual(receipt["payload_kind"], "Prism")
+        self.assertEqual(receipt["capability"], "NormalizedPosterior")
+
+        # Save / load roundtrip
+        with tempfile.TemporaryDirectory() as td:
+            saved = prism.save(Path(td) / "model.numsbi.json")
+            reloaded = Prism.load(saved)
+            self.assertEqual(reloaded.capability, "NormalizedPosterior")
+
+        # Sample returns NumPy arrays
+        samp = prism.sample(np.array([0.55]), draws=64, seed=9)
+        self.assertEqual(samp["draws"].shape, (64, 1))
+        self.assertEqual(samp["log_qs"].shape, (64,))
+        self.assertTrue(np.all((samp["draws"] > 0.0) & (samp["draws"] < 1.0)))
+        self.assertTrue(math.isfinite(samp["ood_score"]))
+
+        # Prior-shift resampling returns weighted_is_with_diagnostics + escalate_or_retrain
+        cands = np.linspace(0.1, 0.9, 32)[:, None]
+        lrs = -2.0 * (cands[:, 0] - 0.7) ** 2
+        ps = prism.prior_shift_resample(np.array([0.55]), cands, lrs, draws=32, seed=11)
+        self.assertEqual(ps["method_tier"], "weighted_is_with_diagnostics")
+        self.assertEqual(ps["draws"].shape, (32, 1))
+        self.assertGreater(ps["ess"], 1.0)
+        self.assertIsInstance(ps["escalate_or_retrain"], bool)
+
+        # Log-prob evaluates interior points, maps out-of-support to -inf & in_conformal_hpd=False
+        lp = prism.log_prob(np.array([0.55]), np.array([[0.55], [0.25], [-0.5]]))
+        self.assertEqual(lp["saturation_count"], 0)
+        self.assertEqual(lp["out_of_support_count"], 1)
+        self.assertTrue(math.isfinite(float(lp["log_probs"][0])))
+        self.assertEqual(float(lp["log_probs"][2]), -math.inf)
+        self.assertFalse(bool(lp["in_conformal_hpd"][2]))
+
+        # Support-boundary saturation fails closed
+        with self.assertRaisesRegex(ValueError, "NUMSBI_SUPPORT_SATURATION"):
+            prism.log_prob(np.array([0.55]), np.array([[1e-20]]))
+
+        # Diagnose returns decoded floats + observation OOD
+        diag = prism.diagnose(np.array([0.55]))
+        self.assertTrue(diag["ok"])
+        self.assertTrue(math.isfinite(diag["observation"]["ood_score"]))
+
+        # Mutated SilentTf32 artifact fails verify_artifact
+        bad_doc = prism.to_dict()
+        bad_doc["provenance"]["precision"] = "SilentTf32"
+        bad_rec = verify_artifact(bad_doc)
+        self.assertEqual(bad_rec["status"], "REJECTED")
+        self.assertEqual(bad_rec["errors"][0]["code"], "NUMSBI_DISALLOWED_GPU_CONFIG")
+        with self.assertRaises(ValueError):
+            Prism.from_json(json.dumps(bad_doc))
+
+        # Malformed JSON yields structured REJECTED receipt (including long `[`-prefixed strings)
+        mal_rec = verify_artifact("{ not valid json")
+        self.assertEqual(mal_rec["status"], "REJECTED")
+        self.assertEqual(mal_rec["errors"][0]["code"], "NUMSBI_INVALID_JSON")
+
+        long_bracket = "[" + ("x" * 5000)
+        long_rec = verify_artifact(long_bracket)
+        self.assertEqual(long_rec["status"], "REJECTED")
+        self.assertEqual(long_rec["errors"][0]["code"], "NUMSBI_INVALID_JSON")
+
+        # Missing Path and missing path-like str return structured NUMSBI_IO_ERROR consistently
+        missing_path = Path("/nonexistent/numenomics_sbi_missing_artifact.numsbi.json")
+        self.assertEqual(verify_artifact(missing_path)["errors"][0]["code"], "NUMSBI_IO_ERROR")
+        self.assertEqual(verify_artifact(str(missing_path))["errors"][0]["code"], "NUMSBI_IO_ERROR")
+
+        # Valid Mapping subclasses (UserDict) normalize cleanly
+        self.assertEqual(verify_artifact(UserDict(prism.to_dict()))["status"], "ACCEPTED")
+
+        # Contract-valid GraphIr artifact passes verify_artifact but is rejected by Prism.from_json
+        graph_ir_doc = {
+            "provenance": prism.provenance,
+            "payload": {
+                "GraphIr": {
+                    "topology": "FilledGraphAutoregressiveFlow",
+                    "param_dim": 2,
+                    "causal_edges": [[0, 1]],
+                    "coupling_visits": [],
+                    "required_inversion_depth": 1,
+                    "inversion_depth_executed": 1,
+                    "config_json": "{}",
+                    "tensors": [{"name": "w", "shape": [2], "data": [1.0, 2.0]}],
+                }
+            },
+        }
+        graph_rec = verify_artifact(graph_ir_doc)
+        self.assertEqual(graph_rec["status"], "ACCEPTED")
+        self.assertEqual(graph_rec["payload_kind"], "GraphIr")
+        with self.assertRaisesRegex(ValueError, "NUMSBI_UNSUPPORTED_PAYLOAD"):
+            Prism.from_json(json.dumps(graph_ir_doc))
+
+        # Invalid fit/sample/diagnose inputs raise ValueError consistently (never raw RuntimeError)
+        with self.assertRaises(ValueError):
+            Prism.fit(np.zeros((4, 1)), np.zeros((4, 1)), epochs=0)
+        with self.assertRaises(ValueError):
+            prism.sample(np.array([0.55, 0.1]), draws=8)
+        with self.assertRaises(ValueError):
+            prism.diagnose(np.array([0.55, 0.1]))
+
+        # PosteriorSampler fails closed on log_prob and prior_shift_resample
+        sampler_doc = prism.to_dict()
+        sampler_doc["provenance"]["capability"] = "PosteriorSampler"
+        sampler_prism = Prism.from_json(json.dumps(sampler_doc))
+        with self.assertRaisesRegex(ValueError, "NUMSBI_CAPABILITY_VIOLATION"):
+            sampler_prism.log_prob(np.array([0.55]), np.array([[0.55]]))
+        with self.assertRaisesRegex(ValueError, "NUMSBI_CAPABILITY_VIOLATION"):
+            sampler_prism.prior_shift_resample(np.array([0.55]), cands, lrs, draws=16)
+
+    def test_compare_models_accepts_id_and_suppresses_bf_on_ood(self) -> None:
+        rng = np.random.default_rng(2028)
+        y0 = np.column_stack([-2.0 + 0.3 * rng.standard_normal(160), 0.3 * rng.standard_normal(160)])
+        y1 = np.column_stack([2.0 + 0.3 * rng.standard_normal(160), 0.3 * rng.standard_normal(160)])
+
+        res_id = compare_models(
+            {"left": y0, "right": y1},
+            np.array([2.05, -0.05]),
+            epochs=12,
+            hidden=16,
+            seed=42,
+        )
+        self.assertEqual(res_id["verdict"], "Accepted")
+        self.assertEqual(res_id["best_model"], "right")
+        self.assertFalse(res_id["bf_suppressed"])
+        self.assertEqual(res_id["log_bayes_factors"].shape, (2, 2))
+
+        res_ood = compare_models(
+            {"left": y0, "right": y1},
+            np.array([50.0, -50.0]),
+            epochs=12,
+            hidden=16,
+            seed=42,
+        )
+        self.assertEqual(res_ood["verdict"], "OodAbstain")
+        self.assertTrue(res_ood["ood_abstained"])
+        self.assertTrue(res_ood["bf_suppressed"])
+        self.assertIsNone(res_ood["log_bayes_factors"])
+
+        with self.assertRaisesRegex(ValueError, "NUMSBI_CAPABILITY_VIOLATION"):
+            compare_models(
+                [
+                    {"name": "m0", "capability": "PosteriorSampler", "y": y0},
+                    {"name": "m1", "y": y1},
+                ],
+                np.array([0.0, 0.0]),
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
