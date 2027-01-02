@@ -2765,10 +2765,11 @@ fn dirichlet_multinomial_lpmf(
 /// Guards a density expression with an exact runtime support predicate.
 ///
 /// Conjunctive predicates (`a && b`) lower as nested direct-comparison `select`s
-/// (`select(a, select(b, density, neg_inf), neg_inf)`) so `ModelGraph`'s direct-comparison
-/// extractor never falls back to opaque. When `in_support` holds, `.num`'s short-circuiting
-/// `select` evaluates only `density`; when false, it takes `log_diff_exp(0.0, 0.0)` (`-inf` /
-/// `OutsideSupport`) instead of silently emitting a bogus finite value outside support.
+/// (`select(a, select(b, density, neg_inf), neg_inf)`) so `ReducedPosterior` compiles them
+/// via short-circuiting `CondBranch` without `&&` overhead. When `in_support` holds, `.num`'s
+/// short-circuiting `select` evaluates only `density`; when false, it takes
+/// `log_diff_exp(0.0, 0.0)` (`-inf` / `OutsideSupport`) instead of silently emitting a bogus
+/// finite value outside support.
 fn guard_gq_support(in_support: Expr, density: Expr) -> Res<Expr> {
     if let Node::Bin(BinOp::And, lhs, rhs) = in_support.node {
         let inner = guard_gq_support(*rhs, density)?;

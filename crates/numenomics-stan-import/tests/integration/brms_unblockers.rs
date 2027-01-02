@@ -5390,3 +5390,149 @@ model {
         );
     }
 }
+
+/// Issue #419 R2 [P1]: Reverse cross-`lprior`/`model` order and loop-split (forward, reverse,
+/// mismatched `k`, and in-loop split) zero-symmetric `ln(2)` reconciliation MUST match exact
+/// Stan log-density (`<= 1e-12`) and AD-vs-FD gradients without double-counting `ln(2)`.
+#[test]
+fn brms_419_r2_reverse_lprior_and_loop_split_ln2_exact_parity() {
+    let stan = r"
+data {
+  int<lower=1> N;
+}
+parameters {
+  real<lower=0> s_rev_lp;
+  real<lower=0> s_rev_norm_in_lp;
+  real<lower=0> s_rev_w_lp;
+  vector<lower=0>[N] sig_loop_fwd;
+  vector<lower=0>[N] sig_loop_rev;
+  vector<lower=0>[N] sig_loop_k1;
+  vector<lower=0>[N] sig_in_loop_fwd;
+  vector<lower=0>[N] sig_in_loop_rev;
+}
+transformed parameters {
+  real lprior = 0;
+  lprior += normal_lpdf(s_rev_lp | 0, 1);
+  lprior += - 1 * cauchy_lccdf(0 | 0, 2);
+  lprior += 2.5 * student_t_lpdf(s_rev_w_lp | 3, 0, 2.5);
+}
+model {
+  // (a1) Reverse cross-lprior/model: normalizer in model BEFORE `target += lprior`
+  target += - 1 * normal_lccdf(0 | 0, 1);
+  // (a2) Symmetric reverse: prior in model BEFORE `target += lprior` (norm in lprior)
+  target += cauchy_lpdf(s_rev_norm_in_lp | 0, 2);
+  // (a3) Weighted reverse cross-lprior/model
+  target += - 1 * student_t_lccdf(0 | 3, 0, 2.5);
+  target += lprior;
+
+  // (b1) Loop-split forward: loop prior then outer `-N * lccdf`
+  for (i in 1:N) {
+    sig_loop_fwd[i] ~ normal(0, 1);
+  }
+  target += - N * normal_lccdf(0 | 0, 1);
+
+  // (b2) Loop-split reverse: outer `-N * lccdf` then loop prior
+  target += - N * cauchy_lccdf(0 | 0, 2);
+  for (i in 1:N) {
+    sig_loop_rev[i] ~ cauchy(0, 2);
+  }
+
+  // (b3) Loop-split forward with mismatched `k = 1` vs `N`
+  for (i in 1:N) {
+    sig_loop_k1[i] ~ normal(0, 1.5);
+  }
+  target += - 1 * normal_lccdf(0 | 0, 1.5);
+
+  // (b4) In-loop split forward & reverse
+  for (i in 1:N) {
+    sig_in_loop_fwd[i] ~ normal(0, 2.5);
+    target += - 1 * normal_lccdf(0 | 0, 2.5);
+  }
+  for (i in 1:N) {
+    target += - 1 * normal_lccdf(0 | 0, 3.5);
+    sig_in_loop_rev[i] ~ normal(0, 3.5);
+  }
+}
+";
+    let imported = import(stan);
+    let n = 3usize;
+    let bound = BoundData::new().with_dim("N", n);
+    let plan = compile_plan(&imported.model, CompileOptions::default()).unwrap();
+    let post = ReducedPosterior::bind(plan, &bound).unwrap();
+    let layout = post.layout().clone();
+    let mut imap = std::collections::BTreeMap::new();
+    for v in &layout.vars {
+        imap.insert(v.name.as_str(), (v.offset, v.len));
+    }
+    let mut q = vec![0.0; layout.total_dim];
+    let set = |q: &mut [f64], name: &str, vals: &[f64]| {
+        let (off, len) = imap[name];
+        assert_eq!(len, vals.len());
+        q[off..off + len].copy_from_slice(vals);
+    };
+    set(&mut q, "s_rev_lp", &[0.8_f64.ln()]);
+    set(&mut q, "s_rev_norm_in_lp", &[1.2_f64.ln()]);
+    set(&mut q, "s_rev_w_lp", &[1.5_f64.ln()]);
+    set(
+        &mut q,
+        "sig_loop_fwd",
+        &[0.5_f64.ln(), 0.9_f64.ln(), 1.4_f64.ln()],
+    );
+    set(
+        &mut q,
+        "sig_loop_rev",
+        &[0.6_f64.ln(), 1.1_f64.ln(), 1.7_f64.ln()],
+    );
+    set(
+        &mut q,
+        "sig_loop_k1",
+        &[0.4_f64.ln(), 1.0_f64.ln(), 1.8_f64.ln()],
+    );
+    set(
+        &mut q,
+        "sig_in_loop_fwd",
+        &[0.7_f64.ln(), 1.3_f64.ln(), 2.0_f64.ln()],
+    );
+    set(
+        &mut q,
+        "sig_in_loop_rev",
+        &[0.8_f64.ln(), 1.6_f64.ln(), 2.2_f64.ln()],
+    );
+
+    verify_compiled_exact_and_fd(
+        &imported,
+        &bound,
+        &q,
+        |qv| {
+            let get = |name: &str| {
+                let (off, len) = imap[name];
+                &qv[off..off + len]
+            };
+            let u_rlp = get("s_rev_lp")[0];
+            let u_rn = get("s_rev_norm_in_lp")[0];
+            let u_rw = get("s_rev_w_lp")[0];
+            let mut lp = 0.0;
+            lp += normal_lpdf(u_rlp.exp(), 0.0, 1.0) + LN_2 + u_rlp;
+            lp += cauchy_lpdf(u_rn.exp(), 0.0, 2.0) + LN_2 + u_rn;
+            lp += 2.5 * student_t_lpdf(u_rw.exp(), 3.0, 0.0, 2.5) + LN_2 + u_rw;
+            for &u in get("sig_loop_fwd") {
+                lp += normal_lpdf(u.exp(), 0.0, 1.0) + LN_2 + u;
+            }
+            for &u in get("sig_loop_rev") {
+                lp += cauchy_lpdf(u.exp(), 0.0, 2.0) + LN_2 + u;
+            }
+            for &u in get("sig_loop_k1") {
+                lp += normal_lpdf(u.exp(), 0.0, 1.5) + u;
+            }
+            lp += LN_2; // -1 * normal_lccdf(0 | 0, 1.5)
+            for &u in get("sig_in_loop_fwd") {
+                lp += normal_lpdf(u.exp(), 0.0, 2.5) + LN_2 + u;
+            }
+            for &u in get("sig_in_loop_rev") {
+                lp += normal_lpdf(u.exp(), 0.0, 3.5) + LN_2 + u;
+            }
+            lp
+        },
+        1e-12,
+    );
+}

@@ -184,20 +184,26 @@ impl Emitter {
                         continue;
                     } else if !k_expr.depends_on_param() {
                         // First check for an unconsumed split-statement `fold_half` credit
-                        // from an earlier `normal(0, s)` / `cauchy(0, s)` / `student_t(nu, 0, s)`.
-                        if self.loops.is_empty()
-                            && let Some(pos) = self.unconsumed_half_folds.iter().position(|c| {
-                                c.dist == sym_dist
-                                    && exprs_semantically_eq(&c.args, &canon_args)
-                                    && c.accumulator == self.active_accumulator
-                                    && c.guard == active_guard
-                            })
-                        {
+                        // from an earlier `normal(0, s)` / `cauchy(0, s)` / `student_t(nu, 0, s)`
+                        // (either in the same loop nest or loop-split from an inner loop to outer scope).
+                        if let Some(pos) = self.unconsumed_half_folds.iter().position(|c| {
+                            c.dist == sym_dist
+                                && exprs_semantically_eq(&c.args, &canon_args)
+                                && c.accumulator == self.active_accumulator
+                                && c.guard == active_guard
+                                && (c.loops == self.loops
+                                    || (self.loops.is_empty() && !c.loops.is_empty()))
+                        }) {
                             let credit = self.unconsumed_half_folds.remove(pos);
+                            let expected_count = if credit.loops == self.loops {
+                                credit.per_iter_weight_times_count
+                            } else {
+                                credit.total_weight_times_count
+                            };
                             consumed[norm_idx] = true;
-                            if !expr_semantically_eq(&k_expr, &credit.weight_times_count) {
-                                let diff = Expr::bin(BinOp::Sub, k_expr, credit.weight_times_count)
-                                    .map_err(at)?;
+                            if !expr_semantically_eq(&k_expr, &expected_count) {
+                                let diff =
+                                    Expr::bin(BinOp::Sub, k_expr, expected_count).map_err(at)?;
                                 let offset =
                                     Expr::bin(BinOp::Mul, diff, Expr::real(std::f64::consts::LN_2))
                                         .map_err(at)?;
@@ -212,10 +218,14 @@ impl Emitter {
                             Expr::bin(BinOp::Mul, k_expr, Expr::real(std::f64::consts::LN_2))
                                 .map_err(at)?;
                         extra_potentials.push(self.constant_potential(offset, line)?);
-                        if self.loops.is_empty() {
+                        let args_loop_free = canon_args
+                            .iter()
+                            .all(|a| !a.any(&|n| matches!(n, Node::Plate(_))));
+                        if args_loop_free {
                             self.standalone_zero_sym_norms.push(StandaloneZeroSymNorm {
                                 dist: sym_dist,
                                 args: canon_args,
+                                loops: self.loops.clone(),
                                 accumulator: self.active_accumulator.clone(),
                                 guard: active_guard.clone(),
                             });
@@ -406,7 +416,7 @@ impl Emitter {
             let Some((p_dist, p_suf)) = density_name(p_name) else {
                 continue;
             };
-            if !matches!(p_suf, "lpdf" | "lupdf") {
+            if self.scope.is_user_defined_density(p_name) || !matches!(p_suf, "lpdf" | "lupdf") {
                 continue;
             }
             let Ok(p_args_raw) = self.scope.exprs(p_args_stan, line) else {
@@ -466,7 +476,7 @@ impl Emitter {
             let Some((p_dist, p_suf)) = density_name(p_name) else {
                 continue;
             };
-            if !matches!(p_suf, "lpdf" | "lupdf") {
+            if self.scope.is_user_defined_density(p_name) || !matches!(p_suf, "lpdf" | "lupdf") {
                 continue;
             }
             let Ok(p_args_raw) = self.scope.exprs(p_args_stan, line) else {
@@ -578,19 +588,9 @@ impl Emitter {
             accumulator.terms.clone()
         };
         let Some(guard) = guard else {
-            // Unconditional consumption promotes unconsumed accumulator half-fold credits
-            // and standalone normalizers into the enclosing `target` scope.
-            for credit in &mut self.unconsumed_half_folds {
-                if credit.accumulator.as_deref() == Some(name) && credit.guard.is_none() {
-                    credit.accumulator.clone_from(&self.active_accumulator);
-                }
-            }
-            for norm in &mut self.standalone_zero_sym_norms {
-                if norm.accumulator.as_deref() == Some(name) && norm.guard.is_none() {
-                    norm.accumulator.clone_from(&self.active_accumulator);
-                }
-            }
-            return Ok(terms);
+            let mut out = terms;
+            self.promote_and_reconcile_accumulator_half_folds(name, &mut out, line)?;
+            return Ok(out);
         };
         self.unconsumed_half_folds
             .retain(|c| c.accumulator.as_deref() != Some(name));
@@ -601,6 +601,87 @@ impl Emitter {
             out.extend(self.gate_accumulated_leaf(leaf, &guard, line)?);
         }
         Ok(out)
+    }
+
+    /// Promotes unconsumed half-fold credits and standalone zero-symmetric normalizers from
+    /// an unconditionally consumed accumulator into the enclosing scope, reconciling any
+    /// cross-scope `(credit, standalone_norm)` pairs so `ln(2)` is never double-counted.
+    fn promote_and_reconcile_accumulator_half_folds(
+        &mut self,
+        name: &str,
+        out: &mut Vec<Leaf>,
+        line: usize,
+    ) -> Res<()> {
+        let at = |r: Refusal| r.at(line);
+        let dest_acc = self.active_accumulator.clone();
+        let mut promoted_credits = Vec::new();
+        let mut kept_credits = Vec::new();
+        for mut credit in std::mem::take(&mut self.unconsumed_half_folds) {
+            if credit.accumulator.as_deref() == Some(name) && credit.guard.is_none() {
+                credit.accumulator.clone_from(&dest_acc);
+                promoted_credits.push(credit);
+            } else {
+                kept_credits.push(credit);
+            }
+        }
+        let mut promoted_norms = Vec::new();
+        let mut kept_norms = Vec::new();
+        for mut norm in std::mem::take(&mut self.standalone_zero_sym_norms) {
+            if norm.accumulator.as_deref() == Some(name) && norm.guard.is_none() {
+                norm.accumulator.clone_from(&dest_acc);
+                promoted_norms.push(norm);
+            } else {
+                kept_norms.push(norm);
+            }
+        }
+        let mut surviving_promoted_credits = Vec::new();
+        for credit in promoted_credits {
+            if let Some(pos) = kept_norms.iter().position(|n| {
+                n.dist == credit.dist
+                    && exprs_semantically_eq(&n.args, &credit.args)
+                    && n.accumulator == dest_acc
+                    && n.guard.is_none()
+                    && n.loops.is_empty()
+            }) {
+                kept_norms.remove(pos);
+                let cancel = Expr::bin(
+                    BinOp::Mul,
+                    Expr::neg(credit.total_weight_times_count),
+                    Expr::real(std::f64::consts::LN_2),
+                )
+                .map_err(at)?;
+                out.push(self.constant_potential(cancel, line)?);
+            } else {
+                surviving_promoted_credits.push(credit);
+            }
+        }
+        let mut surviving_promoted_norms = Vec::new();
+        for norm in promoted_norms {
+            if norm.loops.is_empty()
+                && let Some(pos) = kept_credits.iter().position(|c| {
+                    c.dist == norm.dist
+                        && exprs_semantically_eq(&c.args, &norm.args)
+                        && c.accumulator == dest_acc
+                        && c.guard.is_none()
+                })
+            {
+                let credit = kept_credits.remove(pos);
+                let cancel = Expr::bin(
+                    BinOp::Mul,
+                    Expr::neg(credit.total_weight_times_count),
+                    Expr::real(std::f64::consts::LN_2),
+                )
+                .map_err(at)?;
+                out.push(self.constant_potential(cancel, line)?);
+            } else {
+                surviving_promoted_norms.push(norm);
+            }
+        }
+        kept_credits.extend(surviving_promoted_credits);
+        kept_norms.extend(surviving_promoted_norms);
+        self.unconsumed_half_folds = kept_credits;
+        self.standalone_zero_sym_norms = kept_norms;
+        Ok(())
     }
 
     /// Applies an active consumption-site `if` guard to a leaf expanded from an accumulator
@@ -1073,7 +1154,10 @@ impl Emitter {
                     num_args,
                     Some(family),
                     line,
-                    Role::Target(weight, false),
+                    Role::Target {
+                        modifier: weight.map_or(TargetMod::None, TargetMod::Weight),
+                        paired_half_norm: false,
+                    },
                 )
             }
             UserDensityFn::Pure(fn_def) => {
@@ -1172,7 +1256,10 @@ impl Emitter {
                         inner_args,
                         None,
                         line,
-                        Role::Target(weight, false),
+                        Role::Target {
+                            modifier: weight.map_or(TargetMod::None, TargetMod::Weight),
+                            paired_half_norm: false,
+                        },
                     );
                 }
                 if unnormalized && weight.as_ref().is_some_and(Expr::depends_on_param) {
@@ -1360,8 +1447,19 @@ impl Emitter {
                     .map_err(at);
                 }
                 let (weight, trunc_zero) = match role {
-                    Role::Target(w, tz) => (w, tz),
-                    Role::Sample(None) => (None, false),
+                    Role::Target {
+                        modifier: TargetMod::None,
+                        ..
+                    }
+                    | Role::Sample(None) => (None, false),
+                    Role::Target {
+                        modifier: TargetMod::Weight(w),
+                        ..
+                    } => (Some(w), false),
+                    Role::Target {
+                        modifier: TargetMod::Trunc(_),
+                        ..
+                    } => (None, true),
                     _ => unreachable!(),
                 };
                 let val_expr = self.scope.expr(target, line)?;
@@ -2139,14 +2237,22 @@ impl Emitter {
         }
         let orig_args = density.args.clone();
         let active_guard = self.active_guard().map_err(at)?;
-        if !paired_half_norm && !from_explicit_trunc && self.loops.is_empty() {
-            // If an earlier standalone `- k * d_lccdf(0 | [nu,] 0, s)` already emitted `+k * ln(2)`,
-            // skip folding into `half_*` so `ln(2)` is never double-counted.
+        let loop_independent = orig_args
+            .iter()
+            .all(|a| !a.any(&|n| matches!(n, Node::Plate(_))))
+            && weight_expr
+                .as_ref()
+                .is_none_or(|w| !w.any(&|n| matches!(n, Node::Plate(_))));
+        if !paired_half_norm && !from_explicit_trunc && loop_independent {
+            // If an earlier standalone `- k * d_lccdf(0 | [nu,] 0, s)` already emitted `+k * ln(2)`
+            // (in the same loop nest or at outer scope before a loop-split prior), skip folding
+            // into `half_*` so `ln(2)` is never double-counted.
             if let Some(pos) = self.standalone_zero_sym_norms.iter().position(|n| {
                 n.dist == canon_dist
                     && exprs_semantically_eq(&n.args, &orig_args)
                     && n.accumulator == self.active_accumulator
                     && n.guard == active_guard
+                    && (n.loops == self.loops || n.loops.is_empty())
             }) {
                 self.standalone_zero_sym_norms.remove(pos);
                 return Ok(());
@@ -2166,16 +2272,30 @@ impl Emitter {
         if matches!(density.modifier, Modifier::Trunc(..)) {
             density.modifier = Modifier::None;
         }
-        if !paired_half_norm && !from_explicit_trunc && self.loops.is_empty() {
-            let base_count = elem_count_expr(&param.ty.dims()).map_err(at)?;
-            let weight_times_count = match weight_expr {
-                Some(w) => Expr::bin(BinOp::Mul, w, base_count).map_err(at)?,
-                None => base_count,
+        if !paired_half_norm && !from_explicit_trunc && loop_independent {
+            let total_dims = param.ty.dims();
+            let mut unlooped_dims = total_dims.clone();
+            for frame in &self.loops {
+                if let Some(pos) = unlooped_dims.iter().position(|d| *d == frame.plate.dim) {
+                    unlooped_dims.remove(pos);
+                }
+            }
+            let total_base = elem_count_expr(&total_dims).map_err(at)?;
+            let per_iter_base = elem_count_expr(&unlooped_dims).map_err(at)?;
+            let total_weight_times_count = match &weight_expr {
+                Some(w) => Expr::bin(BinOp::Mul, w.clone(), total_base).map_err(at)?,
+                None => total_base,
+            };
+            let per_iter_weight_times_count = match weight_expr {
+                Some(w) => Expr::bin(BinOp::Mul, w, per_iter_base).map_err(at)?,
+                None => per_iter_base,
             };
             self.unconsumed_half_folds.push(HalfFoldCredit {
                 dist: canon_dist,
                 args: orig_args,
-                weight_times_count,
+                per_iter_weight_times_count,
+                total_weight_times_count,
+                loops: self.loops.clone(),
                 accumulator: self.active_accumulator.clone(),
                 guard: active_guard,
             });

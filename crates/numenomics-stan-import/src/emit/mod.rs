@@ -364,18 +364,24 @@ pub(super) enum Role<'a> {
 pub(super) struct HalfFoldCredit {
     pub(super) dist: &'static str,
     pub(super) args: Vec<Expr>,
-    pub(super) weight_times_count: Expr,
+    /// Per-iteration `w * N_unlooped` multiplicity inside `loops`.
+    pub(super) per_iter_weight_times_count: Expr,
+    /// Total outer-scope `w * N_total` multiplicity across all dimensions of the parameter.
+    pub(super) total_weight_times_count: Expr,
+    pub(super) loops: Vec<Frame>,
     pub(super) accumulator: Option<String>,
     pub(super) guard: Option<Expr>,
 }
 
 /// Standalone zero-centered `- k * d_lccdf(0 | [nu,] 0, s)` normalizer already emitted as
-/// `+ k * ln(2)`; if a subsequent matching positive-support prior lowers via `latent()`,
-/// `fold_half` is skipped so `ln(2)` is never double-counted.
+/// `+ k * ln(2)`; if a subsequent matching positive-support prior lowers via `latent()` (or a
+/// deferred accumulator promotes a matching credit into this scope), `ln(2)` is reconciled so it
+/// is never double-counted.
 #[derive(Debug, Clone)]
 pub(super) struct StandaloneZeroSymNorm {
     pub(super) dist: &'static str,
     pub(super) args: Vec<Expr>,
+    pub(super) loops: Vec<Frame>,
     pub(super) accumulator: Option<String>,
     pub(super) guard: Option<Expr>,
 }

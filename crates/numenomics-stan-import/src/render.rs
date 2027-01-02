@@ -375,7 +375,7 @@ impl Facts {
                     && idx.ty.scalar == crate::expr::Scalar::Int
                     && !idx.depends_on_param() =>
             {
-                self.check(idx)?;
+                self.check(idx, dims)?;
             }
             _ => {
                 return refuse(
