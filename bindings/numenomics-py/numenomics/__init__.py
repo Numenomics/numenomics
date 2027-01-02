@@ -94,7 +94,7 @@ from .ppl import (
     zeros,
 )
 from . import sbi
-from .sbi import Prism, compare_models, verify_artifact
+from .sbi import Prism, compare_models, escalate, verify_artifact, verify_policy
 from .tabular import TabularDataResult, is_tabular, prepare_tabular_data
 
 __all__ = [
@@ -147,6 +147,7 @@ __all__ = [
     "compare_models",
     "diag",
     "dot",
+    "escalate",
     "exp",
     "export_num",
     "from_numpyro",
@@ -171,6 +172,7 @@ __all__ = [
     "tanh",
     "to_arviz",
     "verify_artifact",
+    "verify_policy",
     "zeros",
 ]
 
@@ -202,11 +204,13 @@ try:
         run_stan_nuts,
         sbi_compare_json,
         sbi_diagnose_json,
+        sbi_escalate_json,
         sbi_fit_json,
         sbi_log_prob_json,
         sbi_prior_shift_json,
         sbi_sample_json,
         sbi_verify_json,
+        sbi_verify_policy_json,
     )
 
     __all__ += [
@@ -236,11 +240,13 @@ try:
         "run_stan_nuts",
         "sbi_compare_json",
         "sbi_diagnose_json",
+        "sbi_escalate_json",
         "sbi_fit_json",
         "sbi_log_prob_json",
         "sbi_prior_shift_json",
         "sbi_sample_json",
         "sbi_verify_json",
+        "sbi_verify_policy_json",
     ]
 except ImportError:
     # Allow pure-Python model construction + export_num() without a built wheel.

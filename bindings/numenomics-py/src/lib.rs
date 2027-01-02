@@ -1705,5 +1705,7 @@ fn _numenomics(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(sbi_py::sbi_log_prob_json, m)?)?;
     m.add_function(wrap_pyfunction!(sbi_py::sbi_compare_json, m)?)?;
     m.add_function(wrap_pyfunction!(sbi_py::sbi_diagnose_json, m)?)?;
+    m.add_function(wrap_pyfunction!(sbi_py::sbi_verify_policy_json, m)?)?;
+    m.add_function(wrap_pyfunction!(sbi_py::sbi_escalate_json, m)?)?;
     Ok(())
 }
