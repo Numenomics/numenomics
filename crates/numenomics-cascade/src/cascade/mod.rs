@@ -50,8 +50,9 @@ pub use plan::{
     BudgetedTarget, ChainBudgetGuard, Deadline, EvalBudget, LocalBudgetGuard, Stopwatch,
 };
 pub use stereographic_mams::{
-    ConvergedTailDiagnostic, DEFAULT_RAPIDITY_CAP, MANIFOLD_DRIFT_TOL, MAX_DELTA_E, MN2_LAMBDA,
-    NORTH_POLE_EPS, StereoChart, StereoMamsWorkspace, StereographicConformalMamsHook,
-    StereographicMamsChainStats, StereographicMamsConfig, StereographicMamsOutput,
-    StereographicSuitability, diagnose_converged_tail_index, stereographic_suitability_from_probe,
+    ConvergedTailDiagnostic, DEFAULT_RAPIDITY_CAP, MANIFOLD_DRIFT_TOL, MAX_DELTA_E,
+    MAX_RAPIDITY_CAP, MN2_LAMBDA, NORTH_POLE_EPS, StereoChart, StereoMamsWorkspace,
+    StereographicConformalMamsHook, StereographicMamsChainStats, StereographicMamsConfig,
+    StereographicMamsOutput, StereographicSuitability, diagnose_converged_tail_index,
+    is_valid_tangent_state, stereographic_suitability_from_probe,
 };
