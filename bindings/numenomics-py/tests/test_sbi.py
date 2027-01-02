@@ -366,6 +366,165 @@ class TestNumenomicsSbiPolicyAndEscalation(unittest.TestCase):
         self.assertEqual(nan_rec["status"], "REJECTED")
         self.assertEqual(nan_rec["errors"][0]["code"], "POLICY_INVALID_JSON")
 
+    def test_graph_ir_dense_load_sample_log_prob_prior_shift_diagnose_and_guards(self) -> None:
+        def zero_lin(in_dim: int, out_dim: int) -> dict[str, object]:
+            return {
+                "in_dim": in_dim,
+                "out_dim": out_dim,
+                "weight": [0.0] * (in_dim * out_dim),
+                "bias": [0.0] * out_dim,
+            }
+
+        blk = {
+            "act_log_scale": [0.0, 0.0],
+            "act_bias": [0.0, 0.0],
+            "perm_fwd": [1, 0],
+            "perm_inv": [1, 0],
+            "d1": 1,
+            "d2": 1,
+            "net1": {
+                "fc1": zero_lin(3, 4),
+                "fc2": zero_lin(4, 4),
+                "out": zero_lin(4, 2),
+            },
+            "net2": {
+                "fc1": zero_lin(3, 4),
+                "fc2": zero_lin(4, 4),
+                "out": zero_lin(4, 2),
+            },
+        }
+        posterior_cfg = {
+            "param_dim": 2,
+            "obs_dim": 2,
+            "bounds": [{"kind": "bounded", "lo": 0.0, "hi": 1.0}, {"kind": "unbounded"}],
+            "scaler": {
+                "mean": [0.0, 0.0],
+                "scale": [1.0, 1.0],
+                "used_isotropic": True,
+                "max_to_median_std_ratio": 1.0,
+            },
+            "stage0": {
+                "kind": "ridge",
+                "param_dim": 2,
+                "obs_dim": 2,
+                "mean_u": [0.0, 0.0],
+                "mean_x": [0.0, 0.0],
+                "weight": [0.0, 0.0, 0.0, 0.0],
+                "chol_lower": [1.0, 0.0, 0.0, 1.0],
+                "log_det_whiten": 0.0,
+                "selected_ridge": None,
+            },
+            "flow": {
+                "DualCouplingEnsemble": {
+                    "dim": 2,
+                    "cond_dim": 2,
+                    "stack_weights": [1.0],
+                    "members": [{"blocks": [blk], "mobius": None, "low_rank_base": None}],
+                }
+            },
+        }
+
+        def make_graph_ir(capability: str) -> str:
+            parity = (
+                {
+                    "LogDensity": {
+                        "n_probe": 64,
+                        "n_nonfinite": 0,
+                        "median_nats": 1e-4,
+                        "p90_nats": 2e-4,
+                        "max_nats": 4e-4,
+                        "cpu32_median_nats": 1e-4,
+                        "cpu32_p90_nats": 2e-4,
+                    }
+                }
+                if capability == "NormalizedPosterior"
+                else {
+                    "SampleMap": {
+                        "n_probe": 64,
+                        "n_nonfinite": 0,
+                        "max_scaled_diff": 1e-3,
+                    }
+                }
+            )
+            return json.dumps(
+                {
+                    "provenance": {
+                        "schema": "numsbi/v1",
+                        "artifact_id": "py-graph-ir",
+                        "model_id": "demo-2d",
+                        "simulator_version": "v1",
+                        "backend": "BurnWgpuVulkan",
+                        "arch": "NvidiaSm120Blackwell",
+                        "precision": "NativeF32",
+                        "burn_ge_023": False,
+                        "cuda_tf32_opt_out": False,
+                        "shared_autotune_cache": False,
+                        "capability": capability,
+                        "support_charts_fitted_in_f64": True,
+                        "calibration_computed_in_f64": True,
+                        "parity_evidence": parity,
+                        "grad_receipt": {
+                            "driver_build_id": "burn-0.22.1-wgpu",
+                            "op_families_checked": True,
+                            "full_batch_checked": True,
+                            "n_nonfinite": 0,
+                            "max_rel_err": 1e-4,
+                        },
+                    },
+                    "payload": {
+                        "GraphIr": {
+                            "topology": "GmmCouplingFlow",
+                            "param_dim": 2,
+                            "causal_edges": [],
+                            "coupling_visits": [
+                                {"mask": [False, True], "edges": [[0, 1]]},
+                                {"mask": [True, False], "edges": [[1, 0]]},
+                            ],
+                            "required_inversion_depth": 2,
+                            "inversion_depth_executed": 2,
+                            "config_json": json.dumps(posterior_cfg),
+                            "tensors": [{"name": "ensemble.stack_weights", "shape": [1], "data": [1.0]}],
+                        }
+                    },
+                }
+            )
+
+        norm_json = make_graph_ir("NormalizedPosterior")
+        self.assertEqual(verify_artifact(norm_json)["status"], "ACCEPTED")
+        model = Prism.from_json(norm_json)
+
+        samp = model.sample([0.1, -0.2], draws=12, seed=7)
+        self.assertEqual(samp["payload_kind"], "GraphIr")
+        self.assertEqual(samp["draws"].shape, (12, 2))
+        self.assertIsNotNone(samp["log_qs"])
+        self.assertIsNone(samp["ood_score"])
+        self.assertTrue(np.all((samp["draws"][:, 0] > 0.0) & (samp["draws"][:, 0] < 1.0)))
+
+        lp = model.log_prob([0.1, -0.2], [[0.5, 0.0], [-0.2, 0.0]])
+        self.assertEqual(lp["payload_kind"], "GraphIr")
+        self.assertEqual(lp["out_of_support_count"], 1)
+        self.assertTrue(np.isfinite(lp["log_probs"][0]))
+        self.assertEqual(lp["log_probs"][1], float("-inf"))
+        self.assertIsNone(lp["in_conformal_hpd"])
+
+        ps = model.prior_shift_resample(
+            [0.1, -0.2], samp["draws"], np.zeros(12, dtype=np.float64), draws=6, seed=9
+        )
+        self.assertEqual(ps["payload_kind"], "GraphIr")
+        self.assertEqual(ps["draws"].shape, (6, 2))
+
+        diag = model.diagnose([0.1, -0.2])
+        self.assertEqual(diag["payload_kind"], "GraphIr")
+        self.assertEqual(diag["flow_kind"], "DualCouplingEnsemble")
+        self.assertIsNone(diag["calibration"])
+        self.assertTrue(np.isfinite(diag["observation"]["stage0_log_det_whiten"]))
+
+        sampler_model = Prism.from_json(make_graph_ir("PosteriorSampler"))
+        s_out = sampler_model.sample([0.1, -0.2], draws=4, seed=3)
+        self.assertIsNone(s_out["log_qs"])
+        with self.assertRaisesRegex(ValueError, "NUMSBI_CAPABILITY_VIOLATION"):
+            sampler_model.log_prob([0.1, -0.2], [0.5, 0.0])
+
 
 if __name__ == "__main__":
     unittest.main()

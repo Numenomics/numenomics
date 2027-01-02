@@ -10,9 +10,9 @@ use numenomics_engine::prism::{
 };
 
 use crate::abi::{
-    NUMENOMICS_ERR_INVALID_ARG, NUMENOMICS_ERR_NULL_POINTER, NUMENOMICS_ERR_ORACLE_EVAL,
-    NUMENOMICS_ERR_PANIC, NUMENOMICS_OK, NumenomicsPrismModel, checked_slice, checked_slice_mut,
-    sbi_error_code,
+    LoadedPrismBackend, NUMENOMICS_ERR_INVALID_ARG, NUMENOMICS_ERR_NULL_POINTER,
+    NUMENOMICS_ERR_ORACLE_EVAL, NUMENOMICS_ERR_PANIC, NUMENOMICS_OK, NumenomicsPrismModel,
+    checked_slice, checked_slice_mut, sbi_error_code,
 };
 use crate::error::{NumenomicsError, clear_out_err, write_error, write_json_cstring};
 use crate::sbi_v1;
@@ -251,7 +251,7 @@ pub unsafe extern "C" fn numenomics_prism_fit_dense(
         }
 
         let handle = Box::new(NumenomicsPrismModel {
-            artifact,
+            backend: LoadedPrismBackend::Prism(Box::new(artifact)),
             capability: ArtifactCapability::NormalizedPosterior,
             provenance: None,
         });
@@ -415,7 +415,7 @@ pub unsafe extern "C" fn numenomics_prism_fit_sets(
         }
 
         let handle = Box::new(NumenomicsPrismModel {
-            artifact,
+            backend: LoadedPrismBackend::Prism(Box::new(artifact)),
             capability: ArtifactCapability::NormalizedPosterior,
             provenance: None,
         });
@@ -445,7 +445,7 @@ pub unsafe extern "C" fn numenomics_prism_fit_sets(
 /// - `out_log_q`, if non-null, must point to `n_eval * n_samples_per_eval` writable `double`s.
 /// - `out_ood_score`, if non-null, must point to `n_eval` writable `double`s.
 #[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub unsafe extern "C" fn numenomics_prism_sample_dense(
     model: *const NumenomicsPrismModel,
     eval_y: *const f64,
@@ -481,12 +481,20 @@ pub unsafe extern "C" fn numenomics_prism_sample_dense(
                 "NUMSBI_CAPABILITY_VIOLATION: out_log_q requires NormalizedPosterior; pass NULL for PosteriorSampler",
             );
         }
-        let ObservationSchema::DenseVector { dim: d_y } = *handle.artifact.schema() else {
-            return write_error(
-                out_err,
-                NUMENOMICS_ERR_INVALID_ARG,
-                "numenomics_prism_sample_dense called on non-DenseVector Prism model",
-            );
+        let (d_y, d_theta) = match &handle.backend {
+            LoadedPrismBackend::Prism(artifact) => {
+                let ObservationSchema::DenseVector { dim: d_y } = *artifact.schema() else {
+                    return write_error(
+                        out_err,
+                        NUMENOMICS_ERR_INVALID_ARG,
+                        "numenomics_prism_sample_dense called on non-DenseVector Prism model",
+                    );
+                };
+                (d_y, artifact.dim())
+            }
+            LoadedPrismBackend::GraphIr { posterior, .. } => {
+                (posterior.obs_dim, posterior.param_dim)
+            }
         };
         let Some(eval_y_len) = n_eval.checked_mul(d_y) else {
             return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, "n_eval * d_y overflow");
@@ -498,7 +506,7 @@ pub unsafe extern "C" fn numenomics_prism_sample_dense(
                 "n_eval * n_samples_per_eval overflow",
             );
         };
-        let Some(out_samples_len) = total_draws.checked_mul(handle.artifact.dim()) else {
+        let Some(out_samples_len) = total_draws.checked_mul(d_theta) else {
             return write_error(
                 out_err,
                 NUMENOMICS_ERR_INVALID_ARG,
@@ -514,14 +522,26 @@ pub unsafe extern "C" fn numenomics_prism_sample_dense(
                 "invalid or misaligned eval_y slice",
             );
         };
-        let (samples, log_q, ood) =
-            match handle
-                .artifact
-                .sample_dense_batch(eval_y_slice, n_eval, n_samples_per_eval, seed)
-            {
-                Ok(t) => t,
-                Err(e) => return write_error(out_err, sbi_error_code(&e), e.to_string()),
-            };
+        let (samples, log_q, ood) = match &handle.backend {
+            LoadedPrismBackend::Prism(artifact) => {
+                match artifact.sample_dense_batch(eval_y_slice, n_eval, n_samples_per_eval, seed) {
+                    Ok(t) => t,
+                    Err(e) => return write_error(out_err, sbi_error_code(&e), e.to_string()),
+                }
+            }
+            LoadedPrismBackend::GraphIr { posterior, .. } => {
+                match posterior.sample_dense_batch_f64(
+                    eval_y_slice,
+                    n_eval,
+                    n_samples_per_eval,
+                    seed,
+                    !out_log_q.is_null(),
+                ) {
+                    Ok((s, lq)) => (s, lq, vec![f64::NAN; n_eval]),
+                    Err(e) => return write_error(out_err, sbi_error_code(&e), e.to_string()),
+                }
+            }
+        };
 
         if total_draws > 0 {
             // SAFETY: `out_samples` is non-null with capacity `out_samples_len`.
@@ -599,17 +619,21 @@ pub unsafe extern "C" fn numenomics_prism_sample_sets(
                 "NUMSBI_CAPABILITY_VIOLATION: out_log_q requires NormalizedPosterior; pass NULL for PosteriorSampler",
             );
         }
-        if matches!(
-            handle.artifact.schema(),
-            ObservationSchema::DenseVector { .. }
-        ) {
+        let LoadedPrismBackend::Prism(artifact) = &handle.backend else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "numenomics_prism_sample_sets called on dense GraphIr model",
+            );
+        };
+        if matches!(artifact.schema(), ObservationSchema::DenseVector { .. }) {
             return write_error(
                 out_err,
                 NUMENOMICS_ERR_INVALID_ARG,
                 "numenomics_prism_sample_sets called on DenseVector Prism model",
             );
         }
-        let elem_dim = handle.artifact.schema().elem_dim();
+        let elem_dim = artifact.schema().elem_dim();
         let Some(offsets_len) = n_eval.checked_add(1) else {
             return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, "n_eval + 1 overflow");
         };
@@ -635,7 +659,7 @@ pub unsafe extern "C" fn numenomics_prism_sample_sets(
                 "n_eval * n_samples_per_eval overflow",
             );
         };
-        let Some(out_samples_len) = total_draws.checked_mul(handle.artifact.dim()) else {
+        let Some(out_samples_len) = total_draws.checked_mul(artifact.dim()) else {
             return write_error(
                 out_err,
                 NUMENOMICS_ERR_INVALID_ARG,
@@ -650,7 +674,7 @@ pub unsafe extern "C" fn numenomics_prism_sample_sets(
                 "invalid or misaligned items_flat slice",
             );
         };
-        let (samples, log_q, ood) = match handle.artifact.sample_ragged_batch(
+        let (samples, log_q, ood) = match artifact.sample_ragged_batch(
             flat_slice,
             offsets_slice,
             n_eval,
@@ -699,6 +723,7 @@ pub unsafe extern "C" fn numenomics_prism_sample_sets(
 /// - `eval_theta` must point to `n_eval * n_points_per_eval * d_theta` readable `double`s.
 /// - `out_log_q` must point to `n_eval * n_points_per_eval` writable `double`s.
 #[unsafe(no_mangle)]
+#[allow(clippy::too_many_lines)]
 pub unsafe extern "C" fn numenomics_prism_log_prob_dense(
     model: *const NumenomicsPrismModel,
     eval_y: *const f64,
@@ -734,12 +759,20 @@ pub unsafe extern "C" fn numenomics_prism_log_prob_dense(
                 "NUMSBI_CAPABILITY_VIOLATION: artifact capability is PosteriorSampler; normalized log_prob requires NormalizedPosterior",
             );
         }
-        let ObservationSchema::DenseVector { dim: d_y } = *handle.artifact.schema() else {
-            return write_error(
-                out_err,
-                NUMENOMICS_ERR_INVALID_ARG,
-                "numenomics_prism_log_prob_dense called on non-DenseVector Prism model",
-            );
+        let (d_y, d_theta) = match &handle.backend {
+            LoadedPrismBackend::Prism(artifact) => {
+                let ObservationSchema::DenseVector { dim: d_y } = *artifact.schema() else {
+                    return write_error(
+                        out_err,
+                        NUMENOMICS_ERR_INVALID_ARG,
+                        "numenomics_prism_log_prob_dense called on non-DenseVector Prism model",
+                    );
+                };
+                (d_y, artifact.dim())
+            }
+            LoadedPrismBackend::GraphIr { posterior, .. } => {
+                (posterior.obs_dim, posterior.param_dim)
+            }
         };
         let Some(eval_y_len) = n_eval.checked_mul(d_y) else {
             return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, "n_eval * d_y overflow");
@@ -751,7 +784,7 @@ pub unsafe extern "C" fn numenomics_prism_log_prob_dense(
                 "n_eval * n_points_per_eval overflow",
             );
         };
-        let Some(eval_th_len) = total_pts.checked_mul(handle.artifact.dim()) else {
+        let Some(eval_th_len) = total_pts.checked_mul(d_theta) else {
             return write_error(
                 out_err,
                 NUMENOMICS_ERR_INVALID_ARG,
@@ -775,20 +808,42 @@ pub unsafe extern "C" fn numenomics_prism_log_prob_dense(
                     "invalid or misaligned eval_theta slice",
                 );
             };
-            if let Err(msg) =
-                sbi_v1::check_no_support_saturation(&handle.artifact, eval_th_slice, total_pts)
-            {
-                return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, msg);
-            }
-
-            match handle.artifact.log_prob_dense_batch(
-                eval_y_slice,
-                n_eval,
-                eval_th_slice,
-                n_points_per_eval,
-            ) {
-                Ok(v) => v,
-                Err(e) => return write_error(out_err, sbi_error_code(&e), e.to_string()),
+            match &handle.backend {
+                LoadedPrismBackend::Prism(artifact) => {
+                    if let Err(msg) =
+                        sbi_v1::check_no_support_saturation(artifact, eval_th_slice, total_pts)
+                    {
+                        return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, msg);
+                    }
+                    match artifact.log_prob_dense_batch(
+                        eval_y_slice,
+                        n_eval,
+                        eval_th_slice,
+                        n_points_per_eval,
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => return write_error(out_err, sbi_error_code(&e), e.to_string()),
+                    }
+                }
+                LoadedPrismBackend::GraphIr { posterior, .. } => {
+                    match posterior.log_prob_dense_batch_f64(
+                        eval_y_slice,
+                        n_eval,
+                        eval_th_slice,
+                        n_points_per_eval,
+                    ) {
+                        Ok((v, _)) => v,
+                        Err(e) => {
+                            let msg = e.to_string();
+                            let code = if msg.contains("NUMSBI_SUPPORT_SATURATION") {
+                                NUMENOMICS_ERR_INVALID_ARG
+                            } else {
+                                sbi_error_code(&e)
+                            };
+                            return write_error(out_err, code, msg);
+                        }
+                    }
+                }
             }
         };
         // Immutable input slices are dropped before constructing the mutable output slice.
@@ -859,17 +914,21 @@ pub unsafe extern "C" fn numenomics_prism_log_prob_sets(
                 "NUMSBI_CAPABILITY_VIOLATION: artifact capability is PosteriorSampler; normalized log_prob requires NormalizedPosterior",
             );
         }
-        if matches!(
-            handle.artifact.schema(),
-            ObservationSchema::DenseVector { .. }
-        ) {
+        let LoadedPrismBackend::Prism(artifact) = &handle.backend else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "numenomics_prism_log_prob_sets called on dense GraphIr model",
+            );
+        };
+        if matches!(artifact.schema(), ObservationSchema::DenseVector { .. }) {
             return write_error(
                 out_err,
                 NUMENOMICS_ERR_INVALID_ARG,
                 "numenomics_prism_log_prob_sets called on DenseVector Prism model",
             );
         }
-        let elem_dim = handle.artifact.schema().elem_dim();
+        let elem_dim = artifact.schema().elem_dim();
         let Some(offsets_len) = n_eval.checked_add(1) else {
             return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, "n_eval + 1 overflow");
         };
@@ -880,7 +939,7 @@ pub unsafe extern "C" fn numenomics_prism_log_prob_sets(
                 "n_eval * n_points_per_eval overflow",
             );
         };
-        let Some(eval_th_len) = total_pts.checked_mul(handle.artifact.dim()) else {
+        let Some(eval_th_len) = total_pts.checked_mul(artifact.dim()) else {
             return write_error(
                 out_err,
                 NUMENOMICS_ERR_INVALID_ARG,
@@ -920,12 +979,12 @@ pub unsafe extern "C" fn numenomics_prism_log_prob_sets(
                 );
             };
             if let Err(msg) =
-                sbi_v1::check_no_support_saturation(&handle.artifact, eval_th_slice, total_pts)
+                sbi_v1::check_no_support_saturation(artifact, eval_th_slice, total_pts)
             {
                 return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, msg);
             }
 
-            match handle.artifact.log_prob_ragged_batch(
+            match artifact.log_prob_ragged_batch(
                 flat_slice,
                 offsets_slice,
                 n_eval,
@@ -986,7 +1045,14 @@ pub unsafe extern "C" fn numenomics_prism_to_json(
         }
         // SAFETY: `model` is non-null and points to a live `NumenomicsPrismModel`.
         let handle = unsafe { &*model };
-        write_json_cstring(&handle.artifact, out_json, out_err)
+        let LoadedPrismBackend::Prism(artifact) = &handle.backend else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "NUMSBI_UNSUPPORTED_PAYLOAD: GraphIr handles serialize via numenomics_prism_to_numsbi_json",
+            );
+        };
+        write_json_cstring(artifact, out_json, out_err)
     }));
     res.unwrap_or_else(|_| {
         write_error(
@@ -1038,7 +1104,7 @@ pub unsafe extern "C" fn numenomics_prism_from_json(
             return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string());
         }
         let handle = Box::new(NumenomicsPrismModel {
-            artifact,
+            backend: LoadedPrismBackend::Prism(Box::new(artifact)),
             capability: ArtifactCapability::NormalizedPosterior,
             provenance: None,
         });

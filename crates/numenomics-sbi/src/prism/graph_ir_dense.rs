@@ -13,7 +13,7 @@
 
 use std::f64::consts::PI;
 
-use numenomics_core::rng::Substream;
+use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_core::simd::cholesky_in_place;
 use numenomics_core::special::{HALF_LN_2PI, lgamma, log_sum_exp};
 use serde::{Deserialize, Serialize};
@@ -100,6 +100,21 @@ impl SupportBoundSpec {
             Self::Bounded { lo, hi } => lo.is_finite() && hi.is_finite() && hi > lo,
             Self::Lower { lo } => lo.is_finite(),
             Self::Upper { hi } => hi.is_finite(),
+        }
+    }
+
+    /// Check whether unconstrained coordinate `u` saturates the support chart boundary
+    /// (matching [`crate::prism::ParamSupport`]: `|u| >= 36.0` for `Bounded`, `|u| >= 700.0` for
+    /// half-bounded supports).
+    #[must_use]
+    pub fn is_saturated_u(self, u: f64) -> bool {
+        if !u.is_finite() {
+            return true;
+        }
+        match self {
+            Self::Unbounded => false,
+            Self::Bounded { .. } => u.abs() >= 36.0,
+            Self::Lower { .. } | Self::Upper { .. } => u.abs() >= 700.0,
         }
     }
 
@@ -3341,9 +3356,16 @@ impl ExportedDensePosterior {
                     .to_owned(),
             });
         };
-        if !ld_sup.is_finite() || !u.iter().all(|v| v.is_finite()) {
+        if !ld_sup.is_finite()
+            || self
+                .bounds
+                .iter()
+                .zip(u.iter())
+                .any(|(&b, &ui)| b.is_saturated_u(ui))
+        {
             return Err(SbiError::NumericalFailure {
-                detail: "NUMSBI_SUPPORT_SATURATION: non-finite support-chart value".to_owned(),
+                detail: "NUMSBI_SUPPORT_SATURATION: in-support point saturated support transform"
+                    .to_owned(),
             });
         }
         let x = self.scaler.transform_row(y);
@@ -3459,6 +3481,175 @@ impl ExportedDensePosterior {
         Ok(draws)
     }
 
+    /// Scan `n_points` row-major query points `[n_points, param_dim]` for support-chart saturation.
+    ///
+    /// Returns `Ok(out_of_support_count)` when no in-support point saturates, or fails closed with
+    /// `NUMSBI_SUPPORT_SATURATION` if any in-support point saturates the support boundary.
+    ///
+    /// # Errors
+    /// Returns [`SbiError`] on length mismatch/overflow or support-chart saturation.
+    pub fn check_no_support_saturation(
+        &self,
+        flat_thetas: &[f64],
+        n_points: usize,
+    ) -> Result<usize, SbiError> {
+        let expected =
+            n_points
+                .checked_mul(self.param_dim)
+                .ok_or_else(|| SbiError::InvalidConfig {
+                    detail: "n_points * param_dim overflow".to_owned(),
+                })?;
+        if flat_thetas.len() != expected {
+            return Err(SbiError::DimensionMismatch {
+                expected,
+                actual: flat_thetas.len(),
+            });
+        }
+        let d = self.param_dim;
+        let mut saturation_count = 0_usize;
+        let mut out_of_support_count = 0_usize;
+        for i in 0..n_points {
+            let th = &flat_thetas[i * d..(i + 1) * d];
+            if self.is_in_strict_support(th) {
+                match support_forward_vec(&self.bounds, th, false) {
+                    Some((u, ld))
+                        if ld.is_finite()
+                            && !self
+                                .bounds
+                                .iter()
+                                .zip(u.iter())
+                                .any(|(&b, &ui)| b.is_saturated_u(ui)) => {}
+                    _ => saturation_count += 1,
+                }
+            } else {
+                out_of_support_count += 1;
+            }
+        }
+        if saturation_count > 0 {
+            return Err(SbiError::NumericalFailure {
+                detail: format!(
+                    "NUMSBI_SUPPORT_SATURATION: {saturation_count}/{n_points} in-support query point(s) saturated the parameter support chart boundary"
+                ),
+            });
+        }
+        Ok(out_of_support_count)
+    }
+
+    /// Batched pure-Rust CPU `f64` posterior sampling over `n_eval` dense observations.
+    ///
+    /// Returns `(flat_samples: [n_eval * n_samples_per_eval * param_dim], flat_log_q)` where
+    /// `flat_log_q` has length `n_eval * n_samples_per_eval` if `compute_log_q` is `true`, else empty.
+    ///
+    /// # Errors
+    /// Returns [`SbiError`] on dimension mismatch, non-finite inputs, or numerical overflow.
+    pub fn sample_dense_batch_f64(
+        &self,
+        eval_y: &[f64],
+        n_eval: usize,
+        n_samples_per_eval: usize,
+        seed: u64,
+        compute_log_q: bool,
+    ) -> Result<(Vec<f64>, Vec<f64>), SbiError> {
+        let expected_y =
+            n_eval
+                .checked_mul(self.obs_dim)
+                .ok_or_else(|| SbiError::InvalidConfig {
+                    detail: "n_eval * obs_dim overflow".to_owned(),
+                })?;
+        if eval_y.len() != expected_y {
+            return Err(SbiError::DimensionMismatch {
+                expected: expected_y,
+                actual: eval_y.len(),
+            });
+        }
+        let total_draws =
+            n_eval
+                .checked_mul(n_samples_per_eval)
+                .ok_or_else(|| SbiError::InvalidConfig {
+                    detail: "n_eval * n_samples_per_eval overflow".to_owned(),
+                })?;
+        let out_samples_len =
+            total_draws
+                .checked_mul(self.param_dim)
+                .ok_or_else(|| SbiError::InvalidConfig {
+                    detail: "total_draws * param_dim overflow".to_owned(),
+                })?;
+        let mut out_samples = Vec::with_capacity(out_samples_len);
+        let mut out_log_q = if compute_log_q {
+            Vec::with_capacity(total_draws)
+        } else {
+            Vec::new()
+        };
+        for obs_idx in 0..n_eval {
+            let y_i = &eval_y[obs_idx * self.obs_dim..(obs_idx + 1) * self.obs_dim];
+            let mut rng =
+                Substream::new(seed, PhaseDomain::Production, 0x5052_534D, obs_idx as u64);
+            let draws = self.sample_theta_f64(y_i, n_samples_per_eval, &mut rng)?;
+            for draw in &draws {
+                if compute_log_q {
+                    let lp = self.log_prob_theta_checked_f64(draw, y_i)?;
+                    if !lp.is_finite() {
+                        return Err(SbiError::NumericalFailure {
+                            detail: format!(
+                                "NUMSBI_NUMERICAL_FAILURE: non-finite log_q ({lp}) for sampled draw"
+                            ),
+                        });
+                    }
+                    out_log_q.push(lp);
+                }
+                out_samples.extend_from_slice(draw);
+            }
+        }
+        Ok((out_samples, out_log_q))
+    }
+
+    /// Batched pure-Rust CPU `f64` normalized `log q(theta | y)` over `n_eval` observations and
+    /// `n_points_per_eval` query points per observation.
+    ///
+    /// Returns `(log_probs: [n_eval * n_points_per_eval], out_of_support_count)`.
+    ///
+    /// # Errors
+    /// Returns [`SbiError`] on dimension mismatch, `NUMSBI_SUPPORT_SATURATION`, or
+    /// `NUMSBI_NUMERICAL_FAILURE`.
+    pub fn log_prob_dense_batch_f64(
+        &self,
+        eval_y: &[f64],
+        n_eval: usize,
+        eval_theta: &[f64],
+        n_points_per_eval: usize,
+    ) -> Result<(Vec<f64>, usize), SbiError> {
+        let expected_y =
+            n_eval
+                .checked_mul(self.obs_dim)
+                .ok_or_else(|| SbiError::InvalidConfig {
+                    detail: "n_eval * obs_dim overflow".to_owned(),
+                })?;
+        if eval_y.len() != expected_y {
+            return Err(SbiError::DimensionMismatch {
+                expected: expected_y,
+                actual: eval_y.len(),
+            });
+        }
+        let total_pts =
+            n_eval
+                .checked_mul(n_points_per_eval)
+                .ok_or_else(|| SbiError::InvalidConfig {
+                    detail: "n_eval * n_points_per_eval overflow".to_owned(),
+                })?;
+        let out_of_support = self.check_no_support_saturation(eval_theta, total_pts)?;
+        let d = self.param_dim;
+        let mut lps = Vec::with_capacity(total_pts);
+        for obs_idx in 0..n_eval {
+            let y_i = &eval_y[obs_idx * self.obs_dim..(obs_idx + 1) * self.obs_dim];
+            for pt_idx in 0..n_points_per_eval {
+                let off = (obs_idx * n_points_per_eval + pt_idx) * d;
+                let th = &eval_theta[off..off + d];
+                lps.push(self.log_prob_theta_checked_f64(th, y_i)?);
+            }
+        }
+        Ok((lps, out_of_support))
+    }
+
     /// Human-readable flow family label (`"GmmRqs"`, `"GmmRqsEnsemble"`, or `"DualCouplingEnsemble"`).
     #[must_use]
     pub const fn flow_kind_label(&self) -> &'static str {
@@ -3492,8 +3683,6 @@ impl ExportedDensePosterior {
 
 #[cfg(test)]
 mod tests {
-    use numenomics_core::rng::PhaseDomain;
-
     use super::*;
 
     fn zero_linear(in_dim: usize, out_dim: usize) -> CpuLinearSnapshot {

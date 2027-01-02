@@ -170,22 +170,27 @@ def verify_artifact(
 
 
 class Prism:
-    """Verified pure-Rust `.numsbi/v1` Prism amortized posterior artifact."""
+    """Verified pure-Rust `.numsbi/v1` Prism or dense `GraphIr` amortized posterior artifact."""
 
     def __init__(self, artifact_json: str, *, _verified: bool = False) -> None:
         self._artifact_json = artifact_json
         if not _verified:
             receipt = verify_artifact(artifact_json, raise_on_reject=True)
-            if receipt.get("payload_kind") != "Prism":
+            if receipt.get("payload_kind") not in ("Prism", "GraphIr"):
                 raise ValueError(
-                    f"NUMSBI_UNSUPPORTED_PAYLOAD: Prism requires payload_kind == 'Prism', "
+                    f"NUMSBI_UNSUPPORTED_PAYLOAD: Prism requires payload_kind in ('Prism', 'GraphIr'), "
                     f"got {receipt.get('payload_kind')!r}"
                 )
         self._doc: dict[str, Any] = json.loads(artifact_json)
-        if "Prism" not in self._doc.get("payload", {}):
+        payload = self._doc.get("payload", {})
+        if not isinstance(payload, dict) or ("Prism" not in payload and "GraphIr" not in payload):
             raise ValueError(
-                "NUMSBI_UNSUPPORTED_PAYLOAD: Prism requires a `Prism` payload"
+                "NUMSBI_UNSUPPORTED_PAYLOAD: Prism requires a `Prism` or dense `GraphIr` payload"
             )
+        if "GraphIr" in payload:
+            # Eagerly decode & validate dense GraphIr runtime snapshot so unsupported/tampered
+            # GraphIr payloads fail closed at load time (matching FFI/WASM/R).
+            self.diagnose()
 
     @property
     def provenance(self) -> dict[str, Any]:
@@ -350,7 +355,9 @@ class Prism:
         res["log_qs"] = (
             np.asarray(res["log_qs"], dtype=np.float64) if res.get("log_qs") is not None else None
         )
-        res["ood_score"] = _decode_ext_f64(res["ood_score"])
+        res["ood_score"] = (
+            _decode_ext_f64(res["ood_score"]) if res.get("ood_score") is not None else None
+        )
         return res
 
     def prior_shift_resample(
@@ -416,7 +423,9 @@ class Prism:
         res["ess"] = _decode_ext_f64(res["ess"])
         if res.get("psis_k_hat") is not None:
             res["psis_k_hat"] = _decode_ext_f64(res["psis_k_hat"])
-        res["ood_score"] = _decode_ext_f64(res["ood_score"])
+        res["ood_score"] = (
+            _decode_ext_f64(res["ood_score"]) if res.get("ood_score") is not None else None
+        )
         return res
 
     def log_prob(self, y_obs: Any, theta: Any) -> dict[str, Any]:
@@ -453,8 +462,14 @@ class Prism:
         res["log_probs"] = np.array(
             [_decode_ext_f64(v) for v in res["log_probs"]], dtype=np.float64
         )
-        res["in_conformal_hpd"] = np.asarray(res["in_conformal_hpd"], dtype=bool)
-        res["ood_score"] = _decode_ext_f64(res["ood_score"])
+        res["in_conformal_hpd"] = (
+            np.asarray(res["in_conformal_hpd"], dtype=bool)
+            if res.get("in_conformal_hpd") is not None
+            else None
+        )
+        res["ood_score"] = (
+            _decode_ext_f64(res["ood_score"]) if res.get("ood_score") is not None else None
+        )
         return res
 
     def diagnose(self, y_obs: Any | None = None) -> dict[str, Any]:
@@ -474,18 +489,26 @@ class Prism:
                     obs_path.write_text(obs_json, encoding="utf-8")
                     cli_args += ["--obs", str(obs_path)]
                 res = _run_sbi_cli(cli_args)
-        res["stacked_selection_nll"] = _decode_ext_f64(res["stacked_selection_nll"])
-        for key in (
-            "conformal_alpha",
-            "conformal_hpd_threshold",
-            "cal_mean_log_prob",
-            "cal_energy_score",
-            "ood_median_dist",
-            "ood_q95_threshold",
-        ):
-            res["calibration"][key] = _decode_ext_f64(res["calibration"][key])
-        if res.get("observation") is not None:
-            res["observation"]["ood_score"] = _decode_ext_f64(res["observation"]["ood_score"])
+        if res.get("stacked_selection_nll") is not None:
+            res["stacked_selection_nll"] = _decode_ext_f64(res["stacked_selection_nll"])
+        if isinstance(res.get("calibration"), dict):
+            for key in (
+                "conformal_alpha",
+                "conformal_hpd_threshold",
+                "cal_mean_log_prob",
+                "cal_energy_score",
+                "ood_median_dist",
+                "ood_q95_threshold",
+            ):
+                if res["calibration"].get(key) is not None:
+                    res["calibration"][key] = _decode_ext_f64(res["calibration"][key])
+        if isinstance(res.get("observation"), dict):
+            if res["observation"].get("ood_score") is not None:
+                res["observation"]["ood_score"] = _decode_ext_f64(res["observation"]["ood_score"])
+            if res["observation"].get("stage0_log_det_whiten") is not None:
+                res["observation"]["stage0_log_det_whiten"] = _decode_ext_f64(
+                    res["observation"]["stage0_log_det_whiten"]
+                )
         return res
 
 

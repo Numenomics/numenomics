@@ -180,8 +180,8 @@ end
 """
     sbi_load(artifact_json::AbstractString) -> NumenomicsPrismHandle
 
-Load and contract-verify a `.numsbi/v1` `Prism` artifact into a [`NumenomicsPrismHandle`].
-Fails closed on contract violations and non-`Prism` (`GraphIr`) payloads.
+Load and contract-verify a `.numsbi/v1` `Prism` or dense `GraphIr` artifact into a
+[`NumenomicsPrismHandle`]. Fails closed on contract violations and unsupported/malformed payloads.
 """
 function sbi_load(artifact_json::AbstractString)::NumenomicsPrismHandle
     s = String(artifact_json)

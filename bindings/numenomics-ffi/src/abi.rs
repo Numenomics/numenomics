@@ -6,7 +6,10 @@ use std::mem::size_of;
 
 use numenomics_core::oracle::OracleError;
 use numenomics_core::plan::PlanValidationError;
-use numenomics_engine::prism::{ArtifactCapability, NumsbiProvenanceV1, PrismArtifact};
+use numenomics_engine::prism::{
+    ArtifactCapability, ExportedDensePosterior, NumsbiProvenanceV1, PrismArtifact,
+    TypedGraphIrArtifact,
+};
 use numenomics_engine::sbi::SbiError;
 
 // ============================================================================
@@ -318,15 +321,26 @@ pub(crate) const fn sbi_error_code(err: &SbiError) -> c_int {
     }
 }
 
-/// Opaque frozen Rust [`PrismArtifact`] amortized posterior handle.
+/// Runtime payload held inside an opaque [`NumenomicsPrismModel`] handle.
+#[derive(Debug)]
+pub(crate) enum LoadedPrismBackend {
+    Prism(Box<PrismArtifact>),
+    GraphIr {
+        ir: TypedGraphIrArtifact,
+        posterior: Box<ExportedDensePosterior>,
+    },
+}
+
+/// Opaque frozen Rust amortized posterior handle (`Prism` or dense `GraphIr`).
 ///
-/// Created by [`crate::numenomics_prism_fit_dense`], [`crate::numenomics_prism_fit_sets`], or
-/// [`crate::numenomics_prism_from_json`], queried repeatedly via `numenomics_prism_sample_*` /
-/// `numenomics_prism_log_prob_*`, serialized via [`crate::numenomics_prism_to_json`], and released
+/// Created by [`crate::numenomics_prism_fit_dense`], [`crate::numenomics_prism_fit_sets`],
+/// [`crate::numenomics_prism_from_json`], or [`crate::numenomics_prism_from_numsbi_json`], queried
+/// repeatedly via `numenomics_prism_sample_*` / `numenomics_prism_log_prob_*`, serialized via
+/// [`crate::numenomics_prism_to_json`] / [`crate::numenomics_prism_to_numsbi_json`], and released
 /// via [`crate::numenomics_prism_free`].
 #[derive(Debug)]
 pub struct NumenomicsPrismModel {
-    pub(crate) artifact: PrismArtifact,
+    pub(crate) backend: LoadedPrismBackend,
     pub(crate) capability: ArtifactCapability,
     pub(crate) provenance: Option<NumsbiProvenanceV1>,
 }

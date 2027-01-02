@@ -7,12 +7,12 @@ use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_core::stats::quantile_sorted;
 use numenomics_sbi::SbiError;
 use numenomics_sbi::prism::{
-    ArtifactCapability, ArtifactPayloadV1, EscalationInputs, GpuArchTier, GradParityReceipt,
-    ModelComparisonConfig, ModelComparisonVerdict, NUMSBI_SCHEMA_V1, NumsbiArtifactV1,
-    NumsbiProvenanceV1, ObservationSchema, ParamSupport, ParityEvidence, Prism, PrismArtifact,
-    PrismConfig, PrismModelComparison, SbiEscalationPolicyV1, SbiNonFmPolicyV1, TrainBackendKind,
-    TrainPrecisionMode, decide_escalation_route, prior_shift_resample_from_log_ratios,
-    verify_escalation_policy, verify_non_fm_policy,
+    ArtifactCapability, ArtifactPayloadV1, EscalationInputs, ExportedDensePosterior, GpuArchTier,
+    GradParityReceipt, ModelComparisonConfig, ModelComparisonVerdict, NUMSBI_SCHEMA_V1,
+    NumsbiArtifactV1, NumsbiProvenanceV1, ObservationSchema, ParamSupport, ParityEvidence, Prism,
+    PrismArtifact, PrismConfig, PrismModelComparison, SbiEscalationPolicyV1, SbiNonFmPolicyV1,
+    TrainBackendKind, TrainPrecisionMode, TypedGraphIrArtifact, decide_escalation_route,
+    prior_shift_resample_from_log_ratios, verify_escalation_policy, verify_non_fm_policy,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -267,13 +267,38 @@ fn parse_verified_artifact(artifact_json: &str) -> Result<NumsbiArtifactV1, Stri
     Ok(artifact)
 }
 
-fn extract_prism(artifact: &NumsbiArtifactV1) -> Result<&PrismArtifact, String> {
+enum LoadedPosterior<'a> {
+    Prism(&'a PrismArtifact),
+    GraphIr {
+        ir: &'a TypedGraphIrArtifact,
+        posterior: Box<ExportedDensePosterior>,
+    },
+}
+
+fn extract_loaded_posterior(artifact: &NumsbiArtifactV1) -> Result<LoadedPosterior<'_>, String> {
     match &artifact.payload {
-        ArtifactPayloadV1::Prism(p) => Ok(p),
-        ArtifactPayloadV1::GraphIr(_) => Err(
-            "artifact payload is `GraphIr`; pure-Rust CPU inference currently requires a `Prism` payload"
-                .to_owned(),
-        ),
+        ArtifactPayloadV1::Prism(p) => Ok(LoadedPosterior::Prism(p)),
+        ArtifactPayloadV1::GraphIr(ir) => {
+            let posterior: ExportedDensePosterior =
+                serde_json::from_str(&ir.config_json).map_err(|e| {
+                    format!(
+                        "NUMSBI_UNSUPPORTED_PAYLOAD: failed to decode dense GraphIr snapshot from `config_json`: {e}"
+                    )
+                })?;
+            if posterior.param_dim != ir.param_dim {
+                return Err(format!(
+                    "NUMSBI_UNSUPPORTED_PAYLOAD: GraphIr config param_dim {} does not match header param_dim {}",
+                    posterior.param_dim, ir.param_dim
+                ));
+            }
+            posterior
+                .validate()
+                .map_err(|e| format!("invalid GraphIr posterior snapshot: {e}"))?;
+            Ok(LoadedPosterior::GraphIr {
+                ir,
+                posterior: Box::new(posterior),
+            })
+        }
     }
 }
 
@@ -567,27 +592,62 @@ pub(crate) fn sbi_sample_json(
             return Err("`draws` must be >= 1".to_owned());
         }
         let artifact = parse_verified_artifact(artifact_json)?;
-        let prism = extract_prism(&artifact)?;
+        let loaded = extract_loaded_posterior(&artifact)?;
         let capability = artifact.provenance.capability;
-        let obs = parse_obs(obs_json, prism.schema())?;
-        let cond = condition_prism(prism, &obs)?;
-        let mut rng = Substream::new(seed, PhaseDomain::Production, 0x5342_4901, 0);
-        let (samples, log_qs) = cond
-            .sample(draws, &mut rng)
-            .map_err(|e| format!("Prism sampling failed: {e}"))?;
-        let opt_log_qs = (capability == ArtifactCapability::NormalizedPosterior).then_some(log_qs);
-        let summary = summarize_draws(&samples, prism.dim());
-        let doc = json!({
-            "ok": true,
-            "capability": capability,
-            "n_draws": samples.len(),
-            "param_dim": prism.dim(),
-            "ood_score": json_ext_f64(cond.ood_score()),
-            "is_ood": cond.is_ood(),
-            "summary": summary,
-            "draws": samples,
-            "log_qs": opt_log_qs,
-        });
+        let doc = match loaded {
+            LoadedPosterior::Prism(prism) => {
+                let obs = parse_obs(obs_json, prism.schema())?;
+                let cond = condition_prism(prism, &obs)?;
+                let mut rng = Substream::new(seed, PhaseDomain::Production, 0x5342_4901, 0);
+                let (samples, log_qs) = cond
+                    .sample(draws, &mut rng)
+                    .map_err(|e| format!("Prism sampling failed: {e}"))?;
+                let opt_log_qs =
+                    (capability == ArtifactCapability::NormalizedPosterior).then_some(log_qs);
+                let summary = summarize_draws(&samples, prism.dim());
+                json!({
+                    "ok": true,
+                    "payload_kind": "Prism",
+                    "capability": capability,
+                    "n_draws": samples.len(),
+                    "param_dim": prism.dim(),
+                    "ood_score": json_ext_f64(cond.ood_score()),
+                    "is_ood": cond.is_ood(),
+                    "summary": summary,
+                    "draws": samples,
+                    "log_qs": opt_log_qs,
+                })
+            }
+            LoadedPosterior::GraphIr { posterior, .. } => {
+                let schema = ObservationSchema::DenseVector {
+                    dim: posterior.obs_dim,
+                };
+                let ParsedObs::Dense(y_vec) = parse_obs(obs_json, &schema)? else {
+                    unreachable!("dense schema always yields ParsedObs::Dense");
+                };
+                let compute_lq = capability == ArtifactCapability::NormalizedPosterior;
+                let (flat_samples, lqs) = posterior
+                    .sample_dense_batch_f64(&y_vec, 1, draws, seed, compute_lq)
+                    .map_err(|e| format!("GraphIr sampling failed: {e}"))?;
+                let d = posterior.param_dim;
+                let samples: Vec<Vec<f64>> =
+                    flat_samples.chunks_exact(d).map(<[f64]>::to_vec).collect();
+                let opt_log_qs = compute_lq.then_some(lqs);
+                let summary = summarize_draws(&samples, d);
+                json!({
+                    "ok": true,
+                    "payload_kind": "GraphIr",
+                    "capability": capability,
+                    "n_draws": samples.len(),
+                    "param_dim": d,
+                    "ood_score": Value::Null,
+                    "is_ood": Value::Null,
+                    "summary": summary,
+                    "draws": samples,
+                    "log_qs": opt_log_qs,
+                })
+            }
+        };
         serde_json::to_string(&doc).map_err(|e| e.to_string())
     };
     run().map_err(PyValueError::new_err)
@@ -609,24 +669,47 @@ pub(crate) fn sbi_prior_shift_json(
             return Err("`draws` must be >= 1".to_owned());
         }
         let artifact = parse_verified_artifact(artifact_json)?;
-        let prism = extract_prism(&artifact)?;
+        let loaded = extract_loaded_posterior(&artifact)?;
         if artifact.provenance.capability != ArtifactCapability::NormalizedPosterior {
             return Err(
                 "NUMSBI_CAPABILITY_VIOLATION: prior-shift resampling requires NormalizedPosterior; PosteriorSampler cannot run importance-weighted prior shift"
                     .to_owned(),
             );
         }
-        let obs = parse_obs(obs_json, prism.schema())?;
-        let cond = condition_prism(prism, &obs)?;
+        let (d, payload_kind, ood_score_val, is_ood_val) = match loaded {
+            LoadedPosterior::Prism(prism) => {
+                let obs = parse_obs(obs_json, prism.schema())?;
+                let cond = condition_prism(prism, &obs)?;
+                (
+                    prism.dim(),
+                    "Prism",
+                    json_ext_f64(cond.ood_score()),
+                    json!(cond.is_ood()),
+                )
+            }
+            LoadedPosterior::GraphIr { posterior, .. } => {
+                let schema = ObservationSchema::DenseVector {
+                    dim: posterior.obs_dim,
+                };
+                let ParsedObs::Dense(y_vec) = parse_obs(obs_json, &schema)? else {
+                    unreachable!("dense schema always yields ParsedObs::Dense");
+                };
+                let x = posterior.scaler.transform_row(&y_vec);
+                posterior
+                    .stage0
+                    .log_det_whiten_for_obs(&x)
+                    .map_err(|e| format!("GraphIr stage0 conditioning failed: {e}"))?;
+                (posterior.param_dim, "GraphIr", Value::Null, Value::Null)
+            }
+        };
         let cand_val: Value = serde_json::from_str(candidates_json)
             .map_err(|e| format!("invalid candidates JSON: {e}"))?;
         let lr_val: Value = serde_json::from_str(log_ratios_json)
             .map_err(|e| format!("invalid log_ratios JSON: {e}"))?;
         let (flat_cands, n_cands, d_cands) = parse_matrix_2d(&cand_val, "candidates")?;
-        if d_cands != prism.dim() {
+        if d_cands != d {
             return Err(format!(
-                "prior-shift candidate width {d_cands} does not match artifact dim {}",
-                prism.dim()
+                "prior-shift candidate width {d_cands} does not match artifact dim {d}"
             ));
         }
         let lr_arr = lr_val
@@ -653,7 +736,7 @@ pub(crate) fn sbi_prior_shift_json(
             &flat_cands,
             &log_ratios,
             n_cands,
-            prism.dim(),
+            d,
             draws,
             &mut rng,
         )
@@ -668,9 +751,10 @@ pub(crate) fn sbi_prior_shift_json(
             Some(k) if k.is_finite() => k > k_thresh,
             _ => true,
         };
-        let summary = summarize_draws(&shifted.draws, prism.dim());
+        let summary = summarize_draws(&shifted.draws, d);
         let doc = json!({
             "ok": true,
+            "payload_kind": payload_kind,
             "method_tier": "weighted_is_with_diagnostics",
             "n_candidates": n_cands,
             "n_draws": shifted.draws.len(),
@@ -678,8 +762,8 @@ pub(crate) fn sbi_prior_shift_json(
             "psis_k_hat": shifted.psis_k_hat.map(json_ext_f64),
             "k_hat_threshold": k_thresh,
             "escalate_or_retrain": escalate_or_retrain,
-            "ood_score": json_ext_f64(cond.ood_score()),
-            "is_ood": cond.is_ood(),
+            "ood_score": ood_score_val,
+            "is_ood": is_ood_val,
             "summary": summary,
             "draws": shifted.draws,
         });
@@ -697,15 +781,13 @@ pub(crate) fn sbi_log_prob_json(
 ) -> PyResult<String> {
     let run = || -> Result<String, String> {
         let artifact = parse_verified_artifact(artifact_json)?;
-        let prism = extract_prism(&artifact)?;
+        let loaded = extract_loaded_posterior(&artifact)?;
         if artifact.provenance.capability != ArtifactCapability::NormalizedPosterior {
             return Err(
                 "NUMSBI_CAPABILITY_VIOLATION: artifact capability is PosteriorSampler; normalized `log_prob` requires NormalizedPosterior"
                     .to_owned(),
             );
         }
-        let obs = parse_obs(obs_json, prism.schema())?;
-        let cond = condition_prism(prism, &obs)?;
         let theta_val: Value =
             serde_json::from_str(theta_json).map_err(|e| format!("invalid theta JSON: {e}"))?;
         let inner = theta_val.get("theta").unwrap_or(&theta_val);
@@ -715,7 +797,10 @@ pub(crate) fn sbi_log_prob_json(
         if arr.is_empty() {
             return Err("`theta` array must be non-empty".to_owned());
         }
-        let d = prism.dim();
+        let d = match &loaded {
+            LoadedPosterior::Prism(prism) => prism.dim(),
+            LoadedPosterior::GraphIr { posterior, .. } => posterior.param_dim,
+        };
         let (flat_thetas, n_q) = if arr[0].is_array() {
             let (flat, n, ncols) = parse_matrix_2d(inner, "theta")?;
             if ncols != d {
@@ -738,55 +823,85 @@ pub(crate) fn sbi_log_prob_json(
             (flat, 1)
         };
 
-        let mut u_tmp = vec![0.0_f64; d];
-        let mut saturation_count = 0_usize;
-        let mut out_of_support_count = 0_usize;
-        for i in 0..n_q {
-            let th = &flat_thetas[i * d..(i + 1) * d];
-            if prism.support().is_in_strict_support(th) {
-                let (lj, sat) = prism
-                    .support()
-                    .theta_to_u_checked(th, &mut u_tmp)
-                    .map_err(|e| format!("support transform failed at query {i}: {e}"))?;
-                if sat || !lj.is_finite() {
-                    saturation_count += 1;
+        let doc = match loaded {
+            LoadedPosterior::Prism(prism) => {
+                let obs = parse_obs(obs_json, prism.schema())?;
+                let cond = condition_prism(prism, &obs)?;
+                let mut u_tmp = vec![0.0_f64; d];
+                let mut saturation_count = 0_usize;
+                let mut out_of_support_count = 0_usize;
+                for i in 0..n_q {
+                    let th = &flat_thetas[i * d..(i + 1) * d];
+                    if prism.support().is_in_strict_support(th) {
+                        let (lj, sat) = prism
+                            .support()
+                            .theta_to_u_checked(th, &mut u_tmp)
+                            .map_err(|e| format!("support transform failed at query {i}: {e}"))?;
+                        if sat || !lj.is_finite() {
+                            saturation_count += 1;
+                        }
+                    } else {
+                        out_of_support_count += 1;
+                    }
                 }
-            } else {
-                out_of_support_count += 1;
+                if saturation_count > 0 {
+                    return Err(format!(
+                        "NUMSBI_SUPPORT_SATURATION: {saturation_count}/{n_q} in-support query point(s) saturated the parameter support chart boundary"
+                    ));
+                }
+                let lps = cond
+                    .log_prob_batch(&flat_thetas, n_q)
+                    .map_err(|e| format!("log_prob_batch failed: {e}"))?;
+                let mut in_hpd = Vec::with_capacity(n_q);
+                for (i, &lp) in lps.iter().enumerate() {
+                    let th = &flat_thetas[i * d..(i + 1) * d];
+                    if !prism.support().is_in_strict_support(th) || !lp.is_finite() {
+                        in_hpd.push(false);
+                    } else {
+                        in_hpd.push(cond.in_conformal_hpd_set(th).map_err(|e| {
+                            format!("conformal HPD check failed at query {i}: {e}")
+                        })?);
+                    }
+                }
+                let lp_json: Vec<Value> = lps.iter().map(|&v| json_ext_f64(v)).collect();
+                json!({
+                    "ok": true,
+                    "payload_kind": "Prism",
+                    "capability": "NormalizedPosterior",
+                    "n_queries": n_q,
+                    "saturation_count": saturation_count,
+                    "out_of_support_count": out_of_support_count,
+                    "log_probs": lp_json,
+                    "in_conformal_hpd": in_hpd,
+                    "ood_score": json_ext_f64(cond.ood_score()),
+                    "is_ood": cond.is_ood(),
+                })
             }
-        }
-        if saturation_count > 0 {
-            return Err(format!(
-                "NUMSBI_SUPPORT_SATURATION: {saturation_count}/{n_q} in-support query point(s) saturated the parameter support chart boundary"
-            ));
-        }
-        let lps = cond
-            .log_prob_batch(&flat_thetas, n_q)
-            .map_err(|e| format!("log_prob_batch failed: {e}"))?;
-        let mut in_hpd = Vec::with_capacity(n_q);
-        for (i, &lp) in lps.iter().enumerate() {
-            let th = &flat_thetas[i * d..(i + 1) * d];
-            if !prism.support().is_in_strict_support(th) || !lp.is_finite() {
-                in_hpd.push(false);
-            } else {
-                in_hpd.push(
-                    cond.in_conformal_hpd_set(th)
-                        .map_err(|e| format!("conformal HPD check failed at query {i}: {e}"))?,
-                );
+            LoadedPosterior::GraphIr { posterior, .. } => {
+                let schema = ObservationSchema::DenseVector {
+                    dim: posterior.obs_dim,
+                };
+                let ParsedObs::Dense(y_vec) = parse_obs(obs_json, &schema)? else {
+                    unreachable!("dense schema always yields ParsedObs::Dense");
+                };
+                let (lps, out_of_support_count) = posterior
+                    .log_prob_dense_batch_f64(&y_vec, 1, &flat_thetas, n_q)
+                    .map_err(|e| format!("GraphIr log_prob failed: {e}"))?;
+                let lp_json: Vec<Value> = lps.iter().map(|&v| json_ext_f64(v)).collect();
+                json!({
+                    "ok": true,
+                    "payload_kind": "GraphIr",
+                    "capability": "NormalizedPosterior",
+                    "n_queries": n_q,
+                    "saturation_count": 0,
+                    "out_of_support_count": out_of_support_count,
+                    "log_probs": lp_json,
+                    "in_conformal_hpd": Value::Null,
+                    "ood_score": Value::Null,
+                    "is_ood": Value::Null,
+                })
             }
-        }
-        let lp_json: Vec<Value> = lps.iter().map(|&v| json_ext_f64(v)).collect();
-        let doc = json!({
-            "ok": true,
-            "capability": "NormalizedPosterior",
-            "n_queries": n_q,
-            "saturation_count": saturation_count,
-            "out_of_support_count": out_of_support_count,
-            "log_probs": lp_json,
-            "in_conformal_hpd": in_hpd,
-            "ood_score": json_ext_f64(cond.ood_score()),
-            "is_ood": cond.is_ood(),
-        });
+        };
         serde_json::to_string(&doc).map_err(|e| e.to_string())
     };
     run().map_err(PyValueError::new_err)
@@ -997,48 +1112,93 @@ pub(crate) fn sbi_compare_json(
 pub(crate) fn sbi_diagnose_json(artifact_json: &str, obs_json: Option<&str>) -> PyResult<String> {
     let run = || -> Result<String, String> {
         let artifact = parse_verified_artifact(artifact_json)?;
-        let prism = extract_prism(&artifact)?;
+        let loaded = extract_loaded_posterior(&artifact)?;
         let p = &artifact.provenance;
-        let s = prism.summary();
-        let cal = &s.calibration;
-        let obs_ood = if let Some(oj) = obs_json {
-            let obs = parse_obs(oj, prism.schema())?;
-            let cond = condition_prism(prism, &obs)?;
-            Some((cond.ood_score(), cond.is_ood()))
-        } else {
-            None
+        let doc = match loaded {
+            LoadedPosterior::Prism(prism) => {
+                let s = prism.summary();
+                let cal = &s.calibration;
+                let obs_ood = if let Some(oj) = obs_json {
+                    let obs = parse_obs(oj, prism.schema())?;
+                    let cond = condition_prism(prism, &obs)?;
+                    Some((cond.ood_score(), cond.is_ood()))
+                } else {
+                    None
+                };
+                json!({
+                    "ok": true,
+                    "payload_kind": "Prism",
+                    "schema": p.schema,
+                    "artifact_id": p.artifact_id,
+                    "model_id": p.model_id,
+                    "capability": p.capability,
+                    "backend": p.backend,
+                    "arch": p.arch,
+                    "precision": p.precision,
+                    "param_dim": s.d_theta,
+                    "summary_dim": s.summary_dim,
+                    "n_total": s.n_total,
+                    "n_train": s.n_train,
+                    "n_selection": s.n_selection,
+                    "n_calibration": s.n_calibration,
+                    "active_members": s.active_members,
+                    "member_weights": s.member_weights,
+                    "stacked_selection_nll": json_ext_f64(s.stacked_selection_nll),
+                    "calibration": {
+                        "conformal_alpha": json_ext_f64(cal.conformal_alpha),
+                        "conformal_hpd_threshold": json_ext_f64(cal.conformal_hpd_threshold),
+                        "cal_mean_log_prob": json_ext_f64(cal.cal_mean_log_prob),
+                        "cal_energy_score": json_ext_f64(cal.cal_energy_score),
+                        "ood_median_dist": json_ext_f64(cal.ood_median_dist),
+                        "ood_q95_threshold": json_ext_f64(cal.ood_q95_threshold),
+                    },
+                    "observation": obs_ood.map(|(score, flag)| json!({
+                        "ood_score": json_ext_f64(score),
+                        "is_ood": flag,
+                    })),
+                })
+            }
+            LoadedPosterior::GraphIr { ir, posterior } => {
+                let stage0_ld = if let Some(oj) = obs_json {
+                    let schema = ObservationSchema::DenseVector {
+                        dim: posterior.obs_dim,
+                    };
+                    let ParsedObs::Dense(y_vec) = parse_obs(oj, &schema)? else {
+                        unreachable!("dense schema always yields ParsedObs::Dense");
+                    };
+                    let x = posterior.scaler.transform_row(&y_vec);
+                    let ld = posterior
+                        .stage0
+                        .log_det_whiten_for_obs(&x)
+                        .map_err(|e| format!("GraphIr stage0 conditioning failed: {e}"))?;
+                    Some(ld)
+                } else {
+                    None
+                };
+                json!({
+                    "ok": true,
+                    "payload_kind": "GraphIr",
+                    "schema": p.schema,
+                    "artifact_id": p.artifact_id,
+                    "model_id": p.model_id,
+                    "capability": p.capability,
+                    "backend": p.backend,
+                    "arch": p.arch,
+                    "precision": p.precision,
+                    "topology": ir.topology,
+                    "flow_kind": posterior.flow_kind_label(),
+                    "param_dim": posterior.param_dim,
+                    "obs_dim": posterior.obs_dim,
+                    "n_members": posterior.n_members(),
+                    "stack_weights": posterior.stack_weights().into_iter().map(json_ext_f64).collect::<Vec<_>>(),
+                    "n_tensors": ir.tensors.len(),
+                    "calibration": Value::Null,
+                    "observation": stage0_ld.map(|ld| json!({
+                        "stage0_log_det_whiten": json_ext_f64(ld),
+                    })),
+                })
+            }
         };
-        let doc = json!({
-            "ok": true,
-            "schema": p.schema,
-            "artifact_id": p.artifact_id,
-            "model_id": p.model_id,
-            "capability": p.capability,
-            "backend": p.backend,
-            "arch": p.arch,
-            "precision": p.precision,
-            "param_dim": s.d_theta,
-            "summary_dim": s.summary_dim,
-            "n_total": s.n_total,
-            "n_train": s.n_train,
-            "n_selection": s.n_selection,
-            "n_calibration": s.n_calibration,
-            "active_members": s.active_members,
-            "member_weights": s.member_weights,
-            "stacked_selection_nll": json_ext_f64(s.stacked_selection_nll),
-            "calibration": {
-                "conformal_alpha": json_ext_f64(cal.conformal_alpha),
-                "conformal_hpd_threshold": json_ext_f64(cal.conformal_hpd_threshold),
-                "cal_mean_log_prob": json_ext_f64(cal.cal_mean_log_prob),
-                "cal_energy_score": json_ext_f64(cal.cal_energy_score),
-                "ood_median_dist": json_ext_f64(cal.ood_median_dist),
-                "ood_q95_threshold": json_ext_f64(cal.ood_q95_threshold),
-            },
-            "observation": obs_ood.map(|(score, flag)| json!({
-                "ood_score": json_ext_f64(score),
-                "is_ood": flag,
-            })),
-        });
         serde_json::to_string(&doc).map_err(|e| e.to_string())
     };
     run().map_err(PyValueError::new_err)
