@@ -205,14 +205,15 @@ end
             "support_charts_fitted_in_f64" => true,
             "calibration_computed_in_f64" => true,
             "parity_evidence" => Dict(
-                "kind" => "LogDensity",
-                "n_probe" => 64,
-                "n_nonfinite" => 0,
-                "median_nats" => 1e-4,
-                "p90_nats" => 2e-4,
-                "max_nats" => 4e-4,
-                "cpu32_median_nats" => 1e-4,
-                "cpu32_p90_nats" => 2e-4,
+                "LogDensity" => Dict(
+                    "n_probe" => 64,
+                    "n_nonfinite" => 0,
+                    "median_nats" => 1e-4,
+                    "p90_nats" => 2e-4,
+                    "max_nats" => 4e-4,
+                    "cpu32_median_nats" => 1e-4,
+                    "cpu32_p90_nats" => 2e-4,
+                ),
             ),
             "grad_receipt" => Dict(
                 "driver_build_id" => "burn-0.22.1-wgpu",
@@ -223,18 +224,19 @@ end
             ),
         ),
         "payload" => Dict(
-            "kind" => "GraphIr",
-            "topology" => "GmmCouplingFlow",
-            "param_dim" => 2,
-            "causal_edges" => Any[],
-            "coupling_visits" => [
-                Dict("mask" => [false, true], "edges" => [[0, 1]]),
-                Dict("mask" => [true, false], "edges" => [[1, 0]]),
-            ],
-            "required_inversion_depth" => 2,
-            "inversion_depth_executed" => 2,
-            "config_json" => JSON3.write(cfg),
-            "tensors" => [Dict("name" => "ensemble.stack_weights", "shape" => [1], "data" => [1.0])],
+            "GraphIr" => Dict(
+                "topology" => "GmmCouplingFlow",
+                "param_dim" => 2,
+                "causal_edges" => Any[],
+                "coupling_visits" => [
+                    Dict("mask" => [false, true], "edges" => [[0, 1]]),
+                    Dict("mask" => [true, false], "edges" => [[1, 0]]),
+                ],
+                "required_inversion_depth" => 2,
+                "inversion_depth_executed" => 2,
+                "config_json" => JSON3.write(cfg),
+                "tensors" => [Dict("name" => "ensemble.stack_weights", "shape" => [1], "data" => [1.0])],
+            ),
         ),
     )
     art_json = JSON3.write(art)

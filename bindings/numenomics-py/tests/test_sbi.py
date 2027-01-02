@@ -427,21 +427,23 @@ class TestNumenomicsSbiPolicyAndEscalation(unittest.TestCase):
         def make_graph_ir(capability: str) -> str:
             parity = (
                 {
-                    "kind": "LogDensity",
-                    "n_probe": 64,
-                    "n_nonfinite": 0,
-                    "median_nats": 1e-4,
-                    "p90_nats": 2e-4,
-                    "max_nats": 4e-4,
-                    "cpu32_median_nats": 1e-4,
-                    "cpu32_p90_nats": 2e-4,
+                    "LogDensity": {
+                        "n_probe": 64,
+                        "n_nonfinite": 0,
+                        "median_nats": 1e-4,
+                        "p90_nats": 2e-4,
+                        "max_nats": 4e-4,
+                        "cpu32_median_nats": 1e-4,
+                        "cpu32_p90_nats": 2e-4,
+                    }
                 }
                 if capability == "NormalizedPosterior"
                 else {
-                    "kind": "SampleMap",
-                    "n_probe": 64,
-                    "n_nonfinite": 0,
-                    "max_scaled_diff": 1e-3,
+                    "SampleMap": {
+                        "n_probe": 64,
+                        "n_nonfinite": 0,
+                        "max_scaled_diff": 1e-3,
+                    }
                 }
             )
             return json.dumps(
@@ -470,18 +472,19 @@ class TestNumenomicsSbiPolicyAndEscalation(unittest.TestCase):
                         },
                     },
                     "payload": {
-                        "kind": "GraphIr",
-                        "topology": "GmmCouplingFlow",
-                        "param_dim": 2,
-                        "causal_edges": [],
-                        "coupling_visits": [
-                            {"mask": [False, True], "edges": [[0, 1]]},
-                            {"mask": [True, False], "edges": [[1, 0]]},
-                        ],
-                        "required_inversion_depth": 2,
-                        "inversion_depth_executed": 2,
-                        "config_json": json.dumps(posterior_cfg),
-                        "tensors": [{"name": "ensemble.stack_weights", "shape": [1], "data": [1.0]}],
+                        "GraphIr": {
+                            "topology": "GmmCouplingFlow",
+                            "param_dim": 2,
+                            "causal_edges": [],
+                            "coupling_visits": [
+                                {"mask": [False, True], "edges": [[0, 1]]},
+                                {"mask": [True, False], "edges": [[1, 0]]},
+                            ],
+                            "required_inversion_depth": 2,
+                            "inversion_depth_executed": 2,
+                            "config_json": json.dumps(posterior_cfg),
+                            "tensors": [{"name": "ensemble.stack_weights", "shape": [1], "data": [1.0]}],
+                        }
                     },
                 }
             )
