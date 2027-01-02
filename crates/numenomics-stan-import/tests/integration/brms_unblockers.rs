@@ -16,8 +16,9 @@ use numenomics_core::dense::{matrix_inverse_row_major, qr_thin_row_major};
 use numenomics_core::special::{lgamma, normal_lccdf, student_t_lccdf};
 use numenomics_model::{Outcome, Posterior};
 use numenomics_passes::{
-    BoundData, CompileOptions, ReducedPosterior, ReducedScratch, ThinQrConfig, ThinQrRewrite,
-    compile_plan, compile_plan_for_data, eval_thin_qr_design_matrix, stan_scaled_thin_qr,
+    AblatablePass, BoundData, CompileOptions, ReducedPosterior, ReducedScratch, ThinQrConfig,
+    ThinQrRewrite, compile_plan, compile_plan_for_data, eval_thin_qr_design_matrix,
+    stan_scaled_thin_qr,
 };
 use numenomics_ref::{DataEnv, ParamEnv};
 use std::f64::consts::{LN_2, PI};
@@ -53,7 +54,26 @@ fn verify_compiled_exact_and_fd(
     expected_unconstrained_logp: impl Fn(&[f64]) -> f64,
     tol_lp: f64,
 ) {
-    let plan = compile_plan(&imported.model, CompileOptions::default())
+    verify_compiled_exact_and_fd_with_options(
+        imported,
+        bound_data,
+        q,
+        CompileOptions::default(),
+        expected_unconstrained_logp,
+        tol_lp,
+    );
+}
+
+#[track_caller]
+fn verify_compiled_exact_and_fd_with_options(
+    imported: &numenomics_stan_import::ImportedStan,
+    bound_data: &BoundData,
+    q: &[f64],
+    opts: CompileOptions,
+    expected_unconstrained_logp: impl Fn(&[f64]) -> f64,
+    tol_lp: f64,
+) {
+    let plan = compile_plan(&imported.model, opts)
         .unwrap_or_else(|e| panic!("compile_plan failed: {e}\n{}", imported.num_source));
     let post = ReducedPosterior::bind(plan, bound_data).unwrap_or_else(|e| {
         panic!(
@@ -319,8 +339,9 @@ generated quantities {
             imported.num_source
         );
 
-        // 2. CompiledDensity (`ReducedPosterior`) value + AD gradient parity against exact Stan + bijector Jacobians!
-        let plan = compile_plan(&imported.model, CompileOptions::default())
+        // 2. Uncollapsed CompiledDensity (`AblatablePass::LogQuad`) value + AD gradient parity against exact Stan + bijector Jacobians!
+        let uncollapsed_opts = CompileOptions::default().with_ablated_pass(AblatablePass::LogQuad);
+        let plan = compile_plan(&imported.model, uncollapsed_opts)
             .unwrap_or_else(|e| panic!("compile_plan failed: {e}\n{}", imported.num_source));
         let post = ReducedPosterior::bind(plan, &bound_data).unwrap_or_else(|e| {
             panic!(
@@ -373,15 +394,94 @@ generated quantities {
                 prior_only,
             ) + jac
         };
-        verify_compiled_exact_and_fd(&imported, &bound_data, &q, eval_exact_unconstrained, 1e-12);
-        let threaded_data = bound_data.with_ints("grain", vec![4]);
+        verify_compiled_exact_and_fd_with_options(
+            &imported,
+            &bound_data,
+            &q,
+            uncollapsed_opts,
+            eval_exact_unconstrained,
+            1e-12,
+        );
+        let threaded_data = bound_data.clone().with_ints("grain", vec![4]);
         for model in [&derived_width, &supplied_width] {
-            verify_compiled_exact_and_fd(
+            verify_compiled_exact_and_fd_with_options(
                 model,
                 &threaded_data,
                 &q,
+                uncollapsed_opts,
                 eval_exact_unconstrained,
                 1e-12,
+            );
+        }
+
+        // 3. Default Pass 4 collapse (`CompileOptions::default()`): eliminates `z_1` (13 -> 7)
+        // with exact Bayes-identity marginal + central FD parity for both `prior_only = 0` and `1`!
+        let collapsed_plan = compile_plan(&imported.model, CompileOptions::default())
+            .unwrap_or_else(|e| panic!("collapsed compile_plan failed: {e}"));
+        assert_eq!(
+            collapsed_plan.nc_2d_eliminations.len(),
+            1,
+            "expected Pass 4 2D non-centered Gaussian Schur collapse on brms varying slopes"
+        );
+        let collapsed_post = ReducedPosterior::bind(collapsed_plan, &bound_data)
+            .unwrap_or_else(|e| panic!("collapsed bind failed: {e}"));
+        assert_eq!(collapsed_post.layout().total_dim, 7);
+        let mut q_red = vec![0.0_f64; 7];
+        for v in &collapsed_post.layout().vars {
+            let (off, len) = idx_map[v.name.as_str()];
+            q_red[v.offset..v.offset + v.len].copy_from_slice(&q[off..off + len]);
+        }
+        let mut scratch = ReducedScratch::default();
+        let mut grad = vec![0.0_f64; 7];
+        let Outcome::Finite(marg_lp) =
+            collapsed_post.eval_value_grad(&q_red, &mut grad, &mut scratch)
+        else {
+            panic!("collapsed eval_value_grad failed");
+        };
+        let (m, g_cnt, groups) = collapsed_post
+            .conditional_nc_2d_factors(&q_red, 0)
+            .expect("conditional_nc_2d_factors");
+        assert_eq!((m, g_cnt), (2, 3));
+        // Exact Bayes identity: log p_marg(theta) + log p_cond(z_1 | theta, y) == log p_joint(theta, z_1, y)
+        let mut cond_lp = 0.0;
+        for (g, (mean, chol)) in groups.iter().enumerate() {
+            let diff = [z_1[0][g] - mean[0], z_1[1][g] - mean[1]];
+            let mut quad = 0.0;
+            let mut log_det_l = 0.0;
+            for r in 0..m {
+                log_det_l += chol[r * m + r].ln();
+                let mut v = 0.0;
+                for c in r..m {
+                    v += chol[c * m + r] * diff[c];
+                }
+                quad += v * v;
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let m_f64 = m as f64;
+            cond_lp += log_det_l - 0.5 * m_f64 * (2.0 * PI).ln() - 0.5 * quad;
+        }
+        let expected_joint = eval_exact_unconstrained(&q);
+        assert!(
+            ((marg_lp + cond_lp) - expected_joint).abs() < 1e-11 * (1.0 + expected_joint.abs()),
+            "prior_only={prior_only}: Bayes identity mismatch: marg({marg_lp:.15}) + cond({cond_lp:.15}) != joint({expected_joint:.15})"
+        );
+        let h = 1e-6;
+        for j in 0..7 {
+            let mut qp = q_red.clone();
+            let mut qm = q_red.clone();
+            qp[j] += h;
+            qm[j] -= h;
+            let Outcome::Finite(lp_p) = collapsed_post.eval_value(&qp, &mut scratch) else {
+                panic!("+h collapsed eval failed");
+            };
+            let Outcome::Finite(lp_m) = collapsed_post.eval_value(&qm, &mut scratch) else {
+                panic!("-h collapsed eval failed");
+            };
+            let fd = (lp_p - lp_m) / (2.0 * h);
+            assert!(
+                (grad[j] - fd).abs() < 1e-6 * (1.0 + fd.abs()),
+                "prior_only={prior_only}: collapsed grad[{j}]={} != fd={fd}",
+                grad[j]
             );
         }
     }

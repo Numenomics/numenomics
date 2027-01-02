@@ -894,7 +894,7 @@ impl Expr {
                 ty.shape = Shape::Vector(d.clone());
             }
             ([], Shape::Flat(..)) => return Ok(self),
-            ([], Shape::Matrix(r, c)) => {
+            ([], Shape::Matrix(r, c)) | ([r], Shape::Vector(c) | Shape::RowVector(c)) => {
                 ty.shape = Shape::Flat(r.clone(), c.clone());
                 return Ok(Self::new(Node::Flat(Box::new(self)), ty));
             }

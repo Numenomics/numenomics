@@ -337,23 +337,41 @@ pub(super) fn verify_logquad_multi_obs_block_diag(
         CertError::InvalidPostFactors,
     )?;
 
-    // 3. Prior factor matches unmodified `plate g in plate_dim { alpha[g] ~ normal(prior_mean, prior_sd) }`.
+    // 3. Prior factor matches `plate g in plate_dim { alpha[g] ~ normal(prior_mean, prior_sd) }`
+    //    with optional `Stage::Data` `| mi(prior_missing_mask)`.
     let prior = find_factor(&pre.factors, w.prior_factor_id)
         .ok_or_else(|| CertError::InvalidPriorFactor("prior factor not found".into()))?;
+    match (w.prior_missing_mask, &prior.modifier) {
+        (None, None) => {}
+        (Some(mask_expr), Some(DistModifier::Mi { is_missing })) if *is_missing == mask_expr => {
+            if expr_refs_var(pre, mask_expr, w.eliminated_var) {
+                return Err(CertError::LeakedVariableReference(w.eliminated_var));
+            }
+            if !is_strictly_data_mask(pre, mask_expr, w.plate_dim) {
+                return Err(CertError::InvalidPriorFactor(
+                    "prior_missing_mask must be strictly Stage::Data (Bool/Int, no state_vars, no foreign plate indices)"
+                        .into(),
+                ));
+            }
+        }
+        _ => {
+            return Err(CertError::InvalidPriorFactor(
+                "prior factor may carry at most a single Stage::Data `| mi(mask)` modifier".into(),
+            ));
+        }
+    }
     match &prior.kind {
         FactorKind::Dist {
             family: DistFamily::Normal,
             value,
             args,
             role: FactorRole::Latent,
-        } if prior.modifier.is_none()
-            && prior.plates == [w.plate_dim]
+        } if prior.plates == [w.plate_dim]
             && args.as_slice() == [w.prior_mean, w.prior_sd]
             && is_plate_gather(pre, *value, w.eliminated_var, w.plate_dim) => {}
         _ => {
             return Err(CertError::InvalidPriorFactor(
-                "must be unmodified Latent Normal over Gather(eliminated_var, plate_dim, PlateIndex)"
-                    .into(),
+                "must be Latent Normal over Gather(eliminated_var, plate_dim, PlateIndex)".into(),
             ));
         }
     }
@@ -372,6 +390,19 @@ pub(super) fn verify_logquad_multi_obs_block_diag(
     }
     if !is_algebraically_positive(pre, w.prior_sd) {
         return Err(CertError::UnprovedPositiveDefiniteness(w.prior_sd));
+    }
+    if w.prior_missing_mask.is_some() {
+        let has_guaranteed_obs = w.obs_factors.iter().any(|o| {
+            o.obs_index == ObsIndexSpec::DirectPlate
+                && o.missing_mask.is_none()
+                && o.slope.is_none()
+        });
+        if !has_guaranteed_obs {
+            return Err(CertError::InvalidPriorFactor(
+                "masked prior requires at least one unmasked unit-slope DirectPlate observation factor guaranteeing P_g > 0"
+                    .into(),
+            ));
+        }
     }
 
     // 4. Verify M >= 1 distinct affine-Gaussian observation factors with optional Stage::Data `| mi(mask)`.
@@ -547,6 +578,9 @@ pub(super) fn verify_logquad_multi_obs_block_diag(
     let mut expected_scope = Vec::new();
     collect_expr_vars(pre, w.prior_mean, &mut expected_scope);
     collect_expr_vars(pre, w.prior_sd, &mut expected_scope);
+    if let Some(pmask) = w.prior_missing_mask {
+        collect_expr_vars(pre, pmask, &mut expected_scope);
+    }
     for obs_w in &w.obs_factors {
         if let Some(off) = obs_w.offset {
             collect_expr_vars(post, off, &mut expected_scope);
@@ -627,6 +661,12 @@ fn verify_multi_obs_marginal_and_reconstruct_exprs(
                 return false;
             }
         }
+        if let Some(pmask) = w.prior_missing_mask {
+            if cur >= args.len() || args[cur] != pmask {
+                return false;
+            }
+            cur += 1;
+        }
         cur == args.len()
     });
     if !valid_marg {
@@ -667,6 +707,12 @@ fn verify_multi_obs_marginal_and_reconstruct_exprs(
             }
             cur += need;
         }
+        if let Some(pmask) = w.prior_missing_mask {
+            if cur >= args.len() || args[cur] != pmask {
+                return false;
+            }
+            cur += 1;
+        }
         cur == args.len()
     });
     if !valid_prec {
@@ -691,6 +737,12 @@ fn verify_multi_obs_marginal_and_reconstruct_exprs(
             if !check_obs_tuple(args, &mut cur, obs_w) {
                 return false;
             }
+        }
+        if let Some(pmask) = w.prior_missing_mask {
+            if cur >= args.len() || args[cur] != pmask {
+                return false;
+            }
+            cur += 1;
         }
         cur == args.len()
     });

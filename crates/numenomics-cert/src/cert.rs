@@ -41,6 +41,29 @@ pub const RULE_LOGQUAD_NC_BLOCK_DIAG_MV: &str = "logquad.non_centered_block_diag
 pub const THEOREM_LOGQUAD_NC_BLOCK_DIAG_MV: &str =
     "NumenomicsPPL.logQuad_nonCentered_blockDiag_mv_sound";
 
+/// Canonical rule identifier for Pass 4 2D non-centered `BlockDiag(M)` Gaussian elimination
+/// (`z: real[M, G] ~ normal(0, 1)` with uncorrelated or Cholesky-correlated group effects,
+/// fixed-effects offset, per-observation `Stage::Data` covariates, and optional `| mi(mask)`).
+pub const RULE_LOGQUAD_NC_2D_BLOCK_DIAG: &str = "logquad.non_centered_2d_block_diag_eliminate";
+
+/// Canonical Lean 4 theorem tag for 2D non-centered `BlockDiag(M)` elimination
+/// (`NumenomicsPPL.logQuad_nonCentered_blockDiag_mv_sound` lifted over `M × M` Cholesky
+/// factor `L_0`, fixed-effects residual offset, and `Stage::Data` `| mi(mask)`).
+pub const THEOREM_LOGQUAD_NC_2D_BLOCK_DIAG: &str =
+    "NumenomicsPPL.logQuad_nonCentered_blockDiag_mv_sound";
+
+/// Canonical marginal potential kernel for Pass 4 2D non-centered `BlockDiag(M)` elimination.
+pub const KERNEL_LOGQUAD_NC_2D_MARGINAL: &str = "logquad.non_centered_2d_block_diag_marginal";
+
+/// Canonical reconstruction kernel for 2D non-centered `BlockDiag(M)` conditional precision
+/// `P_g = I_M + L_0^T (X_g^T W_g X_g) L_0` (strictly SPD `>= I_M`).
+pub const KERNEL_LOGQUAD_NC_2D_COND_PREC: &str =
+    "logquad.non_centered_2d_block_diag_cond_precision";
+
+/// Canonical reconstruction kernel for 2D non-centered `BlockDiag(M)` conditional linear term
+/// `b_g = L_0^T X_g^T W_g (y_g - c_g)`.
+pub const KERNEL_LOGQUAD_NC_2D_COND_LINEAR: &str = "logquad.non_centered_2d_block_diag_cond_linear";
+
 /// Canonical rule identifier for Pass 4 1D multi-observation affine-Gaussian + `Stage::Data`
 /// `| mi(mask)` block-diagonal elimination.
 pub const RULE_LOGQUAD_MULTI_OBS_BLOCK_DIAG: &str = "logquad.multi_obs_block_diag_eliminate";
@@ -762,6 +785,115 @@ impl LogQuadNonCenteredBlockDiagMvWitness {
     }
 }
 
+/// How rows of `z: Real[feature_dim, group_dim]` map to per-group random effects
+/// `r[:, g] = L_0 z[:, g]` inside [`LogQuadNonCentered2dBlockDiagWitness`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NonCentered2dCoupling {
+    /// Diagonal / uncorrelated scaling: each term scales row `z[row_idx]` by its own `sd_expr`.
+    Uncorrelated,
+    /// Correlated Cholesky scaling `L_0 = diag(sd_var) @ chol_var` (`feature_dim × feature_dim`).
+    Correlated {
+        /// Optional scale vector `sd: Real[feature_dim]` in `state_vars` or `data_vars`.
+        sd_var: Option<VarId>,
+        /// Optional Cholesky / factor matrix `L: Real[feature_dim, feature_dim]` in `state_vars` or `data_vars`.
+        chol_var: Option<VarId>,
+    },
+}
+
+impl NonCentered2dCoupling {
+    pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        match *self {
+            Self::Uncorrelated => enc.write_tag(0),
+            Self::Correlated { sd_var, chol_var } => {
+                enc.write_tag(1);
+                encode_opt_var(enc, sd_var);
+                encode_opt_var(enc, chol_var);
+            }
+        }
+    }
+}
+
+/// One additive random-effect term inside [`LogQuadNonCentered2dBlockDiagWitness`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NonCentered2dTermWitness {
+    /// Constant 0-based feature index along `feature_dim`.
+    pub row_idx: usize,
+    /// For [`NonCentered2dCoupling::Uncorrelated`]: optional plate-free scalar scale expression
+    /// (`None` denotes `1.0`). Always `None` for [`NonCentered2dCoupling::Correlated`].
+    pub sd_expr: Option<ExprId>,
+    /// Optional per-observation `Stage::Data` covariate `Z_k: Real[obs_dim]` (`None` denotes `1.0`).
+    pub covariate_var: Option<VarId>,
+    /// When `true`, the term is subtracted (`- r_k[idx] * Z_k[i]`).
+    pub negate: bool,
+}
+
+impl NonCentered2dTermWitness {
+    pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        enc.write_u64(self.row_idx as u64);
+        encode_opt_expr(enc, self.sd_expr);
+        encode_opt_var(enc, self.covariate_var);
+        enc.write_tag(u8::from(self.negate));
+    }
+}
+
+/// Witness payload for [`THEOREM_LOGQUAD_NC_2D_BLOCK_DIAG`] (`RULE_LOGQUAD_NC_2D_BLOCK_DIAG`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogQuadNonCentered2dBlockDiagWitness {
+    /// Eliminated 2D standardized latent variable (`z: Real[feature_dim, group_dim]`).
+    pub eliminated_var: VarId,
+    /// Feature dimension `M_1` (axis 0 of `eliminated_var`).
+    pub feature_dim: DimId,
+    /// Group plate dimension `N_1` (axis 1 of `eliminated_var`).
+    pub group_dim: DimId,
+    /// Factor ID of the 2D standard-normal prior `z[m, g] ~ normal(0, 1)`.
+    pub prior_factor_id: FactorId,
+    /// Factor ID of the observed Normal likelihood.
+    pub obs_factor_id: FactorId,
+    /// Direct plate vs. hierarchical `IndexMap` indexing into `group_dim`.
+    pub obs_index: ObsIndexSpec,
+    /// Observed response data variable `Y: Real[obs_dim]`.
+    pub obs_var: VarId,
+    /// Optional fixed-effects offset expression `c_i(theta)` (`None` denotes `0.0`).
+    pub base_offset: Option<ExprId>,
+    /// Observation standard deviation expression (`sigma`, `se[i]`, etc., algebraically positive).
+    pub obs_sd: ExprId,
+    /// Optional `Stage::Data` missingness indicator expression from `DistModifier::Mi`.
+    pub missing_mask: Option<ExprId>,
+    /// Uncorrelated vs. Cholesky-correlated coupling across `feature_dim`.
+    pub coupling: NonCentered2dCoupling,
+    /// Certified additive random-effect terms (`>= 1`).
+    pub terms: Vec<NonCentered2dTermWitness>,
+    /// Dead deterministic variables depending on `eliminated_var` pruned from `post.deterministic_vars`.
+    pub pruned_det_vars: Vec<VarId>,
+    /// Replacement marginal factor ID in `post.factors`.
+    pub marginal_factor_id: FactorId,
+    /// Certified expression in `post.exprs` calling [`KERNEL_LOGQUAD_NC_2D_COND_PREC`].
+    pub reconstruct_precision: ExprId,
+    /// Certified expression in `post.exprs` calling [`KERNEL_LOGQUAD_NC_2D_COND_LINEAR`].
+    pub reconstruct_linear: ExprId,
+}
+
+impl LogQuadNonCentered2dBlockDiagWitness {
+    pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        enc.write_u32(self.eliminated_var.0);
+        enc.write_u32(self.feature_dim.0);
+        enc.write_u32(self.group_dim.0);
+        enc.write_u32(self.prior_factor_id.0);
+        enc.write_u32(self.obs_factor_id.0);
+        self.obs_index.encode_canonical(enc);
+        enc.write_u32(self.obs_var.0);
+        encode_opt_expr(enc, self.base_offset);
+        enc.write_u32(self.obs_sd.0);
+        encode_opt_expr(enc, self.missing_mask);
+        self.coupling.encode_canonical(enc);
+        enc.write_slice(&self.terms, |e, term| term.encode_canonical(e));
+        enc.write_slice(&self.pruned_det_vars, |e, v| e.write_u32(v.0));
+        enc.write_u32(self.marginal_factor_id.0);
+        enc.write_u32(self.reconstruct_precision.0);
+        enc.write_u32(self.reconstruct_linear.0);
+    }
+}
+
 /// One certified affine-Gaussian observation factor inside [`LogQuadMultiObsBlockDiagWitness`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MultiObsFactorWitness {
@@ -809,6 +941,11 @@ pub struct LogQuadMultiObsBlockDiagWitness {
     pub prior_mean: ExprId,
     /// Prior standard deviation expression `tau_g` (algebraically strictly positive).
     pub prior_sd: ExprId,
+    /// Optional `Stage::Data` missingness indicator expression on the latent prior factor
+    /// (e.g. `Yl[i] ~ normal(mu[i], sigma) | mi(prior_only != 0)`). When `Some`, at least one
+    /// observation factor must be an unmasked unit-slope `DirectPlate` factor guaranteeing
+    /// strictly positive posterior precision `W_g > 0` even when the prior is masked.
+    pub prior_missing_mask: Option<ExprId>,
     /// Certified affine-Gaussian observation factors (`>= 1` distinct factors).
     pub obs_factors: Vec<MultiObsFactorWitness>,
     /// Replacement marginal factor ID in the post-rewrite density.
@@ -826,6 +963,7 @@ impl LogQuadMultiObsBlockDiagWitness {
         enc.write_u32(self.prior_factor_id.0);
         enc.write_u32(self.prior_mean.0);
         enc.write_u32(self.prior_sd.0);
+        encode_opt_expr(enc, self.prior_missing_mask);
         enc.write_slice(&self.obs_factors, |e, f| f.encode_canonical(e));
         enc.write_u32(self.marginal_factor_id.0);
         enc.write_u32(self.reconstruct_precision.0);
@@ -1922,6 +2060,8 @@ pub enum CertWitness {
     /// Exact 1D/2D circulant-embedding spectral whitening
     /// (`NumenomicsPPL.V011CirculantSkewT.circulantWhitening_posterior_soundRewrite`).
     CirculantGp(CirculantGpWitness),
+    /// 2D non-centered `BlockDiag(M)` Gaussian elimination (`z: real[M, G] ~ normal(0, 1)`).
+    LogQuadNonCentered2dBlockDiag(LogQuadNonCentered2dBlockDiagWitness),
 }
 
 impl CertWitness {
@@ -1993,6 +2133,10 @@ impl CertWitness {
             }
             Self::CirculantGp(w) => {
                 enc.write_tag(16);
+                w.encode_canonical(enc);
+            }
+            Self::LogQuadNonCentered2dBlockDiag(w) => {
+                enc.write_tag(17);
                 w.encode_canonical(enc);
             }
         }

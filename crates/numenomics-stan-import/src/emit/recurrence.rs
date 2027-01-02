@@ -117,6 +117,20 @@ impl Emitter {
         Ok(())
     }
 
+    /// Infers a constant data dimension equality `target_dim == expected_const` (`>= 1`),
+    /// checking global consistency against `self.inferred_dim_eqs` and emitting a data-only
+    /// guard `potential() += log(select(target_dim == expected_const, 1.0, 0.0))`.
+    pub(super) fn infer_const_data_dim_constraint(
+        &mut self,
+        target_dim: &Dim,
+        expected_const: i64,
+        line: usize,
+    ) -> Res<()> {
+        let expected_form = LinearForm::constant(expected_const);
+        let end_expr = StanExpr::Num(crate::ast::StanNum::Int(expected_const));
+        self.infer_data_dim_constraint(target_dim, &expected_form, &end_expr, 0, line)
+    }
+
     /// Lowers a `for (i in c:K)` (`c >= 1`) container-build loop where every
     /// statement writes `[..., i - (c - 1)]` (or `[..., i]` when `c == 1`), such as
     /// `brms`'s `transformed data` centering loops (`for (i in 2:K)` and `for (i in 1:K)`).

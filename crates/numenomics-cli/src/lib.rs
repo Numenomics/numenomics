@@ -1234,6 +1234,17 @@ pub(crate) fn explain_model_json_with_ablated(
             "certificate_digest": nc_mv.certificate.digest.to_hex(),
         })
     }));
+    mv_eliminations.extend(plan.nc_2d_eliminations.iter().map(|nc_2d| {
+        json!({
+            "eliminated": nc_2d.eliminated_name,
+            "group_dim": nc_2d.group_dim_name,
+            "feature_dim": nc_2d.feature_dim_name,
+            "obs_dim": nc_2d.obs_dim_name,
+            "rule_id": nc_2d.certificate.rule_id,
+            "theorem": nc_2d.certificate.theorem,
+            "certificate_digest": nc_2d.certificate.digest.to_hex(),
+        })
+    }));
 
     let compile_us_u64 = u64::try_from(compile_us).unwrap_or(u64::MAX);
     let mut doc = json!({

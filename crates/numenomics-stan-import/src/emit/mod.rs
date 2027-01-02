@@ -215,6 +215,11 @@ pub(super) struct Leaf {
     pub(super) line: usize,
     pub(super) frames: Vec<Frame>,
     pub(super) kind: LeafKind,
+    /// When this leaf is an unconditional `std_normal` / `normal(0, 1)` potential on a
+    /// constant 1-based slice `param[slice_1based, :]` of a 2D `Support::Real` parameter,
+    /// records `(param, slice_1based)` so contiguous full-coverage slice priors can be
+    /// consolidated into a single declarative 2D `normal(0, 1)` prior.
+    pub(super) slice_prior: Option<(String, usize)>,
 }
 
 impl Leaf {
@@ -508,6 +513,7 @@ pub(crate) fn emit_num(
     let pre_model_names: BTreeSet<String> = emitter.scope.names.keys().cloned().collect();
     emitter.block = Block::Model;
     emitter.statements(&program.model)?;
+    emitter.consolidate_slice_priors(program, first_param_leaf)?;
     emitter.implicit_priors(first_param_leaf)?;
     emitter.check_everything_counted()?;
     // Stan `model {}` locals are block-scoped and not visible in `generated quantities {}`.

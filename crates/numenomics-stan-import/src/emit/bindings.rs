@@ -992,6 +992,7 @@ impl Emitter {
                 name: name.to_owned(),
                 value,
             },
+            slice_prior: None,
         });
         if !transposed {
             return Ok(var);

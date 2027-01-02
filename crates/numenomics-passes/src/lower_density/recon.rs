@@ -2,13 +2,14 @@ use super::tensor::{expr_contains_nonfinite_const, sum_exprs};
 use super::{LowerCtx, WitnessAccum};
 use crate::conjugate::NonGaussianConjugateElimination;
 use crate::logquad_multi_obs::MultiObsBlockDiagElimination;
+use crate::logquad_nc_2d::BlockDiagNc2dElimination;
 use crate::runtime::BoundData;
-use numenomics_cert::{ConjugateFamily, ConjugateObsAccess, ObsIndexSpec};
+use numenomics_cert::{ConjugateFamily, ConjugateObsAccess, NonCentered2dCoupling, ObsIndexSpec};
 use numenomics_core::special::{HALF_LN_2PI, lgamma};
 use numenomics_ir::ProgramScratch;
 use numenomics_ir::density_builder::{BranchCmp, CompiledVectorMap};
 use numenomics_ir::graph::{Expr, UnOp};
-use numenomics_model::DimId;
+use numenomics_model::{DimId, expr_uses_plate_index};
 
 /// Compiled pure-Rust evaluator for Pass 5 non-centered reconstruction
 /// (`theta -> [centered_0..., centered_1..., ..., nc_log_jacobian]`).
@@ -59,6 +60,39 @@ impl NcReconEvaluator {
             return Err("non-centered scale must be strictly positive".into());
         }
         Ok(jac)
+    }
+}
+
+/// Compiled pure-Rust evaluator for Pass 4 2D non-centered `BlockDiag(M)` conditional
+/// reconstruction (`theta -> [(mean_g[0..M], chol_lower_g[0..M*(M+1)/2]) for g in 0..G]`).
+///
+/// For each group `g`, `C_g` is the lower Cholesky factor of the strictly SPD posterior
+/// precision `P_g = I_M + L_0^T A_g L_0 >= I_M` (`C_g C_g^T = P_g`), so conditional draws
+/// are `z_{:, g} = mean_g + C_g^{-T} eps_g` with `eps_g ~ N(0, I_M)`.
+#[derive(Debug, Clone)]
+pub(crate) struct Nc2dReconEvaluator {
+    /// `(eliminated_name, out_offset, feature_count, group_count)` per eliminated 2D block.
+    pub(crate) blocks: Vec<(String, usize, usize, usize)>,
+    /// Compiled map from constrained surviving `theta` (`total_c_dim`) to flat moment/Cholesky tuples.
+    pub(crate) map: CompiledVectorMap,
+}
+
+impl Nc2dReconEvaluator {
+    pub(crate) fn eval_flat_with_scratch(
+        &self,
+        theta: &[f64],
+        flat_out: &mut [f64],
+        scratch: &mut ProgramScratch,
+    ) -> Result<(), String> {
+        if theta.len() != self.map.dim() {
+            return Err(format!(
+                "nc_2d_recon input len {} != expected {}",
+                theta.len(),
+                self.map.dim()
+            ));
+        }
+        self.map.eval_with_scratch(theta, flat_out, scratch);
+        Ok(())
     }
 }
 
@@ -184,6 +218,13 @@ pub(super) struct MultiObsTermExprs {
     pub(super) offset: Expr,
     pub(super) slope: Expr,
     pub(super) scale: Expr,
+}
+
+struct Nc2dObsEntry {
+    y: f64,
+    x: Vec<f64>,
+    offset: Expr,
+    scale: Expr,
 }
 
 impl LowerCtx<'_> {
@@ -335,6 +376,53 @@ impl LowerCtx<'_> {
 
         for (g, obs_list) in per_group.into_iter().enumerate() {
             self.plate_indices.insert(elim.plate_dim, g);
+            let prior_is_missing = match elim.prior_missing_mask {
+                Some(mask_expr) => self.eval_static_missing_indicator(mask_expr)?,
+                None => false,
+            };
+            if prior_is_missing {
+                if obs_list.is_empty() {
+                    return Err(format!(
+                        "cannot marginalize `{}`[{g}] with masked prior and no active observations",
+                        elim.eliminated_name
+                    ));
+                }
+                if obs_list.len() == 1
+                    && obs_list[0]
+                        .slope
+                        .as_const()
+                        .is_some_and(|s| (s.abs() - 1.0) == 0.0)
+                {
+                    // ∫ N(y | offset ± x, sigma) dx = 1 identically (logp = 0.0).
+                    continue;
+                }
+                let mut w_terms = Vec::with_capacity(obs_list.len());
+                let mut eta_terms = Vec::with_capacity(obs_list.len());
+                let mut q_terms = Vec::with_capacity(obs_list.len());
+                let mut d_terms = Vec::with_capacity(obs_list.len());
+                for term in obs_list {
+                    let scale_b = self.builder.bind(&term.scale)?;
+                    let inv_var = self
+                        .builder
+                        .bind(&(Expr::c(1.0) / (scale_b.clone() * scale_b.clone())))?;
+                    let slope_b = self.builder.bind(&term.slope)?;
+                    let resid = self.builder.bind(&(term.y - term.offset))?;
+                    let slope_inv_var = self.builder.bind(&(slope_b.clone() * inv_var.clone()))?;
+                    w_terms.push(slope_b * slope_inv_var.clone());
+                    eta_terms.push(slope_inv_var * resid.clone());
+                    q_terms.push(resid.clone() * resid * inv_var);
+                    d_terms.push(scale_b.ln() + Expr::c(HALF_LN_2PI));
+                }
+                let w_g = self.builder.bind(&sum_exprs(w_terms))?;
+                let eta_g = self.builder.bind(&sum_exprs(eta_terms))?;
+                let q_g = sum_exprs(q_terms);
+                let d_g = sum_exprs(d_terms);
+                let logp_g = Expr::c(0.5) * (eta_g.clone() * eta_g / w_g.clone() - w_g.ln() - q_g)
+                    - d_g
+                    + Expr::c(HALF_LN_2PI);
+                self.builder.add_log_density(&logp_g)?;
+                continue;
+            }
             let tau_g = self.lower_expr(elim.prior_sd)?.as_scalar()?.clone();
             if let Some(c) = tau_g.as_const()
                 && (c <= 0.0 || !c.is_finite())
@@ -409,6 +497,46 @@ impl LowerCtx<'_> {
 
         for (g, obs_list) in per_group.into_iter().enumerate() {
             self.plate_indices.insert(elim.plate_dim, g);
+            let prior_is_missing = match elim.prior_missing_mask {
+                Some(mask_expr) => self.eval_static_missing_indicator(mask_expr)?,
+                None => false,
+            };
+            if prior_is_missing {
+                if obs_list.is_empty() {
+                    return Err(format!(
+                        "cannot reconstruct `{}`[{g}] with masked prior and no active observations",
+                        elim.eliminated_name
+                    ));
+                }
+                if obs_list.len() == 1
+                    && let Some(s) = obs_list[0].slope.as_const()
+                    && (s.abs() - 1.0) == 0.0
+                {
+                    let term = &obs_list[0];
+                    let diff = term.y.clone() - term.offset.clone();
+                    let mean_g = if s < 0.0 { -diff } else { diff };
+                    out.push(mean_g);
+                    out.push(term.scale.clone());
+                    continue;
+                }
+                let mut w_terms = Vec::with_capacity(obs_list.len());
+                let mut eta_terms = Vec::with_capacity(obs_list.len());
+                for term in obs_list {
+                    let scale_b = self.builder.bind(&term.scale)?;
+                    let inv_var = self
+                        .builder
+                        .bind(&(Expr::c(1.0) / (scale_b.clone() * scale_b)))?;
+                    let slope_b = self.builder.bind(&term.slope)?;
+                    let slope_inv_var = self.builder.bind(&(slope_b.clone() * inv_var))?;
+                    w_terms.push(slope_b * slope_inv_var.clone());
+                    eta_terms.push(slope_inv_var * (term.y - term.offset));
+                }
+                let w_g = self.builder.bind(&sum_exprs(w_terms))?;
+                let eta_g = sum_exprs(eta_terms);
+                out.push(eta_g / w_g.clone());
+                out.push(Expr::c(1.0) / w_g.sqrt());
+                continue;
+            }
             let mu_g = self.lower_expr(elim.prior_mean)?.as_scalar()?.clone();
             let tau_g = self.lower_expr(elim.prior_sd)?.as_scalar()?.clone();
             if obs_list.is_empty() {
@@ -446,6 +574,603 @@ impl LowerCtx<'_> {
             self.plate_indices.insert(elim.plate_dim, old);
         } else {
             self.plate_indices.remove(&elim.plate_dim);
+        }
+        Ok(out)
+    }
+
+    /// Collects active (unmasked) observation entries grouped by `g in 0..G` for a Pass 4
+    /// 2D non-centered `BlockDiag(M)` elimination, hoisting `L_0` (`M × M`) once.
+    #[allow(clippy::too_many_lines, clippy::type_complexity)]
+    fn collect_nc_2d_groups(
+        &mut self,
+        elim: &BlockDiagNc2dElimination,
+        data: &BoundData,
+    ) -> Result<(usize, Vec<Vec<Expr>>, Vec<Vec<Nc2dObsEntry>>, Option<Expr>), String> {
+        let m = self.dim_sizes[&elim.feature_dim];
+        let g_count = self.dim_sizes[&elim.group_dim];
+        for term in &elim.terms {
+            if term.row_idx >= m {
+                return Err(format!(
+                    "2D non-centered term row_idx {} out of bounds for `{}` (size {m})",
+                    term.row_idx, elim.feature_dim_name
+                ));
+            }
+        }
+
+        let (obs_plate, group_idx): (DimId, Vec<usize>) = match &elim.obs_index {
+            ObsIndexSpec::DirectPlate => (elim.group_dim, (0..g_count).collect()),
+            ObsIndexSpec::IndexedMap { obs_dim, .. } => {
+                let obs_count = self.dim_sizes[obs_dim];
+                let im_name = elim
+                    .index_map_name
+                    .as_deref()
+                    .ok_or_else(|| "missing index map name".to_owned())?;
+                let raw_idx = data
+                    .ints
+                    .get(im_name)
+                    .ok_or_else(|| format!("missing index map data `{im_name}`"))?;
+                if raw_idx.len() != obs_count {
+                    return Err(format!(
+                        "index map `{im_name}` len {} != {obs_count}",
+                        raw_idx.len()
+                    ));
+                }
+                let mut mapped = Vec::with_capacity(obs_count);
+                for &g in raw_idx {
+                    let gu = usize::try_from(g)
+                        .ok()
+                        .filter(|&v| v < g_count)
+                        .ok_or_else(|| {
+                            format!(
+                                "IndexMap `{im_name}` entry {g} out of bounds for `{}` (size {g_count})",
+                                elim.group_dim_name
+                            )
+                        })?;
+                    mapped.push(gu);
+                }
+                (*obs_dim, mapped)
+            }
+        };
+        let obs_count = group_idx.len();
+
+        let y_raw: Vec<f64> = if let Some(rv) = data.reals.get(&elim.obs_var_name) {
+            rv.clone()
+        } else if let Some(iv) = data.ints.get(&elim.obs_var_name) {
+            #[allow(clippy::cast_precision_loss)]
+            iv.iter().map(|&v| v as f64).collect()
+        } else {
+            return Err(format!("missing observed data `{}`", elim.obs_var_name));
+        };
+        if y_raw.len() != obs_count {
+            return Err(format!(
+                "observed `{}` len {} != plate dim `{}` len {obs_count}",
+                elim.obs_var_name,
+                y_raw.len(),
+                elim.obs_dim_name
+            ));
+        }
+
+        let mut cov_cols: Vec<Option<&[f64]>> = Vec::with_capacity(elim.terms.len());
+        for term in &elim.terms {
+            let col = match &term.covariate_name {
+                Some(name) => {
+                    let vals = data
+                        .reals
+                        .get(name)
+                        .ok_or_else(|| format!("missing covariate data `{name}`"))?;
+                    if vals.len() != obs_count {
+                        return Err(format!(
+                            "covariate `{name}` len {} != {obs_count}",
+                            vals.len()
+                        ));
+                    }
+                    Some(vals.as_slice())
+                }
+                None => None,
+            };
+            cov_cols.push(col);
+        }
+
+        // Build `L_0` (`M × M`) once outside the observation/group loops.
+        let mut l0 = vec![vec![Expr::c(0.0); m]; m];
+        match elim.coupling {
+            NonCentered2dCoupling::Uncorrelated => {
+                for term in &elim.terms {
+                    let sd_expr = match term.sd_expr {
+                        Some(se) => {
+                            let s = self.lower_expr(se)?.as_scalar()?.clone();
+                            self.builder.bind(&s)?
+                        }
+                        None => Expr::c(1.0),
+                    };
+                    l0[term.row_idx][term.row_idx] = sd_expr;
+                }
+            }
+            NonCentered2dCoupling::Correlated { sd_var, chol_var } => {
+                let sd_vals = match sd_var {
+                    Some(vid) => {
+                        let t = self
+                            .vars
+                            .get(&vid)
+                            .ok_or_else(|| format!("missing correlated sd var {vid:?}"))?;
+                        if t.data.len() != m {
+                            return Err(format!(
+                                "correlated sd var len {} != feature_dim {m}",
+                                t.data.len()
+                            ));
+                        }
+                        Some(t.data.clone())
+                    }
+                    None => None,
+                };
+                let chol_vals = match chol_var {
+                    Some(vid) => {
+                        let t = self
+                            .vars
+                            .get(&vid)
+                            .ok_or_else(|| format!("missing correlated chol var {vid:?}"))?;
+                        if t.data.len() != m * m {
+                            return Err(format!(
+                                "correlated chol var len {} != feature_dim^2 {}",
+                                t.data.len(),
+                                m * m
+                            ));
+                        }
+                        Some(t.data.clone())
+                    }
+                    None => None,
+                };
+                for r in 0..m {
+                    for c in 0..m {
+                        let entry = match (&sd_vals, &chol_vals) {
+                            (Some(sd), Some(ch)) => {
+                                let ch_rc = &ch[r * m + c];
+                                if ch_rc.as_const() == Some(0.0) {
+                                    Expr::c(0.0)
+                                } else {
+                                    self.builder.bind(&(sd[r].clone() * ch_rc.clone()))?
+                                }
+                            }
+                            (Some(sd), None) => {
+                                if r == c {
+                                    sd[r].clone()
+                                } else {
+                                    Expr::c(0.0)
+                                }
+                            }
+                            (None, Some(ch)) => ch[r * m + c].clone(),
+                            (None, None) => Expr::c(0.0),
+                        };
+                        l0[r][c] = entry;
+                    }
+                }
+            }
+        }
+
+        // Hoist `Xc @ b` row products in `base_offset` into a single `ConstMatMul`.
+        if let Some(off) = elim.base_offset
+            && !self.has_mi_nonfinite_data
+        {
+            self.cache_row_product(off, obs_plate)?;
+        }
+
+        // Hoist shared plate-invariant `obs_sd` once across all groups.
+        let shared_sigma = if expr_uses_plate_index(&self.density.exprs, elim.obs_sd) {
+            None
+        } else {
+            let s = self.lower_expr(elim.obs_sd)?.as_scalar()?.clone();
+            if let Some(c) = s.as_const()
+                && (c <= 0.0 || !c.is_finite())
+            {
+                return Err(format!(
+                    "observation sd must be strictly positive and finite, got {c}"
+                ));
+            }
+            Some(self.builder.bind(&s)?)
+        };
+
+        let mut per_group: Vec<Vec<Nc2dObsEntry>> = (0..g_count).map(|_| Vec::new()).collect();
+        let prev_idx = self.plate_indices.get(&obs_plate).copied();
+        for (i, &g) in group_idx.iter().enumerate() {
+            self.plate_indices.insert(obs_plate, i);
+            if let Some(mask_expr) = elim.missing_mask
+                && self.eval_static_missing_indicator(mask_expr)?
+            {
+                continue;
+            }
+            let yi = y_raw[i];
+            if !yi.is_finite() {
+                return Err(format!(
+                    "non-finite observed `{}` at index {i}: {yi}",
+                    elim.obs_var_name
+                ));
+            }
+            let mut x_row = vec![0.0_f64; m];
+            for (term, col) in elim.terms.iter().zip(&cov_cols) {
+                let c_val = match col {
+                    Some(vals) => {
+                        let v = vals[i];
+                        if !v.is_finite() {
+                            return Err(format!(
+                                "non-finite covariate `{}` at unmasked index {i}: {v}",
+                                term.covariate_name.as_deref().unwrap_or("?")
+                            ));
+                        }
+                        v
+                    }
+                    None => 1.0,
+                };
+                x_row[term.row_idx] += if term.negate { -c_val } else { c_val };
+            }
+            let offset_expr = match elim.base_offset {
+                Some(off) => self.lower_expr(off)?.as_scalar()?.clone(),
+                None => Expr::c(0.0),
+            };
+            let scale_expr = if let Some(s) = &shared_sigma {
+                s.clone()
+            } else {
+                let s = self.lower_expr(elim.obs_sd)?.as_scalar()?.clone();
+                if let Some(c) = s.as_const()
+                    && (c <= 0.0 || !c.is_finite())
+                {
+                    return Err(format!(
+                        "observation sd must be strictly positive and finite, got {c}"
+                    ));
+                }
+                s
+            };
+            if self.has_mi_nonfinite_data
+                && (expr_contains_nonfinite_const(&offset_expr)
+                    || expr_contains_nonfinite_const(&scale_expr))
+            {
+                return Err(format!(
+                    "non-finite predictor/scale for `{}` at unmasked index {i}",
+                    elim.obs_var_name
+                ));
+            }
+            per_group[g].push(Nc2dObsEntry {
+                y: yi,
+                x: x_row,
+                offset: offset_expr,
+                scale: scale_expr,
+            });
+        }
+        if let Some(old) = prev_idx {
+            self.plate_indices.insert(obs_plate, old);
+        } else {
+            self.plate_indices.remove(&obs_plate);
+        }
+        Ok((m, l0, per_group, shared_sigma))
+    }
+
+    /// Computes lower-triangular Cholesky factor `C` (`C C^T = P`) of a symbolic `m × m`
+    /// strictly SPD precision matrix `P >= I_m`, returning `chol[r][c]` for `c <= r`.
+    fn lower_spd_chol_factor(&mut self, p: &[Vec<Expr>]) -> Result<Vec<Vec<Expr>>, String> {
+        let m = p.len();
+        let mut chol: Vec<Vec<Expr>> = (0..m).map(|r| vec![Expr::c(0.0); r + 1]).collect();
+        for r in 0..m {
+            for c in 0..r {
+                let mut sum = p[r][c].clone();
+                for k in 0..c {
+                    sum = sum - chol[r][k].clone() * chol[c][k].clone();
+                }
+                chol[r][c] = self.builder.bind(&(sum / chol[c][c].clone()))?;
+            }
+            let mut diag_sq = p[r][r].clone();
+            for ck in chol[r].iter().take(r) {
+                diag_sq = diag_sq - ck.clone() * ck.clone();
+            }
+            chol[r][r] = self.builder.bind(&diag_sq.sqrt())?;
+        }
+        Ok(chol)
+    }
+
+    /// Computes whitened group system `(P_g, eta_g, Q_g, D_g)` for one non-empty group.
+    #[allow(
+        clippy::too_many_lines,
+        clippy::cast_precision_loss,
+        clippy::type_complexity
+    )]
+    fn build_nc_2d_group_system(
+        &mut self,
+        m: usize,
+        l0: &[Vec<Expr>],
+        obs_list: &[Nc2dObsEntry],
+        shared_sigma: Option<&Expr>,
+    ) -> Result<(Vec<Vec<Expr>>, Vec<Expr>, Expr, Expr), String> {
+        // 1. Assemble `A_g = sum w_i X_i X_i^T`, `b_g = sum w_i r_i X_i`, `Q_g`, `D_g`.
+        let mut a_mat = vec![vec![Expr::c(0.0); m]; m];
+        let mut b_terms: Vec<Vec<Expr>> =
+            (0..m).map(|_| Vec::with_capacity(obs_list.len())).collect();
+        let mut q_terms = Vec::with_capacity(obs_list.len());
+
+        let d_g = if let Some(sig) = shared_sigma {
+            let inv_sig2 = self
+                .builder
+                .bind(&(Expr::c(1.0) / (sig.clone() * sig.clone())))?;
+            // Precompute pure-data `S_xx = sum X_i X_i^T` in f64 (O(1) IR ops per group!).
+            let mut s_xx = vec![0.0_f64; m * m];
+            for entry in obs_list {
+                for r in 0..m {
+                    for c in 0..=r {
+                        s_xx[r * m + c] += entry.x[r] * entry.x[c];
+                    }
+                }
+                let resid = self
+                    .builder
+                    .bind(&(Expr::c(entry.y) - entry.offset.clone()))?;
+                q_terms.push(resid.clone() * resid.clone());
+                for r in 0..m {
+                    let xr = entry.x[r];
+                    if xr != 0.0 {
+                        b_terms[r].push(if (xr - 1.0) == 0.0 {
+                            resid.clone()
+                        } else if (xr + 1.0) == 0.0 {
+                            -resid.clone()
+                        } else {
+                            Expr::c(xr) * resid.clone()
+                        });
+                    }
+                }
+            }
+            for r in 0..m {
+                for c in 0..=r {
+                    let val = s_xx[r * m + c];
+                    let e = if val == 0.0 {
+                        Expr::c(0.0)
+                    } else {
+                        self.builder.bind(&(Expr::c(val) * inv_sig2.clone()))?
+                    };
+                    a_mat[r][c] = e.clone();
+                    a_mat[c][r] = e;
+                }
+            }
+            for terms in &mut b_terms {
+                if !terms.is_empty() {
+                    let s = sum_exprs(std::mem::take(terms));
+                    terms.push(self.builder.bind(&(s * inv_sig2.clone()))?);
+                }
+            }
+            let q_raw = sum_exprs(std::mem::take(&mut q_terms));
+            q_terms.push(q_raw * inv_sig2);
+            Expr::c(obs_list.len() as f64) * (sig.clone().ln() + Expr::c(HALF_LN_2PI))
+        } else if obs_list.iter().all(|e| e.scale.as_const().is_some()) {
+            // Pure-data per-observation scales `se[i]` (e.g. `b15.10`): precompute `A_g` and `D_g` in f64!
+            let mut a_const = vec![0.0_f64; m * m];
+            let mut d_const = 0.0_f64;
+            for entry in obs_list {
+                let se = entry.scale.as_const().expect("const scale");
+                let w_i = 1.0 / (se * se);
+                d_const += se.ln() + HALF_LN_2PI;
+                for r in 0..m {
+                    for c in 0..=r {
+                        a_const[r * m + c] += w_i * entry.x[r] * entry.x[c];
+                    }
+                }
+                let resid = self
+                    .builder
+                    .bind(&(Expr::c(entry.y) - entry.offset.clone()))?;
+                q_terms.push(Expr::c(w_i) * resid.clone() * resid.clone());
+                for r in 0..m {
+                    let xr = entry.x[r];
+                    if xr != 0.0 {
+                        b_terms[r].push(Expr::c(w_i * xr) * resid.clone());
+                    }
+                }
+            }
+            for r in 0..m {
+                for c in 0..=r {
+                    let e = Expr::c(a_const[r * m + c]);
+                    a_mat[r][c] = e.clone();
+                    a_mat[c][r] = e;
+                }
+            }
+            Expr::c(d_const)
+        } else {
+            let mut a_terms: Vec<Vec<Vec<Expr>>> = (0..m)
+                .map(|r| {
+                    (0..=r)
+                        .map(|_| Vec::with_capacity(obs_list.len()))
+                        .collect()
+                })
+                .collect();
+            let mut d_terms = Vec::with_capacity(obs_list.len());
+            for entry in obs_list {
+                let scale_b = self.builder.bind(&entry.scale)?;
+                let inv_var = self
+                    .builder
+                    .bind(&(Expr::c(1.0) / (scale_b.clone() * scale_b.clone())))?;
+                let resid = self
+                    .builder
+                    .bind(&(Expr::c(entry.y) - entry.offset.clone()))?;
+                let w_resid = self.builder.bind(&(inv_var.clone() * resid.clone()))?;
+                q_terms.push(resid * w_resid.clone());
+                d_terms.push(scale_b.ln() + Expr::c(HALF_LN_2PI));
+                for r in 0..m {
+                    let xr = entry.x[r];
+                    if xr != 0.0 {
+                        b_terms[r].push(Expr::c(xr) * w_resid.clone());
+                        for c in 0..=r {
+                            let xc = entry.x[c];
+                            if xc != 0.0 {
+                                a_terms[r][c].push(Expr::c(xr * xc) * inv_var.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            for r in 0..m {
+                for c in 0..=r {
+                    let e = if a_terms[r][c].is_empty() {
+                        Expr::c(0.0)
+                    } else {
+                        self.builder
+                            .bind(&sum_exprs(std::mem::take(&mut a_terms[r][c])))?
+                    };
+                    a_mat[r][c] = e.clone();
+                    a_mat[c][r] = e;
+                }
+            }
+            sum_exprs(d_terms)
+        };
+
+        let mut b_vec = Vec::with_capacity(m);
+        for terms in b_terms {
+            if terms.is_empty() {
+                b_vec.push(Expr::c(0.0));
+            } else {
+                b_vec.push(self.builder.bind(&sum_exprs(terms))?);
+            }
+        }
+        let q_g = sum_exprs(q_terms);
+
+        // 2. Compute `M_tmp = A_g @ L_0` (`m × m`), then `P_g = I_m + L_0^T @ M_tmp` and `eta_g = L_0^T @ b_g`.
+        let mut al = vec![vec![Expr::c(0.0); m]; m];
+        for r in 0..m {
+            for c in 0..m {
+                let mut acc = Vec::new();
+                for k in 0..m {
+                    if a_mat[r][k].as_const() != Some(0.0) && l0[k][c].as_const() != Some(0.0) {
+                        acc.push(a_mat[r][k].clone() * l0[k][c].clone());
+                    }
+                }
+                if !acc.is_empty() {
+                    al[r][c] = self.builder.bind(&sum_exprs(acc))?;
+                }
+            }
+        }
+        let mut p_mat = vec![vec![Expr::c(0.0); m]; m];
+        for r in 0..m {
+            for c in 0..=r {
+                let mut acc = Vec::new();
+                if r == c {
+                    acc.push(Expr::c(1.0));
+                }
+                for k in 0..m {
+                    if l0[k][r].as_const() != Some(0.0) && al[k][c].as_const() != Some(0.0) {
+                        acc.push(l0[k][r].clone() * al[k][c].clone());
+                    }
+                }
+                let e = if acc.is_empty() {
+                    Expr::c(0.0)
+                } else {
+                    self.builder.bind(&sum_exprs(acc))?
+                };
+                p_mat[r][c] = e.clone();
+                p_mat[c][r] = e;
+            }
+        }
+        let mut eta = Vec::with_capacity(m);
+        for r in 0..m {
+            let mut acc = Vec::new();
+            for (l0_k, b_k) in l0.iter().zip(&b_vec) {
+                if l0_k[r].as_const() != Some(0.0) && b_k.as_const() != Some(0.0) {
+                    acc.push(l0_k[r].clone() * b_k.clone());
+                }
+            }
+            eta.push(if acc.is_empty() {
+                Expr::c(0.0)
+            } else {
+                self.builder.bind(&sum_exprs(acc))?
+            });
+        }
+
+        Ok((p_mat, eta, q_g, d_g))
+    }
+
+    /// Lowers the exact marginalized log-density for a Pass 4 2D non-centered `BlockDiag(M)`
+    /// elimination into `self.builder`.
+    pub(super) fn lower_nc_2d_marginal(
+        &mut self,
+        elim: &BlockDiagNc2dElimination,
+        data: &BoundData,
+    ) -> Result<(), String> {
+        let (m, l0, per_group, shared_sigma) = self.collect_nc_2d_groups(elim, data)?;
+        for obs_list in &per_group {
+            if obs_list.is_empty() {
+                // Empty group (or all observations masked, e.g. `prior_only = 1`):
+                // standard-normal prior integrates identically to 1 (logp = 0.0).
+                continue;
+            }
+            let (p_mat, eta, q_g, d_g) =
+                self.build_nc_2d_group_system(m, &l0, obs_list, shared_sigma.as_ref())?;
+            if m == 1 {
+                let spread = self.builder.bind(&(p_mat[0][0].clone() - Expr::c(1.0)))?;
+                let logp_g = Expr::c(0.5)
+                    * (eta[0].clone() * eta[0].clone() / p_mat[0][0].clone()
+                        - spread.apply(UnOp::Ln1p)
+                        - q_g)
+                    - d_g;
+                self.builder.add_log_density(&logp_g)?;
+            } else {
+                let chol = self.lower_spd_chol_factor(&p_mat)?;
+                let mut v: Vec<Expr> = Vec::with_capacity(m);
+                let mut ln_det_terms = Vec::with_capacity(m);
+                let mut quad_terms = Vec::with_capacity(m);
+                for r in 0..m {
+                    ln_det_terms.push(chol[r][r].clone().ln());
+                    let mut rhs = eta[r].clone();
+                    for c in 0..r {
+                        rhs = rhs - chol[r][c].clone() * v[c].clone();
+                    }
+                    let vr = self.builder.bind(&(rhs / chol[r][r].clone()))?;
+                    quad_terms.push(vr.clone() * vr.clone());
+                    v.push(vr);
+                }
+                let quad_form = sum_exprs(quad_terms);
+                let ln_det_p = Expr::c(2.0) * sum_exprs(ln_det_terms);
+                let logp_g = Expr::c(0.5) * (quad_form - ln_det_p - q_g) - d_g;
+                self.builder.add_log_density(&logp_g)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Lowers exact conditional Gaussian posterior parameters `(mean_g[0..M], chol_lower_g)`
+    /// for each group `g in 0..G` into `self.builder` for [`Nc2dReconEvaluator`].
+    pub(super) fn lower_nc_2d_moments(
+        &mut self,
+        elim: &BlockDiagNc2dElimination,
+        data: &BoundData,
+    ) -> Result<Vec<Expr>, String> {
+        let (m, l0, per_group, shared_sigma) = self.collect_nc_2d_groups(elim, data)?;
+        let tri_len = m * (m + 1) / 2;
+        let mut out = Vec::with_capacity(per_group.len() * (m + tri_len));
+        for obs_list in &per_group {
+            if obs_list.is_empty() {
+                for _ in 0..m {
+                    out.push(Expr::c(0.0));
+                }
+                for r in 0..m {
+                    for c in 0..=r {
+                        out.push(Expr::c(if r == c { 1.0 } else { 0.0 }));
+                    }
+                }
+                continue;
+            }
+            let (p_mat, eta, _q_g, _d_g) =
+                self.build_nc_2d_group_system(m, &l0, obs_list, shared_sigma.as_ref())?;
+            let chol = self.lower_spd_chol_factor(&p_mat)?;
+            let mut v: Vec<Expr> = Vec::with_capacity(m);
+            for r in 0..m {
+                let mut rhs = eta[r].clone();
+                for c in 0..r {
+                    rhs = rhs - chol[r][c].clone() * v[c].clone();
+                }
+                v.push(self.builder.bind(&(rhs / chol[r][r].clone()))?);
+            }
+            let mut mu_z = vec![Expr::c(0.0); m];
+            for r in (0..m).rev() {
+                let mut rhs = v[r].clone();
+                for c in (r + 1)..m {
+                    rhs = rhs - chol[c][r].clone() * mu_z[c].clone();
+                }
+                mu_z[r] = self.builder.bind(&(rhs / chol[r][r].clone()))?;
+            }
+            out.extend(mu_z);
+            for row in chol {
+                out.extend(row);
+            }
         }
         Ok(out)
     }

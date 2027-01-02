@@ -1259,6 +1259,7 @@ fn tool_num_explain(plans: &mut PlanCache, args: &Value) -> (Value, bool) {
                 || !plan.multi_obs_eliminations.is_empty()
                 || !plan.mv_eliminations.is_empty()
                 || !plan.nc_mv_eliminations.is_empty()
+                || !plan.nc_2d_eliminations.is_empty()
                 || !plan.dense_gp_eliminations.is_empty()
                 || !plan.kronecker_gp_eliminations.is_empty()
                 || !plan.dynamic_block_eliminations.is_empty()

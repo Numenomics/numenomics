@@ -361,6 +361,16 @@ fn render_plan_mermaid_body(plan: &CompiledPlan, out: &mut String) -> String {
             &nc_mv.certificate,
         );
     }
+    for nc_2d in &plan.nc_2d_eliminations {
+        push(
+            "P4NC2D",
+            format!(
+                "Pass 4: NonCentered2D BlockDiag({}) {}",
+                nc_2d.feature_dim_name, nc_2d.eliminated_name
+            ),
+            &nc_2d.certificate,
+        );
+    }
     for gp in &plan.dense_gp_eliminations {
         push(
             "P4GP",

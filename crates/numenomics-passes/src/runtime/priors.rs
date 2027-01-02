@@ -320,6 +320,7 @@ pub(super) fn certified_marginal_kernels(
         .chain(plan.multi_obs_eliminations.iter().map(|e| &e.certificate))
         .chain(plan.mv_eliminations.iter().map(|e| &e.certificate))
         .chain(plan.nc_mv_eliminations.iter().map(|e| &e.certificate))
+        .chain(plan.nc_2d_eliminations.iter().map(|e| &e.certificate))
         .chain(plan.dense_gp_eliminations.iter().map(|e| &e.certificate))
         .chain(
             plan.kronecker_gp_eliminations
@@ -352,6 +353,10 @@ pub(super) fn certified_marginal_kernels(
             CertWitness::LogQuadNonCenteredBlockDiagMv(w) => Some((
                 w.marginal_factor_id,
                 "logquad.non_centered_block_diag_mv_marginal",
+            )),
+            CertWitness::LogQuadNonCentered2dBlockDiag(w) => Some((
+                w.marginal_factor_id,
+                numenomics_cert::KERNEL_LOGQUAD_NC_2D_MARGINAL,
             )),
             CertWitness::DenseGp(w) => Some((
                 w.marginal_factor_id,

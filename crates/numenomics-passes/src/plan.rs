@@ -36,6 +36,7 @@ use crate::logquad_nc::{
     BlockDiagNcMvElimination, eliminate_non_centered_block_diag_logquad,
     eliminate_non_centered_block_diag_mv,
 };
+use crate::logquad_nc_2d::{BlockDiagNc2dElimination, eliminate_non_centered_2d_block_diag};
 use crate::non_center::{
     NonCenterRewrite, PartialCenterRewrite, non_center_one_with_reserved,
     partial_center_one_with_data,
@@ -508,6 +509,8 @@ pub struct CompiledPlan {
     pub mv_eliminations: Vec<BlockDiagMvElimination>,
     /// Certified Pass 4 multivariate `BlockDiag(k)` non-centered multi-block eliminations applied in order.
     pub nc_mv_eliminations: Vec<BlockDiagNcMvElimination>,
+    /// Certified Pass 4 2D non-centered `BlockDiag(M)` eliminations (`z: real[M, G]`) applied in order.
+    pub nc_2d_eliminations: Vec<BlockDiagNc2dElimination>,
     /// Certified Pass 4 dense RBF GP eliminations (`NumenomicsPPL.denseGp_sound`) applied in order.
     pub dense_gp_eliminations: Vec<DenseGpElimination>,
     /// Certified Pass 4 separable Kronecker 2D GP eliminations (`NumenomicsPPL.KroneckerGpV010`).
@@ -566,6 +569,7 @@ impl CompiledPlan {
                 + self.multi_obs_eliminations.len()
                 + self.mv_eliminations.len()
                 + self.nc_mv_eliminations.len()
+                + self.nc_2d_eliminations.len()
                 + self.dense_gp_eliminations.len()
                 + self.kronecker_gp_eliminations.len()
                 + self.dynamic_block_eliminations.len()
@@ -641,6 +645,16 @@ impl CompiledPlan {
                 evidence: &nc_mv.rewrite.evidence,
                 post: &nc_mv.rewrite.post,
                 certificate: &nc_mv.certificate,
+            });
+        }
+        for nc_2d in &self.nc_2d_eliminations {
+            steps.push(PlanCertificateStep {
+                pass: 4,
+                target: Cow::Borrowed(&nc_2d.eliminated_name),
+                family: "non-centered 2D BlockDiag",
+                evidence: &nc_2d.rewrite.evidence,
+                post: &nc_2d.rewrite.post,
+                certificate: &nc_2d.certificate,
             });
         }
         for gp in &self.dense_gp_eliminations {
@@ -825,6 +839,10 @@ impl CompiledPlan {
             verify_block_diag_nc_mv_wrapper_matches_cert(step_pre, nc_mv)?;
             step_pre = &nc_mv.rewrite.post;
         }
+        for nc_2d in &self.nc_2d_eliminations {
+            verify_block_diag_nc_2d_wrapper_matches_cert(step_pre, nc_2d)?;
+            step_pre = &nc_2d.rewrite.post;
+        }
         for gp in &self.dense_gp_eliminations {
             verify_dense_gp_wrapper_matches_cert(step_pre, gp)?;
             step_pre = &gp.rewrite.post;
@@ -956,6 +974,7 @@ impl CompiledPlan {
             || !self.multi_obs_eliminations.is_empty()
             || !self.mv_eliminations.is_empty()
             || !self.nc_mv_eliminations.is_empty()
+            || !self.nc_2d_eliminations.is_empty()
             || !self.dynamic_block_eliminations.is_empty()
             || !self.conjugate_eliminations.is_empty();
         let has_dense_gp =
@@ -1137,6 +1156,7 @@ fn compile_with_passes(
     let mut multi_obs_eliminations = Vec::new();
     let mut mv_eliminations = Vec::new();
     let mut nc_mv_eliminations = Vec::new();
+    let mut nc_2d_eliminations = Vec::new();
     let mut dense_gp_eliminations = Vec::new();
     let mut kronecker_gp_eliminations = Vec::new();
     let mut kronecker_gp_declines = Vec::new();
@@ -1270,6 +1290,12 @@ fn compile_with_passes(
                 current = nc_mv.rewrite.post.clone();
                 nc_mv_eliminations.push(nc_mv);
             }
+            while let Some(nc_2d) = eliminate_non_centered_2d_block_diag(&current)? {
+                opts.admit(&nc_2d.rewrite, &nc_2d.certificate)?;
+                decisions.push(nc_2d.rewrite.explain.clone());
+                current = nc_2d.rewrite.post.clone();
+                nc_2d_eliminations.push(nc_2d);
+            }
         }
         if opts.is_pass_enabled(AblatablePass::DenseGp) {
             while let Some(gp) = eliminate_dense_gp(&current)? {
@@ -1373,6 +1399,16 @@ fn compile_with_passes(
                 status: DecisionStatus::Skipped,
                 reason: format!("[{names}] already eliminated by Pass 4"),
                 spans: nc_mv.rewrite.explain.spans.clone(),
+                predicted_cost: None,
+            });
+        }
+        for nc_2d in &nc_2d_eliminations {
+            decisions.push(Decision {
+                pass: 5,
+                rule: RuleId::new("non_center_chart"),
+                status: DecisionStatus::Skipped,
+                reason: format!("{} already eliminated by Pass 4", nc_2d.eliminated_name),
+                spans: nc_2d.rewrite.explain.spans.clone(),
                 predicted_cost: None,
             });
         }
@@ -1520,6 +1556,42 @@ fn compile_with_passes(
                 &mut decisions,
                 &owner,
                 &nc_mv.rewrite.explain.spans,
+            );
+        }
+        for nc_2d in &nc_2d_eliminations {
+            let mut refs = Vec::new();
+            collect_expr_vars(&current, nc_2d.obs_sd, &mut refs);
+            if let Some(off) = nc_2d.base_offset {
+                collect_expr_vars(&current, off, &mut refs);
+            }
+            if let Some(mask) = nc_2d.missing_mask {
+                collect_expr_vars(&current, mask, &mut refs);
+            }
+            match nc_2d.coupling {
+                numenomics_cert::NonCentered2dCoupling::Uncorrelated => {
+                    for term in &nc_2d.terms {
+                        if let Some(sd_e) = term.sd_expr {
+                            collect_expr_vars(&current, sd_e, &mut refs);
+                        }
+                    }
+                }
+                numenomics_cert::NonCentered2dCoupling::Correlated { sd_var, chol_var } => {
+                    if let Some(v) = sd_var {
+                        refs.push(v);
+                    }
+                    if let Some(v) = chol_var {
+                        refs.push(v);
+                    }
+                }
+            }
+            let owner = format!("Pass 4 non-centered 2D block `{}`", nc_2d.eliminated_name);
+            reserve_nc_vars(
+                &current,
+                &refs,
+                &mut nc_done,
+                &mut decisions,
+                &owner,
+                &nc_2d.rewrite.explain.spans,
             );
         }
         for gp in &dense_gp_eliminations {
@@ -1824,6 +1896,7 @@ fn compile_with_passes(
         multi_obs_eliminations,
         mv_eliminations,
         nc_mv_eliminations,
+        nc_2d_eliminations,
         dense_gp_eliminations,
         kronecker_gp_eliminations,
         kronecker_gp_declines,
@@ -2246,6 +2319,7 @@ fn verify_multi_obs_wrapper_matches_cert(
         || elim.prior_factor_id != w.prior_factor_id
         || elim.prior_mean != w.prior_mean
         || elim.prior_sd != w.prior_sd
+        || elim.prior_missing_mask != w.prior_missing_mask
         || elim.marginal_factor_id != w.marginal_factor_id
         || elim.obs_factors.len() != w.obs_factors.len()
     {
@@ -2306,6 +2380,114 @@ fn verify_multi_obs_wrapper_matches_cert(
         return Err(CertError::InvalidPostFactors(format!(
             "MultiObsBlockDiagElimination `{}` reconstruction kernel diverges from certified witness",
             elim.eliminated_name
+        )));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_block_diag_nc_2d_wrapper_matches_cert(
+    step_pre: &Density<Constrained>,
+    nc_2d: &BlockDiagNc2dElimination,
+) -> Result<(), CertError> {
+    let CertWitness::LogQuadNonCentered2dBlockDiag(w) = &nc_2d.certificate.witness else {
+        return Err(CertError::InvalidBlockDiagMv(format!(
+            "BlockDiagNc2dElimination `{}` does not carry a LogQuadNonCentered2dBlockDiagWitness",
+            nc_2d.eliminated_name
+        )));
+    };
+    let Some(elim_name) = lookup_var_name(step_pre, w.eliminated_var) else {
+        return Err(CertError::InvalidEliminatedVar(
+            w.eliminated_var,
+            "missing from step pre-density".into(),
+        ));
+    };
+    let Some(feature_dim_name) = lookup_dim_name(step_pre, w.feature_dim) else {
+        return Err(CertError::InvalidBlockDiagMv(
+            "feature_dim missing from step pre-density".into(),
+        ));
+    };
+    let Some(group_dim_name) = lookup_dim_name(step_pre, w.group_dim) else {
+        return Err(CertError::InvalidBlockDiagMv(
+            "group_dim missing from step pre-density".into(),
+        ));
+    };
+    let Some((obs_dim_name, index_map_name)) =
+        expected_obs_dim_and_map(step_pre, w.group_dim, &w.obs_index)
+    else {
+        return Err(CertError::InvalidBlockDiagMv(
+            "obs_index dims/vars missing from step pre-density".into(),
+        ));
+    };
+    let Some(obs_var_name) = lookup_var_name(step_pre, w.obs_var) else {
+        return Err(CertError::InvalidBlockDiagMv(
+            "obs_var missing from step pre-density".into(),
+        ));
+    };
+    if nc_2d.eliminated_var != w.eliminated_var
+        || nc_2d.eliminated_name != elim_name
+        || nc_2d.feature_dim != w.feature_dim
+        || nc_2d.feature_dim_name != feature_dim_name
+        || nc_2d.group_dim != w.group_dim
+        || nc_2d.group_dim_name != group_dim_name
+        || nc_2d.obs_dim_name != obs_dim_name
+        || nc_2d.obs_index != w.obs_index
+        || nc_2d.index_map_name.as_deref() != index_map_name
+        || nc_2d.obs_var != w.obs_var
+        || nc_2d.obs_var_name != obs_var_name
+        || nc_2d.base_offset != w.base_offset
+        || nc_2d.obs_sd != w.obs_sd
+        || nc_2d.missing_mask != w.missing_mask
+        || nc_2d.coupling != w.coupling
+        || nc_2d.pruned_det_vars != w.pruned_det_vars
+        || nc_2d.marginal_factor_id != w.marginal_factor_id
+        || nc_2d.terms.len() != w.terms.len()
+    {
+        return Err(CertError::InvalidBlockDiagMv(format!(
+            "BlockDiagNc2dElimination `{}` wrapper metadata diverges from certified witness",
+            nc_2d.eliminated_name
+        )));
+    }
+    for (term, tw) in nc_2d.terms.iter().zip(&w.terms) {
+        let expected_cov = match tw.covariate_var {
+            Some(cv) => Some(lookup_var_name(step_pre, cv).ok_or_else(|| {
+                CertError::InvalidBlockDiagMv("covariate_var missing from step pre-density".into())
+            })?),
+            None => None,
+        };
+        if term.row_idx != tw.row_idx
+            || term.sd_expr != tw.sd_expr
+            || term.covariate_var != tw.covariate_var
+            || term.covariate_name.as_deref() != expected_cov
+            || term.negate != tw.negate
+        {
+            return Err(CertError::InvalidBlockDiagMv(format!(
+                "BlockDiagNc2dElimination `{}` term metadata diverges from certified witness",
+                nc_2d.eliminated_name
+            )));
+        }
+    }
+    let expected_prec = LinOp::BlockDiag {
+        dim: w.group_dim,
+        block: Box::new(LinOp::Dense {
+            dim: w.feature_dim,
+            matrix: w.reconstruct_precision,
+        }),
+    };
+    let recon_ok = matches!(
+        &nc_2d.rewrite.reconstruct.kind,
+        KernelKind::GaussianConditional {
+            eliminated,
+            precision,
+            linear,
+        } if eliminated.as_slice() == [w.eliminated_var]
+            && *precision == expected_prec
+            && *linear == w.reconstruct_linear
+    );
+    if !recon_ok {
+        return Err(CertError::InvalidPostFactors(format!(
+            "BlockDiagNc2dElimination `{}` reconstruction kernel diverges from certified witness",
+            nc_2d.eliminated_name
         )));
     }
     Ok(())
