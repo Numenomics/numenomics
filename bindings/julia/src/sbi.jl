@@ -457,3 +457,101 @@ function sbi_compare(request::AbstractDict)::Dict{String, Any}
     _check_status(status, err_ref)
     return _json_to_plain(JSON3.read(_take_ffi_string(out_ref[])))
 end
+
+"""
+    sbi_verify_policy(policy::Union{AbstractString, AbstractDict};
+                      raise_on_reject::Bool=false) -> Dict{String, Any}
+
+Verify an `sbi-policy/v1` (`non_fm` or `escalation`) descriptor offline via
+`numenomics_sbi_verify_policy_json`, returning the structured receipt dictionary
+(`"status" => "ACCEPTED" | "REJECTED"`, `"schema"`, `"kind"`, and `"errors"`).
+"""
+function sbi_verify_policy(
+    policy::Union{AbstractString, AbstractDict};
+    raise_on_reject::Bool = false,
+)::Dict{String, Any}
+    s = policy isa AbstractDict ? JSON3.write(policy) : String(policy)
+    receipt_ref = Ref{Ptr{Cchar}}(C_NULL)
+    err_ref = Ref{Ptr{Cvoid}}(C_NULL)
+    status = ccall(
+        _dlsym(:numenomics_sbi_verify_policy_json),
+        Cint,
+        (Cstring, Ref{Ptr{Cchar}}, Ref{Ptr{Cvoid}}),
+        s,
+        receipt_ref,
+        err_ref,
+    )
+    if err_ref[] != C_NULL
+        ccall(_dlsym(:numenomics_error_free), Cvoid, (Ptr{Cvoid},), err_ref[])
+        err_ref[] = C_NULL
+    end
+    if receipt_ref[] == C_NULL
+        error("numenomics_sbi_verify_policy_json failed with status $(status) without receipt")
+    end
+    rec = _json_to_plain(JSON3.read(_take_ffi_string(receipt_ref[])))
+    if raise_on_reject && get(rec, "status", nothing) != "ACCEPTED"
+        errs = get(rec, "errors", Any[])
+        detail = join(["[$(e["code"])] $(e["message"])" for e in errs], "; ")
+        error("policy failed `sbi-policy/v1` verification: $(isempty(detail) ? "policy rejected" : detail)")
+    end
+    return rec
+end
+
+"""
+    sbi_escalate(; ood_rejected::Bool, has_explicit_likelihood::Bool,
+                 psis_k_hat::Union{Nothing, Real}=nothing,
+                 transport_frozen_before_sampling::Bool=true,
+                 target_is_heavy_tailed::Bool=false,
+                 base_is_heavy_tailed::Bool=false,
+                 bridge_cross_fitted::Bool=true,
+                 tsnpe_defensive_beta::Real=0.10,
+                 require_exact_asymptotics::Bool=false) -> Dict{String, Any}
+
+Compute a verified 3-tier `sbi-policy/v1` (`kind = "escalation"`) routing policy via
+`numenomics_sbi_escalate_json`.
+"""
+function sbi_escalate(;
+    ood_rejected::Bool,
+    has_explicit_likelihood::Bool,
+    psis_k_hat::Union{Nothing, Real} = nothing,
+    transport_frozen_before_sampling::Bool = true,
+    target_is_heavy_tailed::Bool = false,
+    base_is_heavy_tailed::Bool = false,
+    bridge_cross_fitted::Bool = true,
+    tsnpe_defensive_beta::Real = 0.10,
+    require_exact_asymptotics::Bool = false,
+)::Dict{String, Any}
+    req = Dict{String, Any}(
+        "ood_rejected" => ood_rejected,
+        "has_explicit_likelihood" => has_explicit_likelihood,
+        "transport_frozen_before_sampling" => transport_frozen_before_sampling,
+        "target_is_heavy_tailed" => target_is_heavy_tailed,
+        "base_is_heavy_tailed" => base_is_heavy_tailed,
+        "bridge_cross_fitted" => bridge_cross_fitted,
+        "require_exact_asymptotics" => require_exact_asymptotics,
+    )
+    if psis_k_hat !== nothing
+        psis_k_hat isa Bool && throw(ArgumentError("psis_k_hat must be a finite Real, not Bool"))
+        k_val = Float64(psis_k_hat)
+        isfinite(k_val) || throw(ArgumentError("psis_k_hat must be finite, got $(psis_k_hat)"))
+        req["psis_k_hat"] = k_val
+    end
+    tsnpe_defensive_beta isa Bool && throw(ArgumentError("tsnpe_defensive_beta must be a finite Real, not Bool"))
+    beta_val = Float64(tsnpe_defensive_beta)
+    isfinite(beta_val) || throw(ArgumentError("tsnpe_defensive_beta must be finite, got $(tsnpe_defensive_beta)"))
+    req["tsnpe_defensive_beta"] = beta_val
+
+    req_str = JSON3.write(req)
+    out_ref = Ref{Ptr{Cchar}}(C_NULL)
+    err_ref = Ref{Ptr{Cvoid}}(C_NULL)
+    status = ccall(
+        _dlsym(:numenomics_sbi_escalate_json),
+        Cint,
+        (Cstring, Ref{Ptr{Cchar}}, Ref{Ptr{Cvoid}}),
+        req_str,
+        out_ref,
+        err_ref,
+    )
+    _check_status(status, err_ref)
+    return _json_to_plain(JSON3.read(_take_ffi_string(out_ref[])))
+end

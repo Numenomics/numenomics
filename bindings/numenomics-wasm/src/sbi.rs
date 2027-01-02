@@ -11,11 +11,12 @@
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_sbi::SbiError;
 use numenomics_sbi::prism::{
-    ArtifactCapability, ArtifactPayloadV1, GpuArchTier, GradParityReceipt, ModelComparisonConfig,
-    ModelComparisonVerdict, NUMSBI_SCHEMA_V1, NumsbiArtifactV1, NumsbiProvenanceV1,
-    ObservationSchema, ParamSupport, ParityEvidence, Prism, PrismArtifact, PrismConfig,
-    PrismModelComparison, TrainBackendKind, TrainPrecisionMode,
-    prior_shift_resample_from_log_ratios,
+    ArtifactCapability, ArtifactPayloadV1, EscalationInputs, GpuArchTier, GradParityReceipt,
+    ModelComparisonConfig, ModelComparisonVerdict, NUMSBI_SCHEMA_V1, NumsbiArtifactV1,
+    NumsbiProvenanceV1, ObservationSchema, ParamSupport, ParityEvidence, Prism, PrismArtifact,
+    PrismConfig, PrismModelComparison, SbiEscalationPolicyV1, SbiNonFmPolicyV1, TrainBackendKind,
+    TrainPrecisionMode, decide_escalation_route, prior_shift_resample_from_log_ratios,
+    verify_escalation_policy, verify_non_fm_policy,
 };
 use serde_json::{Value, json};
 use wasm_bindgen::prelude::*;
@@ -867,6 +868,180 @@ pub fn sbi_compare_json(request_json: &str) -> Result<String, JsValue> {
     sbi_compare_inner(request_json).map_err(|e| JsValue::from_str(&e))
 }
 
+/// Pure-Rust inner implementation of [`sbi_verify_policy_json`].
+#[must_use]
+pub fn sbi_verify_policy_inner(policy_json: &str) -> String {
+    let make_reject = |schema: &Value, kind: &Value, errors: &[Value]| -> String {
+        json!({
+            "status": "REJECTED",
+            "schema": schema,
+            "kind": kind,
+            "errors": errors,
+        })
+        .to_string()
+    };
+
+    let val: Value = match serde_json::from_str(policy_json) {
+        Ok(v) => v,
+        Err(e) => {
+            return make_reject(
+                &Value::Null,
+                &Value::Null,
+                &[json!({
+                    "code": "POLICY_INVALID_JSON",
+                    "message": format!("invalid JSON in policy descriptor: {e}"),
+                })],
+            );
+        }
+    };
+    let schema_val = val.get("schema").cloned().unwrap_or(Value::Null);
+    let kind_val = val.get("kind").cloned().unwrap_or(Value::Null);
+    let Some(kind_str) = val.get("kind").and_then(Value::as_str) else {
+        return make_reject(
+            &schema_val,
+            &kind_val,
+            &[json!({
+                "code": "POLICY_INVALID_KIND",
+                "message": "missing or non-string `kind` (expected \"non_fm\" or \"escalation\")",
+            })],
+        );
+    };
+
+    let violations = match kind_str {
+        "non_fm" => match serde_json::from_str::<SbiNonFmPolicyV1>(policy_json) {
+            Ok(pol) => verify_non_fm_policy(&pol),
+            Err(e) => {
+                return make_reject(
+                    &schema_val,
+                    &kind_val,
+                    &[json!({
+                        "code": "POLICY_DESERIALIZE_ERROR",
+                        "message": format!("invalid `non_fm` policy descriptor: {e}"),
+                    })],
+                );
+            }
+        },
+        "escalation" => match serde_json::from_str::<SbiEscalationPolicyV1>(policy_json) {
+            Ok(pol) => verify_escalation_policy(&pol),
+            Err(e) => {
+                return make_reject(
+                    &schema_val,
+                    &kind_val,
+                    &[json!({
+                        "code": "POLICY_DESERIALIZE_ERROR",
+                        "message": format!("invalid `escalation` policy descriptor: {e}"),
+                    })],
+                );
+            }
+        },
+        other => {
+            return make_reject(
+                &schema_val,
+                &kind_val,
+                &[json!({
+                    "code": "POLICY_INVALID_KIND",
+                    "message": format!(
+                        "unsupported policy kind `{other}` (expected \"non_fm\" or \"escalation\")"
+                    ),
+                })],
+            );
+        }
+    };
+
+    if violations.is_empty() {
+        json!({
+            "status": "ACCEPTED",
+            "schema": schema_val,
+            "kind": kind_str,
+            "errors": [],
+        })
+        .to_string()
+    } else {
+        let errs: Vec<Value> = violations
+            .into_iter()
+            .map(|v| json!({ "code": v.code, "message": v.detail }))
+            .collect();
+        make_reject(&schema_val, &json!(kind_str), &errs)
+    }
+}
+
+/// Pure-Rust inner implementation of [`sbi_escalate_json`].
+///
+/// # Errors
+/// Returns an error string on invalid JSON, unknown/malformed fields, or guard violations.
+pub fn sbi_escalate_inner(request_json: &str) -> Result<String, String> {
+    const ALLOWED: &[&str] = &[
+        "ood_rejected",
+        "psis_k_hat",
+        "has_explicit_likelihood",
+        "transport_frozen_before_sampling",
+        "target_is_heavy_tailed",
+        "base_is_heavy_tailed",
+        "bridge_cross_fitted",
+        "tsnpe_defensive_beta",
+        "require_exact_asymptotics",
+    ];
+    let val: Value = serde_json::from_str(request_json)
+        .map_err(|e| format!("invalid JSON in escalation inputs: {e}"))?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "escalation inputs must be a JSON object".to_owned())?;
+    for key in obj.keys() {
+        if !ALLOWED.contains(&key.as_str()) {
+            return Err(format!("unknown field `{key}` in escalation inputs"));
+        }
+    }
+    let req_bool = |name: &str| -> Result<bool, String> {
+        obj.get(name)
+            .and_then(Value::as_bool)
+            .ok_or_else(|| format!("missing or non-boolean required field `{name}`"))
+    };
+    let psis_k_hat = match obj.get("psis_k_hat") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(parse_finite_f64(v, "psis_k_hat")?),
+    };
+    let tsnpe_defensive_beta = match obj.get("tsnpe_defensive_beta") {
+        None | Some(Value::Null) => 0.10,
+        Some(v) => parse_finite_f64(v, "tsnpe_defensive_beta")?,
+    };
+    let require_exact_asymptotics = match obj.get("require_exact_asymptotics") {
+        None | Some(Value::Null) => false,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| "field `require_exact_asymptotics` must be a boolean".to_owned())?,
+    };
+    let inputs = EscalationInputs {
+        ood_rejected: req_bool("ood_rejected")?,
+        psis_k_hat,
+        has_explicit_likelihood: req_bool("has_explicit_likelihood")?,
+        transport_frozen_before_sampling: req_bool("transport_frozen_before_sampling")?,
+        target_is_heavy_tailed: req_bool("target_is_heavy_tailed")?,
+        base_is_heavy_tailed: req_bool("base_is_heavy_tailed")?,
+        bridge_cross_fitted: req_bool("bridge_cross_fitted")?,
+        tsnpe_defensive_beta,
+        require_exact_asymptotics,
+    };
+    let policy = decide_escalation_route(&inputs).map_err(|e| e.to_string())?;
+    serde_json::to_string(&policy).map_err(|e| e.to_string())
+}
+
+/// Verify an `sbi-policy/v1` (`non_fm` or `escalation`) policy JSON descriptor offline in WASM
+/// (always returns a structured JSON receipt).
+#[wasm_bindgen]
+#[must_use]
+pub fn sbi_verify_policy_json(policy_json: &str) -> String {
+    sbi_verify_policy_inner(policy_json)
+}
+
+/// Compute a verified 3-tier `sbi-policy/v1` (`kind = "escalation"`) routing policy JSON in WASM.
+///
+/// # Errors
+/// Returns a `JsValue` string error on invalid inputs or escalation guard violations.
+#[wasm_bindgen]
+pub fn sbi_escalate_json(request_json: &str) -> Result<String, JsValue> {
+    sbi_escalate_inner(request_json).map_err(|e| JsValue::from_str(&e))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -968,5 +1143,50 @@ mod tests {
         )
         .unwrap_err();
         assert!(err_cap.contains("NUMSBI_CAPABILITY_VIOLATION"));
+    }
+
+    #[test]
+    fn wasm_sbi_policy_verify_and_escalate_roundtrip_and_fail_closed() {
+        let pol_json = sbi_escalate_inner(
+            &json!({
+                "ood_rejected": false,
+                "psis_k_hat": 0.85,
+                "has_explicit_likelihood": true,
+                "transport_frozen_before_sampling": true,
+                "target_is_heavy_tailed": true,
+                "base_is_heavy_tailed": true,
+                "bridge_cross_fitted": true,
+                "tsnpe_defensive_beta": 0.15,
+                "require_exact_asymptotics": false
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let pol: Value = serde_json::from_str(&pol_json).unwrap();
+        assert_eq!(pol["route"], "escalate_mcmc_smc");
+
+        let rec: Value = serde_json::from_str(&sbi_verify_policy_inner(&pol_json)).unwrap();
+        assert_eq!(rec["status"], "ACCEPTED");
+
+        let bad_eqm: Value = serde_json::from_str(&sbi_verify_policy_inner(
+            &json!({
+                "schema": "sbi-policy/v1",
+                "kind": "non_fm",
+                "method": "raw_eqm_non_unit_schedule",
+                "claimed_capability": "normalized_posterior",
+                "base_head_normalized": false,
+                "psis_gate_enabled": false,
+                "base_kl_nats_x100": 0,
+                "max_hybrid_kl_nats_x100": 200,
+                "target_is_multimodal_bayesian": false
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        assert_eq!(bad_eqm["status"], "REJECTED");
+        assert_eq!(bad_eqm["errors"][0]["code"], "NONFM_EQM_MUST_BE_SAMPLER");
+
+        let arr_rec: Value = serde_json::from_str(&sbi_verify_policy_inner("[]")).unwrap();
+        assert_eq!(arr_rec["errors"][0]["code"], "POLICY_INVALID_KIND");
     }
 }

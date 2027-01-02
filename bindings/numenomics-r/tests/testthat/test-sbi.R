@@ -111,3 +111,54 @@ test_that("R SBI serialization preserves full double precision and 1D matrices/v
   )
   expect_equal(cmp1d$verdict, "OodAbstain")
 })
+
+test_that("sbi_verify_policy and sbi_escalate enforce sbi-policy/v1 contracts end-to-end", {
+  p1 <- sbi_escalate(ood_rejected = FALSE, has_explicit_likelihood = TRUE, psis_k_hat = 0.30)
+  expect_equal(p1$schema, "sbi-policy/v1")
+  expect_equal(p1$kind, "escalation")
+  expect_equal(p1$route, "accept_amortized")
+  expect_equal(sbi_verify_policy(p1, raise_on_reject = TRUE)$status, "ACCEPTED")
+
+  p15 <- sbi_escalate(ood_rejected = FALSE, has_explicit_likelihood = TRUE, psis_k_hat = 0.60)
+  expect_equal(p15$route, "psis_reweight")
+  expect_equal(sbi_verify_policy(p15, raise_on_reject = TRUE)$status, "ACCEPTED")
+
+  p2 <- sbi_escalate(
+    ood_rejected = FALSE,
+    has_explicit_likelihood = TRUE,
+    psis_k_hat = 0.85,
+    target_is_heavy_tailed = TRUE,
+    base_is_heavy_tailed = TRUE
+  )
+  expect_equal(p2$route, "escalate_mcmc_smc")
+  expect_equal(sbi_verify_policy(p2, raise_on_reject = TRUE)$status, "ACCEPTED")
+
+  p3 <- sbi_escalate(
+    ood_rejected = TRUE,
+    has_explicit_likelihood = FALSE,
+    tsnpe_defensive_beta = 0.15
+  )
+  expect_equal(p3$route, "tsnpe_defensive_round")
+  expect_equal(sbi_verify_policy(p3, raise_on_reject = TRUE)$status, "ACCEPTED")
+
+  bad_cmf <- list(
+    schema = "sbi-policy/v1",
+    kind = "non_fm",
+    method = "conditional_mean_flow",
+    claimed_capability = "normalized_posterior",
+    base_head_normalized = FALSE,
+    psis_gate_enabled = FALSE,
+    base_kl_nats_x100 = 0L,
+    max_hybrid_kl_nats_x100 = 200L,
+    target_is_multimodal_bayesian = FALSE
+  )
+  rec <- sbi_verify_policy(bad_cmf)
+  expect_equal(rec$status, "REJECTED")
+  expect_equal(rec$errors[[1L]]$code, "NONFM_CMF_MUST_BE_SAMPLER")
+  expect_error(sbi_verify_policy(bad_cmf, raise_on_reject = TRUE), "NONFM_CMF_MUST_BE_SAMPLER")
+
+  expect_equal(sbi_verify_policy("{broken")$errors[[1L]]$code, "POLICY_INVALID_JSON")
+  expect_equal(sbi_verify_policy("[]")$errors[[1L]]$code, "POLICY_INVALID_KIND")
+  expect_error(sbi_escalate(ood_rejected = FALSE, has_explicit_likelihood = TRUE, psis_k_hat = NaN))
+  expect_error(sbi_escalate(ood_rejected = TRUE, has_explicit_likelihood = FALSE, tsnpe_defensive_beta = 0.0))
+})

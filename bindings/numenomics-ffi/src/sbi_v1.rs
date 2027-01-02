@@ -13,10 +13,11 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 
 use numenomics_engine::prism::{
-    ArtifactCapability, ArtifactPayloadV1, GpuArchTier, GradParityReceipt, ModelComparisonConfig,
-    ModelComparisonVerdict, NUMSBI_SCHEMA_V1, NumsbiArtifactV1, NumsbiProvenanceV1,
-    ObservationSchema, ParityEvidence, PrismArtifact, PrismModelComparison, TrainBackendKind,
-    TrainPrecisionMode,
+    ArtifactCapability, ArtifactPayloadV1, EscalationInputs, GpuArchTier, GradParityReceipt,
+    ModelComparisonConfig, ModelComparisonVerdict, NUMSBI_SCHEMA_V1, NumsbiArtifactV1,
+    NumsbiProvenanceV1, ObservationSchema, ParityEvidence, PrismArtifact, PrismModelComparison,
+    SbiEscalationPolicyV1, SbiNonFmPolicyV1, TrainBackendKind, TrainPrecisionMode,
+    decide_escalation_route, verify_escalation_policy, verify_non_fm_policy,
 };
 use numenomics_engine::sbi::SbiError;
 use serde_json::{Value, json};
@@ -1015,6 +1016,311 @@ pub unsafe extern "C" fn numenomics_sbi_compare_json(
     })
 }
 
+fn verify_policy_doc(raw: &str) -> (bool, Value) {
+    let val: Value = match serde_json::from_str(raw) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                false,
+                json!({
+                    "status": "REJECTED",
+                    "schema": Value::Null,
+                    "kind": Value::Null,
+                    "errors": [{
+                        "code": "POLICY_INVALID_JSON",
+                        "message": format!("invalid JSON in policy descriptor: {e}"),
+                    }],
+                }),
+            );
+        }
+    };
+    let schema_val = val.get("schema").cloned().unwrap_or(Value::Null);
+    let kind_val = val.get("kind").cloned().unwrap_or(Value::Null);
+    let Some(kind_str) = val.get("kind").and_then(Value::as_str) else {
+        return (
+            false,
+            json!({
+                "status": "REJECTED",
+                "schema": schema_val,
+                "kind": kind_val,
+                "errors": [{
+                    "code": "POLICY_INVALID_KIND",
+                    "message": "missing or non-string `kind` (expected \"non_fm\" or \"escalation\")",
+                }],
+            }),
+        );
+    };
+
+    let violations = match kind_str {
+        "non_fm" => match serde_json::from_str::<SbiNonFmPolicyV1>(raw) {
+            Ok(pol) => verify_non_fm_policy(&pol),
+            Err(e) => {
+                return (
+                    false,
+                    json!({
+                        "status": "REJECTED",
+                        "schema": schema_val,
+                        "kind": kind_val,
+                        "errors": [{
+                            "code": "POLICY_DESERIALIZE_ERROR",
+                            "message": format!("invalid `non_fm` policy descriptor: {e}"),
+                        }],
+                    }),
+                );
+            }
+        },
+        "escalation" => match serde_json::from_str::<SbiEscalationPolicyV1>(raw) {
+            Ok(pol) => verify_escalation_policy(&pol),
+            Err(e) => {
+                return (
+                    false,
+                    json!({
+                        "status": "REJECTED",
+                        "schema": schema_val,
+                        "kind": kind_val,
+                        "errors": [{
+                            "code": "POLICY_DESERIALIZE_ERROR",
+                            "message": format!("invalid `escalation` policy descriptor: {e}"),
+                        }],
+                    }),
+                );
+            }
+        },
+        other => {
+            return (
+                false,
+                json!({
+                    "status": "REJECTED",
+                    "schema": schema_val,
+                    "kind": kind_val,
+                    "errors": [{
+                        "code": "POLICY_INVALID_KIND",
+                        "message": format!(
+                            "unsupported policy kind `{other}` (expected \"non_fm\" or \"escalation\")"
+                        ),
+                    }],
+                }),
+            );
+        }
+    };
+
+    if violations.is_empty() {
+        (
+            true,
+            json!({
+                "status": "ACCEPTED",
+                "schema": schema_val,
+                "kind": kind_str,
+                "errors": [],
+            }),
+        )
+    } else {
+        let errs: Vec<Value> = violations
+            .into_iter()
+            .map(|v| json!({ "code": v.code, "message": v.detail }))
+            .collect();
+        (
+            false,
+            json!({
+                "status": "REJECTED",
+                "schema": schema_val,
+                "kind": kind_str,
+                "errors": errs,
+            }),
+        )
+    }
+}
+
+fn run_escalate_request(doc: &Value) -> Result<Value, String> {
+    const ALLOWED: &[&str] = &[
+        "ood_rejected",
+        "psis_k_hat",
+        "has_explicit_likelihood",
+        "transport_frozen_before_sampling",
+        "target_is_heavy_tailed",
+        "base_is_heavy_tailed",
+        "bridge_cross_fitted",
+        "tsnpe_defensive_beta",
+        "require_exact_asymptotics",
+    ];
+    let obj = doc
+        .as_object()
+        .ok_or_else(|| "escalation inputs must be a JSON object".to_owned())?;
+    for key in obj.keys() {
+        if !ALLOWED.contains(&key.as_str()) {
+            return Err(format!("unknown field `{key}` in escalation inputs"));
+        }
+    }
+    let req_bool = |name: &str| -> Result<bool, String> {
+        obj.get(name)
+            .and_then(Value::as_bool)
+            .ok_or_else(|| format!("missing or non-boolean required field `{name}`"))
+    };
+    let psis_k_hat = match obj.get("psis_k_hat") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(parse_finite_f64(v, "psis_k_hat")?),
+    };
+    let tsnpe_defensive_beta = match obj.get("tsnpe_defensive_beta") {
+        None | Some(Value::Null) => 0.10,
+        Some(v) => parse_finite_f64(v, "tsnpe_defensive_beta")?,
+    };
+    let require_exact_asymptotics = match obj.get("require_exact_asymptotics") {
+        None | Some(Value::Null) => false,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| "field `require_exact_asymptotics` must be a boolean".to_owned())?,
+    };
+    let inputs = EscalationInputs {
+        ood_rejected: req_bool("ood_rejected")?,
+        psis_k_hat,
+        has_explicit_likelihood: req_bool("has_explicit_likelihood")?,
+        transport_frozen_before_sampling: req_bool("transport_frozen_before_sampling")?,
+        target_is_heavy_tailed: req_bool("target_is_heavy_tailed")?,
+        base_is_heavy_tailed: req_bool("base_is_heavy_tailed")?,
+        bridge_cross_fitted: req_bool("bridge_cross_fitted")?,
+        tsnpe_defensive_beta,
+        require_exact_asymptotics,
+    };
+    let policy = decide_escalation_route(&inputs).map_err(|e| e.to_string())?;
+    serde_json::to_value(&policy).map_err(|e| e.to_string())
+}
+
+/// Verify an `sbi-policy/v1` (`non_fm` or `escalation`) policy JSON descriptor offline.
+///
+/// Writes a structured receipt JSON (`status`, `schema`, `kind`, `errors`) to `*out_receipt_json`
+/// (caller frees via [`crate::numenomics_string_free`]). Returns [`NUMENOMICS_OK`] when ACCEPTED
+/// and [`NUMENOMICS_ERR_INVALID_ARG`] when REJECTED (still populating `*out_receipt_json`).
+///
+/// # Safety
+/// - `policy_json` must be a valid non-null NUL-terminated UTF-8 C string.
+/// - `out_receipt_json` must be a valid non-null writable pointer.
+/// - `out_err` must be null or a valid writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn numenomics_sbi_verify_policy_json(
+    policy_json: *const c_char,
+    out_receipt_json: *mut *mut c_char,
+    out_err: *mut *mut NumenomicsError,
+) -> c_int {
+    clear_out_err(out_err);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if !out_receipt_json.is_null() {
+            // SAFETY: `out_receipt_json` is non-null.
+            unsafe {
+                *out_receipt_json = ptr::null_mut();
+            }
+        }
+        if policy_json.is_null() || out_receipt_json.is_null() {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "required pointer is null in numenomics_sbi_verify_policy_json",
+            );
+        }
+        // SAFETY: Caller guarantees `policy_json` is a valid NUL-terminated C string.
+        let raw = match unsafe { CStr::from_ptr(policy_json) }.to_str() {
+            Ok(s) => s,
+            Err(e) => {
+                let msg = format!("policy_json is not valid UTF-8: {e}");
+                let doc = json!({
+                    "status": "REJECTED",
+                    "schema": Value::Null,
+                    "kind": Value::Null,
+                    "errors": [{
+                        "code": "POLICY_INVALID_JSON",
+                        "message": msg,
+                    }],
+                });
+                let _ = write_json_cstring(&doc, out_receipt_json, ptr::null_mut());
+                return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, msg);
+            }
+        };
+        let (accepted, doc) = verify_policy_doc(raw);
+        if accepted {
+            write_json_cstring(&doc, out_receipt_json, out_err)
+        } else {
+            let summary = doc["errors"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(|e| e["message"].as_str())
+                .unwrap_or("policy rejected")
+                .to_owned();
+            let _ = write_json_cstring(&doc, out_receipt_json, ptr::null_mut());
+            write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, summary)
+        }
+    }));
+    res.unwrap_or_else(|_| {
+        write_error(
+            out_err,
+            NUMENOMICS_ERR_PANIC,
+            "panic in numenomics_sbi_verify_policy_json",
+        )
+    })
+}
+
+/// Compute a verified 3-tier `sbi-policy/v1` (`kind = "escalation"`) routing policy JSON.
+///
+/// Caller frees `*out_json` via [`crate::numenomics_string_free`].
+///
+/// # Safety
+/// - `request_json` must be a valid non-null NUL-terminated UTF-8 C string.
+/// - `out_json` must be a valid non-null writable pointer.
+/// - `out_err` must be null or a valid writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn numenomics_sbi_escalate_json(
+    request_json: *const c_char,
+    out_json: *mut *mut c_char,
+    out_err: *mut *mut NumenomicsError,
+) -> c_int {
+    clear_out_err(out_err);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if !out_json.is_null() {
+            // SAFETY: `out_json` is non-null.
+            unsafe {
+                *out_json = ptr::null_mut();
+            }
+        }
+        if request_json.is_null() || out_json.is_null() {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "required pointer is null in numenomics_sbi_escalate_json",
+            );
+        }
+        // SAFETY: Caller guarantees `request_json` is a valid NUL-terminated C string.
+        let raw = match unsafe { CStr::from_ptr(request_json) }.to_str() {
+            Ok(s) => s,
+            Err(e) => {
+                return write_error(
+                    out_err,
+                    NUMENOMICS_ERR_INVALID_ARG,
+                    format!("request_json is not valid UTF-8: {e}"),
+                );
+            }
+        };
+        let doc: Value = match serde_json::from_str(raw) {
+            Ok(v) => v,
+            Err(e) => {
+                return write_error(
+                    out_err,
+                    NUMENOMICS_ERR_INVALID_ARG,
+                    format!("invalid escalation request JSON: {e}"),
+                );
+            }
+        };
+        match run_escalate_request(&doc) {
+            Ok(out_doc) => write_json_cstring(&out_doc, out_json, out_err),
+            Err(msg) => write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, msg),
+        }
+    }));
+    res.unwrap_or_else(|_| {
+        write_error(
+            out_err,
+            NUMENOMICS_ERR_PANIC,
+            "panic in numenomics_sbi_escalate_json",
+        )
+    })
+}
+
 #[cfg(test)]
 #[allow(
     clippy::cast_lossless,
@@ -1517,5 +1823,105 @@ mod tests {
             assert!(take_err_msg(out_err).contains("NUMSBI_CAPABILITY_VIOLATION"));
             out_err = ptr::null_mut();
         }
+    }
+
+    #[test]
+    fn ffi_sbi_policy_verify_and_escalate_roundtrip_and_fail_closed() {
+        let mut out_ptr: *mut c_char = ptr::null_mut();
+        let mut out_err: *mut NumenomicsError = ptr::null_mut();
+
+        // 1. Escalate explicit high-khat -> escalate_mcmc_smc, then verify ACCEPTED
+        let req = CString::new(
+            json!({
+                "ood_rejected": false,
+                "psis_k_hat": 0.85,
+                "has_explicit_likelihood": true,
+                "transport_frozen_before_sampling": true,
+                "target_is_heavy_tailed": true,
+                "base_is_heavy_tailed": true,
+                "bridge_cross_fitted": true,
+                "tsnpe_defensive_beta": 0.15,
+                "require_exact_asymptotics": false
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let rc = unsafe {
+            numenomics_sbi_escalate_json(req.as_ptr(), &raw mut out_ptr, &raw mut out_err)
+        };
+        assert_eq!(rc, NUMENOMICS_OK);
+        assert!(out_err.is_null());
+        let pol_str = take_cstr(out_ptr);
+        let pol: Value = serde_json::from_str(&pol_str).unwrap();
+        assert_eq!(pol["schema"], "sbi-policy/v1");
+        assert_eq!(pol["kind"], "escalation");
+        assert_eq!(pol["route"], "escalate_mcmc_smc");
+
+        let pol_c = CString::new(pol_str).unwrap();
+        let mut rec_ptr: *mut c_char = ptr::null_mut();
+        let rc_ver = unsafe {
+            numenomics_sbi_verify_policy_json(pol_c.as_ptr(), &raw mut rec_ptr, &raw mut out_err)
+        };
+        assert_eq!(rc_ver, NUMENOMICS_OK);
+        assert!(out_err.is_null());
+        let rec: Value = serde_json::from_str(&take_cstr(rec_ptr)).unwrap();
+        assert_eq!(rec["status"], "ACCEPTED");
+        assert_eq!(rec["kind"], "escalation");
+
+        // 2. Reject sampler-only non_fm claiming normalized_posterior with Lean error code
+        let bad_cmf = CString::new(
+            json!({
+                "schema": "sbi-policy/v1",
+                "kind": "non_fm",
+                "method": "conditional_mean_flow",
+                "claimed_capability": "normalized_posterior",
+                "base_head_normalized": false,
+                "psis_gate_enabled": false,
+                "base_kl_nats_x100": 0,
+                "max_hybrid_kl_nats_x100": 200,
+                "target_is_multimodal_bayesian": false
+            })
+            .to_string(),
+        )
+        .unwrap();
+        rec_ptr = ptr::null_mut();
+        let rc_bad = unsafe {
+            numenomics_sbi_verify_policy_json(bad_cmf.as_ptr(), &raw mut rec_ptr, &raw mut out_err)
+        };
+        assert_eq!(rc_bad, NUMENOMICS_ERR_INVALID_ARG);
+        let _ = take_err_msg(out_err);
+        out_err = ptr::null_mut();
+        let bad_rec: Value = serde_json::from_str(&take_cstr(rec_ptr)).unwrap();
+        assert_eq!(bad_rec["status"], "REJECTED");
+        assert_eq!(bad_rec["errors"][0]["code"], "NONFM_CMF_MUST_BE_SAMPLER");
+
+        // 3. Reject malformed JSON & unknown field in escalate
+        let bad_json = CString::new("{broken").unwrap();
+        rec_ptr = ptr::null_mut();
+        let rc_json = unsafe {
+            numenomics_sbi_verify_policy_json(bad_json.as_ptr(), &raw mut rec_ptr, &raw mut out_err)
+        };
+        assert_eq!(rc_json, NUMENOMICS_ERR_INVALID_ARG);
+        let _ = take_err_msg(out_err);
+        out_err = ptr::null_mut();
+        let bad_json_rec: Value = serde_json::from_str(&take_cstr(rec_ptr)).unwrap();
+        assert_eq!(bad_json_rec["errors"][0]["code"], "POLICY_INVALID_JSON");
+
+        let bad_esc = CString::new(r#"{"ood_rejected":false,"has_explicit_likelihood":true,"transport_frozen_before_sampling":true,"target_is_heavy_tailed":false,"base_is_heavy_tailed":false,"bridge_cross_fitted":true,"extra":1}"#).unwrap();
+        out_ptr = ptr::null_mut();
+        let rc_esc = unsafe {
+            numenomics_sbi_escalate_json(bad_esc.as_ptr(), &raw mut out_ptr, &raw mut out_err)
+        };
+        assert_eq!(rc_esc, NUMENOMICS_ERR_INVALID_ARG);
+        assert!(out_ptr.is_null());
+        assert!(take_err_msg(out_err).contains("unknown field"));
+
+        // 4. Null pointer guards
+        out_err = ptr::null_mut();
+        let rc_null = unsafe {
+            numenomics_sbi_verify_policy_json(ptr::null(), &raw mut rec_ptr, &raw mut out_err)
+        };
+        assert_eq!(rc_null, NUMENOMICS_ERR_NULL_POINTER);
+        let _ = take_err_msg(out_err);
     }
 }
