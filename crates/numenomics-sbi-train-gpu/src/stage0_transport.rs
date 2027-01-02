@@ -50,11 +50,13 @@ fn factor_spd_lower(a: &[f64], n: usize) -> Result<Vec<f64>, SbiError> {
             l[i * n + j] = 0.5 * (a[i * n + j] + a[j * n + i]);
         }
     }
+    let trace_scale = (0..n).map(|i| l[i * n + i].abs()).sum::<f64>() / (n as f64);
+    let pivot_floor = (trace_scale.sqrt() * 1e-12).max(1e-150);
     cholesky_in_place(&mut l, n).map_err(|(idx, pivot)| SbiError::NumericalFailure {
         detail: format!("Stage0SchurTransport Cholesky pivot non-positive at index {idx}: {pivot}"),
     })?;
     for i in 0..n {
-        if !l[i * n + i].is_finite() || l[i * n + i] <= 1e-12 {
+        if !l[i * n + i].is_finite() || l[i * n + i] <= pivot_floor {
             return Err(SbiError::NumericalFailure {
                 detail: format!(
                     "Stage0SchurTransport Cholesky diagonal non-finite/tiny at index {i}: {}",
@@ -282,10 +284,14 @@ impl Stage0SchurTransport {
                 cov[b * joint_dim + a] = cov[a * joint_dim + b];
             }
         }
-        avg_var = (avg_var / (joint_dim as f64)).max(cfg.ridge_lambda);
-
+        let raw_avg_var = (avg_var / (joint_dim as f64)).max(0.0);
+        // Scale ridge relative to empirical variance so tiny-scale datasets (e.g. var ~ 1e-8)
+        // are not overwhelmed by an absolute ridge, while zero-variance inputs still receive
+        // a strictly positive floor.
+        let scale_ref = if raw_avg_var > 0.0 { raw_avg_var } else { 1.0 };
+        let eff_ridge = (cfg.ridge_lambda * scale_ref).max(1e-30);
+        let iso = cfg.shrinkage_alpha * raw_avg_var + eff_ridge;
         let keep = 1.0 - cfg.shrinkage_alpha;
-        let iso = cfg.shrinkage_alpha * avg_var + cfg.ridge_lambda;
         for a in 0..joint_dim {
             for b in 0..joint_dim {
                 cov[a * joint_dim + b] *= keep;
@@ -301,6 +307,37 @@ impl Stage0SchurTransport {
             mean,
             cov,
         })
+    }
+
+    /// Convenience wrapper over [`Self::condition_on_mask`] accepting a boolean observation mask
+    /// (`obs_mask[i] == true` for observed conditioning coordinates, `false` for targets).
+    ///
+    /// Strictly reads ONLY `z_obs[i]` where `obs_mask[i] == true`.
+    ///
+    /// # Errors
+    /// Returns [`SbiError`] if `obs_mask.len() != self.joint_dim`, if all entries are observed
+    /// (empty target set), or if any observed entry is non-finite.
+    pub fn condition_on_bool_mask(
+        &self,
+        z_obs: &[f64],
+        obs_mask: &[bool],
+    ) -> Result<SchurConditionalTransform, SbiError> {
+        if obs_mask.len() != self.joint_dim {
+            return Err(SbiError::DimensionMismatch {
+                expected: self.joint_dim,
+                actual: obs_mask.len(),
+            });
+        }
+        let mut cond_indices = Vec::new();
+        let mut target_indices = Vec::new();
+        for (i, &is_obs) in obs_mask.iter().enumerate() {
+            if is_obs {
+                cond_indices.push(i);
+            } else {
+                target_indices.push(i);
+            }
+        }
+        self.condition_on_mask(z_obs, &cond_indices, &target_indices)
     }
 
     /// Compute the exact Schur-complement conditional transport `T_0(z_T | z_C)` for any disjoint
@@ -532,6 +569,39 @@ mod tests {
         let rec_burn: Vec<f32> = rec_t.into_data().try_to_vec().unwrap();
         for (a, b) in rec.iter().zip(rec_burn.iter()) {
             assert!((*a as f32 - *b).abs() < 1e-4);
+        }
+
+        // Boolean mask wrapper parity with explicit index lists
+        let c_bool = tr
+            .condition_on_bool_mask(&corrupt_obs, &[false, true, false, true, false, true])
+            .unwrap();
+        assert_eq!(c1.mean, c_bool.mean);
+        assert_eq!(c1.chol_lower, c_bool.chol_lower);
+
+        // Scale-relative ridge & pivot floor work cleanly on tiny-scale data (std ~ 1e-4, var ~ 1e-8)
+        let z_tiny: Vec<f64> = z.iter().map(|&v| v * 1e-4).collect();
+        let tr_tiny = Stage0SchurTransport::fit_train_joint(
+            &z_tiny,
+            n,
+            d,
+            3,
+            &Stage0TransportConfig::default(),
+        )
+        .unwrap();
+        let c_tiny = tr_tiny
+            .condition_on_bool_mask(
+                &[f64::NAN, 0.4e-4, f64::INFINITY, 0.5e-4, -1e30, -0.1e-4],
+                &[false, true, false, true, false, true],
+            )
+            .unwrap();
+        // Relative scaling: tiny conditional Cholesky diagonal should be ~1e-4 * original
+        for (a, b) in c1.chol_lower.iter().zip(c_tiny.chol_lower.iter()) {
+            assert!(
+                (a * 1e-4 - b).abs() < 1e-10,
+                "scale-relative ridge mismatch: {} vs {}",
+                a * 1e-4,
+                b
+            );
         }
     }
 }

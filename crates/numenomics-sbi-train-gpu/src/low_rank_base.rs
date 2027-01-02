@@ -62,7 +62,29 @@ pub fn low_rank_diag_log_prob_f64(
     rank: usize,
 ) -> Result<f64, SbiError> {
     let d = z.len();
-    if d == 0 || mu.len() != d || diag_prec.len() != d || rank == 0 || u_mat.len() != d * rank {
+    if d == 0 {
+        return Err(SbiError::InvalidConfig {
+            detail: "low_rank_diag_log_prob_f64 requires dim >= 1".to_owned(),
+        });
+    }
+    if rank == 0 {
+        return Err(SbiError::InvalidConfig {
+            detail: "low_rank_diag_log_prob_f64 requires rank >= 1".to_owned(),
+        });
+    }
+    if mu.len() != d {
+        return Err(SbiError::DimensionMismatch {
+            expected: d,
+            actual: mu.len(),
+        });
+    }
+    if diag_prec.len() != d {
+        return Err(SbiError::DimensionMismatch {
+            expected: d,
+            actual: diag_prec.len(),
+        });
+    }
+    if u_mat.len() != d * rank {
         return Err(SbiError::DimensionMismatch {
             expected: d * rank,
             actual: u_mat.len(),
@@ -332,7 +354,11 @@ impl LowRankDiagGaussianBase {
     }
 }
 
-/// Differentiable batched Cholesky `log det(M)` for small `[B, r, r]` SPD matrices (`r <= 16`).
+/// Differentiable batched Cholesky `log det(M)` for the capacitance matrix `M = I + U^T D^{-1} U`
+/// (`[B, r, r]`, strictly `M >= I` SPD by construction, `r <= 16`).
+///
+/// The `clamp_min(1e-7)` guard is strictly a floating-point safety net for `M >= I`; callers must
+/// not reuse this helper on general indefinite matrices.
 fn batched_small_spd_logdet(m_cap: Tensor<3>, r: usize) -> Tensor<1> {
     let [batch, _, _] = m_cap.dims();
     let dev = m_cap.device();
@@ -419,17 +445,59 @@ mod tests {
             lp_ref
         );
 
-        // Verify Woodbury sampler matches exact Lambda^{-1} covariance on non-trivial U
+        // Verify Woodbury sampler reconstructs exact Lambda^{-1} covariance deterministically:
+        // x(xi, eta) - mu = Lambda^{-1} (D^{1/2} xi + U eta) is linear in (xi, eta) in R^{d+r},
+        // so summing outer products over all d + r standard basis vectors equals exact Cov(x) = Lambda^{-1}.
         let mu = [0.5, -0.2, 0.1, 0.3];
         let diag = [2.0, 1.5, 3.0, 2.5];
         let u = [0.8, -0.3, 0.5, 0.9, -0.4, 0.7, 0.6, 0.2]; // 4x2
-        let sample =
-            low_rank_diag_sample_f64(&mu, &diag, &u, 2, &[0.3, -0.7, 0.2, 0.5], &[0.4, -0.6])
-                .unwrap();
-        assert_eq!(sample.len(), 4);
-        assert!(sample.iter().all(|v| v.is_finite()));
-        let lp_s = low_rank_diag_log_prob_f64(&sample, &mu, &diag, &u, 2).unwrap();
-        assert!(lp_s.is_finite());
+        let d = 4;
+        let r = 2;
+        let mut cov = vec![0.0_f64; d * d];
+        for k in 0..(d + r) {
+            let mut xi = vec![0.0_f64; d];
+            let mut eta = vec![0.0_f64; r];
+            if k < d {
+                xi[k] = 1.0;
+            } else {
+                eta[k - d] = 1.0;
+            }
+            let x = low_rank_diag_sample_f64(&mu, &diag, &u, r, &xi, &eta).unwrap();
+            let lp_s = low_rank_diag_log_prob_f64(&x, &mu, &diag, &u, r).unwrap();
+            assert!(lp_s.is_finite());
+            for i in 0..d {
+                let di = x[i] - mu[i];
+                for j in 0..d {
+                    cov[i * d + j] += di * (x[j] - mu[j]);
+                }
+            }
+        }
+        // Build explicit Lambda = diag(d) + U U^T and assert Cov * Lambda == I_4
+        let mut lambda = vec![0.0_f64; d * d];
+        for i in 0..d {
+            lambda[i * d + i] = diag[i];
+            for j in 0..d {
+                for a in 0..r {
+                    lambda[i * d + j] += u[i * r + a] * u[j * r + a];
+                }
+            }
+        }
+        for i in 0..d {
+            for j in 0..d {
+                let mut prod = 0.0_f64;
+                for k in 0..d {
+                    prod += cov[i * d + k] * lambda[k * d + j];
+                }
+                let expected = if i == j { 1.0 } else { 0.0 };
+                assert!(
+                    (prod - expected).abs() < 1e-12,
+                    "Cov * Lambda[{i},{j}] = {prod}, expected {expected}"
+                );
+            }
+        }
+        // Verify distinct dimension mismatch payloads
+        let err_mu = low_rank_diag_log_prob_f64(&[0.0; 4], &[0.0; 3], &diag, &u, r).unwrap_err();
+        assert!(err_mu.to_string().contains("expected 4") || err_mu.to_string().contains('3'));
     }
 
     #[cfg(feature = "wgpu")]

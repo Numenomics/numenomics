@@ -4,9 +4,10 @@
 //! Mirrors `NumenomicsPlan.SbiSpinorNonFmRef` and `NumenomicsPlan.SbiDagFlowRef`:
 //! - `HuginnRecurrentFlow` (`ArtifactCapability::NormalizedPosterior`) ties a single residual
 //!   core block across `r_depth >= 1` iterations with a post-prelude Zeeman anchor skip
-//!   `h <- h + core(h + h_pre)` and `shifted_softplus(asinh(s))` scale conditioning (no `tanh`
-//!   saturation ceiling). Halting depth `eval_depth` is strictly observation-only and deterministic
-//!   between sampling and `log_prob`.
+//!   `h <- h + core(h + h_pre)` and `shifted_softplus(asinh(s))` scale conditioning (wide
+//!   `[1e-4, 1e3]` safety clamp instead of `tanh`'s tight saturation). Evaluation uses a fixed
+//!   configured `eval_depth` (or an optional deterministic caller-supplied depth override) so
+//!   sampling and `log_prob` execute the exact same bijection.
 //! - `GilbertDampedRope` computes monotonic frequency-dependent decay rates
 //!   `lambda_{h,r} = gamma_0[h] + 2 * alpha_g[h] * omega[h,r]` with `n_nope_heads` zero-frequency
 //!   heads, and fails closed (`NUMSBI_MODALITY_VIOLATION`) if applied to unordered set modalities
@@ -20,13 +21,39 @@ use numenomics_sbi::prism::ObservationSchema;
 use numenomics_sbi::prism::artifact_v1::ArtifactCapability;
 use serde::{Deserialize, Serialize};
 
-/// Smooth unbounded-above positive scale `shifted_softplus(asinh(s))` avoiding `tanh` saturation.
+/// Smooth positive scale `shifted_softplus(asinh(s))` with a wide `[1e-4, 1e3]` safety clamp.
 ///
-/// Maps `s = 0 -> scale = 1.0`, stays strictly positive (`>= 1e-4`), and grows sub-linearly
-/// (`~asinh(s)`) in the positive tail for high-D wide dynamic-range posteriors.
+/// Maps `s = 0 -> scale = 1.0`, stays strictly positive (`>= 1e-4`), and avoids `tanh`'s tight
+/// `[0.135, 7.39]` saturation ceiling while remaining numerically bounded in `f32`.
+///
+/// Evaluates `asinh(s)` with three branch-safe regimes so both forward values and autodiff
+/// backward gradients stay finite (no cancellation at large negative `s`, no `s^2` overflow for
+/// `|s| > 1e19`, and smooth non-zero derivative at `s = 0`):
+/// - `|s| <= 10`: direct `ln(s + sqrt(s^2 + 1))` (smooth through `s = 0`, exact derivative `1`)
+/// - `10 < |s| <= 1000`: `sign(s) * ln(|s| + sqrt(s^2 + 1))`
+/// - `|s| > 1000`: `sign(s) * (ln(|s|) + ln(2))`
 fn shifted_softplus_asinh(s: Tensor<2>) -> Tensor<2> {
-    // asinh(s) = ln(s + sqrt(s^2 + 1)) — smooth, exact in Burn f32
-    let asinh_s = (s.clone() + (s.clone() * s + 1.0).sqrt()).log();
+    let abs_s = s.clone().abs();
+    let mid_mask = abs_s.clone().lower_equal_elem(10.0_f32);
+    let hi_mask = abs_s.clone().greater_elem(1_000.0_f32);
+
+    // Smooth central branch around s = 0 (no abs kink at 0, zero cancellation for |s| <= 10).
+    let s_mid = s.clone().clamp(-10.0_f32, 10.0_f32);
+    let val_mid = (s_mid.clone() + (s_mid.clone() * s_mid + 1.0_f32).sqrt()).log();
+
+    // Moderate tail branch (10 < |s| <= 1000): strictly positive argument to sqrt/log.
+    let abs_med = abs_s.clone().clamp(10.0_f32, 1_000.0_f32);
+    let mag_med = (abs_med.clone() + (abs_med.clone() * abs_med + 1.0_f32).sqrt()).log();
+
+    // Extreme tail branch (|s| > 1000): avoids s^2 overflow in f32 (matches asinh to ~2e-7).
+    let abs_hi = abs_s.clamp_min(1_000.0_f32);
+    let mag_hi = abs_hi.log() + std::f32::consts::LN_2;
+
+    let tail_mag = mag_med.mask_where(hi_mask, mag_hi);
+    let is_neg = s.lower_elem(0.0_f32);
+    let tail_signed = tail_mag.clone().mask_where(is_neg, tail_mag.neg());
+    let asinh_s = tail_signed.mask_where(mid_mask, val_mid);
+
     // softplus(0) = ln(2); shift by +ln(exp(1)-1) so softplus(0 + shift) = 1.0
     let shift = (1.0_f32.exp() - 1.0_f32).ln();
     softplus(asinh_s + shift, 1.0).clamp(1e-4, 1e3)
@@ -43,7 +70,8 @@ pub struct HuginnFlowConfig {
     pub hidden_dim: usize,
     /// Number of alternating coupling stages (`>= 2`).
     pub num_stages: usize,
-    /// Deterministic observation-only recurrent core depth executed at eval (`>= 1`).
+    /// Default deterministic recurrent core depth executed at eval (`>= 1`; callers may supply
+    /// a deterministic observation-dependent override via `forward_with_depth`/`inverse_with_depth`).
     pub eval_depth: usize,
 }
 
@@ -413,6 +441,66 @@ mod tests {
         }
         let lp: Vec<f32> = flow.log_prob(x, c).into_data().try_to_vec().unwrap();
         assert!(lp.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn shifted_softplus_asinh_is_stable_and_has_finite_autodiff_gradients() {
+        let dev = Device::default().autodiff();
+        let probes = [
+            -1.0e25_f32,
+            -1.0e5_f32,
+            -500.0_f32,
+            -5.0_f32,
+            0.0_f32,
+            5.0_f32,
+            500.0_f32,
+            1.0e5_f32,
+            1.0e25_f32,
+        ];
+        let s = Tensor::<1>::from_floats(probes.as_slice(), &dev)
+            .reshape([1, probes.len()])
+            .require_grad();
+        let y = shifted_softplus_asinh(s.clone());
+        let y_vals: Vec<f32> = y.clone().into_data().try_to_vec().unwrap();
+        let grads = y.sum().backward();
+        let g_vals: Vec<f32> = s.grad(&grads).unwrap().into_data().try_to_vec().unwrap();
+
+        let shift = (1.0_f64.exp() - 1.0_f64).ln();
+        for (idx, (&p, (&yv, &gv))) in probes
+            .iter()
+            .zip(y_vals.iter().zip(g_vals.iter()))
+            .enumerate()
+        {
+            assert!(
+                yv.is_finite(),
+                "non-finite output at probe[{idx}]={p}: {yv}"
+            );
+            assert!(
+                gv.is_finite(),
+                "non-finite autodiff gradient at probe[{idx}]={p}: {gv}"
+            );
+            let ref_arg = f64::from(p).asinh() + shift;
+            let ref_sp = if ref_arg > 40.0 {
+                ref_arg
+            } else if ref_arg < -40.0 {
+                ref_arg.exp()
+            } else {
+                ref_arg.exp().ln_1p()
+            };
+            let ref_clamped = ref_sp.clamp(1e-4, 1e3);
+            assert!(
+                (f64::from(yv) - ref_clamped).abs() <= 1e-3 * ref_clamped.max(1.0),
+                "probe[{idx}]={p}: got {yv}, expected {ref_clamped}"
+            );
+        }
+        // Smooth exact identity point at s = 0: scale = 1.0, d(scale)/ds = 1 - e^{-1} ~= 0.6321
+        assert!((y_vals[4] - 1.0).abs() < 1e-5, "y(0)={}", y_vals[4]);
+        let expected_g0 = 1.0 - (-1.0_f32).exp();
+        assert!(
+            (g_vals[4] - expected_g0).abs() < 1e-4,
+            "dy/ds(0)={}, expected {expected_g0}",
+            g_vals[4]
+        );
     }
 
     #[test]

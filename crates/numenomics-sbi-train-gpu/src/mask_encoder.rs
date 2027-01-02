@@ -89,7 +89,11 @@ impl MaskInvariantTokenEncoder {
     ///
     /// `obs_mask[b, j] == true` means coordinate `j` is observed; `false` entries are strictly
     /// zeroed via `mask_fill` before any arithmetic so `NaN`/`±inf` in unobserved slots cannot
-    /// contaminate outputs or gradients.
+    /// contaminate outputs or gradients. Observed entries (`obs_mask[b, j] == true`) are assumed
+    /// finite and propagate directly without silent zeroing.
+    ///
+    /// # Panics
+    /// Panics if `values` or `obs_mask` dimensions do not match `[B, self.num_slots]`.
     #[must_use]
     pub fn forward(&self, values: Tensor<2>, obs_mask: Tensor<2, Bool>) -> Tensor<2> {
         let [batch, d] = values.dims();
