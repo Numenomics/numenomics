@@ -118,11 +118,17 @@ impl LinearForm {
         out.add_scaled(replacement, coef)
     }
 
-    fn as_variable(&self) -> Option<&str> {
+    pub(crate) fn as_variable(&self) -> Option<&str> {
         match (self.constant, self.terms.iter().next(), self.terms.len()) {
             (0, Some((DimAtom::Var(name), 1)), 1) => Some(name),
             _ => None,
         }
+    }
+
+    pub(crate) fn mentions_any(&self, pred: impl Fn(&str) -> bool) -> bool {
+        self.terms
+            .keys()
+            .any(|atom| matches!(atom, DimAtom::Var(name) if pred(name)))
     }
 
     fn as_indexed(&self) -> Option<(&str, usize)> {
@@ -211,8 +217,17 @@ fn literal_index(expr: &StanExpr) -> Option<i64> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DimOrigin {
-    /// A Stan integer data variable.
+    /// A Stan integer data variable (canonical dynamic dimension).
     Data,
+    /// A Stan integer data variable unified equal to another canonical data dimension.
+    UnifiedData { target: String },
+    /// A Stan integer data variable statically specialized to a positive literal `n`
+    /// (canonical `.num` dimension for static size `n`).
+    SpecializedStatic(usize),
+    /// A Stan integer data variable statically specialized to `n` when another data dim
+    /// is already canonical for `n` (still emitted as `name = n` in the header so data
+    /// binding validates it).
+    StaticAlias(usize),
     /// A literal size.
     Static(usize),
     /// A constant-indexed 1D integer data array element (`arr[index]`, 1-based).
@@ -228,6 +243,25 @@ struct DimEntry {
     origin: DimOrigin,
 }
 
+impl DimEntry {
+    const fn is_data_origin(&self) -> bool {
+        matches!(
+            self.origin,
+            DimOrigin::Data
+                | DimOrigin::UnifiedData { .. }
+                | DimOrigin::SpecializedStatic(_)
+                | DimOrigin::StaticAlias(_)
+        )
+    }
+
+    const fn is_canonical(&self) -> bool {
+        !matches!(
+            self.origin,
+            DimOrigin::UnifiedData { .. } | DimOrigin::StaticAlias(_)
+        )
+    }
+}
+
 /// Every dimension the program can mention, in `.num` header order.
 #[derive(Debug, Default)]
 pub(crate) struct DimTable {
@@ -236,6 +270,17 @@ pub(crate) struct DimTable {
     forms: BTreeMap<String, LinearForm>,
     /// Declared 1D integer `data` arrays (`name -> optional static length`).
     int_data_arrays: BTreeMap<String, Option<i64>>,
+    /// Declared scalar integer `data` variables with compile-time constant `<lower, upper>` bounds.
+    data_int_bounds: BTreeMap<String, (Option<i64>, Option<i64>)>,
+    /// Declaration order of scalar integer `data` variables (determines canonical representative).
+    data_decl_order: BTreeMap<String, usize>,
+    /// Normalized substitutions for unified/specialized `data` integer dimensions (`D -> Var(canon)` or `Const(K)`).
+    substitutions: BTreeMap<String, LinearForm>,
+    /// Source line where each `data` dimension was first unified or specialized.
+    unify_lines: BTreeMap<String, usize>,
+    /// Shifted `transformed data` container-build affine constraints (`D_target == LinearForm`),
+    /// checked for global algebraic consistency with `substitutions`.
+    affine_constraints: BTreeMap<String, (LinearForm, usize)>,
     /// Preferred names for computed sizes (`transformed data` aliases).
     aliases: Vec<(LinearForm, String)>,
     /// Identifiers a synthetic dimension must not reuse.
@@ -250,10 +295,19 @@ impl DimTable {
         }
     }
 
-    /// Makes integer data `name` usable in size expressions.
-    pub(crate) fn add_int_data(&mut self, name: &str) {
+    /// Makes integer data `name` usable in size expressions, recording any compile-time
+    /// constant `<lower=..., upper=...>` bounds declared on it in `data {}`.
+    pub(crate) fn add_int_data_with_bounds(
+        &mut self,
+        name: &str,
+        lower: Option<i64>,
+        upper: Option<i64>,
+    ) {
         self.forms
             .insert(name.to_owned(), LinearForm::variable(name));
+        let order = self.data_decl_order.len();
+        self.data_decl_order.entry(name.to_owned()).or_insert(order);
+        self.data_int_bounds.insert(name.to_owned(), (lower, upper));
     }
 
     /// Makes a 1D integer `data` array usable as a constant-indexed size (`name[c]`).
@@ -261,14 +315,21 @@ impl DimTable {
         self.int_data_arrays.insert(name.to_owned(), static_len);
     }
 
-    /// Declares integer data `name` as a dimension of its own.
-    pub(crate) fn add_data_dim(&mut self, name: &str) {
-        self.add_int_data(name);
-        self.entries.push(DimEntry {
-            name: name.to_owned(),
-            form: LinearForm::variable(name),
-            origin: DimOrigin::Data,
-        });
+    /// Declares integer data `name` as a dimension of its own, with optional constant bounds.
+    pub(crate) fn add_data_dim_with_bounds(
+        &mut self,
+        name: &str,
+        lower: Option<i64>,
+        upper: Option<i64>,
+    ) {
+        self.add_int_data_with_bounds(name, lower, upper);
+        if !self.entries.iter().any(|e| e.name == name) {
+            self.entries.push(DimEntry {
+                name: name.to_owned(),
+                form: LinearForm::variable(name),
+                origin: DimOrigin::Data,
+            });
+        }
     }
 
     /// Records `int name = init;` when `init` is a size expression.
@@ -286,9 +347,38 @@ impl DimTable {
         self.aliases.iter().any(|(_, alias)| alias == name)
     }
 
-    /// Linear form of a Stan size expression, if it is affine over integer data.
-    pub(crate) fn form_of(&self, expr: &StanExpr) -> Option<LinearForm> {
+    /// Whether `name` was declared as a scalar integer in `data {}`.
+    pub(crate) fn is_data_int(&self, name: &str) -> bool {
+        self.data_int_bounds.contains_key(name)
+    }
+
+    /// Applies all recorded unification/specialization substitutions to `form`.
+    pub(crate) fn normalize(&self, form: &LinearForm) -> Option<LinearForm> {
+        let mut out = form.clone();
+        for _ in 0..=self.substitutions.len() {
+            let mut changed = false;
+            for (var, replacement) in &self.substitutions {
+                if out.mentions(var) {
+                    out = out.substitute(var, replacement)?;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        Some(out)
+    }
+
+    /// Linear form of a Stan size expression without applying unification substitutions.
+    pub(crate) fn raw_form_of(&self, expr: &StanExpr) -> Option<LinearForm> {
         self.try_linear_form(expr).ok()
+    }
+
+    /// Linear form of a Stan size expression, normalized through any unified dimensions.
+    pub(crate) fn form_of(&self, expr: &StanExpr) -> Option<LinearForm> {
+        let raw = self.try_linear_form(expr).ok()?;
+        self.normalize(&raw)
     }
 
     /// Linear form of a previously registered dimension name.
@@ -296,14 +386,513 @@ impl DimTable {
         self.entry(name).map(|e| e.form.clone())
     }
 
-    /// Returns an existing dimension with `form`, or creates a static dimension
+    /// Collects every scalar `data` integer currently in `root`'s equivalence class (including `root`).
+    fn equivalence_class(&self, root: &str) -> Vec<String> {
+        let mut members = vec![root.to_owned()];
+        for (var, rhs) in &self.substitutions {
+            if rhs.as_variable() == Some(root) {
+                members.push(var.clone());
+            }
+        }
+        members
+    }
+
+    /// Validates that static size `k` satisfies the declared `<lower, upper>` bounds of every
+    /// data integer in `members`.
+    fn check_static_bounds(&self, members: &[String], k: i64) -> Result<(), Refusal> {
+        if k <= 0 {
+            let label = members.first().map_or("dimension", String::as_str);
+            return refuse(
+                format!("impossible static specialization for dimension {label}"),
+                format!(
+                    "`.num` dimensions must be positive, so `{label}` cannot be specialized to `{k}`"
+                ),
+            );
+        }
+        for name in members {
+            let Some(&(lower, upper)) = self.data_int_bounds.get(name) else {
+                continue;
+            };
+            if let Some(lo) = lower
+                && k < lo
+            {
+                return refuse(
+                    format!("conflicting static specialization for dimension {name}"),
+                    format!(
+                        "specialized size `{k}` violates declared lower bound `<lower={lo}>` on `{name}`"
+                    ),
+                );
+            }
+            if let Some(hi) = upper
+                && k > hi
+            {
+                return refuse(
+                    format!("conflicting static specialization for dimension {name}"),
+                    format!(
+                        "specialized size `{k}` violates declared upper bound `<upper={hi}>` on `{name}`"
+                    ),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks that combining two equivalence classes does not yield an empty constant bound interval.
+    fn check_class_bounds_compatible(
+        &self,
+        class_a: &[String],
+        class_b: &[String],
+    ) -> Result<(), Refusal> {
+        let mut max_lo: Option<(i64, &str)> = None;
+        let mut min_hi: Option<(i64, &str)> = None;
+        for name in class_a.iter().chain(class_b) {
+            let Some(&(lo, hi)) = self.data_int_bounds.get(name) else {
+                continue;
+            };
+            if let Some(l) = lo
+                && max_lo.is_none_or(|(prev, _)| l > prev)
+            {
+                max_lo = Some((l, name.as_str()));
+            }
+            if let Some(h) = hi
+                && min_hi.is_none_or(|(prev, _)| h < prev)
+            {
+                min_hi = Some((h, name.as_str()));
+            }
+        }
+        if let (Some((lo, lo_name)), Some((hi, hi_name))) = (max_lo, min_hi)
+            && lo > hi
+        {
+            return refuse(
+                format!("conflicting data dimension constraint on {lo_name} and {hi_name}"),
+                format!(
+                    "`{lo_name}` has `<lower={lo}>` which conflicts with `{hi_name}`'s `<upper={hi}>`"
+                ),
+            );
+        }
+        Ok(())
+    }
+
+    /// Verifies that all recorded shifted-loop `affine_constraints` remain globally consistent
+    /// under the current `substitutions`.
+    fn verify_affine_consistency(&self) -> Result<(), Refusal> {
+        let mut norm_eqs: BTreeMap<String, LinearForm> = BTreeMap::new();
+        for (lhs_var, (rhs_form, _)) in &self.affine_constraints {
+            let Some(norm_lhs) = self.normalize(&LinearForm::variable(lhs_var)) else {
+                return refuse(
+                    format!("conflicting data dimension constraint on {lhs_var}"),
+                    "inferred dimension constraints overflowed",
+                );
+            };
+            let Some(norm_rhs) = self.normalize(rhs_form) else {
+                return refuse(
+                    format!("conflicting data dimension constraint on {lhs_var}"),
+                    "inferred dimension constraints overflowed",
+                );
+            };
+            let Some(diff) = norm_lhs.clone().add_scaled(&norm_rhs, -1) else {
+                return refuse(
+                    format!("conflicting data dimension constraint on {lhs_var}"),
+                    "inferred dimension constraints overflowed",
+                );
+            };
+            if let Some(c) = diff.as_constant() {
+                if c != 0 {
+                    return refuse(
+                        format!("conflicting data dimension constraint on {lhs_var}"),
+                        format!(
+                            "`{lhs_var}` cannot satisfy both `{}` and `{}`",
+                            norm_lhs.describe(),
+                            norm_rhs.describe(),
+                        ),
+                    );
+                }
+                continue;
+            }
+            if let Some(target_var) = norm_lhs.as_variable() {
+                if norm_rhs.mentions(target_var) {
+                    return refuse(
+                        format!("conflicting data dimension constraint on {lhs_var}"),
+                        format!(
+                            "cannot constrain `{lhs_var}` to `{}` given existing dimension constraints",
+                            rhs_form.describe(),
+                        ),
+                    );
+                }
+                if let Some(prev) = norm_eqs.get(target_var)
+                    && *prev != norm_rhs
+                {
+                    return refuse(
+                        format!("conflicting data dimension constraint on {lhs_var}"),
+                        format!(
+                            "`{lhs_var}` was already constrained to `{}` and cannot also equal `{}`",
+                            prev.describe(),
+                            norm_rhs.describe(),
+                        ),
+                    );
+                }
+                norm_eqs.insert(target_var.to_owned(), norm_rhs);
+            }
+        }
+        // Check for transitive cycles across normalized affine equations.
+        for (lhs_var, rhs_form) in &norm_eqs {
+            let mut expanded = rhs_form.clone();
+            for _ in 0..=norm_eqs.len() {
+                let mut changed = false;
+                for (k, v) in &norm_eqs {
+                    if expanded.mentions(k) {
+                        let Some(next) = expanded.substitute(k, v) else {
+                            return refuse(
+                                format!("conflicting data dimension constraint on {lhs_var}"),
+                                "inferred dimension constraints overflowed",
+                            );
+                        };
+                        expanded = next;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            if expanded.mentions(lhs_var) && expanded != LinearForm::variable(lhs_var) {
+                return refuse(
+                    format!("conflicting data dimension constraint on {lhs_var}"),
+                    format!(
+                        "cyclic dimension constraint involving `{lhs_var}` and `{}`",
+                        rhs_form.describe(),
+                    ),
+                );
+            }
+            if expanded.as_constant().is_some_and(|c| c <= 0) {
+                return refuse(
+                    format!("impossible data dimension constraint on {lhs_var}"),
+                    format!(
+                        "`.num` dimensions must be positive, so `{lhs_var}` cannot equal `{}`",
+                        rhs_form.describe(),
+                    ),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Records a shifted `transformed data` container-build constraint (`target_var == expected_len_form`)
+    /// and validates global algebraic consistency with all existing unifications and constraints.
+    pub(crate) fn record_affine_constraint(
+        &mut self,
+        target_var: &str,
+        expected_len_form: &LinearForm,
+        line: usize,
+    ) -> Result<(), Refusal> {
+        if !self.is_data_int(target_var) {
+            return Ok(());
+        }
+        let Some(norm_expected) = self.normalize(expected_len_form) else {
+            return refuse(
+                format!("conflicting data dimension constraint on {target_var}"),
+                "inferred dimension constraints overflowed",
+            );
+        };
+        if let Some((existing, _)) = self.affine_constraints.get(target_var) {
+            let Some(norm_existing) = self.normalize(existing) else {
+                return refuse(
+                    format!("conflicting data dimension constraint on {target_var}"),
+                    "inferred dimension constraints overflowed",
+                );
+            };
+            if norm_existing == norm_expected {
+                return Ok(());
+            }
+            return refuse(
+                format!("conflicting data dimension constraint on {target_var}"),
+                format!(
+                    "`{target_var}` was already constrained to `{}` and cannot also equal `{}`",
+                    existing.describe(),
+                    expected_len_form.describe(),
+                ),
+            );
+        }
+        self.affine_constraints
+            .insert(target_var.to_owned(), (expected_len_form.clone(), line));
+        if let Err(err) = self.verify_affine_consistency() {
+            self.affine_constraints.remove(target_var);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Specializes the entire equivalence class of data variable `root` to positive constant `k`.
+    fn specialize_data_dim(&mut self, root: &str, k: i64, line: usize) -> Result<(), Refusal> {
+        let members = self.equivalence_class(root);
+        self.check_static_bounds(&members, k)?;
+        let saved_substs = self.substitutions.clone();
+        let saved_lines = self.unify_lines.clone();
+        let const_form = LinearForm::constant(k);
+        for name in &members {
+            self.substitutions.insert(name.clone(), const_form.clone());
+            self.unify_lines.entry(name.clone()).or_insert(line);
+        }
+        if let Err(err) = self.verify_affine_consistency() {
+            self.substitutions = saved_substs;
+            self.unify_lines = saved_lines;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Unifies two dynamic data dimensions `d1` and `d2`, picking the earlier-declared one as
+    /// canonical representative and re-normalizing existing substitutions.
+    fn unify_data_dims(&mut self, d1: &str, d2: &str, line: usize) -> Result<(), Refusal> {
+        let class1 = self.equivalence_class(d1);
+        let class2 = self.equivalence_class(d2);
+        self.check_class_bounds_compatible(&class1, &class2)?;
+        let o1 = self.data_decl_order.get(d1).copied().unwrap_or(usize::MAX);
+        let o2 = self.data_decl_order.get(d2).copied().unwrap_or(usize::MAX);
+        let (canon, alias, alias_class) = if (o1, d1) <= (o2, d2) {
+            (d1, d2, class2)
+        } else {
+            (d2, d1, class1)
+        };
+        let saved_substs = self.substitutions.clone();
+        let saved_lines = self.unify_lines.clone();
+        let target_form = LinearForm::variable(canon);
+        for member in &alias_class {
+            self.substitutions
+                .insert(member.clone(), target_form.clone());
+        }
+        self.unify_lines.entry(alias.to_owned()).or_insert(line);
+        if let Err(err) = self.verify_affine_consistency() {
+            self.substitutions = saved_substs;
+            self.unify_lines = saved_lines;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Attempts to unify two Stan dimension linear forms (`raw_lhs == raw_rhs`).
+    ///
+    /// - Always unifies `data` integer dim `D` with positive static literal `K` (`D == Static(K)`).
+    /// - When `allow_data_eq` is `true`, also unifies two distinct `data` integer dims `D1` and
+    ///   `D2` (`D1 == D2`). When `false` (e.g. multivariate distribution event axes), distinct
+    ///   dynamic data dims are left un-unified so shape mismatches fail closed.
+    /// - Fails closed on conflicting specializations, declared bound violations, or algebraic
+    ///   contradictions involving data dims (`D == 2` & `D == 3`, `N == N + 1`).
+    pub(crate) fn unify_forms(
+        &mut self,
+        raw_lhs: &LinearForm,
+        raw_rhs: &LinearForm,
+        allow_data_eq: bool,
+        line: usize,
+    ) -> Result<(), Refusal> {
+        let Some(norm_lhs) = self.normalize(raw_lhs) else {
+            return refuse(
+                "conflicting dimension constraint",
+                "inferred dimension constraints overflowed",
+            );
+        };
+        let Some(norm_rhs) = self.normalize(raw_rhs) else {
+            return refuse(
+                "conflicting dimension constraint",
+                "inferred dimension constraints overflowed",
+            );
+        };
+        if norm_lhs == norm_rhs {
+            return Ok(());
+        }
+        let Some(diff) = norm_lhs.clone().add_scaled(&norm_rhs, -1) else {
+            return refuse(
+                "conflicting dimension constraint",
+                "inferred dimension constraints overflowed",
+            );
+        };
+        let involves_data_int = raw_lhs.mentions_any(|v| self.is_data_int(v))
+            || raw_rhs.mentions_any(|v| self.is_data_int(v));
+        if let Some(c) = diff.as_constant()
+            && c != 0
+        {
+            if involves_data_int {
+                if let (Some(a), Some(b)) = (norm_lhs.as_constant(), norm_rhs.as_constant()) {
+                    let dim_name = raw_lhs
+                        .as_variable()
+                        .or_else(|| raw_rhs.as_variable())
+                        .unwrap_or("dimension");
+                    return refuse(
+                        format!("conflicting static specialization for dimension {dim_name}"),
+                        format!(
+                            "`{}` and `{}` resolve to incompatible static sizes `{a}` and `{b}`",
+                            raw_lhs.describe(),
+                            raw_rhs.describe(),
+                        ),
+                    );
+                }
+                return refuse(
+                    "conflicting dimension constraint",
+                    format!(
+                        "`{}` cannot equal `{}`",
+                        raw_lhs.describe(),
+                        raw_rhs.describe(),
+                    ),
+                );
+            }
+            return Ok(());
+        }
+        match (
+            norm_lhs.as_variable(),
+            norm_lhs.as_constant(),
+            norm_rhs.as_variable(),
+            norm_rhs.as_constant(),
+        ) {
+            (Some(var), None, None, Some(k)) | (None, Some(k), Some(var), None)
+                if self.is_data_int(var) =>
+            {
+                let var = var.to_owned();
+                self.specialize_data_dim(&var, k, line)
+            }
+            (Some(v1), None, Some(v2), None)
+                if allow_data_eq && self.is_data_int(v1) && self.is_data_int(v2) =>
+            {
+                let (v1, v2) = (v1.to_owned(), v2.to_owned());
+                self.unify_data_dims(&v1, &v2, line)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Commits all collected dimension unifications and static specializations into `entries`,
+    /// `forms`, and `aliases` before lowering begins.
+    pub(crate) fn finalize_unifications(&mut self) {
+        if self.substitutions.is_empty() {
+            return;
+        }
+        // Ensure every substituted `data` integer (and any canonical target it maps to) has an
+        // entry in `self.entries`, preserving `data {}` declaration order.
+        let mut needed: Vec<String> = self.substitutions.keys().cloned().collect();
+        for rhs in self.substitutions.values() {
+            if let Some(target) = rhs.as_variable() {
+                needed.push(target.to_owned());
+            }
+        }
+        needed.sort_by_key(|name| {
+            self.data_decl_order
+                .get(name)
+                .copied()
+                .unwrap_or(usize::MAX)
+        });
+        needed.dedup();
+        for name in needed {
+            if !self.entries.iter().any(|e| e.name == name) {
+                self.entries.push(DimEntry {
+                    name: name.clone(),
+                    form: LinearForm::variable(&name),
+                    origin: DimOrigin::Data,
+                });
+            }
+        }
+        // Keep `data`-origin entries in deterministic `data {}` declaration order.
+        self.entries.sort_by_key(|e| {
+            self.data_decl_order
+                .get(&e.name)
+                .copied()
+                .unwrap_or(usize::MAX)
+        });
+
+        let mut claimed_static = BTreeSet::new();
+        for entry in &mut self.entries {
+            let Some(subst) = self.substitutions.get(&entry.name) else {
+                continue;
+            };
+            if let Some(k) = subst.as_constant()
+                && let Ok(k_usize) = usize::try_from(k)
+            {
+                entry.form = LinearForm::constant(k);
+                entry.origin = if claimed_static.insert(k_usize) {
+                    DimOrigin::SpecializedStatic(k_usize)
+                } else {
+                    DimOrigin::StaticAlias(k_usize)
+                };
+            } else if let Some(target) = subst.as_variable() {
+                entry.form = LinearForm::variable(target);
+                entry.origin = DimOrigin::UnifiedData {
+                    target: target.to_owned(),
+                };
+            }
+        }
+
+        // Normalize `forms` and `aliases` through `substitutions`.
+        let forms_keys: Vec<String> = self.forms.keys().cloned().collect();
+        for key in forms_keys {
+            if let Some(form) = self.forms.get(&key)
+                && let Some(norm) = self.normalize(form)
+            {
+                self.forms.insert(key, norm);
+            }
+        }
+        let normalized_aliases: Vec<(LinearForm, String)> = self
+            .aliases
+            .iter()
+            .map(|(form, name)| {
+                let norm = self.normalize(form).unwrap_or_else(|| form.clone());
+                (norm, name.clone())
+            })
+            .collect();
+        self.aliases = normalized_aliases;
+    }
+
+    /// Import warnings documenting every static specialization and inferred data-dimension
+    /// equality committed by [`Self::finalize_unifications`].
+    pub(crate) fn unification_warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for entry in &self.entries {
+            let line = self.unify_lines.get(&entry.name).copied().unwrap_or(1);
+            match &entry.origin {
+                DimOrigin::SpecializedStatic(k) | DimOrigin::StaticAlias(k) => {
+                    out.push(format!(
+                        "Line {line}: data dimension `{}` is statically specialized to `{k}`; bind `{} = {k}` (or omit it) when supplying data.",
+                        entry.name, entry.name
+                    ));
+                }
+                DimOrigin::UnifiedData { target } => {
+                    out.push(format!(
+                        "Line {line}: inferred data dimension constraint `{} == {target}`; both dimensions must match when binding data.",
+                        entry.name
+                    ));
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Returns the canonical `.num` dimension name for `name` after unification.
+    pub(crate) fn canonical_dim(&self, name: &str) -> String {
+        let Some(entry) = self.entry(name) else {
+            return name.to_owned();
+        };
+        match &entry.origin {
+            DimOrigin::UnifiedData { target } => target.clone(),
+            DimOrigin::StaticAlias(n) => self
+                .entries
+                .iter()
+                .find(|e| e.is_canonical() && matches!(e.origin, DimOrigin::SpecializedStatic(m) | DimOrigin::Static(m) if m == *n))
+                .map_or_else(|| name.to_owned(), |e| e.name.clone()),
+            _ => name.to_owned(),
+        }
+    }
+
+    /// Returns an existing canonical dimension with `form`, or creates a static dimension
     /// when `form` is a positive constant. Returns `Ok(None)` for non-static
     /// derived forms not already in the table (avoiding unbound derived dims).
     pub(crate) fn find_existing_or_static(
         &mut self,
         form: &LinearForm,
     ) -> Result<Option<String>, Refusal> {
-        if let Some(entry) = self.entries.iter().find(|e| e.form == *form) {
+        let form = self.normalize(form).unwrap_or_else(|| form.clone());
+        if let Some(entry) = self
+            .entries
+            .iter()
+            .find(|e| e.is_canonical() && e.form == form)
+        {
             return Ok(Some(entry.name.clone()));
         }
         if let Some(n) = form.as_constant() {
@@ -313,12 +902,12 @@ impl DimTable {
             let alias = self
                 .aliases
                 .iter()
-                .find(|(f, _)| *f == *form)
+                .find(|(f, _)| *f == form)
                 .map(|(_, name)| name.clone());
             let name = alias.unwrap_or_else(|| self.fresh(format!("Dim{n}")));
             self.entries.push(DimEntry {
                 name: name.clone(),
-                form: form.clone(),
+                form,
                 origin: DimOrigin::Static(n),
             });
             return Ok(Some(name));
@@ -435,11 +1024,21 @@ impl DimTable {
         }
     }
 
-    /// Resolves a size expression to its `.num` dimension name, creating a
+    /// Resolves a size expression to its canonical `.num` dimension name, creating a
     /// static, indexed-data, or derived dimension on first use.
     pub(crate) fn resolve(&mut self, size: &StanExpr) -> Result<String, Refusal> {
-        let form = self.try_linear_form(size)?;
-        if let Some(entry) = self.entries.iter().find(|e| e.form == form) {
+        let raw = self.try_linear_form(size)?;
+        let Some(form) = self.normalize(&raw) else {
+            return refuse(
+                "size expression overflow",
+                "dimension expression overflowed i64 after unification",
+            );
+        };
+        if let Some(entry) = self
+            .entries
+            .iter()
+            .find(|e| e.is_canonical() && e.form == form)
+        {
             return Ok(entry.name.clone());
         }
         let alias = self
@@ -494,16 +1093,26 @@ impl DimTable {
         self.entries.iter().find(|e| e.name == name)
     }
 
-    /// Size of a static dimension.
+    /// Size of a static dimension (including statically specialized data dimensions).
     pub(crate) fn static_size(&self, name: &str) -> Option<usize> {
         match self.entry(name)?.origin {
-            DimOrigin::Static(n) => Some(n),
-            DimOrigin::Data | DimOrigin::IndexedData { .. } | DimOrigin::Derived => None,
+            DimOrigin::Static(n) | DimOrigin::SpecializedStatic(n) | DimOrigin::StaticAlias(n) => {
+                Some(n)
+            }
+            DimOrigin::Data
+            | DimOrigin::UnifiedData { .. }
+            | DimOrigin::IndexedData { .. }
+            | DimOrigin::Derived => None,
         }
     }
 
-    /// Whether `name` is integer data that the program uses as a dimension.
+    /// Whether `name` is integer data emitted in the `.num` header rather than as a data field.
     pub(crate) fn is_data_dim(&self, name: &str) -> bool {
+        self.entry(name).is_some_and(DimEntry::is_data_origin)
+    }
+
+    /// Whether `name` is still an unspecialized canonical dynamic `data` dimension.
+    pub(crate) fn is_dynamic_data_dim(&self, name: &str) -> bool {
         self.entry(name)
             .is_some_and(|e| e.origin == DimOrigin::Data)
     }
@@ -522,6 +1131,19 @@ impl DimTable {
             .collect()
     }
 
+    /// Pairs `(alias_dim, target_dim)` for every dynamic `data` dimension unified equal to
+    /// another canonical `data` dimension, so the emitter can attach a zero-parameter runtime
+    /// equality guard `sum(ones(alias_dim)) == sum(ones(target_dim))`.
+    pub(crate) fn unified_data_guard_entries(&self) -> Vec<(String, String)> {
+        self.entries
+            .iter()
+            .filter_map(|e| match &e.origin {
+                DimOrigin::UnifiedData { target } => Some((e.name.clone(), target.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// `.num` header entries, plus a binding note for every indexed or derived dimension.
     /// Data dimensions are always listed; synthetic ones only when `used`.
     pub(crate) fn header(
@@ -532,14 +1154,19 @@ impl DimTable {
         let mut decls = Vec::new();
         let mut notes = Vec::new();
         for entry in &self.entries {
-            if entry.origin != DimOrigin::Data && !used.contains(&entry.name) {
+            if !entry.is_data_origin() && !used.contains(&entry.name) {
                 continue;
             }
             let name = &entry.name;
             let prefix = if seq.contains(name) { "seq " } else { "" };
             decls.push(match entry.origin {
-                DimOrigin::Static(n) => format!("{prefix}{name} = {n}"),
-                DimOrigin::Data | DimOrigin::IndexedData { .. } | DimOrigin::Derived => {
+                DimOrigin::Static(n)
+                | DimOrigin::SpecializedStatic(n)
+                | DimOrigin::StaticAlias(n) => format!("{prefix}{name} = {n}"),
+                DimOrigin::Data
+                | DimOrigin::UnifiedData { .. }
+                | DimOrigin::IndexedData { .. }
+                | DimOrigin::Derived => {
                     format!("{prefix}{name}")
                 }
             });
@@ -563,7 +1190,11 @@ impl DimTable {
                         entry.form.describe()
                     ));
                 }
-                DimOrigin::Data | DimOrigin::Static(_) => {}
+                DimOrigin::Data
+                | DimOrigin::UnifiedData { .. }
+                | DimOrigin::SpecializedStatic(_)
+                | DimOrigin::StaticAlias(_)
+                | DimOrigin::Static(_) => {}
             }
         }
         (decls, notes)

@@ -73,6 +73,32 @@ A dimension is declared `seq` when a literal or lagged index (`beta[1]`,
 `y[t - 1]`) or the value of its loop variable is used. A dimension used as a
 value (`1.0 / N`) becomes `sum(ones(N))`.
 
+### 2a. General static-literal & `data`-dimension unification
+
+Before lowering, a whole-program unification pass over `data`, `transformed
+data`, `parameters`, `transformed parameters`, and `model` resolves two common
+Stan / `brms` / `ulam` dimension patterns without hardcoding identifier names:
+
+- **Static-literal specialization (`D == Static(K)`)**: when a `data` integer
+  dimension `D` meets a compile-time-known positive static length `K` (for
+  example `mu[n] = transpose([mu1[n], mu2[n], 0])`, `sigma = transpose([s1, s2])`,
+  or a `vector[K]` / `matrix[K, K]` data container paired with a `vector[D]` /
+  `matrix[D, D]` declaration), `D` is specialized to `D = K` in the `.num`
+  header with an explicit import warning, and binding rejects any data payload
+  supplying `D != K`. Conflicting specializations (`D == 2` and `D == 3`),
+  non-positive lengths (`K <= 0`), and violations of declared `<lower, upper>`
+  bounds fail closed at import time.
+- **`data`-dimension equality unification (`D1 == D2`)**: when a `for (n in
+  1:D1)` loop indexes a container declared over a distinct `data` dimension
+  `D2`, or an assignment / elementwise operation combines distinct `data`
+  dimensions `D1` and `D2`, they unify into one canonical `.num` dimension while
+  keeping both dimensions in the header, emitting a zero-parameter runtime
+  equality guard `potential() += log(select(sum(ones(D2)) == sum(ones(D1)), 1, 0))`
+  (also checked at JSON data-binding time), and emitting an explicit import
+  warning. Disjoint constant bounds, algebraic contradictions (`N == N + 1`),
+  and conflicts with shifted `transformed data` container-build constraints
+  fail closed at import time.
+
 ## 3. Indices
 
 Stan is 1-based and `.num` is 0-based.

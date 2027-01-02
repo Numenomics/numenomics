@@ -3652,7 +3652,17 @@ pub(crate) fn resolve_dim_len_checked(
         .dim(dim_id)
         .ok_or_else(|| format!("unknown dimension {dim_id:?}"))?;
     match &d.size {
-        Size::Static(n) => Ok(*n),
+        Size::Static(n) => {
+            if let Some(&provided) = dim_sizes.get(&d.name)
+                && provided != *n
+            {
+                return Err(format!(
+                    "static dimension `{}` has fixed size {n}, but bound data supplied {provided}",
+                    d.name
+                ));
+            }
+            Ok(*n)
+        }
         Size::Dynamic(name) => dim_sizes
             .get(name)
             .copied()

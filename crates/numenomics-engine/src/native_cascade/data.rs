@@ -43,13 +43,28 @@ pub fn load_bound_data_from_value(
     let rebase_set: BTreeSet<&str> = rebase_1based.iter().map(String::as_str).collect();
     let mut data = BoundData::new();
 
-    // 1. Bind explicitly provided dynamic dimensions from integer fields in JSON.
+    // 1. Bind explicitly provided dynamic dimensions and validate any provided static dimensions.
     for d in &model.dims {
-        if let Size::Dynamic(name) = &d.size
-            && let Some(v) = obj.get(name)
-        {
-            let n = json_to_usize(v, name)?;
-            data.dim_sizes.insert(name.clone(), n);
+        match &d.size {
+            Size::Dynamic(name) => {
+                if let Some(v) = obj.get(name) {
+                    let n = json_to_usize(v, name)?;
+                    data.dim_sizes.insert(name.clone(), n);
+                }
+            }
+            Size::Static(expected) => {
+                if model.var_by_name(&d.name).is_none()
+                    && let Some(v) = obj.get(&d.name)
+                {
+                    let actual = json_to_usize(v, &d.name)?;
+                    if actual != *expected {
+                        return Err(format!(
+                            "static dimension `{}` has fixed size {expected}, but JSON `{}` supplied {actual}",
+                            d.name, d.name
+                        ));
+                    }
+                }
+            }
         }
     }
 

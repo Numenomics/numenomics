@@ -3501,3 +3501,724 @@ model { z ~ std_normal(); }
 ",
     );
 }
+
+fn categorical_logit_lpmf_0based(y: usize, logits: &[f64]) -> f64 {
+    let max_l = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let lse = max_l + logits.iter().map(|&l| (l - max_l).exp()).sum::<f64>().ln();
+    logits[y] - lse
+}
+
+fn mv_normal_chol_2d_lpdf(y: [f64; 2], mu: [f64; 2], l11: f64, l21: f64, l22: f64) -> f64 {
+    let d0 = y[0] - mu[0];
+    let d1 = y[1] - mu[1];
+    let z0 = d0 / l11;
+    let z1 = (d1 - l21 * z0) / l22;
+    -(2.0 * PI).ln() - l11.ln() - l22.ln() - f64::midpoint(z0 * z0, z1 * z1)
+}
+
+/// Issue #420 Case 1: `brms` `categorical` model (`Ch11:b11.13` shape) where `int<lower=2> ncat`
+/// is assigned `transpose([mu1[n], mu2[n], 0])`.
+#[test]
+fn brms_420_categorical_ncat_static_specialization_parity() {
+    let stan = r"
+data {
+  int<lower=1> N;
+  int<lower=2> ncat;
+  array[N] int Y;
+  int prior_only;
+}
+parameters {
+  real Intercept_mu1;
+  real Intercept_mu2;
+}
+transformed parameters {
+  real lprior = 0;
+  lprior += normal_lpdf(Intercept_mu1 | 0, 1.5);
+  lprior += normal_lpdf(Intercept_mu2 | 0, 1.5);
+}
+model {
+  if (!prior_only) {
+    vector[N] mu1 = rep_vector(0.0, N);
+    vector[N] mu2 = rep_vector(0.0, N);
+    array[N] vector[ncat] mu;
+    mu1 += Intercept_mu1;
+    mu2 += Intercept_mu2;
+    for (n in 1:N) {
+      mu[n] = transpose([mu1[n], mu2[n], 0]);
+    }
+    for (n in 1:N) {
+      target += categorical_logit_lpmf(Y[n] | mu[n]);
+    }
+  }
+  target += lprior;
+}
+";
+    let imported = import(stan);
+    assert!(
+        imported
+            .warnings
+            .iter()
+            .any(|w| { w.contains("data dimension `ncat` is statically specialized to `3`") }),
+        "expected static specialization warning for ncat=3, got: {:?}",
+        imported.warnings
+    );
+    assert!(
+        imported.num_source.contains("ncat = 3"),
+        "expected `ncat = 3` in emitted .num header:\n{}",
+        imported.num_source
+    );
+
+    let y_zero = vec![0usize, 1, 2, 1, 0, 2];
+    let i1 = 0.45_f64;
+    let i2 = -0.35_f64;
+
+    for prior_only in [0_i64, 1_i64] {
+        let bound_data = BoundData::new()
+            .with_dim("N", y_zero.len())
+            .with_dim("ncat", 3)
+            .with_indices("Y", &y_zero)
+            .with_ints("prior_only", vec![prior_only]);
+        let ref_data = DataEnv::new()
+            .with_dim("N", y_zero.len())
+            .with_dim("ncat", 3)
+            .with_indices("Y", &y_zero)
+            .with_ints("prior_only", vec![prior_only]);
+
+        let exact = |a1: f64, a2: f64| -> f64 {
+            let mut lp = normal_lpdf(a1, 0.0, 1.5) + normal_lpdf(a2, 0.0, 1.5);
+            if prior_only == 0 {
+                for &cat in &y_zero {
+                    lp += categorical_logit_lpmf_0based(cat, &[a1, a2, 0.0]);
+                }
+            }
+            lp
+        };
+
+        let params = ParamEnv::new()
+            .with_real("Intercept_mu1", i1)
+            .with_real("Intercept_mu2", i2);
+        let ref_lp = log_density(&imported, &ref_data, &params);
+        let exp_lp = exact(i1, i2);
+        assert!(
+            (ref_lp - exp_lp).abs() < 1e-12 * (1.0 + exp_lp.abs()),
+            "categorical prior_only={prior_only}: ref ({ref_lp:.15}) != exact ({exp_lp:.15})\n{}",
+            imported.num_source
+        );
+
+        let plan = compile_plan(&imported.model, CompileOptions::default()).unwrap();
+        let post = ReducedPosterior::bind(plan, &bound_data).unwrap();
+        let mut idx_map = std::collections::BTreeMap::new();
+        for v in &post.layout().vars {
+            idx_map.insert(v.name.as_str(), v.offset);
+        }
+        let mut q = vec![0.0; post.layout().total_dim];
+        q[idx_map["Intercept_mu1"]] = i1;
+        q[idx_map["Intercept_mu2"]] = i2;
+
+        let eval_exact =
+            |qv: &[f64]| exact(qv[idx_map["Intercept_mu1"]], qv[idx_map["Intercept_mu2"]]);
+        verify_compiled_exact_and_fd(&imported, &bound_data, &q, eval_exact, 1e-11);
+        verify_compiled_for_data_exact_and_fd(&imported, &bound_data, &q, eval_exact, 1e-11);
+    }
+
+    // Binding with conflicting `ncat = 4` MUST fail at bind time.
+    let bad_bound = BoundData::new()
+        .with_dim("N", y_zero.len())
+        .with_dim("ncat", 4)
+        .with_indices("Y", &y_zero)
+        .with_ints("prior_only", vec![0]);
+    let plan = compile_plan(&imported.model, CompileOptions::default()).unwrap();
+    let Err(bind_err) = ReducedPosterior::bind(plan, &bad_bound) else {
+        panic!("conflicting ncat=4 must fail at bind time");
+    };
+    assert!(
+        bind_err.contains("ncat") && bind_err.contains('3') && bind_err.contains('4'),
+        "unexpected bind error: {bind_err}"
+    );
+}
+
+/// Issue #420 Case 2: `brms` multivariate `set_rescor(TRUE)` model (`Ch14:b14.6` shape) with
+/// `nresp == 2`, `N_e == N`, `N_w == N`, `diag_pre_multiply(sigma, Lrescor)`, and
+/// `multi_normal_cholesky_lpdf(Y | Mu, LSigma)`.
+#[test]
+fn brms_420_multivariate_set_rescor_nresp_and_data_dims_parity() {
+    let stan = r"
+data {
+  int<lower=1> N;
+  int<lower=1> N_e;
+  vector[N_e] Y_e;
+  int<lower=1> N_w;
+  vector[N_w] Y_w;
+  int<lower=1> nresp;
+  int nrescor;
+  int prior_only;
+}
+transformed data {
+  array[N] vector[nresp] Y;
+  for (n in 1:N) {
+    Y[n] = transpose([Y_e[n], Y_w[n]]);
+  }
+}
+parameters {
+  real Intercept_e;
+  real Intercept_w;
+  real<lower=0> sigma_e;
+  real<lower=0> sigma_w;
+  cholesky_factor_corr[nresp] Lrescor;
+}
+transformed parameters {
+  real lprior = 0;
+  lprior += normal_lpdf(Intercept_e | 0, 2);
+  lprior += normal_lpdf(Intercept_w | 0, 2);
+  lprior += student_t_lpdf(sigma_e | 3, 0, 2.5) - 1 * student_t_lccdf(0 | 3, 0, 2.5);
+  lprior += student_t_lpdf(sigma_w | 3, 0, 2.5) - 1 * student_t_lccdf(0 | 3, 0, 2.5);
+  lprior += lkj_corr_cholesky_lpdf(Lrescor | 1);
+}
+model {
+  if (!prior_only) {
+    vector[N_e] mu_e = rep_vector(0.0, N_e);
+    vector[N_w] mu_w = rep_vector(0.0, N_w);
+    array[N] vector[nresp] Mu;
+    vector[nresp] sigma = transpose([sigma_e, sigma_w]);
+    matrix[nresp, nresp] LSigma = diag_pre_multiply(sigma, Lrescor);
+    mu_e += Intercept_e;
+    mu_w += Intercept_w;
+    for (n in 1:N) {
+      Mu[n] = transpose([mu_e[n], mu_w[n]]);
+    }
+    target += multi_normal_cholesky_lpdf(Y | Mu, LSigma);
+  }
+  target += lprior;
+}
+";
+    let imported = import(stan);
+    for expected_warn in [
+        "data dimension `nresp` is statically specialized to `2`",
+        "inferred data dimension constraint `N_e == N`",
+        "inferred data dimension constraint `N_w == N`",
+    ] {
+        assert!(
+            imported.warnings.iter().any(|w| w.contains(expected_warn)),
+            "missing expected warning `{expected_warn}` in {:?}",
+            imported.warnings
+        );
+    }
+    assert!(
+        imported.num_source.contains("nresp = 2")
+            && imported
+                .num_source
+                .contains("sum(ones(N_e)) == sum(ones(N))")
+            && imported
+                .num_source
+                .contains("sum(ones(N_w)) == sum(ones(N))"),
+        "expected nresp=2 and runtime dim guards in emitted .num:\n{}",
+        imported.num_source
+    );
+
+    let y_e = vec![0.6, -0.4, 1.3, 0.2, -0.9];
+    let y_w = vec![1.1, -0.2, 0.8, -0.5, -1.2];
+    let ie = 0.25_f64;
+    let iw = -0.15_f64;
+    let se = 1.15_f64;
+    let sw = 0.85_f64;
+    let u_rho = 0.4_f64;
+    let rho = u_rho.tanh();
+    let l22 = (1.0 - rho * rho).sqrt();
+
+    for prior_only in [0_i64, 1_i64] {
+        let bound_data = BoundData::new()
+            .with_dim("N", 5)
+            .with_dim("N_e", 5)
+            .with_dim("N_w", 5)
+            .with_dim("nresp", 2)
+            .with_reals("Y_e", y_e.clone())
+            .with_reals("Y_w", y_w.clone())
+            .with_ints("nrescor", vec![1])
+            .with_ints("prior_only", vec![prior_only]);
+        let ref_data = DataEnv::new()
+            .with_dim("N", 5)
+            .with_dim("N_e", 5)
+            .with_dim("N_w", 5)
+            .with_dim("nresp", 2)
+            .with_reals("Y_e", y_e.clone())
+            .with_reals("Y_w", y_w.clone())
+            .with_ints("nrescor", vec![1])
+            .with_ints("prior_only", vec![prior_only]);
+
+        let exact_constrained = |a_e: f64, a_w: f64, s_e: f64, s_w: f64, r: f64| -> f64 {
+            let mut lp = normal_lpdf(a_e, 0.0, 2.0)
+                + normal_lpdf(a_w, 0.0, 2.0)
+                + student_t_lpdf(s_e, 3.0, 0.0, 2.5)
+                + LN_2
+                + student_t_lpdf(s_w, 3.0, 0.0, 2.5)
+                + LN_2
+                - LN_2; // lkj_corr_cholesky(2x2 | 1) normalizing constant
+            if prior_only == 0 {
+                let c22 = (1.0 - r * r).sqrt();
+                for n in 0..5 {
+                    lp += mv_normal_chol_2d_lpdf(
+                        [y_e[n], y_w[n]],
+                        [a_e, a_w],
+                        s_e,
+                        s_w * r,
+                        s_w * c22,
+                    );
+                }
+            }
+            lp
+        };
+
+        let params = ParamEnv::new()
+            .with_real("Intercept_e", ie)
+            .with_real("Intercept_w", iw)
+            .with_real("sigma_e", se)
+            .with_real("sigma_w", sw)
+            .with_reals("Lrescor", vec![1.0, 0.0, rho, l22]);
+        let ref_lp = log_density(&imported, &ref_data, &params);
+        let exp_lp = exact_constrained(ie, iw, se, sw, rho);
+        assert!(
+            (ref_lp - exp_lp).abs() < 1e-12 * (1.0 + exp_lp.abs()),
+            "set_rescor prior_only={prior_only}: ref ({ref_lp:.15}) != exact ({exp_lp:.15})\n{}",
+            imported.num_source
+        );
+
+        let plan = compile_plan(&imported.model, CompileOptions::default()).unwrap();
+        let post = ReducedPosterior::bind(plan, &bound_data).unwrap();
+        let mut idx_map = std::collections::BTreeMap::new();
+        for v in &post.layout().vars {
+            idx_map.insert(v.name.as_str(), v.offset);
+        }
+        let mut q = vec![0.0; post.layout().total_dim];
+        q[idx_map["Intercept_e"]] = ie;
+        q[idx_map["Intercept_w"]] = iw;
+        q[idx_map["sigma_e"]] = se.ln();
+        q[idx_map["sigma_w"]] = sw.ln();
+        q[idx_map["Lrescor"]] = u_rho;
+
+        let eval_exact = |qv: &[f64]| -> f64 {
+            let ae = qv[idx_map["Intercept_e"]];
+            let aw = qv[idx_map["Intercept_w"]];
+            let lse = qv[idx_map["sigma_e"]];
+            let lsw = qv[idx_map["sigma_w"]];
+            let ur = qv[idx_map["Lrescor"]];
+            let r = ur.tanh();
+            let jac_chol = (1.0 - r * r).ln();
+            exact_constrained(ae, aw, lse.exp(), lsw.exp(), r) + lse + lsw + jac_chol
+        };
+        verify_compiled_exact_and_fd(&imported, &bound_data, &q, eval_exact, 1e-11);
+        verify_compiled_for_data_exact_and_fd(&imported, &bound_data, &q, eval_exact, 1e-11);
+
+        // Runtime guard MUST reject mismatched `N_e != N`!
+        let bad_ne = BoundData::new()
+            .with_dim("N", 5)
+            .with_dim("N_e", 6)
+            .with_dim("N_w", 5)
+            .with_dim("nresp", 2)
+            .with_reals("Y_e", y_e.clone())
+            .with_reals("Y_w", y_w.clone())
+            .with_ints("nrescor", vec![1])
+            .with_ints("prior_only", vec![prior_only]);
+        let plan = compile_plan(&imported.model, CompileOptions::default()).unwrap();
+        if let Ok(bad_post) = ReducedPosterior::bind(plan, &bad_ne) {
+            let out = bad_post.eval_value(&q, &mut ReducedScratch::default());
+            assert!(
+                !matches!(out, Outcome::Finite(v) if v.is_finite()),
+                "must reject N_e=6 != N=5, got {out:?}"
+            );
+        }
+    }
+}
+
+/// Issue #420 Case 3: `brms` multi-response `mi()` model (`Ch15:b15.5` shape) with
+/// `N_k` vs `N_b`, `Yl_b[Jmi_b] = Ymi_b`, and `for (n in 1:N_k) mu_k[n] += (bsp_k[1]) * Yl_b[n]`.
+#[test]
+fn brms_420_multi_response_mi_data_dim_unification_parity() {
+    let stan = r"
+data {
+  int<lower=1> N;
+  int<lower=1> N_k;
+  vector[N_k] Y_k;
+  int<lower=1> N_b;
+  vector[N_b] Y_b;
+  int<lower=0> Nmi_b;
+  array[Nmi_b] int<lower=1> Jmi_b;
+  int prior_only;
+}
+parameters {
+  real Intercept_k;
+  vector[1] bsp_k;
+  real<lower=0> sigma_k;
+  real Intercept_b;
+  real<lower=0> sigma_b;
+  vector[Nmi_b] Ymi_b;
+}
+transformed parameters {
+  real lprior = 0;
+  lprior += normal_lpdf(Intercept_k | 0, 2);
+  lprior += normal_lpdf(bsp_k | 0, 1);
+  lprior += student_t_lpdf(sigma_k | 3, 0, 2.5) - 1 * student_t_lccdf(0 | 3, 0, 2.5);
+  lprior += normal_lpdf(Intercept_b | 0, 2);
+  lprior += student_t_lpdf(sigma_b | 3, 0, 2.5) - 1 * student_t_lccdf(0 | 3, 0, 2.5);
+}
+model {
+  if (!prior_only) {
+    vector[N_b] Yl_b = Y_b;
+    vector[N_k] mu_k = rep_vector(0.0, N_k);
+    vector[N_b] mu_b = rep_vector(0.0, N_b);
+    Yl_b[Jmi_b] = Ymi_b;
+    mu_k += Intercept_k;
+    mu_b += Intercept_b;
+    for (n in 1:N_k) {
+      mu_k[n] += (bsp_k[1]) * Yl_b[n];
+    }
+    target += normal_lpdf(Y_k | mu_k, sigma_k);
+    target += normal_lpdf(Yl_b | mu_b, sigma_b);
+  }
+  target += lprior;
+}
+";
+    let imported = import(stan);
+    assert!(
+        imported
+            .warnings
+            .iter()
+            .any(|w| w.contains("inferred data dimension constraint `N_b == N_k`")),
+        "expected N_b == N_k warning, got: {:?}",
+        imported.warnings
+    );
+    assert!(
+        imported
+            .num_source
+            .contains("sum(ones(N_b)) == sum(ones(N_k))"),
+        "expected runtime equality guard for N_b == N_k:\n{}",
+        imported.num_source
+    );
+
+    let y_k = vec![1.2, -0.5, 0.8, 2.1, -0.3];
+    // Entries 1 and 3 are missing (overwritten by `Ymi_b`); put huge sentinel dummies to verify
+    // zero sensitivity to overwritten dummy data!
+    let y_b = vec![0.4, 9999.0, -0.6, -8888.0, 1.1];
+    let jmi_zero = vec![1usize, 3];
+
+    let ik = 0.3_f64;
+    let bsp = 0.75_f64;
+    let sk = 0.9_f64;
+    let ib = -0.2_f64;
+    let sb = 1.2_f64;
+    let ymi = [0.55_f64, -0.45_f64];
+
+    for prior_only in [0_i64, 1_i64] {
+        let bound_data = BoundData::new()
+            .with_dim("N_k", 5)
+            .with_dim("N_b", 5)
+            .with_dim("Nmi_b", 2)
+            .with_ints("N", vec![5])
+            .with_reals("Y_k", y_k.clone())
+            .with_reals("Y_b", y_b.clone())
+            .with_indices("Jmi_b", &jmi_zero)
+            .with_ints("prior_only", vec![prior_only]);
+        let ref_data = DataEnv::new()
+            .with_dim("N_k", 5)
+            .with_dim("N_b", 5)
+            .with_dim("Nmi_b", 2)
+            .with_ints("N", vec![5])
+            .with_reals("Y_k", y_k.clone())
+            .with_reals("Y_b", y_b.clone())
+            .with_indices("Jmi_b", &jmi_zero)
+            .with_ints("prior_only", vec![prior_only]);
+
+        let exact_constrained =
+            |ak: f64, bk: f64, sig_k: f64, ab: f64, sig_b: f64, ym: [f64; 2]| -> f64 {
+                let mut lp = normal_lpdf(ak, 0.0, 2.0)
+                    + normal_lpdf(bk, 0.0, 1.0)
+                    + student_t_lpdf(sig_k, 3.0, 0.0, 2.5)
+                    + LN_2
+                    + normal_lpdf(ab, 0.0, 2.0)
+                    + student_t_lpdf(sig_b, 3.0, 0.0, 2.5)
+                    + LN_2;
+                if prior_only == 0 {
+                    let yl = [y_b[0], ym[0], y_b[2], ym[1], y_b[4]];
+                    for n in 0..5 {
+                        lp += normal_lpdf(y_k[n], ak + bk * yl[n], sig_k);
+                        lp += normal_lpdf(yl[n], ab, sig_b);
+                    }
+                }
+                lp
+            };
+
+        let params = ParamEnv::new()
+            .with_real("Intercept_k", ik)
+            .with_reals("bsp_k", vec![bsp])
+            .with_real("sigma_k", sk)
+            .with_real("Intercept_b", ib)
+            .with_real("sigma_b", sb)
+            .with_reals("Ymi_b", ymi.to_vec());
+        let ref_lp = log_density(&imported, &ref_data, &params);
+        let exp_lp = exact_constrained(ik, bsp, sk, ib, sb, ymi);
+        assert!(
+            (ref_lp - exp_lp).abs() < 1e-12 * (1.0 + exp_lp.abs()),
+            "mi() prior_only={prior_only}: ref ({ref_lp:.15}) != exact ({exp_lp:.15})\n{}",
+            imported.num_source
+        );
+
+        let plan = compile_plan(&imported.model, CompileOptions::default()).unwrap();
+        let post = ReducedPosterior::bind(plan, &bound_data).unwrap();
+        let mut idx_map = std::collections::BTreeMap::new();
+        for v in &post.layout().vars {
+            idx_map.insert(v.name.as_str(), v.offset);
+        }
+        let mut q = vec![0.0; post.layout().total_dim];
+        q[idx_map["Intercept_k"]] = ik;
+        q[idx_map["bsp_k"]] = bsp;
+        q[idx_map["sigma_k"]] = sk.ln();
+        q[idx_map["Intercept_b"]] = ib;
+        q[idx_map["sigma_b"]] = sb.ln();
+        let ym_off = idx_map["Ymi_b"];
+        q[ym_off..ym_off + 2].copy_from_slice(&ymi);
+
+        let eval_exact = |qv: &[f64]| -> f64 {
+            let ak = qv[idx_map["Intercept_k"]];
+            let bk = qv[idx_map["bsp_k"]];
+            let lsk = qv[idx_map["sigma_k"]];
+            let ab = qv[idx_map["Intercept_b"]];
+            let lsb = qv[idx_map["sigma_b"]];
+            let ym = [qv[ym_off], qv[ym_off + 1]];
+            exact_constrained(ak, bk, lsk.exp(), ab, lsb.exp(), ym) + lsk + lsb
+        };
+        verify_compiled_exact_and_fd(&imported, &bound_data, &q, eval_exact, 1e-11);
+        verify_compiled_for_data_exact_and_fd(&imported, &bound_data, &q, eval_exact, 1e-11);
+
+        // Runtime guard MUST reject mismatched `N_b != N_k`!
+        let bad_nb = BoundData::new()
+            .with_dim("N_k", 5)
+            .with_dim("N_b", 7)
+            .with_dim("Nmi_b", 2)
+            .with_ints("N", vec![5])
+            .with_reals("Y_k", y_k.clone())
+            .with_reals("Y_b", y_b.clone())
+            .with_indices("Jmi_b", &jmi_zero)
+            .with_ints("prior_only", vec![prior_only]);
+        let plan = compile_plan(&imported.model, CompileOptions::default()).unwrap();
+        if let Ok(bad_post) = ReducedPosterior::bind(plan, &bad_nb) {
+            let out = bad_post.eval_value(&q, &mut ReducedScratch::default());
+            assert!(
+                !matches!(out, Outcome::Finite(v) if v.is_finite()),
+                "must reject N_b=7 != N_k=5, got {out:?}"
+            );
+        }
+    }
+}
+
+/// Issue #420: General non-brms `ulam`-style static-literal vs `data`-dimension unification
+/// in both directions (`[G]` vs `[Dim4]`, `[Dim5]` vs `[M]`, `[S, S]` vs `[Dim3, Dim3]`)
+/// with arbitrary identifier names (verifying zero hardcoded `brms` names).
+#[test]
+fn brms_420_general_ulam_static_literal_unification_parity() {
+    let stan = r"
+data {
+  int<lower=1> G;
+  vector[4] u_bar;
+  int<lower=1> M;
+  vector[5] y_obs;
+  int<lower=1> S;
+  matrix[3, 3] dmat;
+}
+parameters {
+  vector[G] u;
+  vector[M] x;
+  real<lower=0> etasq;
+  real<lower=0> rhosq;
+  vector[S] k;
+}
+model {
+  u ~ normal(u_bar, 1.0);
+  y_obs ~ normal(x, 0.5);
+  matrix[S, S] Kmat = add_diag(etasq * tcrossprod(dmat), 0.1 + rhosq);
+  k ~ multi_normal(rep_vector(0.0, S), Kmat);
+  etasq ~ exponential(1.0);
+  rhosq ~ exponential(1.0);
+}
+";
+    let imported = import(stan);
+    for expected in [
+        "data dimension `G` is statically specialized to `4`",
+        "data dimension `M` is statically specialized to `5`",
+        "data dimension `S` is statically specialized to `3`",
+    ] {
+        assert!(
+            imported.warnings.iter().any(|w| w.contains(expected)),
+            "missing warning `{expected}` in {:?}",
+            imported.warnings
+        );
+    }
+    assert!(
+        imported.num_source.contains("G = 4")
+            && imported.num_source.contains("M = 5")
+            && imported.num_source.contains("S = 3"),
+        "expected G=4, M=5, S=3 in emitted .num:\n{}",
+        imported.num_source
+    );
+
+    let u_bar = vec![0.1, -0.2, 0.3, -0.4];
+    let y_obs = vec![1.0, 0.5, -0.5, 0.2, -0.8];
+    let dmat = vec![
+        0.0, 1.0, 4.0, //
+        1.0, 0.0, 1.0, //
+        4.0, 1.0, 0.0,
+    ];
+    let bound_data = BoundData::new()
+        .with_dim("G", 4)
+        .with_dim("M", 5)
+        .with_dim("S", 3)
+        .with_reals("u_bar", u_bar)
+        .with_reals("y_obs", y_obs)
+        .with_reals("dmat", dmat);
+    let plan = compile_plan_for_data(
+        &imported.model,
+        CompileOptions::default(),
+        Some(&bound_data),
+    )
+    .expect("compile_plan_for_data");
+    let post = ReducedPosterior::bind(plan, &bound_data).expect("bind");
+    let q = vec![0.2_f64; post.layout().total_dim];
+    let mut grad = vec![0.0; q.len()];
+    let mut scratch = ReducedScratch::default();
+    let Outcome::Finite(lp) = post.eval_value_grad(&q, &mut grad, &mut scratch) else {
+        panic!("expected finite log-density");
+    };
+    assert!(lp.is_finite());
+    let h = 1e-6;
+    for j in 0..q.len() {
+        let (mut qp, mut qm) = (q.clone(), q.clone());
+        qp[j] += h;
+        qm[j] -= h;
+        let (Outcome::Finite(lp_p), Outcome::Finite(lp_m)) = (
+            post.eval_value(&qp, &mut scratch),
+            post.eval_value(&qm, &mut scratch),
+        ) else {
+            panic!("FD eval failed");
+        };
+        let fd = (lp_p - lp_m) / (2.0 * h);
+        assert!(
+            (grad[j] - fd).abs() < 1e-5 * (1.0 + fd.abs()),
+            "AD grad[{j}]={} != FD {fd}",
+            grad[j]
+        );
+    }
+}
+
+/// Issue #420 negative controls: conflicting static specializations, declared bound violations,
+/// conflicting bound intersections, and linear contradictions MUST fail closed at import time.
+#[test]
+fn brms_420_dim_unification_negative_controls_fail_closed() {
+    // 1. Conflicting static specialization: `ncat` assigned both length 2 and length 3.
+    let (c1, ..) = refused(
+        r"
+data { int<lower=1> ncat; }
+parameters { real a; real b; real c; }
+model {
+  vector[ncat] v1 = transpose([a, b]);
+  vector[ncat] v2 = transpose([a, b, c]);
+  a ~ std_normal(); b ~ std_normal(); c ~ std_normal();
+  target += sum(v1) + sum(v2);
+}
+",
+    );
+    assert!(
+        c1.contains("conflicting static specialization"),
+        "expected conflicting static specialization, got: {c1}"
+    );
+
+    // 2. Transitive conflicting static specialization (`D1 == D2`, `D1 == 2`, `D2 == 3`).
+    let (c2, ..) = refused(
+        r"
+data { int<lower=1> D1; int<lower=1> D2; }
+parameters { real a; real b; real c; }
+model {
+  vector[D1] v1 = transpose([a, b]);
+  vector[D2] v2 = transpose([a, b, c]);
+  vector[D1] v3 = v1 + v2;
+  a ~ std_normal(); b ~ std_normal(); c ~ std_normal();
+  target += sum(v3);
+}
+",
+    );
+    assert!(
+        c2.contains("conflicting static specialization"),
+        "expected transitive static conflict, got: {c2}"
+    );
+
+    // 3. Static specialization violating declared `<lower=4>` bound (`K == 3 < 4`).
+    let (c3, ..) = refused(
+        r"
+data { int<lower=4> ncat; }
+parameters { real a; real b; }
+model {
+  vector[ncat] v = transpose([a, b, 0]);
+  a ~ std_normal(); b ~ std_normal();
+  target += sum(v);
+}
+",
+    );
+    assert!(
+        c3.contains("conflicting static specialization"),
+        "expected lower-bound violation refusal, got: {c3}"
+    );
+
+    // 4. Static specialization violating declared `<upper=2>` bound (`K == 3 > 2`).
+    let (c4, ..) = refused(
+        r"
+data { int<lower=1, upper=2> D; }
+parameters { real a; real b; }
+model {
+  vector[D] v = transpose([a, b, 0]);
+  a ~ std_normal(); b ~ std_normal();
+  target += sum(v);
+}
+",
+    );
+    assert!(
+        c4.contains("conflicting static specialization"),
+        "expected upper-bound violation refusal, got: {c4}"
+    );
+
+    // 5. Data-dim unification with disjoint declared bounds (`<lower=5>` vs `<upper=3>`).
+    let (c5, ..) = refused(
+        r"
+data {
+  int<lower=5> A;
+  int<lower=1, upper=3> B;
+  vector[A] xa;
+  vector[B] xb;
+}
+parameters { real theta; }
+model {
+  theta ~ normal(sum(xa + xb), 1);
+}
+",
+    );
+    assert!(
+        c5.contains("conflicting data dimension constraint"),
+        "expected disjoint bound refusal, got: {c5}"
+    );
+
+    // 6. Linear contradiction `N == N + 1`.
+    let (c6, ..) = refused(
+        r"
+data {
+  int<lower=1> N;
+  vector[N] a;
+  vector[N + 1] b;
+}
+parameters { real theta; }
+model {
+  vector[N] s = a + b;
+  theta ~ normal(sum(s), 1);
+}
+",
+    );
+    assert!(
+        c6.contains("conflicting dimension constraint"),
+        "expected N == N + 1 contradiction refusal, got: {c6}"
+    );
+}

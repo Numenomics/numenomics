@@ -25,6 +25,7 @@ mod reduce_sum;
 mod refusal;
 mod render;
 mod translate;
+mod unify;
 
 use numenomics_model::{Evidence, Model};
 use numenomics_syntax::{ModuleRegistry, compile_source, format_source};

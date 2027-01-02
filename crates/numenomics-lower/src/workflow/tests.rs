@@ -545,3 +545,224 @@ model {
         assert!(!matches!(bad_mono_out, Outcome::Finite(v) if v.is_finite()));
     }
 }
+
+#[test]
+fn brms_420_unmodified_json_categorical_bind_and_reject() {
+    use numenomics_passes::{
+        CompileOptions, ReducedPosterior, ReducedScratch, compile_plan_for_data,
+    };
+
+    let cat_stan = r"
+data {
+  int<lower=1> N;
+  int<lower=2> ncat;
+  array[N] int Y;
+  int prior_only;
+}
+parameters {
+  real Intercept_mu1;
+  real Intercept_mu2;
+}
+model {
+  if (!prior_only) {
+    vector[N] mu1 = rep_vector(0.0, N);
+    vector[N] mu2 = rep_vector(0.0, N);
+    array[N] vector[ncat] mu;
+    mu1 += Intercept_mu1;
+    mu2 += Intercept_mu2;
+    for (n in 1:N) {
+      mu[n] = transpose([mu1[n], mu2[n], 0]);
+    }
+    for (n in 1:N) {
+      target += categorical_logit_lpmf(Y[n] | mu[n]);
+    }
+  }
+  target += normal_lpdf(Intercept_mu1 | 0, 1);
+  target += normal_lpdf(Intercept_mu2 | 0, 1);
+}
+";
+    let cat_imp = numenomics_stan_import::import_stan(cat_stan, "brms_cat", None).expect("import");
+    let cat_json = r#"{ "N": 4, "ncat": 3, "Y": [0, 1, 2, 1], "prior_only": 0 }"#;
+    let cat_bound = parse_bound_data(cat_json, &cat_imp.model).expect("bind categorical JSON");
+    let cat_plan =
+        compile_plan_for_data(&cat_imp.model, CompileOptions::default(), Some(&cat_bound))
+            .expect("compile categorical");
+    let cat_post = ReducedPosterior::bind(cat_plan, &cat_bound).expect("bind categorical");
+    let mut scratch = ReducedScratch::default();
+    assert!(matches!(
+        cat_post.eval_value(&[0.2, -0.3], &mut scratch),
+        Outcome::Finite(v) if v.is_finite()
+    ));
+
+    let bad_cat_json = cat_json.replace("\"ncat\": 3", "\"ncat\": 4");
+    let bad_cat_err = parse_bound_data(&bad_cat_json, &cat_imp.model)
+        .expect_err("ncat=4 must fail at JSON bind time");
+    assert!(
+        bad_cat_err.contains("ncat") && bad_cat_err.contains('3') && bad_cat_err.contains('4'),
+        "unexpected ncat error: {bad_cat_err}"
+    );
+    let bad_cat_dims_json =
+        r#"{ "dims": { "ncat": 4 }, "N": 4, "Y": [0, 1, 2, 1], "prior_only": 0 }"#;
+    assert!(
+        parse_bound_data(bad_cat_dims_json, &cat_imp.model).is_err(),
+        "dims.ncat=4 must fail at JSON bind time"
+    );
+}
+
+#[test]
+fn brms_420_unmodified_json_set_rescor_bind_and_reject() {
+    use numenomics_model::Posterior;
+    use numenomics_passes::{
+        CompileOptions, ReducedPosterior, ReducedScratch, compile_plan_for_data,
+    };
+
+    let rescor_stan = r"
+data {
+  int<lower=1> N;
+  int<lower=1> N_e;
+  vector[N_e] Y_e;
+  int<lower=1> N_w;
+  vector[N_w] Y_w;
+  int<lower=1> nresp;
+  int nrescor;
+  int prior_only;
+}
+transformed data {
+  array[N] vector[nresp] Y;
+  for (n in 1:N) {
+    Y[n] = transpose([Y_e[n], Y_w[n]]);
+  }
+}
+parameters {
+  real Intercept_e;
+  real Intercept_w;
+  real<lower=0> sigma_e;
+  real<lower=0> sigma_w;
+  cholesky_factor_corr[nresp] Lrescor;
+}
+model {
+  if (!prior_only) {
+    vector[N_e] mu_e = rep_vector(0.0, N_e);
+    vector[N_w] mu_w = rep_vector(0.0, N_w);
+    array[N] vector[nresp] Mu;
+    vector[nresp] sigma = transpose([sigma_e, sigma_w]);
+    matrix[nresp, nresp] LSigma = diag_pre_multiply(sigma, Lrescor);
+    mu_e += Intercept_e;
+    mu_w += Intercept_w;
+    for (n in 1:N) {
+      Mu[n] = transpose([mu_e[n], mu_w[n]]);
+    }
+    target += multi_normal_cholesky_lpdf(Y | Mu, LSigma);
+  }
+  target += normal_lpdf(Intercept_e | 0, 2);
+  target += normal_lpdf(Intercept_w | 0, 2);
+  target += exponential_lpdf(sigma_e | 1);
+  target += exponential_lpdf(sigma_w | 1);
+  target += lkj_corr_cholesky_lpdf(Lrescor | 1);
+}
+";
+    let rescor_imp =
+        numenomics_stan_import::import_stan(rescor_stan, "brms_rescor", None).expect("import");
+    let rescor_json = r#"{
+      "N": 4, "N_e": 4, "Y_e": [0.5, -0.3, 1.1, 0.2],
+      "N_w": 4, "Y_w": [0.8, -0.1, 0.6, -0.4],
+      "nresp": 2, "nrescor": 1, "prior_only": 0
+    }"#;
+    let rescor_bound = parse_bound_data(rescor_json, &rescor_imp.model).expect("bind rescor JSON");
+    let rescor_plan = compile_plan_for_data(
+        &rescor_imp.model,
+        CompileOptions::default(),
+        Some(&rescor_bound),
+    )
+    .expect("compile rescor");
+    let rescor_post = ReducedPosterior::bind(rescor_plan, &rescor_bound).expect("bind rescor");
+    let rq = vec![0.15_f64; rescor_post.layout().total_dim];
+    let mut scratch = ReducedScratch::default();
+    assert!(matches!(
+        rescor_post.eval_value(&rq, &mut scratch),
+        Outcome::Finite(v) if v.is_finite()
+    ));
+
+    let bad_rescor_ne = rescor_json.replace("\"N_e\": 4", "\"N_e\": 6");
+    let err_ne = parse_bound_data(&bad_rescor_ne, &rescor_imp.model)
+        .expect_err("N_e=6 != N=4 must fail at JSON bind time");
+    assert!(err_ne.contains("N_e") && err_ne.contains('N'), "{err_ne}");
+
+    let bad_rescor_nresp = rescor_json.replace("\"nresp\": 2", "\"nresp\": 3");
+    let err_nresp = parse_bound_data(&bad_rescor_nresp, &rescor_imp.model)
+        .expect_err("nresp=3 != 2 must fail at JSON bind time");
+    assert!(err_nresp.contains("nresp"), "{err_nresp}");
+}
+
+#[test]
+fn brms_420_unmodified_json_mi_bind_and_reject() {
+    use numenomics_model::Posterior;
+    use numenomics_passes::{
+        CompileOptions, ReducedPosterior, ReducedScratch, compile_plan_for_data,
+    };
+
+    let mi_stan = r"
+data {
+  int<lower=1> N;
+  int<lower=1> N_k;
+  vector[N_k] Y_k;
+  int<lower=1> N_b;
+  vector[N_b] Y_b;
+  int<lower=0> Nmi_b;
+  array[Nmi_b] int<lower=1> Jmi_b;
+  int prior_only;
+}
+parameters {
+  real Intercept_k;
+  vector[1] bsp_k;
+  real<lower=0> sigma_k;
+  real Intercept_b;
+  real<lower=0> sigma_b;
+  vector[Nmi_b] Ymi_b;
+}
+model {
+  if (!prior_only) {
+    vector[N_b] Yl_b = Y_b;
+    vector[N_k] mu_k = rep_vector(0.0, N_k);
+    vector[N_b] mu_b = rep_vector(0.0, N_b);
+    Yl_b[Jmi_b] = Ymi_b;
+    mu_k += Intercept_k;
+    mu_b += Intercept_b;
+    for (n in 1:N_k) {
+      mu_k[n] += (bsp_k[1]) * Yl_b[n];
+    }
+    target += normal_lpdf(Y_k | mu_k, sigma_k);
+    target += normal_lpdf(Yl_b | mu_b, sigma_b);
+  }
+  target += normal_lpdf(Intercept_k | 0, 2);
+  target += normal_lpdf(bsp_k | 0, 1);
+  target += exponential_lpdf(sigma_k | 1);
+  target += normal_lpdf(Intercept_b | 0, 2);
+  target += exponential_lpdf(sigma_b | 1);
+}
+";
+    let mi_imp = numenomics_stan_import::import_stan(mi_stan, "brms_mi", None).expect("import");
+    let mi_json = r#"{
+      "N": 4, "N_k": 4, "Y_k": [1.0, -0.5, 0.7, 1.8],
+      "N_b": 4, "Y_b": [0.3, 0.0, -0.4, 0.9],
+      "Nmi_b": 1, "Jmi_b": [1], "prior_only": 0
+    }"#;
+    let mi_bound = parse_bound_data(mi_json, &mi_imp.model).expect("bind mi JSON");
+    let mi_plan = compile_plan_for_data(&mi_imp.model, CompileOptions::default(), Some(&mi_bound))
+        .expect("compile mi");
+    let mi_post = ReducedPosterior::bind(mi_plan, &mi_bound).expect("bind mi");
+    let mq = vec![0.1_f64; mi_post.layout().total_dim];
+    let mut scratch = ReducedScratch::default();
+    assert!(matches!(
+        mi_post.eval_value(&mq, &mut scratch),
+        Outcome::Finite(v) if v.is_finite()
+    ));
+
+    let bad_mi_json = mi_json.replace("\"N_b\": 4", "\"N_b\": 6");
+    let err_mi = parse_bound_data(&bad_mi_json, &mi_imp.model)
+        .expect_err("N_b=6 != N_k=4 must fail at JSON bind time");
+    assert!(
+        err_mi.contains("N_b") && err_mi.contains("N_k"),
+        "unexpected mi error: {err_mi}"
+    );
+}
