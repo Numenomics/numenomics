@@ -1,5 +1,9 @@
 //! Fixed pass stack (Passes 0..6) and user-facing `explain()` reporting (RFC §4.3, §5.2).
 
+use crate::circulant_gp::{
+    CirculantGpConfig, CirculantGpDecline, CirculantGpRewrite, DEFAULT_CIRCULANT_GP_MIN_DIM,
+    circulant_gp_one_with_data,
+};
 use crate::conjugate::{
     NonGaussianConjugateElimination, eliminate_non_gaussian_conjugate_with_data,
 };
@@ -45,7 +49,7 @@ use numenomics_cert::{
 use numenomics_model::{
     Atom, BijectorKind, BijectorTerm, CheckError, Constrained, ContentHash, Decision,
     DecisionStatus, Density, DimId, Evidence, ExprId, ExprKind, KernelKind, LinOp, Literal, MapOp,
-    Model, Rewrite, RuleId, Size, Support, Unconstrained, VarDecl, VarId, check_model,
+    Model, Rewrite, RuleId, Size, Support, Unconstrained, VarId, check_model,
 };
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -106,6 +110,8 @@ pub enum AblatablePass {
     PartialCenter = 1 << 16,
     /// Pass 5: standalone Helmert `u - mean(u)` dead-mean elimination.
     HelmertZeroMean = 1 << 17,
+    /// Pass 5: exact 1D/2D circulant-embedding spectral whitening for uniform-grid GPs.
+    CirculantGp = 1 << 18,
 }
 
 impl AblatablePass {
@@ -119,6 +125,7 @@ impl AblatablePass {
         Self::DynamicBlock,
         Self::Markov,
         Self::Conjugate,
+        Self::CirculantGp,
         Self::ThinQr,
         Self::HelmertCollapse,
         Self::HelmertZeroMean,
@@ -143,6 +150,7 @@ impl AblatablePass {
             Self::DynamicBlock => "dynamic_block",
             Self::Markov => "markov",
             Self::Conjugate => "conjugate",
+            Self::CirculantGp => "circulant_gp",
             Self::ThinQr => "thin_qr",
             Self::HelmertCollapse => "helmert_collapse",
             Self::HelmertZeroMean => "helmert_zero_mean",
@@ -169,7 +177,8 @@ impl AblatablePass {
             | Self::DynamicBlock
             | Self::Markov
             | Self::Conjugate => 4,
-            Self::ThinQr
+            Self::CirculantGp
+            | Self::ThinQr
             | Self::HelmertCollapse
             | Self::HelmertZeroMean
             | Self::PartialCenter
@@ -203,6 +212,7 @@ impl AblatablePass {
             "dynamic_block" => Ok(Self::DynamicBlock),
             "markov" => Ok(Self::Markov),
             "conjugate" => Ok(Self::Conjugate),
+            "circulant_gp" | "cgp" => Ok(Self::CirculantGp),
             "thin_qr" | "qr" => Ok(Self::ThinQr),
             "helmert_collapse" | "helmert" => Ok(Self::HelmertCollapse),
             "helmert_zero_mean" | "zero_mean" => Ok(Self::HelmertZeroMean),
@@ -306,6 +316,11 @@ pub struct CompileOptions {
     /// Enables certified Pass 4 separable Kronecker 2D GP spectral marginalization
     /// (`pudding@8c71b251`, `NumenomicsPPL.KroneckerGpV010`).
     pub enable_kronecker_gp: bool,
+    /// Enables certified Pass 5 exact 1D/2D circulant-embedding spectral whitening for
+    /// uniform-grid non-Gaussian GPs (`Numenomics/pudding@c77722fa`, `V011CirculantSkewT.lean`).
+    pub enable_circulant_gp: bool,
+    /// Minimum physical GP grid dimension `D` required for Pass 5 circulant whitening (default `32`).
+    pub circulant_gp_min_dim: usize,
     /// Enables certified Pass 5 automatic Stan-scaled thin-QR orthogonalization when concrete
     /// design-matrix data is supplied via [`compile_plan_with_data`] (`pudding@8c71b251`,
     /// `NumenomicsPPL.thinQR_soundRewrite`).
@@ -332,6 +347,8 @@ impl Default for CompileOptions {
             enable_dense_gp: true,
             enable_dynamic_block: true,
             enable_kronecker_gp: true,
+            enable_circulant_gp: true,
+            circulant_gp_min_dim: DEFAULT_CIRCULANT_GP_MIN_DIM,
             enable_thin_qr: true,
             enable_helmert_collapse: true,
             enable_helmert_zero_mean: true,
@@ -360,6 +377,20 @@ impl CompileOptions {
     #[must_use]
     pub const fn with_kronecker_gp(mut self, enable: bool) -> Self {
         self.enable_kronecker_gp = enable;
+        self
+    }
+
+    /// Returns a copy of these options with [`Self::enable_circulant_gp`] set.
+    #[must_use]
+    pub const fn with_circulant_gp(mut self, enable: bool) -> Self {
+        self.enable_circulant_gp = enable;
+        self
+    }
+
+    /// Returns a copy of these options with [`Self::circulant_gp_min_dim`] set.
+    #[must_use]
+    pub const fn with_circulant_gp_min_dim(mut self, min_dim: usize) -> Self {
+        self.circulant_gp_min_dim = min_dim;
         self
     }
 
@@ -414,6 +445,7 @@ impl CompileOptions {
         match pass {
             AblatablePass::DenseGp => self.enable_dense_gp,
             AblatablePass::KroneckerGp => self.enable_kronecker_gp,
+            AblatablePass::CirculantGp => self.enable_circulant_gp,
             AblatablePass::DynamicBlock => self.enable_dynamic_block,
             AblatablePass::ThinQr => self.enable_thin_qr,
             AblatablePass::HelmertCollapse => self.enable_helmert_collapse,
@@ -494,6 +526,10 @@ pub struct CompiledPlan {
     /// Explicit Lean soundness contract decline diagnostics for structurally matched GP blocks
     /// falling outside the certified `NumenomicsPPL.denseGp_sound` subset.
     pub dense_gp_cert_declines: Vec<DenseGpCertDecline>,
+    /// Certified Pass 5 exact 1D/2D circulant-embedding spectral whitening rewrites applied in order.
+    pub circulant_gp_rewrites: Vec<CirculantGpRewrite>,
+    /// Explicit decline diagnostics for Pass 5 circulant GP whitening candidates.
+    pub circulant_gp_declines: Vec<CirculantGpDecline>,
     /// Certified Pass 5 automatic Stan-scaled thin-QR orthogonalizations applied in order.
     pub thin_qr_rewrites: Vec<ThinQrRewrite>,
     /// Certified Pass 5 Helmert intercept-mean collapses applied in order.
@@ -534,6 +570,7 @@ impl CompiledPlan {
                 + self.kronecker_gp_eliminations.len()
                 + self.dynamic_block_eliminations.len()
                 + self.conjugate_eliminations.len()
+                + self.circulant_gp_rewrites.len()
                 + self.thin_qr_rewrites.len()
                 + self.helmert_collapses.len()
                 + self.helmert_zero_means.len()
@@ -659,6 +696,16 @@ impl CompiledPlan {
                 evidence: &conj.rewrite.evidence,
                 post: &conj.rewrite.post,
                 certificate: &conj.certificate,
+            });
+        }
+        for cg in &self.circulant_gp_rewrites {
+            steps.push(PlanCertificateStep {
+                pass: 5,
+                target: Cow::Borrowed(&cg.gp_name),
+                family: "circulant GP spectral whitening",
+                evidence: &cg.rewrite.evidence,
+                post: &cg.rewrite.post,
+                certificate: &cg.certificate,
             });
         }
         for qr in &self.thin_qr_rewrites {
@@ -794,6 +841,10 @@ impl CompiledPlan {
             verify_conjugate_wrapper_matches_cert(step_pre, conj)?;
             step_pre = &conj.rewrite.post;
         }
+        for cg in &self.circulant_gp_rewrites {
+            verify_circulant_gp_wrapper_matches_cert(step_pre, cg)?;
+            step_pre = &cg.rewrite.post;
+        }
         for qr in &self.thin_qr_rewrites {
             verify_thin_qr_wrapper_matches_cert(step_pre, qr)?;
             step_pre = &qr.rewrite.post;
@@ -872,9 +923,9 @@ impl CompiledPlan {
     /// Formats a human-readable `numenomics explain` report (RFC §5.2).
     #[must_use]
     pub fn explain(&self, dim_sizes: &BTreeMap<String, usize>) -> String {
-        let orig_dim = count_state_coords(&self.pre_density.state_vars, &self.model, dim_sizes);
+        let orig_dim = count_state_coords_in_density(&self.pre_density, &self.model, dim_sizes);
         let reduced_dim =
-            count_state_coords(&self.post_constrained.state_vars, &self.model, dim_sizes);
+            count_state_coords_in_density(&self.post_constrained, &self.model, dim_sizes);
 
         let mut out = String::new();
         if orig_dim > 0 {
@@ -923,7 +974,10 @@ impl CompiledPlan {
             "exact conditional reconstruction enabled"
         } else if !self.helmert_collapses.is_empty() || !self.helmert_zero_means.is_empty() {
             "Helmert exact conditional redraw enabled"
-        } else if !self.partial_centerings.is_empty() || !self.thin_qr_rewrites.is_empty() {
+        } else if !self.partial_centerings.is_empty()
+            || !self.thin_qr_rewrites.is_empty()
+            || !self.circulant_gp_rewrites.is_empty()
+        {
             "certified Pass 5 reparameterization reconstruction enabled"
         } else if !self.non_centerings.is_empty() {
             "non-centered reconstruction enabled"
@@ -1050,6 +1104,8 @@ pub fn compile_black_box(model: &Model) -> Result<CompiledPlan, PassError> {
             enable_dense_gp: false,
             enable_dynamic_block: false,
             enable_kronecker_gp: false,
+            enable_circulant_gp: false,
+            circulant_gp_min_dim: DEFAULT_CIRCULANT_GP_MIN_DIM,
             enable_thin_qr: false,
             enable_helmert_collapse: false,
             enable_helmert_zero_mean: false,
@@ -1088,6 +1144,8 @@ fn compile_with_passes(
     let mut conjugate_eliminations = Vec::new();
     let mut dense_gp_analysis = DenseGpAnalysis::default();
     let mut dense_gp_cert_declines = Vec::new();
+    let mut circulant_gp_rewrites = Vec::new();
+    let mut circulant_gp_declines = Vec::new();
     let mut thin_qr_rewrites = Vec::new();
     let mut helmert_collapses = Vec::new();
     let mut helmert_zero_means = Vec::new();
@@ -1594,6 +1652,38 @@ fn compile_with_passes(
                 );
             }
         }
+        if opts.is_pass_enabled(AblatablePass::CirculantGp)
+            && let Some(bound_data) = data
+        {
+            let mut cg_done = nc_done.clone();
+            for &vid in &db_all_refs {
+                if !cg_done.contains(&vid) {
+                    cg_done.push(vid);
+                }
+            }
+            let mut cg_attempted = std::collections::BTreeSet::new();
+            let cg_cfg = CirculantGpConfig {
+                min_dim: opts.circulant_gp_min_dim,
+                ..CirculantGpConfig::default()
+            };
+            while let Some(cg) = circulant_gp_one_with_data(
+                &current,
+                bound_data,
+                &cg_done,
+                &reserved_names,
+                &mut cg_attempted,
+                cg_cfg,
+                &mut circulant_gp_declines,
+                &mut decisions,
+            )? {
+                opts.admit(&cg.rewrite, &cg.certificate)?;
+                cg_done.push(cg.whitened_var);
+                nc_done.push(cg.whitened_var);
+                decisions.push(cg.rewrite.explain.clone());
+                current = cg.rewrite.post.clone();
+                circulant_gp_rewrites.push(cg);
+            }
+        }
         if opts.is_pass_enabled(AblatablePass::ThinQr)
             && let Some(bound_data) = data
         {
@@ -1741,6 +1831,8 @@ fn compile_with_passes(
         conjugate_eliminations,
         dense_gp_analysis,
         dense_gp_cert_declines,
+        circulant_gp_rewrites,
+        circulant_gp_declines,
         thin_qr_rewrites,
         helmert_collapses,
         helmert_zero_means,
@@ -3273,16 +3365,88 @@ fn verify_non_center_wrapper_matches_post(nc: &NonCenterRewrite) -> Result<(), C
     Ok(())
 }
 
-fn count_state_coords(
-    vars: &[VarDecl],
+fn verify_circulant_gp_wrapper_matches_cert(
+    _pre: &Density<Constrained>,
+    cg: &CirculantGpRewrite,
+) -> Result<(), CertError> {
+    let CertWitness::CirculantGp(w) = &cg.certificate.witness else {
+        return Err(CertError::InvalidCirculantGp(format!(
+            "CirculantGpRewrite `{}` does not carry a CirculantGpWitness",
+            cg.gp_name
+        )));
+    };
+    if cg.gp_var != w.gp_var
+        || cg.whitened_var != w.whitened_var
+        || cg.latent_dim != w.latent_dim
+        || cg.embed_dim != w.embed_dim
+        || cg.grid_n1 != w.grid_n1 as usize
+        || cg.grid_n2 != w.grid_n2.map(|n| n as usize)
+        || cg.embed_m1 != w.embed_m1 as usize
+        || cg.embed_m2 != w.embed_m2 as usize
+        || cg.kernel != w.kernel
+        || cg.prior_factor_id != w.prior_factor_id
+        || cg.std_prior_factor_id != w.std_prior_factor_id
+    {
+        return Err(CertError::InvalidCirculantGp(format!(
+            "CirculantGpRewrite `{}` metadata diverges from certified CirculantGpWitness",
+            cg.gp_name
+        )));
+    }
+    let post = &cg.rewrite.post;
+    let has_w = post.state_vars.iter().any(|v| {
+        v.id == cg.whitened_var
+            && v.name == cg.whitened_name
+            && v.ty.dims.as_slice() == [cg.embed_dim]
+    });
+    if !has_w {
+        return Err(CertError::InvalidCirculantGp(format!(
+            "CirculantGpRewrite `{}` missing whitened state var `{}`",
+            cg.gp_name, cg.whitened_name
+        )));
+    }
+    let Some(binding) = post.deterministic_vars.iter().find(|v| v.id == cg.gp_var) else {
+        return Err(CertError::InvalidCirculantGp(format!(
+            "CirculantGpRewrite `{}` missing deterministic binding",
+            cg.gp_name
+        )));
+    };
+    let recon_ok = binding.init.is_some_and(|init_e| {
+        matches!(
+            &cg.rewrite.reconstruct.kind,
+            KernelKind::Deterministic { bindings } if bindings.as_slice() == [(cg.gp_var, init_e)]
+        )
+    });
+    if !recon_ok {
+        return Err(CertError::InvalidCirculantGp(format!(
+            "CirculantGpRewrite `{}` reconstruct kernel diverges from deterministic binding",
+            cg.gp_name
+        )));
+    }
+    Ok(())
+}
+
+fn count_state_coords_in_density(
+    density: &Density<Constrained>,
     model: &Model,
     dim_sizes: &BTreeMap<String, usize>,
 ) -> usize {
     let mut total = 0usize;
-    for v in vars {
+    for v in &density.state_vars {
         let mut prod = 1usize;
         for &did in &v.ty.dims {
-            prod *= resolve_dim_len(model, did, dim_sizes);
+            let len = if let Some(d) = density.dims.iter().find(|dd| dd.id == did) {
+                match &d.size {
+                    Size::Static(n) => *n,
+                    Size::Dynamic(name) => dim_sizes
+                        .get(name)
+                        .or_else(|| dim_sizes.get(&d.name))
+                        .copied()
+                        .unwrap_or(1),
+                }
+            } else {
+                resolve_dim_len(model, did, dim_sizes)
+            };
+            prod *= len;
         }
         total += prod;
     }

@@ -17,10 +17,14 @@ use crate::tensor::{
     Scalar, Tensor, axis_positions, combine_broadcast_dims, combine_broadcast_dims_nary,
     compute_strides, eval_contract, unflatten,
 };
+use numenomics_core::circulant_gp::{
+    CirculantConfig, CirculantEmbedding1D, CirculantEmbedding2D, CirculantError, StationaryKernel,
+    detect_uniform_grid_2d_row_major, validate_uniform_grid_1d,
+};
 use numenomics_model::{
     ALGEBRA_SOLVER_DEFAULT_F_TOL, ALGEBRA_SOLVER_DEFAULT_MAX_STEPS, ALGEBRA_SOLVER_DEFAULT_REL_TOL,
-    Atom, DensityKernel, DimId, DistFamily, DistModifier, Dtype, Evaluator, ExprId, ExprKind,
-    FactorKind, FaultKind, GpKernel, HELMERT_COLLAPSED_PRIOR_KERNEL,
+    Atom, CIRCULANT_GP_WHITEN_KERNEL, DensityKernel, DimId, DistFamily, DistModifier, Dtype,
+    Evaluator, ExprId, ExprKind, FactorKind, FaultKind, GpKernel, HELMERT_COLLAPSED_PRIOR_KERNEL,
     HELMERT_ZERO_MEAN_PRIOR_KERNEL, Layout, LinOp, LinalgKernel, Literal, MATRIX_INVERSE_KERNEL,
     MapOp, Model, ODE_BDF_DEFAULT_ATOL, ODE_BDF_DEFAULT_MAX_STEPS, ODE_BDF_DEFAULT_RTOL,
     ODE_RK45_DEFAULT_ATOL, ODE_RK45_DEFAULT_MAX_STEPS, ODE_RK45_DEFAULT_RTOL, Outcome,
@@ -2219,6 +2223,264 @@ impl<'a> EvalContext<'a> {
                             }
                         };
                         Ok(Tensor::scalar(Scalar::Real(lp_v)))
+                    } else if kernel.0 == CIRCULANT_GP_WHITEN_KERNEL {
+                        if args.len() != 10 && args.len() != 11 {
+                            return Err(Outcome::Fault {
+                                site,
+                                kind: FaultKind::DimensionMismatch,
+                                message: format!(
+                                    "`{CIRCULANT_GP_WHITEN_KERNEL}` expects 10 or 11 arguments, got {}",
+                                    args.len()
+                                ),
+                            });
+                        }
+                        let w_t = self.eval_expr_inner(args[0], custom_kernel.as_deref_mut())?;
+                        let x_t = self.eval_expr_inner(args[1], custom_kernel.as_deref_mut())?;
+                        let alpha = self
+                            .eval_expr_inner(args[2], custom_kernel.as_deref_mut())?
+                            .to_scalar(site)?
+                            .as_f64(site)?;
+                        let rho = self
+                            .eval_expr_inner(args[3], custom_kernel.as_deref_mut())?
+                            .to_scalar(site)?
+                            .as_f64(site)?;
+                        let jitter = self
+                            .eval_expr_inner(args[4], custom_kernel.as_deref_mut())?
+                            .to_scalar(site)?
+                            .as_f64(site)?;
+                        let k_tag = self
+                            .eval_expr_inner(args[5], custom_kernel.as_deref_mut())?
+                            .to_scalar(site)?
+                            .as_i64(site)?;
+                        let m1_raw = self
+                            .eval_expr_inner(args[6], custom_kernel.as_deref_mut())?
+                            .to_scalar(site)?
+                            .as_i64(site)?;
+                        let m2_raw = self
+                            .eval_expr_inner(args[7], custom_kernel.as_deref_mut())?
+                            .to_scalar(site)?
+                            .as_i64(site)?;
+                        let n1_raw = self
+                            .eval_expr_inner(args[8], custom_kernel.as_deref_mut())?
+                            .to_scalar(site)?
+                            .as_i64(site)?;
+                        let n2_raw = self
+                            .eval_expr_inner(args[9], custom_kernel.as_deref_mut())?
+                            .to_scalar(site)?
+                            .as_i64(site)?;
+
+                        if !(alpha > 0.0 && alpha.is_finite() && rho > 0.0 && rho.is_finite()) {
+                            return Err(Outcome::OutsideSupport);
+                        }
+                        if !(jitter >= 0.0 && jitter.is_finite()) {
+                            return Err(Outcome::Fault {
+                                site,
+                                kind: FaultKind::DomainError,
+                                message: format!(
+                                    "`{CIRCULANT_GP_WHITEN_KERNEL}` jitter must be finite and >= 0, got {jitter}"
+                                ),
+                            });
+                        }
+                        let k_u8 = u8::try_from(k_tag).map_err(|_| Outcome::Fault {
+                            site,
+                            kind: FaultKind::DomainError,
+                            message: format!("invalid GpKernel tag {k_tag}"),
+                        })?;
+                        let gp_kernel = GpKernel::from_tag(k_u8).ok_or_else(|| Outcome::Fault {
+                            site,
+                            kind: FaultKind::DomainError,
+                            message: format!("unknown GpKernel tag {k_tag}"),
+                        })?;
+                        let stat_kernel = match gp_kernel {
+                            GpKernel::Rbf => StationaryKernel::Rbf,
+                            GpKernel::Matern32 => StationaryKernel::Matern32,
+                            GpKernel::Matern52 => StationaryKernel::Matern52,
+                            GpKernel::OrnsteinUhlenbeck => StationaryKernel::OrnsteinUhlenbeck,
+                            GpKernel::Periodic => {
+                                if args.len() != 11 {
+                                    return Err(Outcome::Fault {
+                                        site,
+                                        kind: FaultKind::DimensionMismatch,
+                                        message: format!(
+                                            "`{CIRCULANT_GP_WHITEN_KERNEL}` Periodic kernel requires 11 arguments"
+                                        ),
+                                    });
+                                }
+                                let period = self
+                                    .eval_expr_inner(args[10], custom_kernel.as_deref_mut())?
+                                    .to_scalar(site)?
+                                    .as_f64(site)?;
+                                if !(period > 0.0 && period.is_finite()) {
+                                    return Err(Outcome::OutsideSupport);
+                                }
+                                StationaryKernel::Periodic { period }
+                            }
+                            GpKernel::Linear | GpKernel::WhiteNoise => {
+                                return Err(Outcome::Fault {
+                                    site,
+                                    kind: FaultKind::DomainError,
+                                    message: format!(
+                                        "`{CIRCULANT_GP_WHITEN_KERNEL}` unsupported kernel {gp_kernel:?}"
+                                    ),
+                                });
+                            }
+                        };
+                        let m1 = usize::try_from(m1_raw).map_err(|_| Outcome::Fault {
+                            site,
+                            kind: FaultKind::DomainError,
+                            message: format!("invalid embed_m1 {m1_raw}"),
+                        })?;
+                        let m2 = usize::try_from(m2_raw).map_err(|_| Outcome::Fault {
+                            site,
+                            kind: FaultKind::DomainError,
+                            message: format!("invalid embed_m2 {m2_raw}"),
+                        })?;
+                        let grid_n1 = usize::try_from(n1_raw).map_err(|_| Outcome::Fault {
+                            site,
+                            kind: FaultKind::DomainError,
+                            message: format!("invalid grid_n1 {n1_raw}"),
+                        })?;
+                        let grid_n2 = usize::try_from(n2_raw).map_err(|_| Outcome::Fault {
+                            site,
+                            kind: FaultKind::DomainError,
+                            message: format!("invalid grid_n2 {n2_raw}"),
+                        })?;
+                        let w_vals = w_t.to_f64_vec(site)?;
+                        let x_vals = x_t.to_f64_vec(site)?;
+                        let Some(&latent_dim) = x_t.dims.first() else {
+                            return Err(Outcome::Fault {
+                                site,
+                                kind: FaultKind::DimensionMismatch,
+                                message: format!(
+                                    "`{CIRCULANT_GP_WHITEN_KERNEL}` inputs X must have at least 1 dimension"
+                                ),
+                            });
+                        };
+                        let d = x_t.shape[0];
+                        let cfg = CirculantConfig::non_periodic();
+                        let map_circ_err = |e: CirculantError| match e {
+                            CirculantError::EmbeddingNotPsd { .. } => Outcome::Fault {
+                                site,
+                                kind: FaultKind::NonPositiveDefinite,
+                                message: e.to_string(),
+                            },
+                            other => Outcome::Fault {
+                                site,
+                                kind: FaultKind::DomainError,
+                                message: other.to_string(),
+                            },
+                        };
+                        let mut f_out = vec![0.0_f64; d];
+                        if m2 == 0 {
+                            if grid_n2 != 0 || grid_n1 != d {
+                                return Err(Outcome::Fault {
+                                    site,
+                                    kind: FaultKind::DimensionMismatch,
+                                    message: format!(
+                                        "`{CIRCULANT_GP_WHITEN_KERNEL}` 1D bound grid D={d} != witness ({grid_n1}, {grid_n2})"
+                                    ),
+                                });
+                            }
+                            if (x_t.shape.as_slice() != [d] && x_t.shape.as_slice() != [d, 1])
+                                || x_vals.len() != d
+                            {
+                                return Err(Outcome::Fault {
+                                    site,
+                                    kind: FaultKind::DimensionMismatch,
+                                    message: format!(
+                                        "`{CIRCULANT_GP_WHITEN_KERNEL}` 1D inputs X must have shape [{d}] or [{d}, 1] (len {d}), got shape {:?} (len {})",
+                                        x_t.shape,
+                                        x_vals.len()
+                                    ),
+                                });
+                            }
+                            if w_vals.len() != m1 {
+                                return Err(Outcome::Fault {
+                                    site,
+                                    kind: FaultKind::DimensionMismatch,
+                                    message: format!(
+                                        "`{CIRCULANT_GP_WHITEN_KERNEL}` 1D w len {} != m1={m1}",
+                                        w_vals.len()
+                                    ),
+                                });
+                            }
+                            let spacing =
+                                validate_uniform_grid_1d(&x_vals, cfg.grid_rtol, cfg.grid_atol)
+                                    .map_err(map_circ_err)?;
+                            let emb = CirculantEmbedding1D::from_uniform_fixed_embed(
+                                d,
+                                m1,
+                                spacing,
+                                stat_kernel,
+                                alpha,
+                                rho,
+                                jitter,
+                                false,
+                                cfg.min_eig_tol,
+                            )
+                            .map_err(map_circ_err)?;
+                            let mut scratch = emb.make_scratch();
+                            emb.forward_into(&w_vals, &mut f_out, &mut scratch);
+                        } else {
+                            if x_t.shape.as_slice() != [d, 2]
+                                || d.checked_mul(2) != Some(x_vals.len())
+                            {
+                                return Err(Outcome::Fault {
+                                    site,
+                                    kind: FaultKind::DimensionMismatch,
+                                    message: format!(
+                                        "`{CIRCULANT_GP_WHITEN_KERNEL}` 2D inputs X must have shape [{d}, 2] (len {}), got shape {:?} (len {})",
+                                        d.saturating_mul(2),
+                                        x_t.shape,
+                                        x_vals.len()
+                                    ),
+                                });
+                            }
+                            if w_vals.len() != m1.saturating_mul(m2) {
+                                return Err(Outcome::Fault {
+                                    site,
+                                    kind: FaultKind::DimensionMismatch,
+                                    message: format!(
+                                        "`{CIRCULANT_GP_WHITEN_KERNEL}` 2D w len {} != m1*m2={}",
+                                        w_vals.len(),
+                                        m1.saturating_mul(m2)
+                                    ),
+                                });
+                            }
+                            let (n1, n2, hx, hy) = detect_uniform_grid_2d_row_major(
+                                &x_vals,
+                                cfg.grid_rtol,
+                                cfg.grid_atol,
+                            )
+                            .map_err(map_circ_err)?;
+                            if n1 != grid_n1 || n2 != grid_n2 || n1.checked_mul(n2) != Some(d) {
+                                return Err(Outcome::Fault {
+                                    site,
+                                    kind: FaultKind::DimensionMismatch,
+                                    message: format!(
+                                        "`{CIRCULANT_GP_WHITEN_KERNEL}` 2D bound grid ({n1}x{n2}, D={d}) != witness ({grid_n1}x{grid_n2})"
+                                    ),
+                                });
+                            }
+                            let emb = CirculantEmbedding2D::from_uniform_fixed_embed(
+                                n1,
+                                n2,
+                                m1,
+                                m2,
+                                hx,
+                                hy,
+                                stat_kernel,
+                                alpha,
+                                rho,
+                                jitter,
+                                false,
+                                cfg.min_eig_tol,
+                            )
+                            .map_err(map_circ_err)?;
+                            let mut scratch = emb.make_scratch();
+                            emb.forward_into(&w_vals, &mut f_out, &mut scratch);
+                        }
+                        Ok(Tensor::from_f64(vec![latent_dim], vec![d], &f_out))
                     } else if kernel.0 == PARTIAL_CENTER_FWD_KERNEL {
                         if args.len() < 4 {
                             return Err(Outcome::Fault {

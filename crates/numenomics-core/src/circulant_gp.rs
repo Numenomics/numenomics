@@ -27,6 +27,15 @@ use core::f64::consts::{FRAC_1_SQRT_2, PI, SQRT_2, TAU};
 use core::fmt;
 use core::ops::{Add, Mul, Sub};
 
+/// Maximum permitted power-of-two circulant embedding dimension along a single axis
+/// (`1 << 20 = 1,048,576`), enforced in both the TCB verifier and fixed-embedding constructors
+/// so untrusted witnesses cannot trigger arbitrary OOM allocations.
+pub const MAX_CIRCULANT_EMBED_AXIS: usize = 1 << 20;
+
+/// Maximum permitted total circulant embedding size (`M` in 1D, `M1 * M2` in 2D;
+/// `1 << 22 = 4,194,304`), enforced in both the TCB verifier and fixed-embedding constructors.
+pub const MAX_CIRCULANT_EMBED_TOTAL: usize = 1 << 22;
+
 /// Error returned when a grid, kernel, parameter, or circulant embedding violates
 /// exact mathematical preconditions.
 #[derive(Debug, Clone, PartialEq)]
@@ -195,7 +204,7 @@ impl Mul for Complex64 {
 /// Stores bit-reversal indices and contiguous per-stage twiddle factors (`W_{2*half}^j`)
 /// so forward and inverse transforms run in-place with zero heap allocations.
 /// Supports any power-of-two `n >= 1` (`n == 1` is handled trivially).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Radix2Plan {
     n: usize,
     bit_rev: Vec<usize>,
@@ -363,7 +372,7 @@ impl Radix2Plan {
 /// Exploits real-input symmetry via an `M/2`-point complex [`Radix2Plan`], halving
 /// arithmetic and scratch memory relative to a full complex FFT of length `M`.
 /// Supports any power-of-two `m >= 1` (`m == 1` is handled trivially).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RealFftPlan {
     m: usize,
     half_plan: Radix2Plan,
@@ -755,6 +764,50 @@ pub fn pack_rfft_2d(spec: &[Complex64], m1: usize, m2: usize, out: &mut [f64]) {
     debug_assert_eq!(pos, m1 * m2);
 }
 
+/// Accumulating variant of [`pack_rfft_2d`]: adds the packed 2D half-spectrum into `out`
+/// (`out[idx] += packed[idx]`) with zero heap allocations.
+fn pack_rfft_2d_add(spec: &[Complex64], m1: usize, m2: usize, out: &mut [f64]) {
+    assert!(m1 >= 2 && m1 % 2 == 0 && m2 >= 2 && m2 % 2 == 0);
+    let h1 = m1 / 2;
+    let h2 = m2 / 2;
+    let stride = h2 + 1;
+    assert_eq!(spec.len(), m1 * stride);
+    assert_eq!(out.len(), m1 * m2);
+
+    out[0] += spec[0].re;
+    out[1] += spec[h1 * stride].re;
+    out[2] += spec[h2].re;
+    out[3] += spec[h1 * stride + h2].re;
+    let mut pos = 4usize;
+
+    for col in [0usize, h2] {
+        for i in 1..h1 {
+            out[pos] += spec[i * stride + col].re * SQRT_2;
+            pos += 1;
+        }
+        for i in 1..h1 {
+            out[pos] += spec[i * stride + col].im * SQRT_2;
+            pos += 1;
+        }
+    }
+
+    for i in 0..m1 {
+        let row = i * stride;
+        for j in 1..h2 {
+            out[pos] += spec[row + j].re * SQRT_2;
+            pos += 1;
+        }
+    }
+    for i in 0..m1 {
+        let row = i * stride;
+        for j in 1..h2 {
+            out[pos] += spec[row + j].im * SQRT_2;
+            pos += 1;
+        }
+    }
+    debug_assert_eq!(pos, m1 * m2);
+}
+
 /// Inverse of [`pack_rfft_2d`]: unpack `m1 * m2` real orthogonal coordinates into a
 /// Hermitian-symmetric 2D `rfft2` half-spectrum (row-major `(m1, m2/2 + 1)`).
 ///
@@ -1124,6 +1177,96 @@ pub fn validate_uniform_grid_2d(
     Ok((hx, hy))
 }
 
+/// Detect and strictly validate a row-major 2D uniform tensor grid stored as a flattened
+/// `[D, 2]` coordinate table (`coords.len() == 2 * D`, row `r = i * n2 + j` holds `(x_i, y_j)`).
+///
+/// Returns `(n1, n2, hx, hy)` with `n1 >= 2`, `n2 >= 2`, `n1 * n2 == D`, and strictly uniform
+/// increasing axes validated by [`validate_uniform_grid_2d`].
+///
+/// # Errors
+/// - [`CirculantError::InvalidParameter`] if `rtol` or `atol` is negative or non-finite.
+/// - [`CirculantError::NonUniformGrid`] if `coords` has odd length, fewer than 4 points,
+///   non-finite entries, non-rectangular structure, permuted rows, or irregular axis spacing.
+pub fn detect_uniform_grid_2d_row_major(
+    coords: &[f64],
+    rtol: f64,
+    atol: f64,
+) -> Result<(usize, usize, f64, f64), CirculantError> {
+    if !rtol.is_finite() || rtol < 0.0 {
+        return Err(CirculantError::InvalidParameter {
+            name: "rtol",
+            detail: format!("grid rtol must be finite and >= 0, got {rtol}"),
+        });
+    }
+    if !atol.is_finite() || atol < 0.0 {
+        return Err(CirculantError::InvalidParameter {
+            name: "atol",
+            detail: format!("grid atol must be finite and >= 0, got {atol}"),
+        });
+    }
+    if coords.len() < 8 || !coords.len().is_multiple_of(2) {
+        return Err(CirculantError::NonUniformGrid {
+            detail: format!(
+                "expected even flattened [D, 2] 2D grid with D >= 4, got {} floats",
+                coords.len()
+            ),
+        });
+    }
+    for (idx, &v) in coords.iter().enumerate() {
+        if !v.is_finite() {
+            return Err(CirculantError::NonUniformGrid {
+                detail: format!("non-finite 2D grid coordinate at flat index {idx}: {v}"),
+            });
+        }
+    }
+    let d = coords.len() / 2;
+    let x0 = coords[0];
+    let x0_tol = atol + rtol * x0.abs().max(1.0);
+    let mut n2 = 1usize;
+    while n2 < d && (coords[2 * n2] - x0).abs() <= x0_tol {
+        n2 += 1;
+    }
+    if n2 < 2 || !d.is_multiple_of(n2) {
+        return Err(CirculantError::NonUniformGrid {
+            detail: format!(
+                "2D coordinates of length {d} do not form a row-major tensor grid (leading constant-x run len = {n2})"
+            ),
+        });
+    }
+    let n1 = d / n2;
+    if n1 < 2 {
+        return Err(CirculantError::NonUniformGrid {
+            detail: format!("2D tensor grid requires n1 >= 2 and n2 >= 2, got ({n1}, {n2})"),
+        });
+    }
+    let mut x_axis = Vec::with_capacity(n1);
+    for i in 0..n1 {
+        x_axis.push(coords[2 * (i * n2)]);
+    }
+    let mut y_axis = Vec::with_capacity(n2);
+    for j in 0..n2 {
+        y_axis.push(coords[2 * j + 1]);
+    }
+    let (hx, hy) = validate_uniform_grid_2d(&x_axis, &y_axis, rtol, atol)?;
+    let tol_x = atol + rtol * hx.abs();
+    let tol_y = atol + rtol * hy.abs();
+    for (i, &xi) in x_axis.iter().enumerate() {
+        for (j, &yj) in y_axis.iter().enumerate() {
+            let row = i * n2 + j;
+            let cx = coords[2 * row];
+            let cy = coords[2 * row + 1];
+            if (cx - xi).abs() > tol_x || (cy - yj).abs() > tol_y {
+                return Err(CirculantError::NonUniformGrid {
+                    detail: format!(
+                        "2D grid entry ({i}, {j}) = ({cx:.6e}, {cy:.6e}) deviates from tensor product ({xi:.6e}, {yj:.6e})"
+                    ),
+                });
+            }
+        }
+    }
+    Ok((n1, n2, hx, hy))
+}
+
 // ---------------------------------------------------------------------------
 // Configuration & Reverse-Mode Hyperparameter Gradient Result
 // ---------------------------------------------------------------------------
@@ -1295,7 +1438,7 @@ impl CirculantScratch1D {
 /// Represents `f = P Q diag(sqrt(lambda)) w` where `w ~ N(0, I_M)` lives in unitary
 /// real Fourier coordinates, `Q^T Q = I_M`, and `Cov(f) = P C P^T = K` holds identically
 /// to machine precision.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CirculantEmbedding1D {
     dim: usize,
     embed_size: usize,
@@ -1492,6 +1635,292 @@ impl CirculantEmbedding1D {
     #[must_use]
     pub fn make_scratch(&self) -> CirculantScratch1D {
         CirculantScratch1D::new(self.embed_size)
+    }
+
+    /// Construct a 1D circulant embedding at an explicit power-of-two `embed_size >= dim`.
+    ///
+    /// Unlike [`Self::from_uniform`], this never doubles `embed_size`: it fails closed with
+    /// [`CirculantError::EmbeddingNotPsd`] if the requested fixed `embed_size` is not strictly PSD.
+    ///
+    /// # Errors
+    /// Returns [`CirculantError`] on invalid dimensions, parameters, or non-PSD spectrum.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_uniform_fixed_embed(
+        dim: usize,
+        embed_size: usize,
+        spacing: f64,
+        kernel: StationaryKernel,
+        alpha: f64,
+        rho: f64,
+        nugget: f64,
+        periodic: bool,
+        min_eig_tol: f64,
+    ) -> Result<Self, CirculantError> {
+        if embed_size > MAX_CIRCULANT_EMBED_AXIS || embed_size > MAX_CIRCULANT_EMBED_TOTAL {
+            return Err(CirculantError::InvalidParameter {
+                name: "embed_size",
+                detail: format!(
+                    "fixed 1D embed_size {embed_size} exceeds safety cap (axis <= {MAX_CIRCULANT_EMBED_AXIS}, total <= {MAX_CIRCULANT_EMBED_TOTAL})"
+                ),
+            });
+        }
+        let config = CirculantConfig {
+            periodic,
+            max_embed_dim: embed_size,
+            min_eig_tol,
+            ..CirculantConfig::default()
+        };
+        let (min_m, _) =
+            validate_1d_setup_and_init_dim(dim, spacing, kernel, alpha, rho, nugget, config)?;
+        if embed_size < min_m || !embed_size.is_power_of_two() {
+            return Err(CirculantError::InvalidParameter {
+                name: "embed_size",
+                detail: format!(
+                    "fixed 1D embed_size must be power of two >= {min_m}, got {embed_size}"
+                ),
+            });
+        }
+        let plan = RealFftPlan::new(embed_size)?;
+        let mut scratch = CirculantScratch1D::new(embed_size);
+        let min_eig =
+            compute_first_row_and_eigs_1d(&plan, spacing, kernel, alpha, rho, nugget, &mut scratch);
+        if !min_eig.is_finite() || min_eig <= min_eig_tol {
+            return Err(CirculantError::EmbeddingNotPsd {
+                embed_size,
+                min_eig,
+            });
+        }
+        let half_len = embed_size / 2 + 1;
+        let mut eigvals_rfft = vec![0.0; half_len];
+        let mut sqrt_eigvals_rfft = vec![0.0; half_len];
+        for k in 0..half_len {
+            let lam = scratch.buf_half[k].re;
+            eigvals_rfft[k] = lam;
+            sqrt_eigvals_rfft[k] = lam.sqrt();
+        }
+        let mut eigvals_packed = vec![0.0; embed_size];
+        pack_eigvals_1d(&eigvals_rfft, embed_size, &mut eigvals_packed);
+        Ok(Self {
+            dim,
+            embed_size,
+            spacing,
+            kernel,
+            alpha,
+            rho,
+            nugget,
+            periodic,
+            min_eig_tol,
+            plan,
+            eigvals_rfft,
+            sqrt_eigvals_rfft,
+            eigvals_packed,
+        })
+    }
+
+    /// Length of the half-complex spectrum `M/2 + 1`.
+    #[inline]
+    #[must_use]
+    pub const fn half_spectrum_len(&self) -> usize {
+        self.embed_size / 2 + 1
+    }
+
+    /// Precomputed `sqrt(lambda)` in half-complex `rfft` layout (length `M/2 + 1`).
+    #[inline]
+    #[must_use]
+    pub fn sqrt_eigvals_rfft(&self) -> &[f64] {
+        &self.sqrt_eigvals_rfft
+    }
+
+    /// Evaluate `sqrt(lambda)` for `(alpha, rho, nugget)` at the fixed embedding size `M`
+    /// into `sqrt_eigs_out` (`M/2 + 1`) without mutating `self` and with zero heap allocations.
+    ///
+    /// # Errors
+    /// - [`CirculantError::InvalidParameter`] if `(alpha, rho, nugget)` are invalid.
+    /// - [`CirculantError::EmbeddingNotPsd`] if any eigenvalue is `<= self.min_eig_tol()`.
+    ///
+    /// # Panics
+    /// Panics if `sqrt_eigs_out.len() != self.half_spectrum_len()` or `scratch.embed_size() < self.embed_size()`.
+    pub fn eval_sqrt_eigvals_into(
+        &self,
+        alpha: f64,
+        rho: f64,
+        nugget: f64,
+        sqrt_eigs_out: &mut [f64],
+        scratch: &mut CirculantScratch1D,
+    ) -> Result<(), CirculantError> {
+        validate_hyperparams(self.kernel, alpha, rho, nugget)?;
+        let m = self.embed_size;
+        let half_len = m / 2 + 1;
+        assert_eq!(sqrt_eigs_out.len(), half_len);
+        assert!(scratch.embed_size >= m);
+
+        let min_eig = compute_first_row_and_eigs_1d(
+            &self.plan,
+            self.spacing,
+            self.kernel,
+            alpha,
+            rho,
+            nugget,
+            scratch,
+        );
+        if !min_eig.is_finite() || min_eig <= self.min_eig_tol {
+            return Err(CirculantError::EmbeddingNotPsd {
+                embed_size: m,
+                min_eig,
+            });
+        }
+        for (dst, z) in sqrt_eigs_out
+            .iter_mut()
+            .zip(scratch.buf_half[..half_len].iter())
+        {
+            *dst = z.re.sqrt();
+        }
+        Ok(())
+    }
+
+    /// Forward spectral whitening `f = P Q diag(sqrt_eigs) w` using an external `sqrt_eigs` slice
+    /// (`M/2 + 1`), with zero heap allocations.
+    ///
+    /// # Panics
+    /// Panics on mismatched lengths.
+    pub fn forward_with_sqrt_eigs_into(
+        &self,
+        w: &[f64],
+        sqrt_eigs: &[f64],
+        f_out: &mut [f64],
+        scratch: &mut CirculantScratch1D,
+    ) {
+        let m = self.embed_size;
+        let half = m / 2;
+        assert_eq!(w.len(), m, "w length mismatch");
+        assert_eq!(sqrt_eigs.len(), half + 1, "sqrt_eigs length mismatch");
+        assert_eq!(f_out.len(), self.dim, "f_out length mismatch");
+        assert!(scratch.embed_size >= m);
+
+        let spec = &mut scratch.buf_half[..=half];
+        spec[0] = Complex64::new(w[0] * sqrt_eigs[0], 0.0);
+        spec[half] = Complex64::new(w[half] * sqrt_eigs[half], 0.0);
+        for k in 1..half {
+            let s = sqrt_eigs[k] * FRAC_1_SQRT_2;
+            spec[k] = Complex64::new(w[k] * s, w[half + k] * s);
+        }
+        self.plan
+            .irfft_ortho_into(spec, f_out, &mut scratch.buf_fft);
+    }
+
+    /// Accumulating adjoint `grad_w_out += diag(sqrt_eigs) Q^T P^T grad_f` in 1 `rfft`
+    /// with zero heap allocations.
+    ///
+    /// # Panics
+    /// Panics on mismatched lengths.
+    pub fn adjoint_add_with_sqrt_eigs_into(
+        &self,
+        grad_f: &[f64],
+        sqrt_eigs: &[f64],
+        grad_w_out: &mut [f64],
+        scratch: &mut CirculantScratch1D,
+    ) {
+        let m = self.embed_size;
+        let half = m / 2;
+        assert_eq!(grad_f.len(), self.dim, "grad_f length mismatch");
+        assert_eq!(sqrt_eigs.len(), half + 1, "sqrt_eigs length mismatch");
+        assert_eq!(grad_w_out.len(), m, "grad_w_out length mismatch");
+        assert!(scratch.embed_size >= m);
+
+        let spec = &mut scratch.buf_half[..=half];
+        self.plan
+            .rfft_ortho_zero_padded_into(grad_f, spec, &mut scratch.buf_fft);
+
+        grad_w_out[0] += spec[0].re * sqrt_eigs[0];
+        grad_w_out[half] += spec[half].re * sqrt_eigs[half];
+        for k in 1..half {
+            let s = sqrt_eigs[k] * SQRT_2;
+            grad_w_out[k] += spec[k].re * s;
+            grad_w_out[half + k] += spec[k].im * s;
+        }
+    }
+
+    /// Fused accumulating adjoint (`grad_w_out += ...`) and exact `O(M log M)` hyperparameter
+    /// gradient `(d_alpha, d_rho, d_nugget)` sharing a single forward `rfft(grad_f)` (2 FFTs total:
+    /// 1 `rfft` + 1 `irfft`) with zero heap allocations.
+    ///
+    /// # Panics
+    /// Panics on mismatched lengths.
+    #[allow(clippy::cast_precision_loss, clippy::too_many_arguments)]
+    #[must_use]
+    pub fn adjoint_and_hyperparam_grad_add_with_sqrt_eigs(
+        &self,
+        w: &[f64],
+        grad_f: &[f64],
+        alpha: f64,
+        rho: f64,
+        sqrt_eigs: &[f64],
+        grad_w_out: &mut [f64],
+        scratch: &mut CirculantScratch1D,
+    ) -> HyperparamGrad {
+        let m = self.embed_size;
+        let half = m / 2;
+        assert_eq!(w.len(), m, "w length mismatch");
+        assert_eq!(grad_f.len(), self.dim, "grad_f length mismatch");
+        assert_eq!(sqrt_eigs.len(), half + 1, "sqrt_eigs length mismatch");
+        assert_eq!(grad_w_out.len(), m, "grad_w_out length mismatch");
+        assert!(scratch.embed_size >= m);
+
+        // 1. Single rfft_ortho(P^T grad_f)
+        let spec = &mut scratch.buf_half[..=half];
+        self.plan
+            .rfft_ortho_zero_padded_into(grad_f, spec, &mut scratch.buf_fft);
+
+        // 2. Accumulate grad_w AND overwrite spec in-place with mu[k].
+        let inv_2_sqrt2 = 0.5 * FRAC_1_SQRT_2;
+        let g0 = spec[0].re;
+        grad_w_out[0] += g0 * sqrt_eigs[0];
+        spec[0] = Complex64::new(0.5 * w[0] * g0 / sqrt_eigs[0], 0.0);
+
+        let gh = spec[half].re;
+        grad_w_out[half] += gh * sqrt_eigs[half];
+        spec[half] = Complex64::new(0.5 * w[half] * gh / sqrt_eigs[half], 0.0);
+
+        for k in 1..half {
+            let gk = spec[k];
+            let s = sqrt_eigs[k];
+            let s_rt2 = s * SQRT_2;
+            grad_w_out[k] += gk.re * s_rt2;
+            grad_w_out[half + k] += gk.im * s_rt2;
+            let re_prod = w[k] * gk.re + w[half + k] * gk.im;
+            spec[k] = Complex64::new(re_prod * inv_2_sqrt2 / s, 0.0);
+        }
+
+        // 3. Unnormalized irfft -> grad_c
+        let grad_c = &mut scratch.buf_real[..m];
+        self.plan
+            .irfft_scaled_into(spec, 1.0, grad_c, &mut scratch.buf_fft);
+
+        // 4. Pull back through first circulant row.
+        let d_nugget = grad_c[0];
+        let k0 = self.kernel.eval_with_derivs(0.0, alpha, rho);
+        let mut d_alpha = grad_c[0] * k0.d_alpha;
+        let mut d_rho = grad_c[0] * k0.d_rho;
+
+        let kh = self
+            .kernel
+            .eval_with_derivs((half as f64) * self.spacing, alpha, rho);
+        d_alpha += grad_c[half] * kh.d_alpha;
+        d_rho += grad_c[half] * kh.d_rho;
+
+        for j in 1..half {
+            let r = (j as f64) * self.spacing;
+            let kj = self.kernel.eval_with_derivs(r, alpha, rho);
+            let g_pair = grad_c[j] + grad_c[m - j];
+            d_alpha += g_pair * kj.d_alpha;
+            d_rho += g_pair * kj.d_rho;
+        }
+
+        HyperparamGrad {
+            d_alpha,
+            d_rho,
+            d_nugget,
+        }
     }
 
     /// Forward spectral whitening map `f = P Q diag(sqrt(lambda)) w` in 1 `irfft`
@@ -1990,7 +2419,7 @@ impl CirculantScratch2D {
 
 /// Exact 2D BTTB-to-BCCB spectral whitening operator on a uniform `(n1, n2)` tensor grid
 /// (row-major indexing `idx = i * n2 + j`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CirculantEmbedding2D {
     n1: usize,
     n2: usize,
@@ -2260,6 +2689,375 @@ impl CirculantEmbedding2D {
     #[must_use]
     pub fn make_scratch(&self) -> CirculantScratch2D {
         CirculantScratch2D::new(self.m1, self.m2)
+    }
+
+    /// Construct a 2D circulant embedding at explicit power-of-two `(m1, m2)` without doubling.
+    ///
+    /// # Errors
+    /// Returns [`CirculantError`] on invalid dimensions, unsupported kernel, invalid parameters,
+    /// or non-PSD spectrum at the requested fixed `(m1, m2)`.
+    #[allow(clippy::too_many_arguments, clippy::cast_precision_loss)]
+    pub fn from_uniform_fixed_embed(
+        n1: usize,
+        n2: usize,
+        m1: usize,
+        m2: usize,
+        hx: f64,
+        hy: f64,
+        kernel: StationaryKernel,
+        alpha: f64,
+        rho: f64,
+        nugget: f64,
+        periodic: bool,
+        min_eig_tol: f64,
+    ) -> Result<Self, CirculantError> {
+        if m1 > MAX_CIRCULANT_EMBED_AXIS || m2 > MAX_CIRCULANT_EMBED_AXIS {
+            return Err(CirculantError::InvalidParameter {
+                name: "embed_dims",
+                detail: format!(
+                    "fixed 2D embed dims ({m1}, {m2}) exceed per-axis safety cap {MAX_CIRCULANT_EMBED_AXIS}"
+                ),
+            });
+        }
+        let (total_size_cap_check, _) = checked_2d_sizes(m1, m2)?;
+        if total_size_cap_check > MAX_CIRCULANT_EMBED_TOTAL {
+            return Err(CirculantError::InvalidParameter {
+                name: "embed_dims",
+                detail: format!(
+                    "fixed 2D total embed size {total_size_cap_check} exceeds safety cap {MAX_CIRCULANT_EMBED_TOTAL}"
+                ),
+            });
+        }
+        let config = CirculantConfig {
+            periodic,
+            max_embed_dim: m1.max(m2),
+            min_eig_tol,
+            ..CirculantConfig::default()
+        };
+        let (min_m1, min_m2) =
+            validate_2d_setup_and_init_dims(n1, n2, hx, hy, kernel, alpha, rho, nugget, config)?;
+        if m1 < min_m1 || !m1.is_power_of_two() || m2 < min_m2 || !m2.is_power_of_two() {
+            return Err(CirculantError::InvalidParameter {
+                name: "embed_dims",
+                detail: format!(
+                    "fixed 2D embed dims must be powers of two >= ({min_m1}, {min_m2}), got ({m1}, {m2})"
+                ),
+            });
+        }
+        let (total_size, spec_len) = checked_2d_sizes(m1, m2)?;
+        let plan_col = Radix2Plan::new(m1)?;
+        let plan_row = RealFftPlan::new(m2)?;
+        let mut scratch = CirculantScratch2D::new(m1, m2);
+        let min_eig = compute_first_block_and_eigs_2d(
+            &plan_col,
+            &plan_row,
+            hx,
+            hy,
+            kernel,
+            alpha,
+            rho,
+            nugget,
+            &mut scratch,
+        );
+        if !min_eig.is_finite() || min_eig <= min_eig_tol {
+            return Err(CirculantError::EmbeddingNotPsd {
+                embed_size: total_size,
+                min_eig,
+            });
+        }
+        let mut eigvals_rfft2 = vec![0.0; spec_len];
+        let mut sqrt_eigvals_rfft2 = vec![0.0; spec_len];
+        for k in 0..spec_len {
+            let lam = scratch.buf_spec[k].re;
+            eigvals_rfft2[k] = lam;
+            sqrt_eigvals_rfft2[k] = lam.sqrt();
+        }
+        let mut eigvals_packed = vec![0.0; total_size];
+        pack_eigvals_2d(&eigvals_rfft2, m1, m2, &mut eigvals_packed);
+        let m12_f = total_size as f64;
+        Ok(Self {
+            n1,
+            n2,
+            m1,
+            m2,
+            hx,
+            hy,
+            kernel,
+            alpha,
+            rho,
+            nugget,
+            periodic,
+            min_eig_tol,
+            plan_col,
+            plan_row,
+            inv_m12: 1.0 / m12_f,
+            inv_sqrt_m12: 1.0 / m12_f.sqrt(),
+            eigvals_rfft2,
+            sqrt_eigvals_rfft2,
+            eigvals_packed,
+        })
+    }
+
+    /// Length of the 2D half-complex spectrum `m1 * (m2 / 2 + 1)`.
+    #[inline]
+    #[must_use]
+    pub const fn half_spectrum_len(&self) -> usize {
+        self.m1 * (self.m2 / 2 + 1)
+    }
+
+    /// Precomputed 2D `sqrt(lambda)` in row-major `rfft2` layout (`m1 * (m2 / 2 + 1)`).
+    #[inline]
+    #[must_use]
+    pub fn sqrt_eigvals_rfft2(&self) -> &[f64] {
+        &self.sqrt_eigvals_rfft2
+    }
+
+    /// Evaluate 2D `sqrt(lambda)` for `(alpha, rho, nugget)` at fixed `(m1, m2)` into
+    /// `sqrt_eigs_out` without mutating `self` and with zero heap allocations.
+    ///
+    /// # Errors
+    /// - [`CirculantError::InvalidParameter`] if `(alpha, rho, nugget)` are invalid.
+    /// - [`CirculantError::EmbeddingNotPsd`] if any eigenvalue is `<= self.min_eig_tol()`.
+    ///
+    /// # Panics
+    /// Panics on mismatched lengths or scratch dims.
+    pub fn eval_sqrt_eigvals_into(
+        &self,
+        alpha: f64,
+        rho: f64,
+        nugget: f64,
+        sqrt_eigs_out: &mut [f64],
+        scratch: &mut CirculantScratch2D,
+    ) -> Result<(), CirculantError> {
+        validate_hyperparams(self.kernel, alpha, rho, nugget)?;
+        let (m1, m2) = (self.m1, self.m2);
+        let spec_len = m1 * (m2 / 2 + 1);
+        assert_eq!(sqrt_eigs_out.len(), spec_len);
+        assert_eq!(scratch.embed_dims(), (m1, m2));
+
+        let min_eig = compute_first_block_and_eigs_2d(
+            &self.plan_col,
+            &self.plan_row,
+            self.hx,
+            self.hy,
+            self.kernel,
+            alpha,
+            rho,
+            nugget,
+            scratch,
+        );
+        if !min_eig.is_finite() || min_eig <= self.min_eig_tol {
+            return Err(CirculantError::EmbeddingNotPsd {
+                embed_size: m1 * m2,
+                min_eig,
+            });
+        }
+        for (dst, z) in sqrt_eigs_out.iter_mut().zip(scratch.buf_spec.iter()) {
+            *dst = z.re.sqrt();
+        }
+        Ok(())
+    }
+
+    /// Forward 2D spectral whitening using an external `sqrt_eigs` slice (`m1 * (m2 / 2 + 1)`)
+    /// with zero heap allocations.
+    ///
+    /// # Panics
+    /// Panics on mismatched lengths or scratch dims.
+    pub fn forward_with_sqrt_eigs_into(
+        &self,
+        w: &[f64],
+        sqrt_eigs: &[f64],
+        f_out: &mut [f64],
+        scratch: &mut CirculantScratch2D,
+    ) {
+        let (m1, m2) = (self.m1, self.m2);
+        let stride = m2 / 2 + 1;
+        assert_eq!(w.len(), m1 * m2, "w length mismatch");
+        assert_eq!(sqrt_eigs.len(), m1 * stride, "sqrt_eigs length mismatch");
+        assert_eq!(f_out.len(), self.dim(), "f_out length mismatch");
+        assert_eq!(scratch.embed_dims(), (m1, m2));
+
+        unpack_rfft_2d(w, m1, m2, &mut scratch.buf_spec);
+        for (z, &s) in scratch.buf_spec.iter_mut().zip(sqrt_eigs.iter()) {
+            *z = z.scale(s);
+        }
+        col_ifft_unnorm_2d(
+            &self.plan_col,
+            m1,
+            stride,
+            &mut scratch.buf_spec,
+            &mut scratch.buf_col,
+        );
+        let scale = self.inv_sqrt_m12;
+        for i in 0..self.n1 {
+            let row_spec = &scratch.buf_spec[(i * stride)..((i + 1) * stride)];
+            let row_out = &mut f_out[(i * self.n2)..((i + 1) * self.n2)];
+            self.plan_row
+                .irfft_scaled_into(row_spec, scale, row_out, &mut scratch.buf_row_fft);
+        }
+    }
+
+    /// Accumulating 2D adjoint `grad_w_out += ...` in 1 `rfft2` with zero heap allocations.
+    ///
+    /// # Panics
+    /// Panics on mismatched lengths or scratch dims.
+    pub fn adjoint_add_with_sqrt_eigs_into(
+        &self,
+        grad_f: &[f64],
+        sqrt_eigs: &[f64],
+        grad_w_out: &mut [f64],
+        scratch: &mut CirculantScratch2D,
+    ) {
+        let (m1, m2) = (self.m1, self.m2);
+        let stride = m2 / 2 + 1;
+        assert_eq!(grad_f.len(), self.dim(), "grad_f length mismatch");
+        assert_eq!(sqrt_eigs.len(), m1 * stride, "sqrt_eigs length mismatch");
+        assert_eq!(grad_w_out.len(), m1 * m2, "grad_w_out length mismatch");
+        assert_eq!(scratch.embed_dims(), (m1, m2));
+
+        rfft2_zero_padded_scaled(
+            &self.plan_col,
+            &self.plan_row,
+            self.n1,
+            self.n2,
+            m1,
+            stride,
+            grad_f,
+            self.inv_sqrt_m12,
+            &mut scratch.buf_spec,
+            &mut scratch.buf_col,
+            &mut scratch.buf_row_fft,
+        );
+        for (z, &s) in scratch.buf_spec.iter_mut().zip(sqrt_eigs.iter()) {
+            *z = z.scale(s);
+        }
+        pack_rfft_2d_add(&scratch.buf_spec, m1, m2, grad_w_out);
+    }
+
+    /// Fused accumulating 2D adjoint (`grad_w_out += ...`) and exact `O(M1 M2 log(M1 M2))`
+    /// hyperparameter gradient sharing a single forward `rfft2(grad_f)` with zero allocations.
+    ///
+    /// # Panics
+    /// Panics on mismatched lengths or scratch dims.
+    #[allow(clippy::cast_precision_loss, clippy::too_many_arguments)]
+    #[must_use]
+    pub fn adjoint_and_hyperparam_grad_add_with_sqrt_eigs(
+        &self,
+        w: &[f64],
+        grad_f: &[f64],
+        alpha: f64,
+        rho: f64,
+        sqrt_eigs: &[f64],
+        grad_w_out: &mut [f64],
+        scratch: &mut CirculantScratch2D,
+    ) -> HyperparamGrad {
+        let (m1, m2) = (self.m1, self.m2);
+        let h1 = m1 / 2;
+        let h2 = m2 / 2;
+        let stride = h2 + 1;
+        assert_eq!(w.len(), m1 * m2, "w length mismatch");
+        assert_eq!(grad_f.len(), self.dim(), "grad_f length mismatch");
+        assert_eq!(sqrt_eigs.len(), m1 * stride, "sqrt_eigs length mismatch");
+        assert_eq!(grad_w_out.len(), m1 * m2, "grad_w_out length mismatch");
+        assert_eq!(scratch.embed_dims(), (m1, m2));
+
+        // 1. Single rfft2_ortho(pad(grad_f)) into buf_spec.
+        rfft2_zero_padded_scaled(
+            &self.plan_col,
+            &self.plan_row,
+            self.n1,
+            self.n2,
+            m1,
+            stride,
+            grad_f,
+            self.inv_sqrt_m12,
+            &mut scratch.buf_spec,
+            &mut scratch.buf_col,
+            &mut scratch.buf_row_fft,
+        );
+
+        // 2. Simultaneously accumulate grad_w_out += sqrt_eigs * pack(G_hat) AND replace
+        //    buf_spec in-place with mu[k1, k2] = Re(W_hat * conj(G_hat)) / (2 * sqrt_eigs).
+        let spec = &mut scratch.buf_spec;
+        let inv_2_sqrt2 = 0.5 * FRAC_1_SQRT_2;
+
+        // 4 purely real corners.
+        let c_idx = [0usize, h1 * stride, h2, h1 * stride + h2];
+        for (p, &idx) in c_idx.iter().enumerate() {
+            let g_re = spec[idx].re;
+            let s = sqrt_eigs[idx];
+            grad_w_out[p] += g_re * s;
+            spec[idx] = Complex64::new(0.5 * w[p] * g_re / s, 0.0);
+        }
+
+        // 2 vertical conjugate-paired lines col in {0, h2}, 1 <= i < h1.
+        let mut pos = 4usize;
+        let n_line = h1 - 1;
+        for col in [0usize, h2] {
+            let re_start = pos;
+            let im_start = pos + n_line;
+            for k in 0..n_line {
+                let i = k + 1;
+                let idx = i * stride + col;
+                let g = spec[idx];
+                let s = sqrt_eigs[idx];
+                let s_rt2 = s * SQRT_2;
+                grad_w_out[re_start + k] += g.re * s_rt2;
+                grad_w_out[im_start + k] += g.im * s_rt2;
+                let mu = (w[re_start + k] * g.re + w[im_start + k] * g.im) * inv_2_sqrt2 / s;
+                let mu_c = Complex64::new(mu, 0.0);
+                spec[idx] = mu_c;
+                spec[(m1 - i) * stride + col] = mu_c;
+            }
+            pos += 2 * n_line;
+        }
+
+        // Interior columns 0 <= i < m1, 1 <= j < h2.
+        let n_int = m1 * (h2 - 1);
+        let re_start = pos;
+        let im_start = pos + n_int;
+        let mut flat = 0usize;
+        for i in 0..m1 {
+            let row = i * stride;
+            for j in 1..h2 {
+                let idx = row + j;
+                let g = spec[idx];
+                let s = sqrt_eigs[idx];
+                let s_rt2 = s * SQRT_2;
+                grad_w_out[re_start + flat] += g.re * s_rt2;
+                grad_w_out[im_start + flat] += g.im * s_rt2;
+                let mu = (w[re_start + flat] * g.re + w[im_start + flat] * g.im) * inv_2_sqrt2 / s;
+                spec[idx] = Complex64::new(mu, 0.0);
+                flat += 1;
+            }
+        }
+
+        // 3. Unnormalized 2D inverse real FFT -> grad_c[i, j] in buf_real.
+        col_ifft_unnorm_2d(
+            &self.plan_col,
+            m1,
+            stride,
+            &mut scratch.buf_spec,
+            &mut scratch.buf_col,
+        );
+        for i in 0..m1 {
+            let row_spec = &scratch.buf_spec[(i * stride)..((i + 1) * stride)];
+            let row_real = &mut scratch.buf_real[(i * m2)..((i + 1) * m2)];
+            self.plan_row
+                .irfft_scaled_into(row_spec, 1.0, row_real, &mut scratch.buf_row_fft);
+        }
+
+        // 4. Accumulate exact hyperparameter gradients.
+        accumulate_2d_hyperparam_grad(
+            &scratch.buf_real,
+            m1,
+            m2,
+            self.hx,
+            self.hy,
+            self.kernel,
+            alpha,
+            rho,
+        )
     }
 
     /// Forward 2D spectral whitening map `f = (P1 ⊗ P2) Q_2D diag(sqrt(lambda)) w`
@@ -2926,8 +3724,8 @@ fn compute_first_block_and_eigs_2d(
 #[allow(clippy::cast_precision_loss, clippy::similar_names)]
 mod tests {
     use super::*;
-    use numenomics_core::rng::{PhaseDomain, Substream};
-    use numenomics_core::simd::dot as simd_dot;
+    use crate::rng::{PhaseDomain, Substream};
+    use crate::simd::dot as simd_dot;
 
     fn uniform_coords(n: usize, start: f64, spacing: f64) -> Vec<f64> {
         (0..n).map(|i| start + (i as f64) * spacing).collect()

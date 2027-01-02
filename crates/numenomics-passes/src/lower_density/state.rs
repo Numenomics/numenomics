@@ -149,6 +149,30 @@ pub(super) fn resolve_all_dims(
     Ok(out)
 }
 
+pub(super) fn resolve_all_density_dims(
+    density: &Density<numenomics_model::Constrained>,
+    model: &Model,
+    data: &BoundData,
+) -> Result<BTreeMap<DimId, usize>, String> {
+    let mut out = resolve_all_dims(model, data)?;
+    for d in &density.dims {
+        if out.contains_key(&d.id) {
+            continue;
+        }
+        let sz = match &d.size {
+            numenomics_model::Size::Static(n) => *n,
+            numenomics_model::Size::Dynamic(name) => data
+                .dim_sizes
+                .get(name)
+                .or_else(|| data.dim_sizes.get(&d.name))
+                .copied()
+                .ok_or_else(|| format!("missing concrete size for dynamic dimension `{name}`"))?,
+        };
+        out.insert(d.id, sz);
+    }
+    Ok(out)
+}
+
 #[allow(clippy::too_many_lines)]
 pub(super) fn unconstrained_len_for_var(
     v: &VarDecl,

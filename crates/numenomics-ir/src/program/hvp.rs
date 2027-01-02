@@ -632,6 +632,7 @@ fn array_map_supports_hvp(map: &ArrayMap) -> bool {
         | ArrayMap::Hmm(_)
         | ArrayMap::GaussTransport(_)
         | ArrayMap::GaussMarginal(_)
+        | ArrayMap::CirculantWhiten(_)
         | ArrayMap::Rk45(_)
         | ArrayMap::Bdf(_)
         | ArrayMap::AlgebraSolver(_)

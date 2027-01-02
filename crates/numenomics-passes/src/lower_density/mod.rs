@@ -34,8 +34,8 @@ pub(crate) use recon::{
 
 use self::dynamic_block::build_dynamic_block_plan;
 use self::state::{
-    collect_referenced_vars, expr_uses_rng, resolve_all_dims, topo_sort_deterministic_vars,
-    topo_sort_state_vars, unconstrained_len_for_var,
+    collect_referenced_vars, expr_uses_rng, resolve_all_density_dims, resolve_all_dims,
+    topo_sort_deterministic_vars, topo_sort_state_vars, unconstrained_len_for_var,
 };
 use self::tensor::sum_exprs;
 use crate::non_center::{NonCenterRewrite, PartialCenterRewrite};
@@ -201,7 +201,7 @@ pub(crate) fn lower_post_constrained(
     claimed_factors: &BTreeSet<FactorId>,
 ) -> Result<LoweredDensity, String> {
     let density = &plan.post_constrained;
-    let dim_sizes = resolve_all_dims(&plan.model, data)?;
+    let dim_sizes = resolve_all_density_dims(density, &plan.model, data)?;
     let unconstrained = plan.coordinates == CoordinateSpace::Unconstrained;
 
     // 1. Validate executable `plan.bijectors` against `derive_bijectors(post_constrained)` and
@@ -363,84 +363,97 @@ pub(crate) fn lower_post_constrained(
     // 5b. When Pass 5 deterministic reparameterizations (non-centerings, partial centerings,
     //     or thin-QR) are present, compile a direct constrained-space reconstruction map
     //     `theta -> [reconstructed_0..., ..., pass5_log_jacobian]`.
-    let nc_recon = if plan.non_centerings.is_empty()
-        && plan.partial_centerings.is_empty()
-        && plan.thin_qr_rewrites.is_empty()
-    {
-        None
-    } else {
-        let mut nc_ctx = LowerCtx::new(
-            density,
-            &plan.model,
-            &dim_sizes,
-            data,
-            total_constrained_dim,
-            false,
-        )?;
-        for lv in &lowered_vars {
-            let slots: Vec<Expr> = (lv.c_offset..lv.c_offset + lv.c_len)
-                .map(Expr::slot)
-                .collect();
-            nc_ctx.vars.insert(
-                lv.id,
-                SymTensor::from_vec(lv.dims.clone(), lv.shape.clone(), slots),
-            );
-        }
-        // The constrained reconstruction sees exactly the same data. Move
-        // the cached decompositions across builders without copying Q.
-        nc_ctx.thin_qr_cache = std::mem::take(&mut ctx.thin_qr_cache);
-        let mut nc_jac_terms = Vec::new();
-        for &idx in &det_topo_order {
-            let dv = &density.deterministic_vars[idx];
-            if let Some(jac_terms) =
-                nc_ctx.lower_det_var(dv, &nc_by_centered, &pc_by_centered, &qr_by_beta)?
-            {
-                nc_jac_terms.extend(jac_terms);
+    let nc_recon =
+        if plan.non_centerings.is_empty()
+            && plan.partial_centerings.is_empty()
+            && plan.thin_qr_rewrites.is_empty()
+            && plan.circulant_gp_rewrites.is_empty()
+        {
+            None
+        } else {
+            let mut nc_ctx = LowerCtx::new(
+                density,
+                &plan.model,
+                &dim_sizes,
+                data,
+                total_constrained_dim,
+                false,
+            )?;
+            for lv in &lowered_vars {
+                let slots: Vec<Expr> = (lv.c_offset..lv.c_offset + lv.c_len)
+                    .map(Expr::slot)
+                    .collect();
+                nc_ctx.vars.insert(
+                    lv.id,
+                    SymTensor::from_vec(lv.dims.clone(), lv.shape.clone(), slots),
+                );
             }
-        }
-        ctx.thin_qr_cache = nc_ctx.thin_qr_cache;
-        let mut slices = Vec::with_capacity(
-            plan.non_centerings.len() + plan.partial_centerings.len() + plan.thin_qr_rewrites.len(),
-        );
-        let mut out_exprs = Vec::new();
-        for qr in &plan.thin_qr_rewrites {
-            let t = nc_ctx
-                .vars
-                .get(&qr.beta_var)
-                .ok_or_else(|| format!("missing lowered thin-QR variable `{}`", qr.beta_name))?;
-            let off = out_exprs.len();
-            let len = t.data.len();
-            out_exprs.extend(t.data.iter().cloned());
-            slices.push((qr.beta_name.clone(), off, len));
-        }
-        for pc in &plan.partial_centerings {
-            let t = nc_ctx.vars.get(&pc.centered_var).ok_or_else(|| {
-                format!(
-                    "missing lowered partial-centered variable `{}`",
-                    pc.centered_name
-                )
-            })?;
-            let off = out_exprs.len();
-            let len = t.data.len();
-            out_exprs.extend(t.data.iter().cloned());
-            slices.push((pc.centered_name.clone(), off, len));
-        }
-        for nc in &plan.non_centerings {
-            let t = nc_ctx.vars.get(&nc.centered_var).ok_or_else(|| {
-                format!(
-                    "missing lowered non-centered variable `{}`",
-                    nc.centered_name
-                )
-            })?;
-            let off = out_exprs.len();
-            let len = t.data.len();
-            out_exprs.extend(t.data.iter().cloned());
-            slices.push((nc.centered_name.clone(), off, len));
-        }
-        out_exprs.push(sum_exprs(nc_jac_terms));
-        let map = nc_ctx.builder.finish_vector_map(&out_exprs)?;
-        Some(NcReconEvaluator { slices, map })
-    };
+            // The constrained reconstruction sees exactly the same data. Move
+            // the cached decompositions across builders without copying Q.
+            nc_ctx.thin_qr_cache = std::mem::take(&mut ctx.thin_qr_cache);
+            let mut nc_jac_terms = Vec::new();
+            for &idx in &det_topo_order {
+                let dv = &density.deterministic_vars[idx];
+                if let Some(jac_terms) =
+                    nc_ctx.lower_det_var(dv, &nc_by_centered, &pc_by_centered, &qr_by_beta)?
+                {
+                    nc_jac_terms.extend(jac_terms);
+                }
+            }
+            ctx.thin_qr_cache = nc_ctx.thin_qr_cache;
+            let mut slices = Vec::with_capacity(
+                plan.non_centerings.len()
+                    + plan.partial_centerings.len()
+                    + plan.thin_qr_rewrites.len()
+                    + plan.circulant_gp_rewrites.len(),
+            );
+            let mut out_exprs = Vec::new();
+            for cg in &plan.circulant_gp_rewrites {
+                let t = nc_ctx.vars.get(&cg.gp_var).ok_or_else(|| {
+                    format!("missing lowered circulant GP variable `{}`", cg.gp_name)
+                })?;
+                let off = out_exprs.len();
+                let len = t.data.len();
+                out_exprs.extend(t.data.iter().cloned());
+                slices.push((cg.gp_name.clone(), off, len));
+            }
+            for qr in &plan.thin_qr_rewrites {
+                let t = nc_ctx.vars.get(&qr.beta_var).ok_or_else(|| {
+                    format!("missing lowered thin-QR variable `{}`", qr.beta_name)
+                })?;
+                let off = out_exprs.len();
+                let len = t.data.len();
+                out_exprs.extend(t.data.iter().cloned());
+                slices.push((qr.beta_name.clone(), off, len));
+            }
+            for pc in &plan.partial_centerings {
+                let t = nc_ctx.vars.get(&pc.centered_var).ok_or_else(|| {
+                    format!(
+                        "missing lowered partial-centered variable `{}`",
+                        pc.centered_name
+                    )
+                })?;
+                let off = out_exprs.len();
+                let len = t.data.len();
+                out_exprs.extend(t.data.iter().cloned());
+                slices.push((pc.centered_name.clone(), off, len));
+            }
+            for nc in &plan.non_centerings {
+                let t = nc_ctx.vars.get(&nc.centered_var).ok_or_else(|| {
+                    format!(
+                        "missing lowered non-centered variable `{}`",
+                        nc.centered_name
+                    )
+                })?;
+                let off = out_exprs.len();
+                let len = t.data.len();
+                out_exprs.extend(t.data.iter().cloned());
+                slices.push((nc.centered_name.clone(), off, len));
+            }
+            out_exprs.push(sum_exprs(nc_jac_terms));
+            let map = nc_ctx.builder.finish_vector_map(&out_exprs)?;
+            Some(NcReconEvaluator { slices, map })
+        };
 
     // 5c. When Pass 4 multi-observation affine-Gaussian eliminations are present, compile a
     //     direct constrained-space conditional moments map `theta -> [(mean_g, sd_g)...]`.
@@ -815,7 +828,7 @@ pub(crate) fn lower_post_constrained_peeled(
     dim: usize,
 ) -> Result<CompiledDensity, String> {
     let density = &plan.post_constrained;
-    let dim_sizes = resolve_all_dims(&plan.model, data)?;
+    let dim_sizes = resolve_all_density_dims(density, &plan.model, data)?;
     let mut ctx = LowerCtx::new(density, &plan.model, &dim_sizes, data, dim, true)?;
     ctx.builder
         .set_opt_flags(plan.ablated_passes.program_opt_flags());
@@ -872,7 +885,7 @@ pub(crate) fn eval_static_data_mask_over_plate(
     mask_expr: ExprId,
 ) -> Result<Vec<bool>, String> {
     let density = &plan.post_constrained;
-    let dim_sizes = resolve_all_dims(&plan.model, data)?;
+    let dim_sizes = resolve_all_density_dims(density, &plan.model, data)?;
     let mut ctx = LowerCtx::new(density, &plan.model, &dim_sizes, data, 0, false)?;
     let empty_nc = BTreeMap::new();
     let empty_partial = BTreeMap::new();

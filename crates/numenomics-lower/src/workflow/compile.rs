@@ -399,6 +399,13 @@ fn render_plan_mermaid_body(plan: &CompiledPlan, out: &mut String) -> String {
             &conj.certificate,
         );
     }
+    for cg in &plan.circulant_gp_rewrites {
+        push(
+            "P5CGP",
+            format!("Pass 5: CirculantGP {}", cg.gp_name),
+            &cg.certificate,
+        );
+    }
     for qr in &plan.thin_qr_rewrites {
         push(
             "P5QR",

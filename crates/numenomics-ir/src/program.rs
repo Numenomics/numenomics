@@ -852,6 +852,8 @@ pub struct ProgramScratch {
     td: Vec<f64>,
     /// Reusable lane-partitioning scratch for [`Op::CondBranchBatch`] (avoids TLS/RefCell).
     lane_scratch: plate_batch::LaneScratch,
+    /// Reusable 1D/2D circulant FFT scratch workspaces for [`ArrayMap::CirculantWhiten`].
+    circulant_pool: crate::array_map::CirculantScratchPool,
     /// Identifier of the [`Program`] whose constants are currently loaded in `vals`.
     bound_program_id: u64,
 }
@@ -942,6 +944,26 @@ impl Program {
     /// Scalar operations per evaluation.
     pub(crate) fn operations(&self) -> usize {
         self.batches.iter().map(|b| b.n).sum()
+    }
+
+    /// Returns the first circulant GP fault recorded in `aux` during the last forward pass
+    /// (called only on the cold `!lp.is_finite()` path).
+    #[must_use]
+    pub(crate) fn circulant_fault(
+        &self,
+        aux: &[f64],
+    ) -> Option<crate::array_map::CirculantFaultKind> {
+        for b in &self.batches {
+            if let Op::Map(map, _) = &b.op
+                && let ArrayMap::CirculantWhiten(_) = &**map
+                && let Some(fault) = crate::array_map::CirculantWhitenOp::fault_from_work(
+                    &aux[b.aux..b.aux + map.n_work()],
+                )
+            {
+                return Some(fault);
+            }
+        }
+        None
     }
 
     /// Returns `true` iff any [`UnOp::AssertPosFinite`] domain guard in the last forward pass
@@ -1218,6 +1240,7 @@ impl Program {
             tc,
             td,
             lane_scratch,
+            circulant_pool,
             ..
         } = scratch;
         for batch in &self.batches {
@@ -1414,7 +1437,12 @@ impl Program {
                 }
                 Op::Map(map, args) => {
                     let x = args.slice(done, map.n_in(), ta);
-                    map.forward_mode::<GRAD>(x, out, &mut aux[batch.aux..batch.aux + map.n_work()]);
+                    let work = &mut aux[batch.aux..batch.aux + map.n_work()];
+                    if let ArrayMap::CirculantWhiten(op) = &**map {
+                        op.forward_with_pool(x, out, work, circulant_pool);
+                    } else {
+                        map.forward_mode::<GRAD>(x, out, work);
+                    }
                 }
                 Op::Map2(map, a, b) => {
                     let (na, nb) = map.pair_lens().expect("Map2 requires a pair ArrayMap");
@@ -1540,6 +1568,7 @@ impl Program {
             tb,
             tc,
             lane_scratch,
+            circulant_pool,
             ..
         } = scratch;
         // Constants need no adjoint.
@@ -2373,11 +2402,19 @@ impl Program {
                     let x = args.slice(vals, n_in, ta);
                     let work = &mut aux[batch.aux..batch.aux + map.n_work()];
                     if let Index::Run(s) = args {
-                        map.vjp(x, out, work, g, &mut done[*s..*s + n_in]);
+                        if let ArrayMap::CirculantWhiten(op) = &**map {
+                            op.vjp_with_pool(x, work, g, &mut done[*s..*s + n_in], circulant_pool);
+                        } else {
+                            map.vjp(x, out, work, g, &mut done[*s..*s + n_in]);
+                        }
                     } else {
                         tb.clear();
                         tb.resize(n_in, 0.0);
-                        map.vjp(x, out, work, g, tb);
+                        if let ArrayMap::CirculantWhiten(op) = &**map {
+                            op.vjp_with_pool(x, work, g, tb, circulant_pool);
+                        } else {
+                            map.vjp(x, out, work, g, tb);
+                        }
                         args.scatter_add_inlined::<FMA>(done, tb, one);
                     }
                 }

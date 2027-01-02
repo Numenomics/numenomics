@@ -815,6 +815,13 @@ fn resolve_bound_values(
             resolve_dim_len_checked(&plan.model, d.id, &data.dim_sizes)?,
         );
     }
+    for d in &plan.post_constrained.dims {
+        if !dim_sizes.contains_key(&d.id)
+            && let numenomics_model::Size::Static(n) = d.size
+        {
+            dim_sizes.insert(d.id, n);
+        }
+    }
     let var_shape: Vec<usize> = var.ty.dims.iter().map(|d| dim_sizes[d]).collect();
     if c_len == 0 {
         return Ok(BoundValues::PerElem(Vec::new()));

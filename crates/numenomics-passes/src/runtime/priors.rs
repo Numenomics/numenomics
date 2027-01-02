@@ -376,7 +376,8 @@ pub(super) fn certified_marginal_kernels(
             | CertWitness::ThinQr(_)
             | CertWitness::HelmertCollapse(_)
             | CertWitness::HelmertZeroMean(_)
-            | CertWitness::PartialCenter(_) => None,
+            | CertWitness::PartialCenter(_)
+            | CertWitness::CirculantGp(_) => None,
         };
         if let Some((fid, kernel)) = entry
             && out.insert(fid, kernel).is_some()

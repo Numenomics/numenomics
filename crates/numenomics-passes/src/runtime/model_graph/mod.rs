@@ -135,6 +135,7 @@ pub(crate) fn build_native_model_graph(
         || !plan.kronecker_gp_eliminations.is_empty()
         || !plan.dynamic_block_eliminations.is_empty()
         || !plan.conjugate_eliminations.is_empty()
+        || !plan.circulant_gp_rewrites.is_empty()
         || !plan.helmert_collapses.is_empty()
     {
         return None;

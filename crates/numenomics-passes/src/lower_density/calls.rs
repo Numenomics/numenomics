@@ -1,15 +1,20 @@
 use super::tensor::{assert_finite_expr, bcast_elem, sum_exprs};
 use super::{LowerCtx, MATRIX_STRUCTURE_TOL, SymTensor, WitnessAccum};
+use numenomics_core::circulant_gp::{
+    CirculantConfig, CirculantEmbedding1D, CirculantEmbedding2D, StationaryKernel,
+    detect_uniform_grid_2d_row_major, validate_uniform_grid_1d,
+};
 use numenomics_core::dense::{matrix_inverse_row_major, qr_thin_row_major};
 use numenomics_core::special::HALF_LN_2PI;
 use numenomics_ir::density_builder::{BranchCmp, packed_lower_idx};
 use numenomics_ir::graph::{Expr, UnOp};
 use numenomics_model::{
-    DensityKernel, DimId, ExprId, HELMERT_COLLAPSED_PRIOR_KERNEL, HELMERT_ZERO_MEAN_PRIOR_KERNEL,
-    LinalgKernel, MATRIX_INVERSE_KERNEL, ODE_BDF_TWO_POOL, ODE_RK45_LOTKA_VOLTERRA,
-    ODE_RK45_ONE_COMP_MM, ODE_RK45_SIR, PARTIAL_CENTER_FWD_KERNEL, PARTIAL_CENTER_PRIOR_KERNEL,
-    QR_THIN_Q_KERNEL, QR_THIN_R_KERNEL, SCATTER_KERNEL, THIN_QR_LOG_ABS_DET_INV_KERNEL,
-    THIN_QR_Q_AST_KERNEL, THIN_QR_R_AST_INV_KERNEL, VEC_LIKE_KERNEL,
+    CIRCULANT_GP_WHITEN_KERNEL, DensityKernel, DimId, ExprId, GpKernel,
+    HELMERT_COLLAPSED_PRIOR_KERNEL, HELMERT_ZERO_MEAN_PRIOR_KERNEL, LinalgKernel,
+    MATRIX_INVERSE_KERNEL, ODE_BDF_TWO_POOL, ODE_RK45_LOTKA_VOLTERRA, ODE_RK45_ONE_COMP_MM,
+    ODE_RK45_SIR, PARTIAL_CENTER_FWD_KERNEL, PARTIAL_CENTER_PRIOR_KERNEL, QR_THIN_Q_KERNEL,
+    QR_THIN_R_KERNEL, SCATTER_KERNEL, THIN_QR_LOG_ABS_DET_INV_KERNEL, THIN_QR_Q_AST_KERNEL,
+    THIN_QR_R_AST_INV_KERNEL, VEC_LIKE_KERNEL,
 };
 use std::f64::consts::PI;
 
@@ -268,6 +273,217 @@ impl LowerCtx<'_> {
             };
             let total = self.builder.bind(&lp_v)?;
             return Ok(SymTensor::scalar(total));
+        }
+        if kernel == CIRCULANT_GP_WHITEN_KERNEL {
+            if args.len() != 10 && args.len() != 11 {
+                return Err(format!(
+                    "`{CIRCULANT_GP_WHITEN_KERNEL}` expects 10 or 11 args, got {}",
+                    args.len()
+                ));
+            }
+            let w_t = self.lower_expr(args[0])?;
+            let x_t = self.lower_expr(args[1])?;
+            let alpha_t = self.lower_expr(args[2])?;
+            let rho_t = self.lower_expr(args[3])?;
+            let alpha_e = alpha_t.as_scalar()?;
+            let rho_e = rho_t.as_scalar()?;
+            let jitter_val = self
+                .lower_expr(args[4])?
+                .as_scalar()?
+                .as_const()
+                .ok_or_else(|| {
+                    format!("`{CIRCULANT_GP_WHITEN_KERNEL}` jitter must be Stage::Data")
+                })?;
+            let k_tag_f = self
+                .lower_expr(args[5])?
+                .as_scalar()?
+                .as_const()
+                .ok_or_else(|| {
+                    format!("`{CIRCULANT_GP_WHITEN_KERNEL}` kernel tag must be const")
+                })?;
+            let m1_f = self
+                .lower_expr(args[6])?
+                .as_scalar()?
+                .as_const()
+                .ok_or_else(|| format!("`{CIRCULANT_GP_WHITEN_KERNEL}` embed_m1 must be const"))?;
+            let m2_f = self
+                .lower_expr(args[7])?
+                .as_scalar()?
+                .as_const()
+                .ok_or_else(|| format!("`{CIRCULANT_GP_WHITEN_KERNEL}` embed_m2 must be const"))?;
+            let n1_f = self
+                .lower_expr(args[8])?
+                .as_scalar()?
+                .as_const()
+                .ok_or_else(|| format!("`{CIRCULANT_GP_WHITEN_KERNEL}` grid_n1 must be const"))?;
+            let n2_f = self
+                .lower_expr(args[9])?
+                .as_scalar()?
+                .as_const()
+                .ok_or_else(|| format!("`{CIRCULANT_GP_WHITEN_KERNEL}` grid_n2 must be const"))?;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let k_u8 = k_tag_f.round() as u8;
+            let gp_kernel = GpKernel::from_tag(k_u8).ok_or_else(|| {
+                format!("`{CIRCULANT_GP_WHITEN_KERNEL}` unknown kernel tag {k_u8}")
+            })?;
+            let stat_kernel = match gp_kernel {
+                GpKernel::Rbf => StationaryKernel::Rbf,
+                GpKernel::Matern32 => StationaryKernel::Matern32,
+                GpKernel::Matern52 => StationaryKernel::Matern52,
+                GpKernel::OrnsteinUhlenbeck => StationaryKernel::OrnsteinUhlenbeck,
+                GpKernel::Periodic => {
+                    if args.len() != 11 {
+                        return Err(format!(
+                            "`{CIRCULANT_GP_WHITEN_KERNEL}` Periodic kernel expects 11 args"
+                        ));
+                    }
+                    let period_val = self
+                        .lower_expr(args[10])?
+                        .as_scalar()?
+                        .as_const()
+                        .ok_or_else(|| {
+                            format!(
+                                "`{CIRCULANT_GP_WHITEN_KERNEL}` Periodic period must be Stage::Data"
+                            )
+                        })?;
+                    StationaryKernel::Periodic { period: period_val }
+                }
+                GpKernel::Linear | GpKernel::WhiteNoise => {
+                    return Err(format!(
+                        "`{CIRCULANT_GP_WHITEN_KERNEL}` unsupported kernel {gp_kernel:?}"
+                    ));
+                }
+            };
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let m1 = m1_f.round() as usize;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let m2 = m2_f.round() as usize;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let grid_n1 = n1_f.round() as usize;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let grid_n2 = n2_f.round() as usize;
+            let mut x_coords = Vec::with_capacity(x_t.data.len());
+            for elem in &x_t.data {
+                let c = elem.as_const().ok_or_else(|| {
+                    format!("`{CIRCULANT_GP_WHITEN_KERNEL}` inputs X must be Stage::Data")
+                })?;
+                x_coords.push(c);
+            }
+            let latent_dim = *x_t.dims.first().ok_or_else(|| {
+                format!("`{CIRCULANT_GP_WHITEN_KERNEL}` inputs X must have >= 1 dim")
+            })?;
+            let d = x_t.shape[0];
+            let cfg = CirculantConfig::non_periodic();
+            let alpha_const = alpha_e.as_const();
+            let rho_const = rho_e.as_const();
+            let out_exprs = if m2 == 0 {
+                if grid_n2 != 0 || grid_n1 != d {
+                    return Err(format!(
+                        "`{CIRCULANT_GP_WHITEN_KERNEL}` 1D bound grid D={d} does not match witness ({grid_n1}, {grid_n2})"
+                    ));
+                }
+                if (x_t.shape.as_slice() != [d] && x_t.shape.as_slice() != [d, 1])
+                    || x_coords.len() != d
+                {
+                    return Err(format!(
+                        "`{CIRCULANT_GP_WHITEN_KERNEL}` 1D inputs X must have shape [{d}] or [{d}, 1] (len {d}), got shape {:?} (len {})",
+                        x_t.shape,
+                        x_coords.len()
+                    ));
+                }
+                let spacing = validate_uniform_grid_1d(&x_coords, cfg.grid_rtol, cfg.grid_atol)
+                    .map_err(|e| format!("`{CIRCULANT_GP_WHITEN_KERNEL}`: {e}"))?;
+                if let (Some(ac), Some(rc)) = (alpha_const, rho_const) {
+                    let emb = CirculantEmbedding1D::from_uniform_fixed_embed(
+                        d,
+                        m1,
+                        spacing,
+                        stat_kernel,
+                        ac,
+                        rc,
+                        jitter_val,
+                        false,
+                        cfg.min_eig_tol,
+                    )
+                    .map_err(|e| format!("`{CIRCULANT_GP_WHITEN_KERNEL}`: {e}"))?;
+                    self.builder.circulant_whiten_1d(emb, &w_t.data, None)?
+                } else {
+                    let base = CirculantEmbedding1D::from_uniform_fixed_embed(
+                        d,
+                        m1,
+                        spacing,
+                        stat_kernel,
+                        1.0,
+                        spacing,
+                        jitter_val.max(1e-12),
+                        false,
+                        cfg.min_eig_tol,
+                    )
+                    .map_err(|e| format!("`{CIRCULANT_GP_WHITEN_KERNEL}`: {e}"))?;
+                    self.builder.circulant_whiten_1d(
+                        base,
+                        &w_t.data,
+                        Some((alpha_e, rho_e, jitter_val)),
+                    )?
+                }
+            } else {
+                if x_t.shape.as_slice() != [d, 2] || d.checked_mul(2) != Some(x_coords.len()) {
+                    return Err(format!(
+                        "`{CIRCULANT_GP_WHITEN_KERNEL}` 2D inputs X must have shape [{d}, 2] (len {}), got shape {:?} (len {})",
+                        d.saturating_mul(2),
+                        x_t.shape,
+                        x_coords.len()
+                    ));
+                }
+                let (n1, n2, hx, hy) =
+                    detect_uniform_grid_2d_row_major(&x_coords, cfg.grid_rtol, cfg.grid_atol)
+                        .map_err(|e| format!("`{CIRCULANT_GP_WHITEN_KERNEL}`: {e}"))?;
+                if n1 != grid_n1 || n2 != grid_n2 || n1.checked_mul(n2) != Some(d) {
+                    return Err(format!(
+                        "`{CIRCULANT_GP_WHITEN_KERNEL}` 2D bound grid ({n1}x{n2}, D={d}) does not match witness ({grid_n1}x{grid_n2})"
+                    ));
+                }
+                if let (Some(ac), Some(rc)) = (alpha_const, rho_const) {
+                    let emb = CirculantEmbedding2D::from_uniform_fixed_embed(
+                        n1,
+                        n2,
+                        m1,
+                        m2,
+                        hx,
+                        hy,
+                        stat_kernel,
+                        ac,
+                        rc,
+                        jitter_val,
+                        false,
+                        cfg.min_eig_tol,
+                    )
+                    .map_err(|e| format!("`{CIRCULANT_GP_WHITEN_KERNEL}`: {e}"))?;
+                    self.builder.circulant_whiten_2d(emb, &w_t.data, None)?
+                } else {
+                    let base = CirculantEmbedding2D::from_uniform_fixed_embed(
+                        n1,
+                        n2,
+                        m1,
+                        m2,
+                        hx,
+                        hy,
+                        stat_kernel,
+                        1.0,
+                        hx.min(hy),
+                        jitter_val.max(1e-12),
+                        false,
+                        cfg.min_eig_tol,
+                    )
+                    .map_err(|e| format!("`{CIRCULANT_GP_WHITEN_KERNEL}`: {e}"))?;
+                    self.builder.circulant_whiten_2d(
+                        base,
+                        &w_t.data,
+                        Some((alpha_e, rho_e, jitter_val)),
+                    )?
+                }
+            };
+            return Ok(SymTensor::from_vec(vec![latent_dim], vec![d], out_exprs));
         }
         if kernel == PARTIAL_CENTER_FWD_KERNEL {
             if args.len() < 4 {

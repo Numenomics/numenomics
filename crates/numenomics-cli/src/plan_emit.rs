@@ -15,11 +15,11 @@ use numenomics_cert::{
 use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_lower::{
     BasinExplorationSchedule, CascadeConfig, InferenceMode, OutputContract,
-    StaticWhiteboxTransport, replay_plan_certificates, try_count_reduced_coords,
-    try_count_state_coords,
+    StaticWhiteboxTransport, replay_plan_certificates, try_count_plan_state_coords,
+    try_count_reduced_coords, try_count_state_coords,
 };
 use numenomics_model::{
-    Atom, DimId, ExprId, ExprKind, Model, Posterior, Size, Support, VarDecl, VarId,
+    Atom, Dim, DimId, ExprId, ExprKind, Model, Posterior, Size, Support, VarDecl, VarId,
 };
 use numenomics_passes::{
     AblatedPasses, BoundData, CompileOptions, CompiledPlan, CoordinateSpace, ReducedPosterior,
@@ -143,6 +143,7 @@ struct AnalyzedPlan {
     orig_constrained_dim: usize,
     reduced_constrained_dim: usize,
     orig_dim: usize,
+    target_dim: usize,
     reduced_dim: usize,
     elim_stages: Vec<ElimStage>,
     witnesses: Vec<PlanRewriteWitness>,
@@ -155,12 +156,15 @@ struct AnalyzedPlan {
 
 fn resolve_dim_len(
     model: &Model,
+    post_dims: &[Dim],
     did: DimId,
     var_name: &str,
     dim_sizes: &BTreeMap<String, usize>,
 ) -> Result<usize, String> {
-    let dim = model
-        .dim(did)
+    let dim = post_dims
+        .iter()
+        .find(|d| d.id == did)
+        .or_else(|| model.dim(did))
         .ok_or_else(|| format!("unknown dimension id {did:?} on parameter `{var_name}`"))?;
     match &dim.size {
         Size::Static(n) => Ok(*n),
@@ -178,12 +182,13 @@ fn resolve_dim_len(
 
 fn resolve_var_constrained_len(
     model: &Model,
+    post_dims: &[Dim],
     var: &VarDecl,
     dim_sizes: &BTreeMap<String, usize>,
 ) -> Result<usize, String> {
     let mut prod = 1usize;
     for &did in &var.ty.dims {
-        let len = resolve_dim_len(model, did, &var.name, dim_sizes)?;
+        let len = resolve_dim_len(model, post_dims, did, &var.name, dim_sizes)?;
         prod = prod
             .checked_mul(len)
             .ok_or_else(|| format!("dimension overflow on parameter `{}`", var.name))?;
@@ -197,11 +202,12 @@ fn resolve_var_constrained_len(
 /// `ReducedPosterior`.
 fn resolve_var_sampling_len(
     model: &Model,
+    post_dims: &[Dim],
     var: &VarDecl,
     dim_sizes: &BTreeMap<String, usize>,
     coordinates: CoordinateSpace,
 ) -> Result<usize, String> {
-    let c_len = resolve_var_constrained_len(model, var, dim_sizes)?;
+    let c_len = resolve_var_constrained_len(model, post_dims, var, dim_sizes)?;
     if coordinates != CoordinateSpace::Unconstrained {
         return Ok(c_len);
     }
@@ -215,7 +221,7 @@ fn resolve_var_sampling_len(
         | Support::PositiveOrdered(_)
         | Support::UnitVector(_) => Ok(c_len),
         Support::Simplex(dim) => {
-            let k = resolve_dim_len(model, *dim, &var.name, dim_sizes)?;
+            let k = resolve_dim_len(model, post_dims, *dim, &var.name, dim_sizes)?;
             if k < 2 || c_len == 0 || !c_len.is_multiple_of(k) {
                 return Err(format!(
                     "parameter `{}` has Simplex(K={k}) with constrained len {c_len}; requires K >= 2 and len % K == 0 for faithful unconstrained representation",
@@ -225,7 +231,7 @@ fn resolve_var_sampling_len(
             Ok((c_len / k) * (k - 1))
         }
         Support::ZeroSum(dim) => {
-            let k = resolve_dim_len(model, *dim, &var.name, dim_sizes)?;
+            let k = resolve_dim_len(model, post_dims, *dim, &var.name, dim_sizes)?;
             if k == 0 && c_len == 0 {
                 return Ok(0);
             }
@@ -238,7 +244,7 @@ fn resolve_var_sampling_len(
             Ok((c_len / k) * (k - 1))
         }
         Support::CholCorr(dim) => {
-            let k = resolve_dim_len(model, *dim, &var.name, dim_sizes)?;
+            let k = resolve_dim_len(model, post_dims, *dim, &var.name, dim_sizes)?;
             let kk = k.checked_mul(k).ok_or_else(|| {
                 format!("dimension overflow on CholCorr parameter `{}`", var.name)
             })?;
@@ -251,8 +257,8 @@ fn resolve_var_sampling_len(
             Ok((c_len / kk) * (k * (k - 1) / 2))
         }
         Support::CholCov(rows, cols) => {
-            let m = resolve_dim_len(model, *rows, &var.name, dim_sizes)?;
-            let n = resolve_dim_len(model, *cols, &var.name, dim_sizes)?;
+            let m = resolve_dim_len(model, post_dims, *rows, &var.name, dim_sizes)?;
+            let n = resolve_dim_len(model, post_dims, *cols, &var.name, dim_sizes)?;
             let mn = m
                 .checked_mul(n)
                 .ok_or_else(|| format!("dimension overflow on CholCov parameter `{}`", var.name))?;
@@ -266,7 +272,7 @@ fn resolve_var_sampling_len(
             Ok((c_len / mn) * u_block)
         }
         Support::Spd(dim) => {
-            let d = resolve_dim_len(model, *dim, &var.name, dim_sizes)?;
+            let d = resolve_dim_len(model, post_dims, *dim, &var.name, dim_sizes)?;
             let dd = d
                 .checked_mul(d)
                 .ok_or_else(|| format!("dimension overflow on Spd parameter `{}`", var.name))?;
@@ -355,8 +361,10 @@ fn map_support_kind_for_plan(var: &VarDecl, conjugate_ids: &BTreeSet<VarId>) -> 
 
 /// Build an [`ElimStage`] dropping the contiguous suffix `active_vars[kept_count..]` without
 /// permuting any surviving coordinate's index or support.
+#[allow(clippy::too_many_arguments)]
 fn build_suffix_elim_stage(
     model: &Model,
+    post_dims: &[Dim],
     active_vars: &[&VarDecl],
     kept_count: usize,
     conjugate_ids: &BTreeSet<VarId>,
@@ -372,7 +380,7 @@ fn build_suffix_elim_stage(
     let mut var_supports: Vec<PlanVarSupport> = Vec::new();
     let mut kept_dim = 0usize;
     for (idx, v) in active_vars.iter().enumerate() {
-        let len = resolve_var_sampling_len(model, v, dim_sizes, coordinates)?;
+        let len = resolve_var_sampling_len(model, post_dims, v, dim_sizes, coordinates)?;
         let start = var_supports.len();
         let sup = map_support_kind_for_plan(v, conjugate_ids);
         for _ in 0..len {
@@ -483,11 +491,18 @@ fn analyze_compiled_plan(
     let empty_dims = BTreeMap::new();
     let dim_sizes = bound.map_or(&empty_dims, |b| &b.dim_sizes);
 
-    // Constrained counts via production `try_count_state_coords`.
+    let post_dims = &compiled.post_constrained.dims;
+
+    // Constrained counts via production `try_count_state_coords` / `try_count_plan_state_coords`.
     let mut orig_constrained_dim = 0usize;
     for v in &compiled.pre_density.state_vars {
         orig_constrained_dim = orig_constrained_dim
-            .checked_add(resolve_var_constrained_len(&compiled.model, v, dim_sizes)?)
+            .checked_add(resolve_var_constrained_len(
+                &compiled.model,
+                post_dims,
+                v,
+                dim_sizes,
+            )?)
             .ok_or_else(|| "constrained parameter dimension sum overflow".to_owned())?;
     }
     if let Some(prod_orig_c) =
@@ -498,17 +513,13 @@ fn analyze_compiled_plan(
             "internal dimension mismatch: pre constrained dim {orig_constrained_dim} != try_count_state_coords {prod_orig_c}"
         ));
     }
-    let reduced_constrained_dim = try_count_state_coords(
-        &compiled.post_constrained.state_vars,
-        &compiled.model,
-        dim_sizes,
-    )
-    .ok_or_else(|| {
-        format!(
-            "model `{}` has unresolved dynamic dimensions; pass `--data <data.json>`",
-            compiled.model.name
-        )
-    })?;
+    let reduced_constrained_dim =
+        try_count_plan_state_coords(&compiled, dim_sizes).ok_or_else(|| {
+            format!(
+                "model `{}` has unresolved dynamic dimensions; pass `--data <data.json>`",
+                compiled.model.name
+            )
+        })?;
 
     // Unconstrained/sampling pre-elimination dimension matching Pass 6 bijectors.
     let mut orig_dim = 0usize;
@@ -516,6 +527,7 @@ fn analyze_compiled_plan(
         orig_dim = orig_dim
             .checked_add(resolve_var_sampling_len(
                 &compiled.model,
+                post_dims,
                 v,
                 dim_sizes,
                 compiled.coordinates,
@@ -544,6 +556,7 @@ fn analyze_compiled_plan(
         expected_reduced_dim = expected_reduced_dim
             .checked_add(resolve_var_sampling_len(
                 &compiled.model,
+                post_dims,
                 v,
                 dim_sizes,
                 compiled.coordinates,
@@ -654,7 +667,7 @@ fn analyze_compiled_plan(
                         hc.group_var, compiled.model.name
                     )
                 })?;
-            if resolve_var_constrained_len(&compiled.model, group_var, dim_sizes)? > 0 {
+            if resolve_var_constrained_len(&compiled.model, post_dims, group_var, dim_sizes)? > 0 {
                 hc_intercepts.insert(hc.intercept_var);
             }
         }
@@ -680,12 +693,28 @@ fn analyze_compiled_plan(
                         hz.group_var, compiled.model.name
                     )
                 })?;
-            if resolve_var_constrained_len(&compiled.model, group_var, dim_sizes)? > 0 {
+            if resolve_var_constrained_len(&compiled.model, post_dims, group_var, dim_sizes)? > 0 {
                 helmert_zero_mean_vars.insert(hz.group_var);
                 helmert_zero_mean_dropped += 1;
             }
         }
     }
+
+    // Pass 5 Circulant GP spectral whitening embeds `f: real[D]` into `w: real[M]` (`M >= 2*(D-1)`).
+    // Map each rewritten `gp_var` to its surviving `whitened_var` declaration so the DAG's
+    // target/elimination coordinate counts match the whitened sampling space `reduced_dim`.
+    let circulant_replacements: BTreeMap<VarId, &VarDecl> = compiled
+        .circulant_gp_rewrites
+        .iter()
+        .filter_map(|cg| {
+            compiled
+                .post_constrained
+                .state_vars
+                .iter()
+                .find(|sv| sv.id == cg.whitened_var)
+                .map(|w_decl| (cg.gp_var, w_decl))
+        })
+        .collect();
 
     // Pre-order `active_vars` ONCE in canonical suffix-elimination order:
     // `[final_surviving_non_hzm..., final_surviving_hzm..., stage_k_elim..., ..., stage_0_elim...]`
@@ -699,6 +728,8 @@ fn analyze_compiled_plan(
             stage_elim_vars[stage_idx].push(v);
         } else if helmert_zero_mean_vars.contains(&v.id) {
             final_surviving_hzm.push(v);
+        } else if let Some(&w_decl) = circulant_replacements.get(&v.id) {
+            final_surviving.push(w_decl);
         } else {
             final_surviving.push(v);
         }
@@ -711,6 +742,19 @@ fn analyze_compiled_plan(
         active_vars.extend(elim_group.iter().copied());
     }
 
+    let mut target_dim = 0usize;
+    for v in &active_vars {
+        target_dim = target_dim
+            .checked_add(resolve_var_sampling_len(
+                &compiled.model,
+                post_dims,
+                v,
+                dim_sizes,
+                compiled.coordinates,
+            )?)
+            .ok_or_else(|| "target parameter dimension sum overflow".to_owned())?;
+    }
+
     let mut elim_stages = Vec::new();
     for ((pass, _), elim_group) in stage_specs.iter().zip(&stage_elim_vars) {
         let elim_count = elim_group.len();
@@ -720,6 +764,7 @@ fn analyze_compiled_plan(
         let kept_count = active_vars.len() - elim_count;
         if let Some(stage) = build_suffix_elim_stage(
             &compiled.model,
+            post_dims,
             &active_vars,
             kept_count,
             &conjugate_ids,
@@ -739,8 +784,13 @@ fn analyze_compiled_plan(
         let mut coord_ranges: BTreeMap<VarId, (usize, usize)> = BTreeMap::new();
         let mut var_supports: Vec<PlanVarSupport> = Vec::new();
         for v in &active_vars {
-            let len =
-                resolve_var_sampling_len(&compiled.model, v, dim_sizes, compiled.coordinates)?;
+            let len = resolve_var_sampling_len(
+                &compiled.model,
+                post_dims,
+                v,
+                dim_sizes,
+                compiled.coordinates,
+            )?;
             let start = var_supports.len();
             let sup = map_support_kind_for_plan(v, &conjugate_ids);
             for _ in 0..len {
@@ -779,7 +829,7 @@ fn analyze_compiled_plan(
         }
     }
 
-    let staged_reduced_dim = elim_stages.last().map_or(orig_dim, |s| s.kept_dim);
+    let staged_reduced_dim = elim_stages.last().map_or(target_dim, |s| s.kept_dim);
     if staged_reduced_dim != reduced_dim {
         return Err(format!(
             "elimination stage kept_dim ({staged_reduced_dim}) != production try_count_reduced_coords ({reduced_dim}) on `{}`",
@@ -860,6 +910,7 @@ fn analyze_compiled_plan(
         orig_constrained_dim,
         reduced_constrained_dim,
         orig_dim,
+        target_dim,
         reduced_dim,
         elim_stages,
         witnesses,
@@ -933,6 +984,12 @@ fn build_schedule_metadata(
                 .to_owned(),
         );
     }
+    if !analyzed.compiled.circulant_gp_rewrites.is_empty() {
+        assumed.push(
+            "Pass 5 exact circulant-embedding spectral whitening embeds f[D] into standard-normal w[M] (M >= 2*(D-1)) certified by local numenomics-cert replay (V011CirculantSkewT.circulantWhitening_posterior_soundRewrite); inference-plan/v3 Target dim reflects the whitened sampling space while schedule.original_dim records the pre-whitening model dimension"
+                .to_owned(),
+        );
+    }
     if analyzed.basin_exploration_conditional {
         assumed.push(
             "BasinEvidence for reduced_dim in 81..=128 is conditional at runtime on Phase-0 scout multimodality (skipped with zero exploration overhead when Phase-0 finds a single unimodal basin)"
@@ -994,7 +1051,7 @@ fn build_declarative_plan_from_analyzed(
     let mut nodes: Vec<PlanNode> = Vec::new();
     nodes.push(PlanNode::Target {
         name: analyzed.compiled.model.name.clone(),
-        dim: analyzed.orig_dim,
+        dim: analyzed.target_dim,
         norm: analyzed.norm_tag,
     });
     let mut cur_measure = 0usize;
@@ -1111,7 +1168,7 @@ pub fn emit_contract_program(
     stmts.push(ContractStmt::DeclareTarget {
         out: "t0".to_owned(),
         name: analyzed.compiled.model.name.clone(),
-        dim: analyzed.orig_dim,
+        dim: analyzed.target_dim,
         norm: analyzed.norm_tag,
     });
     let mut cur_measure = "t0".to_owned();
@@ -1448,5 +1505,58 @@ model conj_hzm[T = 6, N](home_idx: index[T][N], y: int[N], k_obs: int) {
         let _plan =
             emit_declarative_plan(&model, Some(&bound), opts).expect("emit_declarative_plan");
         let _pair = emit_rewrite_pair(&model, Some(&bound), opts).expect("emit_rewrite_pair");
+    }
+
+    #[test]
+    fn pass5_circulant_gp_emits_declarative_plan_and_contract_json() {
+        let src = r"
+model lgcp_plan_json[N](x: real[N], y: int[N]) {
+    beta0 ~ normal(0, 2)
+    K = rbf(x, 0.8, 0.25) + diag(1e-6, N)
+    f: real[N] ~ mv_normal(zeros(N), K)
+    plate i in N {
+        observe y[i] ~ poisson_log(beta0 + f[i])
+    }
+}
+";
+        let d = 32usize;
+        #[allow(clippy::cast_precision_loss)]
+        let xs: Vec<f64> = (0..d).map(|i| (i as f64) / ((d - 1) as f64)).collect();
+        let ys = vec![2i64; d];
+        let reg = ModuleRegistry::new();
+        let model = compile_source(src, &reg, Some("lgcp_plan_json")).expect("compile");
+        let bound = BoundData::new()
+            .with_dim("N", d)
+            .with_reals("x", xs)
+            .with_ints("y", ys);
+        let opts = PlanEmitOptions::default();
+
+        let analyzed = analyze_plan(&model, Some(&bound), opts).expect("analyze_plan");
+        assert_eq!(analyzed.compiled.circulant_gp_rewrites.len(), 1);
+        let embed_m = analyzed.compiled.circulant_gp_rewrites[0].embed_m1;
+        assert!(embed_m >= 64 && embed_m.is_power_of_two());
+        let expected_reduced = embed_m + 1;
+
+        let plan =
+            emit_declarative_plan(&model, Some(&bound), opts).expect("emit_declarative_plan");
+        assert_eq!(plan.schedule.original_dim, 33);
+        assert_eq!(plan.schedule.reduced_dim, expected_reduced);
+        assert_eq!(plan.schedule.original_constrained_dim, 33);
+        assert_eq!(plan.schedule.reduced_constrained_dim, expected_reduced);
+        assert_eq!(plan.schedule.certificates_verified, 1);
+        assert_eq!(plan.schedule.compiler_cert_replay, "PASSED");
+        assert!(
+            plan.schedule
+                .rewrite_witnesses
+                .iter()
+                .any(|w| w.pass == 5 && w.rule == numenomics_cert::RULE_CIRCULANT_GP_WHITEN),
+            "expected pass5.circulant_gp_whiten witness in plan JSON"
+        );
+        let json = serde_json::to_value(&plan).expect("serialize plan JSON");
+        assert_eq!(json["nodes"][0]["dim"], serde_json::json!(expected_reduced));
+
+        let contract =
+            emit_contract_program(&model, Some(&bound), opts).expect("emit_contract_program");
+        assert_eq!(contract.arena_size, 2 * expected_reduced);
     }
 }

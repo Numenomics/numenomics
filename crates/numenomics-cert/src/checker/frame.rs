@@ -110,6 +110,9 @@ pub enum CertError {
     /// Pass 4 Kronecker 2D GP witness failed `KroneckerGpV010.lean` soundness verification.
     #[error("invalid Kronecker 2D GP elimination: {0}")]
     InvalidKroneckerGp(String),
+    /// Pass 5 circulant-embedding spectral whitening witness failed `V011CirculantSkewT.lean` verification.
+    #[error("invalid circulant GP whitening rewrite: {0}")]
+    InvalidCirculantGp(String),
 }
 
 /// How a certified rewrite is permitted to update `deterministic_vars`.
@@ -190,7 +193,7 @@ pub(super) fn ensure_frame_preserved(
 /// Checks that `post.exprs` extends `pre.exprs` with bit-identical `Literal::Real` values
 /// (rejecting signed-zero `+0.0` vs `-0.0` or NaN-payload tampering) and that every appended
 /// suffix node references only strictly preceding operands (no forward refs or unreachable cycles).
-fn ensure_exprs_preserved(
+pub(super) fn ensure_exprs_preserved(
     pre: &Density<Constrained>,
     post: &Density<Constrained>,
 ) -> Result<(), CertError> {

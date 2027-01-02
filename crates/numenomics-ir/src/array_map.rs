@@ -8,6 +8,10 @@
 use core::cell::RefCell;
 use std::sync::Arc;
 
+use numenomics_core::circulant_gp::{
+    CirculantEmbedding1D, CirculantEmbedding2D, CirculantError, CirculantScratch1D,
+    CirculantScratch2D, StationaryKernel,
+};
 use numenomics_core::dense::{gemm_add, symmetric_eigen, transpose};
 use numenomics_core::hmm::Bundle;
 use numenomics_core::special;
@@ -258,6 +262,319 @@ impl ConstMatrix {
     }
 }
 
+/// Failure kind recorded in `work[0]` when [`ArrayMap::CirculantWhiten`] fails closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CirculantFaultKind {
+    /// Fixed embedding dimension `M` became non-PSD at sampled `(alpha, rho)`.
+    NonPsdEmbedding,
+    /// Hyperparameters `(alpha, rho)` left their strictly positive finite domain.
+    InvalidHyperparams,
+}
+
+/// Reusable zero-allocation scratch pool for 1D and 2D circulant GP whitening inside [`ProgramScratch`].
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CirculantScratchPool {
+    scratch_1d: Vec<CirculantScratch1D>,
+    scratch_2d: Vec<CirculantScratch2D>,
+}
+
+impl CirculantScratchPool {
+    pub(crate) fn get_1d(&mut self, embed_size: usize) -> &mut CirculantScratch1D {
+        if let Some(pos) = self
+            .scratch_1d
+            .iter()
+            .position(|s| s.embed_size() >= embed_size)
+        {
+            return &mut self.scratch_1d[pos];
+        }
+        self.scratch_1d.push(CirculantScratch1D::new(embed_size));
+        let last = self.scratch_1d.len() - 1;
+        &mut self.scratch_1d[last]
+    }
+
+    pub(crate) fn get_2d(&mut self, m1: usize, m2: usize) -> &mut CirculantScratch2D {
+        if let Some(pos) = self
+            .scratch_2d
+            .iter()
+            .position(|s| s.embed_dims() == (m1, m2))
+        {
+            return &mut self.scratch_2d[pos];
+        }
+        self.scratch_2d.push(CirculantScratch2D::new(m1, m2));
+        let last = self.scratch_2d.len() - 1;
+        &mut self.scratch_2d[last]
+    }
+}
+
+/// Immutable compiled 1D or 2D circulant-embedding spectral whitening operator.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum CirculantWhitenOp {
+    /// Fixed `Stage::Data` hyperparameters in 1D (`x = w[0..M]`).
+    Fixed1D(CirculantEmbedding1D),
+    /// Dynamic `Stage::Param` `(alpha, rho)` in 1D (`x = [w[0..M], alpha, rho]`).
+    Dynamic1D {
+        base: CirculantEmbedding1D,
+        nugget: f64,
+    },
+    /// Fixed `Stage::Data` hyperparameters in 2D (`x = w[0..M1*M2]`).
+    Fixed2D(CirculantEmbedding2D),
+    /// Dynamic `Stage::Param` `(alpha, rho)` in 2D (`x = [w[0..M1*M2], alpha, rho]`).
+    Dynamic2D {
+        base: CirculantEmbedding2D,
+        nugget: f64,
+    },
+}
+
+fn mix_stationary_kernel(h: &mut u64, k: StationaryKernel) {
+    use crate::program::fnv_mix_u64;
+    match k {
+        StationaryKernel::Rbf => fnv_mix_u64(h, 0),
+        StationaryKernel::Matern32 => fnv_mix_u64(h, 1),
+        StationaryKernel::Matern52 => fnv_mix_u64(h, 2),
+        StationaryKernel::OrnsteinUhlenbeck => fnv_mix_u64(h, 3),
+        StationaryKernel::Periodic { period } => {
+            fnv_mix_u64(h, 4);
+            fnv_mix_u64(h, period.to_bits());
+        }
+    }
+}
+
+impl CirculantWhitenOp {
+    pub(crate) fn mix_fingerprint(&self, h: &mut u64) {
+        use crate::program::fnv_mix_u64;
+        match self {
+            Self::Fixed1D(e) => {
+                fnv_mix_u64(h, 1);
+                fnv_mix_u64(h, e.dim() as u64);
+                fnv_mix_u64(h, e.embed_size() as u64);
+                fnv_mix_u64(h, e.spacing().to_bits());
+                mix_stationary_kernel(h, e.kernel());
+                fnv_mix_u64(h, e.alpha().to_bits());
+                fnv_mix_u64(h, e.rho().to_bits());
+                fnv_mix_u64(h, e.nugget().to_bits());
+                fnv_mix_u64(h, u64::from(e.is_periodic()));
+                fnv_mix_u64(h, e.min_eig_tol().to_bits());
+            }
+            Self::Dynamic1D { base, nugget } => {
+                fnv_mix_u64(h, 2);
+                fnv_mix_u64(h, base.dim() as u64);
+                fnv_mix_u64(h, base.embed_size() as u64);
+                fnv_mix_u64(h, base.spacing().to_bits());
+                mix_stationary_kernel(h, base.kernel());
+                fnv_mix_u64(h, nugget.to_bits());
+                fnv_mix_u64(h, u64::from(base.is_periodic()));
+                fnv_mix_u64(h, base.min_eig_tol().to_bits());
+            }
+            Self::Fixed2D(e) => {
+                fnv_mix_u64(h, 3);
+                fnv_mix_u64(h, e.n1() as u64);
+                fnv_mix_u64(h, e.n2() as u64);
+                fnv_mix_u64(h, e.m1() as u64);
+                fnv_mix_u64(h, e.m2() as u64);
+                fnv_mix_u64(h, e.spacing_x().to_bits());
+                fnv_mix_u64(h, e.spacing_y().to_bits());
+                mix_stationary_kernel(h, e.kernel());
+                fnv_mix_u64(h, e.alpha().to_bits());
+                fnv_mix_u64(h, e.rho().to_bits());
+                fnv_mix_u64(h, e.nugget().to_bits());
+                fnv_mix_u64(h, u64::from(e.is_periodic()));
+                fnv_mix_u64(h, e.min_eig_tol().to_bits());
+            }
+            Self::Dynamic2D { base, nugget } => {
+                fnv_mix_u64(h, 4);
+                fnv_mix_u64(h, base.n1() as u64);
+                fnv_mix_u64(h, base.n2() as u64);
+                fnv_mix_u64(h, base.m1() as u64);
+                fnv_mix_u64(h, base.m2() as u64);
+                fnv_mix_u64(h, base.spacing_x().to_bits());
+                fnv_mix_u64(h, base.spacing_y().to_bits());
+                mix_stationary_kernel(h, base.kernel());
+                fnv_mix_u64(h, nugget.to_bits());
+                fnv_mix_u64(h, u64::from(base.is_periodic()));
+                fnv_mix_u64(h, base.min_eig_tol().to_bits());
+            }
+        }
+    }
+
+    pub(crate) const fn n_in(&self) -> usize {
+        match self {
+            Self::Fixed1D(e) => e.embed_size(),
+            Self::Dynamic1D { base, .. } => base.embed_size() + 2,
+            Self::Fixed2D(e) => e.embed_size(),
+            Self::Dynamic2D { base, .. } => base.embed_size() + 2,
+        }
+    }
+
+    pub(crate) const fn n_out(&self) -> usize {
+        match self {
+            Self::Fixed1D(e) => e.dim(),
+            Self::Dynamic1D { base, .. } => base.dim(),
+            Self::Fixed2D(e) => e.dim(),
+            Self::Dynamic2D { base, .. } => base.dim(),
+        }
+    }
+
+    pub(crate) const fn n_work(&self) -> usize {
+        match self {
+            Self::Fixed1D(_) | Self::Fixed2D(_) => 1,
+            Self::Dynamic1D { base, .. } => 1 + base.half_spectrum_len(),
+            Self::Dynamic2D { base, .. } => 1 + base.half_spectrum_len(),
+        }
+    }
+
+    pub(crate) fn fault_from_work(work: &[f64]) -> Option<CirculantFaultKind> {
+        let flag = *work.first()?;
+        if flag.to_bits() == 1.0_f64.to_bits() {
+            Some(CirculantFaultKind::NonPsdEmbedding)
+        } else if flag.to_bits() == 2.0_f64.to_bits() {
+            Some(CirculantFaultKind::InvalidHyperparams)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn forward_with_pool(
+        &self,
+        x: &[f64],
+        out: &mut [f64],
+        work: &mut [f64],
+        pool: &mut CirculantScratchPool,
+    ) -> bool {
+        match self {
+            Self::Fixed1D(emb) => {
+                work[0] = 0.0;
+                let s = pool.get_1d(emb.embed_size());
+                emb.forward_into(x, out, s);
+                true
+            }
+            Self::Dynamic1D { base, nugget } => {
+                let m = base.embed_size();
+                let (w, hp) = x.split_at(m);
+                let (alpha, rho) = (hp[0], hp[1]);
+                let (flag, sqrt_eigs) = work.split_at_mut(1);
+                if !(alpha > 0.0 && alpha.is_finite() && rho > 0.0 && rho.is_finite()) {
+                    flag[0] = 3.0;
+                    out.fill(f64::NAN);
+                    return false;
+                }
+                let s = pool.get_1d(m);
+                match base.eval_sqrt_eigvals_into(alpha, rho, *nugget, sqrt_eigs, s) {
+                    Ok(()) => {
+                        flag[0] = 0.0;
+                        base.forward_with_sqrt_eigs_into(w, sqrt_eigs, out, s);
+                        true
+                    }
+                    Err(CirculantError::EmbeddingNotPsd { .. }) => {
+                        flag[0] = 1.0;
+                        out.fill(f64::NAN);
+                        false
+                    }
+                    Err(_) => {
+                        flag[0] = 2.0;
+                        out.fill(f64::NAN);
+                        false
+                    }
+                }
+            }
+            Self::Fixed2D(emb) => {
+                work[0] = 0.0;
+                let s = pool.get_2d(emb.m1(), emb.m2());
+                emb.forward_into(x, out, s);
+                true
+            }
+            Self::Dynamic2D { base, nugget } => {
+                let m = base.embed_size();
+                let (w, hp) = x.split_at(m);
+                let (alpha, rho) = (hp[0], hp[1]);
+                let (flag, sqrt_eigs) = work.split_at_mut(1);
+                if !(alpha > 0.0 && alpha.is_finite() && rho > 0.0 && rho.is_finite()) {
+                    flag[0] = 3.0;
+                    out.fill(f64::NAN);
+                    return false;
+                }
+                let s = pool.get_2d(base.m1(), base.m2());
+                match base.eval_sqrt_eigvals_into(alpha, rho, *nugget, sqrt_eigs, s) {
+                    Ok(()) => {
+                        flag[0] = 0.0;
+                        base.forward_with_sqrt_eigs_into(w, sqrt_eigs, out, s);
+                        true
+                    }
+                    Err(CirculantError::EmbeddingNotPsd { .. }) => {
+                        flag[0] = 1.0;
+                        out.fill(f64::NAN);
+                        false
+                    }
+                    Err(_) => {
+                        flag[0] = 2.0;
+                        out.fill(f64::NAN);
+                        false
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn vjp_with_pool(
+        &self,
+        x: &[f64],
+        work: &[f64],
+        g_out: &[f64],
+        g_in: &mut [f64],
+        pool: &mut CirculantScratchPool,
+    ) {
+        if work.first().is_some_and(|&f| f != 0.0) {
+            g_in.fill(f64::NAN);
+            return;
+        }
+        match self {
+            Self::Fixed1D(emb) => {
+                let s = pool.get_1d(emb.embed_size());
+                emb.adjoint_add_with_sqrt_eigs_into(g_out, emb.sqrt_eigvals_rfft(), g_in, s);
+            }
+            Self::Dynamic1D { base, .. } => {
+                let m = base.embed_size();
+                let (w, hp) = x.split_at(m);
+                let (alpha, rho) = (hp[0], hp[1]);
+                let (g_w, g_hp) = g_in.split_at_mut(m);
+                let s = pool.get_1d(m);
+                let hg = base.adjoint_and_hyperparam_grad_add_with_sqrt_eigs(
+                    w,
+                    g_out,
+                    alpha,
+                    rho,
+                    &work[1..],
+                    g_w,
+                    s,
+                );
+                g_hp[0] += hg.d_alpha;
+                g_hp[1] += hg.d_rho;
+            }
+            Self::Fixed2D(emb) => {
+                let s = pool.get_2d(emb.m1(), emb.m2());
+                emb.adjoint_add_with_sqrt_eigs_into(g_out, emb.sqrt_eigvals_rfft2(), g_in, s);
+            }
+            Self::Dynamic2D { base, .. } => {
+                let m = base.embed_size();
+                let (w, hp) = x.split_at(m);
+                let (alpha, rho) = (hp[0], hp[1]);
+                let (g_w, g_hp) = g_in.split_at_mut(m);
+                let s = pool.get_2d(base.m1(), base.m2());
+                let hg = base.adjoint_and_hyperparam_grad_add_with_sqrt_eigs(
+                    w,
+                    g_out,
+                    alpha,
+                    rho,
+                    &work[1..],
+                    g_w,
+                    s,
+                );
+                g_hp[0] += hg.d_alpha;
+                g_hp[1] += hg.d_rho;
+            }
+        }
+    }
+}
+
 /// See the [module docs](self) for the storage conventions.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ArrayMap {
@@ -329,6 +646,9 @@ pub(crate) enum ArrayMap {
     /// `log_marginal = 0.5 * b^T Q^{-1} b - 0.5 * log det(Q) + (dim/2) ln(2π)` and reverse-mode
     /// VJP uses `DynamicBlock.dynamicBlock_logMarginal_deriv` + `takahashi_selected_inverse`.
     GaussMarginal(Arc<SparseGaussianPlan>),
+    /// Exact 1D/2D circulant-embedding spectral whitening `f = P Q diag(sqrt(lambda)) w`
+    /// with exact `O(M log M)` reverse-mode adjoint and hyperparameter VJP.
+    CirculantWhiten(Arc<CirculantWhitenOp>),
     /// States at the output times, by time, of an initial value problem.
     Rk45(Box<Rk45>),
     /// Stiff initial value problem integrated by adaptive variable-order BDF1–BDF5 with exact
@@ -393,6 +713,7 @@ impl ArrayMap {
             | Self::Hmm(_)
             | Self::GaussTransport(_)
             | Self::GaussMarginal(_)
+            | Self::CirculantWhiten(_)
             | Self::Rk45(_)
             | Self::Bdf(_)
             | Self::AlgebraSolver(_)
@@ -504,6 +825,10 @@ impl ArrayMap {
                 fnv_mix_u64(h, 19);
                 plan.mix_fingerprint(h);
             }
+            Self::CirculantWhiten(op) => {
+                fnv_mix_u64(h, 35);
+                op.mix_fingerprint(h);
+            }
             Self::Rk45(ode) => {
                 fnv_mix_u64(h, 20);
                 ode.mix_fingerprint(h);
@@ -552,6 +877,7 @@ impl ArrayMap {
             Self::Hmm(chains) => chains.n_in(),
             Self::GaussTransport(plan) => plan.a_nnz() + 2 * plan.dim(),
             Self::GaussMarginal(plan) => plan.a_nnz() + plan.dim(),
+            Self::CirculantWhiten(op) => op.n_in(),
             Self::Rk45(ode) => ode.n_in(),
             Self::Bdf(ode) => ode.n_in(),
             Self::AlgebraSolver(alg) => alg.n_in(),
@@ -591,6 +917,7 @@ impl ArrayMap {
             Self::SparseRows(rows) => rows.n_out(),
             Self::Hmm(chains) => chains.lanes(),
             Self::GaussTransport(plan) => plan.dim() + 1,
+            Self::CirculantWhiten(op) => op.n_out(),
             Self::Rk45(ode) => ode.n_out(),
             Self::Bdf(ode) => ode.n_out(),
             Self::AlgebraSolver(alg) => alg.n_out(),
@@ -625,6 +952,7 @@ impl ArrayMap {
             Self::Hmm(chains) => chains.n_work(),
             Self::GaussTransport(plan) => 2 * plan.l_nnz() + plan.dim(),
             Self::GaussMarginal(plan) => 2 * plan.l_nnz() + plan.dim(),
+            Self::CirculantWhiten(op) => op.n_work(),
             Self::Rk45(ode) => ode.n_work(),
             Self::Bdf(ode) => ode.n_work(),
             Self::AlgebraSolver(alg) => alg.n_work(),
@@ -918,6 +1246,10 @@ impl ArrayMap {
                     w_star.fill(f64::NAN);
                     false
                 }
+            }
+            Self::CirculantWhiten(op) => {
+                let mut pool = CirculantScratchPool::default();
+                op.forward_with_pool(x, out, work, &mut pool)
             }
             // Always call `ode.solve` (which itself runs state-only integration when
             // `n_sens() == 0`) so `GRAD = false` and `GRAD = true` define the exact same
@@ -1231,6 +1563,10 @@ impl ArrayMap {
                 ) {
                     g_in.fill(f64::NAN);
                 }
+            }
+            Self::CirculantWhiten(op) => {
+                let mut pool = CirculantScratchPool::default();
+                op.vjp_with_pool(x, work, g_out, g_in, &mut pool);
             }
             Self::Rk45(ode) => ode.vjp(work, g_out, g_in),
             Self::Bdf(ode) => ode.vjp(work, g_out, g_in),

@@ -230,6 +230,19 @@ pub const KERNEL_KRONECKER_GP_MARGINAL: &str = "kronecker_gp.marginal";
 /// Canonical spectral conditional reconstruction kernel for Pass 4 separable Kronecker 2D GP.
 pub const KERNEL_KRONECKER_GP_RECONSTRUCT: &str = "kronecker_gp.reconstruct";
 
+/// Canonical rule identifier for Pass 5 exact 1D/2D circulant-embedding spectral whitening
+/// (`Numenomics/pudding@c77722fa`, `V011CirculantSkewT.lean`).
+pub const RULE_CIRCULANT_GP_WHITEN: &str = "pass5.circulant_gp_whiten";
+
+/// Canonical Lean 4 theorem proved in `pudding/lean/src/NumenomicsPPL/V011CirculantSkewT.lean`
+/// (`Numenomics/pudding@c77722fa`).
+pub const THEOREM_CIRCULANT_GP_WHITEN: &str =
+    "NumenomicsPPL.V011CirculantSkewT.circulantWhitening_posterior_soundRewrite";
+
+/// Canonical forward spectral whitening kernel for Pass 5 circulant GP whitening
+/// (`f = mu + P Q diag(sqrt(lambda)) w`).
+pub const KERNEL_CIRCULANT_GP_WHITEN: &str = numenomics_model::CIRCULANT_GP_WHITEN_KERNEL;
+
 /// Canonical rule identifier for Pass 4 exact Beta–Binomial conjugate marginalization
 /// (`pudding@8c71b251`: `NumenomicsPPL/V010StructuralPasses.lean` Section 1.1).
 pub const RULE_CONJUGATE_BETA_BINOMIAL: &str = "pass4.conjugate_beta_binomial";
@@ -1789,6 +1802,80 @@ impl NonGaussianConjugateWitness {
     }
 }
 
+/// Witness payload for [`THEOREM_CIRCULANT_GP_WHITEN`]
+/// (`NumenomicsPPL.V011CirculantSkewT.circulantWhitening_posterior_soundRewrite` /
+/// `circulantWhitening2D_cov_parity`, `Numenomics/pudding@c77722fa`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CirculantGpWitness {
+    /// Original centered GP latent variable (`f: real[latent_dim] ~ mv_normal(mu, K + j * I)`).
+    pub gp_var: VarId,
+    /// Fresh whitened standard-normal latent variable (`w: real[embed_dim] ~ normal(0, 1)`).
+    pub whitened_var: VarId,
+    /// Physical GP grid dimension `D`.
+    pub latent_dim: DimId,
+    /// Fresh static non-periodic circulant embedding dimension `M` (`Size::Static(M)`),
+    /// satisfying `M >= next_power_of_two(2 * (D - 1))` in 1D (or `M = M1 * M2` with
+    /// `M_k >= next_power_of_two(2 * (N_k - 1))` per axis in 2D).
+    pub embed_dim: DimId,
+    /// Concrete physical grid extent along axis 1 (`D` for 1D, `N1` for 2D; must be `>= 2`).
+    pub grid_n1: u32,
+    /// Concrete physical grid extent along axis 2 (`None` for 1D, `Some(N2)` with `N2 >= 2` for 2D).
+    pub grid_n2: Option<u32>,
+    /// Embedded power-of-two size along axis 1 (`M` for 1D, `M1` for 2D).
+    pub embed_m1: u32,
+    /// Embedded power-of-two size along axis 2 (`0` for 1D, `M2 >= 2` for 2D).
+    pub embed_m2: u32,
+    /// Factor ID of the original centered GP prior `f ~ mv_normal(prior_mean, prior_covariance)`.
+    pub prior_factor_id: FactorId,
+    /// Factor ID of the replacement standard-normal prior `w[k] ~ normal(0, 1)`.
+    pub std_prior_factor_id: FactorId,
+    /// Prior mean expression `mu` in `pre.exprs` (scalar or `[latent_dim]`, free of `gp_var`).
+    pub prior_mean: ExprId,
+    /// Prior covariance expression `K(X; alpha, rho) [+ j * I]` in `pre.exprs`.
+    pub prior_covariance: ExprId,
+    /// Stationary covariance kernel (`Rbf`, `Matern32`, `Matern52`, `OrnsteinUhlenbeck`, or 1D `Periodic`).
+    pub kernel: numenomics_model::GpKernel,
+    /// `Stage::Data` input coordinate expression `X` (`Real[latent_dim]` or `Real[latent_dim, col_dim]`).
+    pub inputs_expr: ExprId,
+    /// Marginal scale expression `alpha` (scalar, plate-free, algebraically positive).
+    pub amplitude_expr: ExprId,
+    /// Lengthscale expression `rho` (scalar, plate-free, algebraically positive).
+    pub lengthscale_expr: ExprId,
+    /// Optional period expression (required iff `kernel == GpKernel::Periodic`).
+    pub period_expr: Option<ExprId>,
+    /// Optional non-negative finite `Stage::Data` scalar jitter expression `j` (`None` denotes `0.0`).
+    pub jitter_expr: Option<ExprId>,
+}
+
+impl CirculantGpWitness {
+    pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        enc.write_u32(self.gp_var.0);
+        enc.write_u32(self.whitened_var.0);
+        enc.write_u32(self.latent_dim.0);
+        enc.write_u32(self.embed_dim.0);
+        enc.write_u32(self.grid_n1);
+        match self.grid_n2 {
+            Some(n2) => {
+                enc.write_tag(1);
+                enc.write_u32(n2);
+            }
+            None => enc.write_tag(0),
+        }
+        enc.write_u32(self.embed_m1);
+        enc.write_u32(self.embed_m2);
+        enc.write_u32(self.prior_factor_id.0);
+        enc.write_u32(self.std_prior_factor_id.0);
+        enc.write_u32(self.prior_mean.0);
+        enc.write_u32(self.prior_covariance.0);
+        enc.write_tag(gp_kernel_tag(self.kernel));
+        enc.write_u32(self.inputs_expr.0);
+        enc.write_u32(self.amplitude_expr.0);
+        enc.write_u32(self.lengthscale_expr.0);
+        encode_opt_expr(enc, self.period_expr);
+        encode_opt_expr(enc, self.jitter_expr);
+    }
+}
+
 /// Rule-specific structural witness carried inside a [`RewriteCertificate`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CertWitness {
@@ -1832,6 +1919,9 @@ pub enum CertWitness {
     /// Standalone Helmert `u - mean(u)` dead-mean elimination
     /// (`NumenomicsPPL.helmert_isoGaussian_factorization`).
     HelmertZeroMean(HelmertZeroMeanWitness),
+    /// Exact 1D/2D circulant-embedding spectral whitening
+    /// (`NumenomicsPPL.V011CirculantSkewT.circulantWhitening_posterior_soundRewrite`).
+    CirculantGp(CirculantGpWitness),
 }
 
 impl CertWitness {
@@ -1899,6 +1989,10 @@ impl CertWitness {
             }
             Self::HelmertZeroMean(w) => {
                 enc.write_tag(15);
+                w.encode_canonical(enc);
+            }
+            Self::CirculantGp(w) => {
+                enc.write_tag(16);
                 w.encode_canonical(enc);
             }
         }

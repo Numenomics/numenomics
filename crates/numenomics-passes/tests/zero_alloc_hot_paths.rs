@@ -1746,3 +1746,120 @@ model plated_dyn_select[N](x: real[N], y: real[N]) {
         );
     }
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn circulant_gp_1d_and_2d_zero_alloc_hot_path() {
+    use numenomics_passes::compile_plan_with_data;
+
+    let cases: Vec<(&str, &str, BoundData)> = vec![
+        (
+            "1d_fixed",
+            r"
+model cgp_1d_fixed[N](x: real[N], y: int[N]) {
+    beta0 ~ normal(0, 2)
+    K = rbf(x, 0.8, 0.25) + diag(1e-6, N)
+    f: real[N] ~ mv_normal(zeros(N), K)
+    plate i in N { observe y[i] ~ poisson_log(beta0 + f[i]) }
+}
+",
+            BoundData::new()
+                .with_dim("N", 32)
+                .with_reals("x", (0..32_u32).map(|i| f64::from(i) / 31.0).collect())
+                .with_ints("y", vec![2i64; 32]),
+        ),
+        (
+            "1d_sampled",
+            r"
+model cgp_1d_sampled[N](x: real[N], y: int[N]) {
+    beta0 ~ normal(0, 2)
+    alpha: positive ~ half_normal(1.0)
+    rho: positive ~ half_normal(1.0)
+    K = matern32(x, alpha, rho) + diag(1e-6, N)
+    f: real[N] ~ mv_normal(zeros(N), K)
+    plate i in N { observe y[i] ~ poisson_log(beta0 + f[i]) }
+}
+",
+            BoundData::new()
+                .with_dim("N", 32)
+                .with_reals("x", (0..32_u32).map(|i| f64::from(i) / 31.0).collect())
+                .with_ints("y", vec![2i64; 32]),
+        ),
+        (
+            "2d_sampled",
+            r"
+model cgp_2d_sampled[N, D = 2](x: real[N, D], y: int[N]) {
+    beta0 ~ normal(0, 2)
+    alpha: positive ~ half_normal(1.0)
+    rho: positive ~ half_normal(1.0)
+    K = matern52(x, alpha, rho) + diag(1e-6, N)
+    f: real[N] ~ mv_normal(zeros(N), K)
+    plate i in N { observe y[i] ~ poisson_log(beta0 + f[i]) }
+}
+",
+            {
+                let mut coords = Vec::with_capacity(128);
+                for i in 0..8_u32 {
+                    for j in 0..8_u32 {
+                        coords.push(f64::from(i) / 7.0);
+                        coords.push(f64::from(j) / 7.0);
+                    }
+                }
+                BoundData::new()
+                    .with_dim("N", 64)
+                    .with_dim("D", 2)
+                    .with_reals("x", coords)
+                    .with_ints("y", vec![2i64; 64])
+            },
+        ),
+    ];
+
+    for (label, src, bound) in cases {
+        let model = compile_source(src, &ModuleRegistry::new(), None).expect("compile");
+        let plan = compile_plan_with_data(&model, CompileOptions::default(), &bound).expect("plan");
+        assert_eq!(plan.circulant_gp_rewrites.len(), 1, "{label}");
+        let posterior = ReducedPosterior::bind(plan, &bound).expect("bind");
+        let dim = posterior.layout().total_dim;
+        let q_base: Vec<f64> = (0..dim)
+            .map(|i| 0.05 * (f64::from(u32::try_from(i % 7).expect("mod 7")) - 3.0))
+            .collect();
+        let mut grad = vec![0.0_f64; dim];
+        let mut scratch = ReducedScratch::default();
+
+        // Warm up scratch once.
+        let _ = posterior
+            .eval_value_grad(&q_base, &mut grad, &mut scratch)
+            .as_finite()
+            .expect("warmup vg");
+        let _ = posterior
+            .eval_value(&q_base, &mut scratch)
+            .as_finite()
+            .expect("warmup v");
+
+        let mut q = q_base.clone();
+        let (_, stats) = measure_allocs(|| {
+            let mut acc = 0.0_f64;
+            for iter in 0..30_u32 {
+                q[0] = q_base[0] + 0.01 * f64::from(iter % 5);
+                let lp = posterior
+                    .eval_value_grad(black_box(&q), &mut grad, &mut scratch)
+                    .as_finite()
+                    .expect("finite vg");
+                let lp_v = posterior
+                    .eval_value(black_box(&q), &mut scratch)
+                    .as_finite()
+                    .expect("finite v");
+                acc += lp + lp_v + grad[0];
+            }
+            black_box(acc)
+        });
+        assert_eq!(
+            stats.count, 0,
+            "circulant GP `{label}` steady-state eval allocated: {stats:?}"
+        );
+        assert_eq!(
+            stats.bytes, 0,
+            "circulant GP `{label}` steady-state eval allocated bytes: {stats:?}"
+        );
+    }
+}
