@@ -140,15 +140,6 @@ impl DeepSetGrads {
         self.post.zero();
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn append_to(&self, dst: &mut Vec<f64>) {
-        dst.extend_from_slice(&self.gw0);
-        dst.extend_from_slice(&self.gb0);
-        dst.extend_from_slice(&self.gw1);
-        dst.extend_from_slice(&self.gb1);
-        self.post.append_to(dst);
-    }
-
     pub(crate) fn grad_sq_norm(&self) -> f64 {
         let mut sq = self.post.grad_sq_norm();
         for slice in [
@@ -251,20 +242,6 @@ impl DeepSetEncoder {
 
     pub(crate) fn param_count(&self) -> usize {
         self.elem_l0.param_count() + self.elem_l1.param_count() + self.post_mlp.param_count()
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn append_params(&self, dst: &mut Vec<f64>) {
-        self.elem_l0.append_params(dst);
-        self.elem_l1.append_params(dst);
-        self.post_mlp.append_params(dst);
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn load_params(&mut self, src: &[f64], offset: &mut usize) {
-        self.elem_l0.load_params(src, offset);
-        self.elem_l1.load_params(src, offset);
-        self.post_mlp.load_params(src, offset);
     }
 
     pub(crate) fn adam_step(

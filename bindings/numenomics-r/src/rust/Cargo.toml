@@ -23,13 +23,9 @@ r-runtime = []
 
 [dependencies]
 numenomics-core = { path = "../../../../crates/numenomics-core" }
-numenomics-diag = { path = "../../../../crates/numenomics-diag" }
-numenomics-algo = { path = "../../../../crates/numenomics-algo" }
-numenomics-stan = { path = "../../../../crates/numenomics-stan" }
 numenomics-engine = { path = "../../../../crates/numenomics-engine" }
 numenomics-model = { path = "../../../../crates/numenomics-model" }
 numenomics-syntax = { path = "../../../../crates/numenomics-syntax" }
-numenomics-cert = { path = "../../../../crates/numenomics-cert" }
 numenomics-passes = { path = "../../../../crates/numenomics-passes" }
 numenomics-lower = { path = "../../../../crates/numenomics-lower" }
 numenomics-stan-import = { path = "../../../../crates/numenomics-stan-import" }

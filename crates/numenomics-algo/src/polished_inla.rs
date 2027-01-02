@@ -11,11 +11,13 @@
 
 use std::sync::Arc;
 
+#[cfg(test)]
+use faer::MatMut;
 use faer::linalg::matmul::matmul;
 use faer::linalg::triangular_solve::{
     solve_lower_triangular_in_place, solve_upper_triangular_in_place,
 };
-use faer::{Accum, Mat, MatMut, Par};
+use faer::{Accum, Mat, Par};
 use numenomics_core::cert::GuaranteeLevel;
 use numenomics_core::oracle::{
     DensityEvaluator, DensityOracle, DerivativeSource, EvalOutcome, GradEvaluator,
@@ -593,7 +595,7 @@ impl InlaLaplaceFactor {
     }
 
     /// Draw one joint proposal `(x, phi)` via contiguous column-major BLAS-3 TRSM/GEMV (`Par::Seq`).
-    #[allow(dead_code)]
+    #[cfg(test)]
     fn draw_proposal<E: DensityEvaluator>(
         &self,
         eval: &mut E,
@@ -719,7 +721,8 @@ fn assemble_polished_inla_result(
 
 /// Sample zero-mean multivariate Student-`t(df, 0, (L_prec L_prec^T)^{-1})` directly into a
 /// contiguous `d x 1` column via `faer` upper TRSM (`Par::Seq`) and return its exact log-density.
-#[allow(clippy::cast_precision_loss, dead_code)]
+#[cfg(test)]
+#[allow(clippy::cast_precision_loss)]
 fn sample_prec_chol_mvt_col(
     l_prec: &Mat<f64>,
     df: f64,

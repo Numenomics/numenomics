@@ -1080,7 +1080,6 @@ dependencies = [
  "libc",
  "numenomics-algo",
  "numenomics-cascade",
- "numenomics-cert",
  "numenomics-core",
  "numenomics-diag",
  "numenomics-gpu",
@@ -1100,9 +1099,7 @@ dependencies = [
 name = "numenomics-ffi"
 version = "0.10.0"
 dependencies = [
- "libc",
  "numenomics-algo",
- "numenomics-cert",
  "numenomics-core",
  "numenomics-diag",
  "numenomics-engine",
@@ -1162,7 +1159,6 @@ dependencies = [
  "numenomics-syntax",
  "serde",
  "serde_json",
- "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -1203,7 +1199,6 @@ version = "0.10.0"
 dependencies = [
  "numenomics-model",
  "numenomics-syntax",
- "thiserror 2.0.24",
 ]
 
 [[package]]

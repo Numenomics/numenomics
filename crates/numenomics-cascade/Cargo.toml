@@ -14,7 +14,6 @@ documentation.workspace = true
 readme.workspace = true
 
 [features]
-benchmark = []
 # `parallel` runs particles, islands, chains, and plate blocks on Rayon workers. Every
 # random draw is keyed by a deterministic Philox-4x32-10 substream, so the serial build
 # (`--no-default-features`, WASM-clean: zero OS threads, filesystem, sockets, `std::time`)

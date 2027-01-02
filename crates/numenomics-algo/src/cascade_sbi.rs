@@ -2814,6 +2814,7 @@ fn rqs_inverse_1d_from_exps(
 
 /// Exact analytic inverse 1D monotonic RQS transform `y -> (x, log |dy/dx|)` via the
 /// overflow-free, cancellation-free Citardauq quadratic formula with lazy 2-knot derivatives.
+#[cfg(test)]
 fn rqs_inverse_1d_with(y: f64, raw: &[f64], n_bins: usize, bound: f64) -> (f64, f64) {
     if !(-bound..bound).contains(&y) {
         return (y, 0.0);
@@ -3232,7 +3233,6 @@ struct FlowBlockCache {
 struct FlowScratch {
     caches: Vec<FlowBlockCache>,
     u_cur: Vec<f64>,
-    rot_tmp: Vec<f64>,
 }
 
 impl FlowScratch {
@@ -3262,7 +3262,6 @@ impl FlowScratch {
         Self {
             caches,
             u_cur: vec![0.0; d],
-            rot_tmp: vec![0.0; d],
         }
     }
 }
@@ -4943,74 +4942,6 @@ impl CascadeFlow {
             start += b;
         }
         out
-    }
-
-    /// Exact inverse pass `z ~ N(0, I) -> theta`, returning `log q(theta | ctx)`.
-    #[allow(dead_code)]
-    fn inverse_sample_one(
-        &self,
-        ctx: &[f64],
-        rng: &mut Substream,
-        theta_out: &mut [f64],
-        ws: &mut FlowScratch,
-    ) -> f64 {
-        let d = self.d_theta;
-        let h = self.hidden_dim;
-        let mut quad = 0.0;
-        for j in 0..d {
-            let zj = rng.normal_f64();
-            ws.u_cur[j] = zj;
-            quad += zj * zj;
-        }
-        let mut log_det = 0.0;
-
-        for (b_idx, blk) in self.blocks.iter().enumerate().rev() {
-            let cache = &mut ws.caches[b_idx];
-            let n_fix = blk.fixed_idx.len();
-            for (k, &fi) in blk.fixed_idx.iter().enumerate() {
-                cache.inp[k] = ws.u_cur[fi];
-            }
-            cache.inp[n_fix..n_fix + ctx.len()].copy_from_slice(ctx);
-
-            blk.l0.forward(&cache.inp, &mut cache.z0);
-            for i in 0..h {
-                cache.h0[i] = silu(cache.z0[i]);
-            }
-            blk.l1.forward(&cache.h0, &mut cache.z1);
-            for i in 0..h {
-                cache.h1[i] = cache.h0[i] + silu(cache.z1[i]);
-            }
-            blk.l_out.forward(&cache.h1, &mut cache.out);
-
-            let n_tr = blk.trans_idx.len();
-            if self.use_rqs {
-                let stride = rqs_params_per_dim(self.rqs_bins);
-                for (k, &ti) in blk.trans_idx.iter().enumerate() {
-                    let raw = &cache.out[k * stride..(k + 1) * stride];
-                    let (x_val, ld) =
-                        rqs_inverse_1d_with(ws.u_cur[ti], raw, self.rqs_bins, self.rqs_bound);
-                    ws.u_cur[ti] = x_val;
-                    log_det += ld;
-                }
-            } else {
-                for (k, &ti) in blk.trans_idx.iter().enumerate() {
-                    let s_raw = cache.out[k];
-                    let s_clamped = FLOW_LOG_SCALE_BOUND * (s_raw / FLOW_LOG_SCALE_BOUND).tanh();
-                    let t_k = cache.out[n_tr + k];
-                    ws.u_cur[ti] = (ws.u_cur[ti] - t_k) * (-s_clamped).exp();
-                    log_det += s_clamped;
-                }
-            }
-            if !blk.rot.is_empty() {
-                apply_rot_t(&blk.rot, d, &ws.u_cur, &mut ws.rot_tmp);
-                ws.u_cur.copy_from_slice(&ws.rot_tmp);
-            }
-        }
-
-        for j in 0..d {
-            theta_out[j] = self.mu_th[j] + self.sd_th[j] * ws.u_cur[j];
-        }
-        -(d as f64) * HALF_LN_2PI - 0.5 * quad + log_det - self.log_det_sd_th
     }
 
     /// Batched GEMM exact inverse pass `z_batch [n, d] -> (out_thetas [n, d], out_lq [n])`

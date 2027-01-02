@@ -69,25 +69,6 @@ pub(crate) fn mvt_log_norm(dim: usize, df: f64, log_det_l_cov: f64) -> f64 {
     lgamma(f64::midpoint(df, d_f)) - lgamma(0.5 * df) - 0.5 * d_f * (df * PI).ln() - log_det_l_cov
 }
 
-/// Exact log-density of multivariate Student-`t(df, mean, diag(scale^2))` (elliptical multivariate `t`).
-#[allow(clippy::cast_precision_loss, dead_code)]
-#[must_use]
-pub(crate) fn diag_mvt_log_density(x: &[f64], mean: &[f64], scale: &[f64], df: f64) -> f64 {
-    let d = x.len() as f64;
-    let mut quad = 0.0;
-    let mut log_det_scale = 0.0;
-    for ((&xi, &mi), &si) in x.iter().zip(mean.iter()).zip(scale.iter()) {
-        let z = (xi - mi) / si;
-        quad += z * z;
-        log_det_scale += si.ln();
-    }
-    lgamma(f64::midpoint(df, d))
-        - lgamma(0.5 * df)
-        - 0.5 * d * (df * PI).ln()
-        - log_det_scale
-        - f64::midpoint(df, d) * (quad / df).ln_1p()
-}
-
 /// Lower Cholesky factor `L` of `a = L L^T`, reading the lower triangle of `a` only; the strict
 /// upper triangle of the result is zero. `None` unless every pivot is positive and finite, which
 /// is the contract of `numenomics_core::simd::cholesky_in_place`. This is its counterpart for
