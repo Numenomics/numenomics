@@ -320,6 +320,7 @@ impl Expr {
             | Node::Expand(a, _)
             | Node::Index { base: a, .. }
             | Node::Slice { base: a, .. }
+            | Node::PartitionSlice { base: a, .. }
             | Node::Transpose(a)
             | Node::Flat(a)
             | Node::Local { def: a, .. }

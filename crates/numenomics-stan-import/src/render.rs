@@ -264,6 +264,10 @@ impl Facts {
                 "index range",
                 "this slice cannot be materialized without an explicit dimension; use it in a sampling/target statement or reduction, or declare its size as data",
             ),
+            Node::PartitionSlice { .. } => refuse(
+                "data partition slice",
+                "a data-partitioned index slice (`J[1:N_k]`) is supported only as aligned arguments to a top-level `target += d_lpdf / d_lccdf / d_lcdf` density statement",
+            ),
             _ => {
                 let mut result = Ok(());
                 expr.for_children(&mut |child| {
@@ -588,7 +592,10 @@ impl Renderer<'_> {
                 )
             }
             Node::Cholesky(inner) => (format!("cholesky({})", self.value(inner)), prec::ATOM),
-            Node::Flat(_) | Node::Comp { .. } | Node::Slice { .. } => {
+            Node::Flat(_)
+            | Node::Comp { .. }
+            | Node::Slice { .. }
+            | Node::PartitionSlice { .. } => {
                 unreachable!("`Facts::check` refuses this node: {expr:?}")
             }
         }

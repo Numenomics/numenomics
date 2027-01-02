@@ -1203,6 +1203,7 @@ impl Emitter {
             .map_err(at);
         }
 
+        let (target_raw, target_partition) = target_raw.unwrap_partition_slice().map_err(at)?;
         let (mut target, target_slices) = target_raw.unwrap_slices();
         if target.any(&|n| matches!(n, Node::Slice { .. })) {
             return refuse(
@@ -1210,6 +1211,29 @@ impl Emitter {
                 "a slice with non-static bounds cannot be nested inside the LHS of a sampling/target statement; write an explicit loop or declare the slice length as data",
             )
             .map_err(at);
+        }
+        if let Some((part_axis, ref part)) = target_partition {
+            if part_axis != 0 || !target_slices.is_empty() {
+                return refuse(
+                    "unsupported data partition slice axis",
+                    "data partition slices `J[1:N_k]` are supported only on axis 0 without additional range slices",
+                )
+                .map_err(at);
+            }
+            if target.depends_on_param() {
+                return refuse(
+                    "data partition slice on a parameter",
+                    "data partition slices `J[1:N_k]` are supported only on observed data outcomes, not parameter priors",
+                )
+                .map_err(at);
+            }
+            if target.ty.dims().first() != Some(&part.dim) {
+                return refuse(
+                    "mismatched data partition dimension",
+                    "partition slice dimension does not match the outcome's leading dimension",
+                )
+                .map_err(at);
+            }
         }
         // Unroll sampling / target density over a 1D literal or index-literal subset
         // (e.g. `theta[{1, 3}] ~ normal(1, 0.5)` or `[a, b]' ~ normal(0, 1)`).
@@ -1347,11 +1371,42 @@ impl Emitter {
         let mut drawn = Vec::with_capacity(args.len());
         for (index, arg) in args.into_iter().enumerate() {
             let rank = dists::arg_rank(family, index);
+            let (arg, arg_partition) = arg.unwrap_partition_slice().map_err(at)?;
             let (arg_base, arg_slices) = arg.unwrap_slices();
             if arg_base.any(&|n| matches!(n, Node::Slice { .. })) {
                 return refuse(
                     "nested slice in expression",
                     "a slice with non-static bounds cannot be nested inside a distribution argument; write an explicit loop or declare the slice length as data",
+                )
+                .map_err(at);
+            }
+            if arg_base.ty.rank() == rank {
+                if arg_partition.is_some() {
+                    return refuse(
+                        "data partition slice on event axis",
+                        "a data partition slice cannot appear on a scalar or multivariate event axis",
+                    )
+                    .map_err(at);
+                }
+            } else if arg_base.ty.rank() == rank + batch {
+                match (&target_partition, &arg_partition) {
+                    (Some((_, tp)), Some((0, ap))) if tp.id == ap.id => {}
+                    (None, None) => {}
+                    _ => {
+                        return refuse(
+                            format!("mismatched data partition slice in argument {} of {raw_dist}", index + 1),
+                            "all non-scalar arguments of a partitioned density statement must be indexed by the exact same `J_k[1:N_k]` partition slice as the outcome",
+                        )
+                        .map_err(at);
+                    }
+                }
+            } else if arg_partition.is_some() {
+                return refuse(
+                    format!(
+                        "mismatched data partition slice in argument {} of {raw_dist}",
+                        index + 1
+                    ),
+                    "arguments must be scalar or match the outcome shape and partition slice",
                 )
                 .map_err(at);
             }
@@ -1457,6 +1512,20 @@ impl Emitter {
             mi: None,
             modifier,
         };
+        if let Some((_, part)) = target_partition {
+            let Some(lead_plate) = batch_plates.first() else {
+                return refuse(
+                    "data partition slice on scalar outcome",
+                    "a data partition slice requires a batched outcome dimension",
+                )
+                .map_err(at);
+            };
+            let active_pred = (*part.pred)
+                .replace_plates(&[(part.plate, Expr::plate(lead_plate))])
+                .map_err(at)?;
+            let skip = active_pred.simplify_not();
+            density.mi = Some(combine_mi(density.mi, skip).map_err(at)?);
+        }
 
         if let Some(param) = param.clone()
             && slice_cond.is_none()

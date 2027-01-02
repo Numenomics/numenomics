@@ -3,6 +3,7 @@
 //! See `LOWERING.md` for the specification this module implements.
 
 mod bindings;
+mod brms_loops;
 mod decls;
 mod densities;
 mod gq;
@@ -360,6 +361,7 @@ pub(super) struct Emitter {
     pub(super) block: Block,
     pub(super) loops: Vec<Frame>,
     pub(super) next_frame: usize,
+    pub(super) next_partition_id: usize,
     pub(super) params: Vec<Param>,
     /// Parameters that already have their prior.
     pub(super) declared: BTreeSet<String>,
@@ -497,6 +499,8 @@ pub(crate) fn emit_num(
             reads: BTreeSet::new(),
             need: Need::EveryDraw,
             recurrence_carry: None,
+            lagged_err_carry: None,
+            lagged_step_elem: None,
             outer_plate_siblings: BTreeMap::new(),
             recurrence_step_helpers: BTreeMap::new(),
             slice_counter: 0,
@@ -508,6 +512,7 @@ pub(crate) fn emit_num(
         block: Block::TransformedData,
         loops: Vec::new(),
         next_frame: 0,
+        next_partition_id: 0,
         params: Vec::new(),
         declared: BTreeSet::new(),
         unconditional_prior_params,
