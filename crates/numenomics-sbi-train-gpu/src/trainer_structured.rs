@@ -32,9 +32,9 @@ use crate::spectral_seq::{SpectralSequenceConfig, SpectralSequenceEncoder};
 use crate::stage0_transport::Stage0MarginalTransport;
 use crate::trainer::{
     CpuRqsEnsembleF32Ext, CpuRqsEnsembleSnapshot, ExportedFlowCore, ExportedPosterior,
-    ExportedStructuredEncoder, ExportedStructuredPosterior, FitExportOutput, FitExportReport,
-    HeldoutEvalMetrics, TrainDataset, TrainOptions, cosine_lr, energy_score, measure_op_vjp_parity,
-    support_forward_vec,
+    ExportedStructuredEncoder, ExportedStructuredPosterior, ExportedStructuredPosteriorExt,
+    FitExportOutput, FitExportReport, HeldoutEvalMetrics, TrainDataset, TrainOptions, cosine_lr,
+    energy_score, measure_op_vjp_parity, support_forward_vec,
 };
 
 /// Joint `SetTransformerEncoder` + `BatchedRqsCouplingEnsemble` (`ExchangeableSet`, `D <= 6`).

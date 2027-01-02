@@ -122,8 +122,9 @@ pub use tarflow::{
 pub use trainer::{
     CpuRqsEnsembleF32Ext, CpuRqsEnsembleSnapshot, ExportedDensePosterior,
     ExportedDensePosteriorExt, ExportedFlowCore, ExportedPosterior, ExportedStage0,
-    ExportedStructuredEncoder, ExportedStructuredPosterior, ExportedTarFlowPosterior,
-    FitExportOutput, FitExportReport, HeldoutEvalMetrics, SupportBoundSpec, TrainDataset,
-    TrainOptions, default_driver_build_id, default_gpu_arch, default_train_backend, fit_and_export,
+    ExportedStructuredEncoder, ExportedStructuredPosterior, ExportedStructuredPosteriorExt,
+    ExportedTarFlowPosterior, FitExportOutput, FitExportReport, HeldoutEvalMetrics,
+    SupportBoundSpec, TrainDataset, TrainOptions, default_driver_build_id, default_gpu_arch,
+    default_train_backend, fit_and_export,
 };
 pub use uhfm::{UhfmConfig, UhfmFlowMap, UhfmPredictionKind, semigroup_warmup_weight};
