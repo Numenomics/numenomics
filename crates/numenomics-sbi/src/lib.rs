@@ -41,6 +41,7 @@ pub mod cap;
 pub(crate) mod nn;
 pub mod pfn;
 pub(crate) use numenomics_kernels::pfn as pfn_kernels;
+pub mod pfn_v2;
 pub mod prism;
 pub mod tailflow;
 
@@ -71,6 +72,13 @@ pub use cap::{
 pub use pfn::{
     BalancedCoupling, DeFinettiEpistemicPFN, FrozenPfn, JointPrediction, Marginal, PfnCertResult,
     PfnConfig, PfnMode, TrajectoryCalibrator, balanced_coupling_table, verify_finite_events,
+};
+pub use pfn_v2::{
+    BaggedMartingalePosterior, BornRuleFtt, BoundedTailBijectiveFlow, FROZEN_SCHEMA_V2,
+    FrozenPfnV2, HeavyTailMeasureOpEncoder, PosteriorCapability, PosteriorEstimateV2,
+    PredictiveEstimateV2, PredictiveLawV2, RawPfnConfig, RawPredictivePfn, ScoreNewtonMesaFiber,
+    VisiblePosteriorContext, VisiblePredictiveRequest, calibrate_split_conformal_tau,
+    exact_conformal_radius, exact_conformal_radius_dyadic,
 };
 pub use prism::{
     ArBarLomaxConfig, ArBarLomaxHead, ChartMixtureRqs, ChartMixtureRqsConfig, ConditionedPrism,
