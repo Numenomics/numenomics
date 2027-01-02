@@ -125,9 +125,9 @@ impl IsotropicRmsScaler {
         stds.sort_by(f64::total_cmp);
         let max_std = *stds.last().unwrap_or(&0.0);
         let med_std = quantile_sorted(&stds, 0.5);
-        let anisotropy_ratio = if med_std > cfg.min_rms_scale {
+        let anisotropy_ratio = if med_std > 1e-12 * max_std {
             max_std / med_std
-        } else if max_std > cfg.min_rms_scale {
+        } else if max_std > 0.0 {
             f64::INFINITY
         } else {
             1.0
@@ -210,16 +210,48 @@ impl IsotropicRmsScaler {
                     .robust_fallback
                     .as_ref()
                     .expect("robust fallback present in PerCoordRobust mode");
-                Ok(robust
-                    .transform_to_f32(y, n_rows)
-                    .into_iter()
-                    .map(f64::from)
-                    .collect())
+                let max_asinh = f64::MAX.asinh();
+                let mut out = Vec::with_capacity(y.len());
+                for i in 0..n_rows {
+                    let row = &y[i * self.dim..(i + 1) * self.dim];
+                    for j in 0..self.dim {
+                        let raw = row[j];
+                        let z = if raw.is_finite() {
+                            let med = robust.medians[j];
+                            let sc = robust.scales[j];
+                            let diff = raw - med;
+                            let ratio = if diff.is_finite() {
+                                diff / sc
+                            } else {
+                                let half_diff = 0.5 * raw - 0.5 * med;
+                                if sc >= 2.0 {
+                                    half_diff / (0.5 * sc)
+                                } else {
+                                    let sgn = if half_diff >= 0.0 { 1.0 } else { -1.0 };
+                                    sgn * f64::INFINITY
+                                }
+                            };
+                            if ratio.is_finite() {
+                                ratio.asinh()
+                            } else if ratio.is_sign_positive() {
+                                max_asinh
+                            } else {
+                                -max_asinh
+                            }
+                        } else {
+                            0.0
+                        };
+                        out.push(z);
+                    }
+                }
+                Ok(out)
             }
         }
     }
 
     /// Transform a Burn tensor `y: [B, dim]` directly on the target device (`ndarray`/`wgpu`/`cuda`).
+    ///
+    /// Inputs are assumed finite (non-finite inputs propagate without silent masking in Burn).
     ///
     /// # Panics
     /// Panics if `y.dims()[1] != self.dim`.
@@ -316,7 +348,7 @@ mod tests {
             assert!((*a as f32 - *b).abs() < 1e-4);
         }
 
-        // 2. Extreme anisotropy (> 100x, e.g. 500x distractor channel) falls back to PerCoordRobust
+        // 2. Extreme anisotropy (> 100x, ~1,400x distractor channel) falls back to PerCoordRobust
         let mut y_aniso = y_darcy;
         for i in 0..n {
             y_aniso[i * d + 3] *= 50_000.0;
@@ -328,6 +360,20 @@ mod tests {
         assert!(scaler_aniso.anisotropy_ratio() > 100.0);
         let sc_aniso = scaler_aniso.transform_f64(&y_aniso[..4 * d], 4).unwrap();
         assert!(sc_aniso.iter().all(|v| v.is_finite() && v.abs() < 20.0));
+        // Verify Burn vs f64 parity in PerCoordRobust fallback mode as well
+        let y_aniso_f32: Vec<f32> = y_aniso[..4 * d].iter().map(|&v| v as f32).collect();
+        let y_aniso_t = Tensor::<1>::from_floats(y_aniso_f32.as_slice(), &dev).reshape([4, d]);
+        let sc_aniso_burn: Vec<f32> = scaler_aniso
+            .transform_burn(y_aniso_t)
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+        for (a, b) in sc_aniso.iter().zip(sc_aniso_burn.iter()) {
+            assert!(
+                (*a as f32 - *b).abs() < 1e-3,
+                "PerCoordRobust Burn vs f64 mismatch: {a} vs {b}"
+            );
+        }
     }
 
     #[cfg(feature = "wgpu")]

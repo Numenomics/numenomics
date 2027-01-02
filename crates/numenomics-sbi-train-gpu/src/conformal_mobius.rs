@@ -1,10 +1,11 @@
-//! **Cancellation-Free $O(D)$ Conformal Möbius Bijection (`Spin+(D, 1)`)**
+//! **Bounded-Cancellation $O(D)$ Conformal Möbius Bijection (`Spin+(D, 1)`)**
 //! (`ConformalMobiusLayer`, `ConformalMobiusFlow`).
 //!
 //! Aligned 1-for-1 with `NumenomicsPlan.SbiConformalMobiusRef` (`Numenomics/pudding#214`):
 //! - Composes hyperboloid radial projection `phi(u) = u / sqrt(1 + ||u||^2)` onto the open unit
 //!   Poincaré ball `B^D`, left Möbius boost `y = a (+) x` (`||a|| < r_max < 1`), and inverse
-//!   projection `v = phi^{-1}(y) = y / sqrt(1 - ||y||^2)` **without ever subtracting `1 - ||y||^2`**:
+//!   projection `v = phi^{-1}(y) = y / sqrt(1 - ||y||^2)` without ever subtracting `1 - ||y||^2`,
+//!   bounding cancellation to `O(eps / (1 - r_max)^2)` across practical radii (`||u|| <= 1e18` in `f32`):
 //!   using the exact Poincaré-ball norm identity
 //!   `1 - ||y||^2 = (1 - ||a||^2) / ((1 + ||u||^2) * D(a, x))`,
 //!   yielding
@@ -15,7 +16,9 @@
 //!   `log |det J_{f_a}(u)| = ((D - 2) / 2) * (log(1 - ||a||^2) - log D(a, x))`,
 //!   which is identically `0` in `D = 2` (`conformal_mobius_2d_volume_preserving`).
 //! - Strictly `ArtifactCapability::NormalizedPosterior`, 100% Burn-portable across `ndarray`,
-//!   `wgpu`, and `cuda`.
+//!   `wgpu`, and `cuda`. Note: for maximum expressivity, interleave [`ConformalMobiusLayer`] with
+//!   orthogonal/affine coupling blocks (consecutive boosts sharing identical `cond` compose to a
+//!   single boost + rotation in `Spin+(D, 1)`).
 
 use burn::nn::{Initializer, Linear, LinearConfig};
 use burn::prelude::*;
@@ -128,7 +131,7 @@ fn conformal_mobius_burn(u: Tensor<2>, a: Tensor<2>) -> (Tensor<2>, Tensor<1>) {
 /// Configuration for [`ConformalMobiusFlow`].
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ConformalMobiusConfig {
-    /// Target dimension `D >= 2`.
+    /// Target dimension `D >= 1`.
     pub dim: usize,
     /// Conditioning context dimension `d_ctx >= 1`.
     pub cond_dim: usize,
@@ -153,10 +156,14 @@ impl Default for ConformalMobiusConfig {
 }
 
 /// Single conditional `Spin+(D, 1)` conformal Möbius boost layer with zero-initialized identity head.
+///
+/// The output linear projection is named `boost_gate` so [`crate::optimizers::classify_param_group`]
+/// routes its weights strictly to `ParamGroupKind::ScalarOrHead` (never `Matrix2dHidden` / Muon),
+/// preserving the smooth zero-initialized identity start.
 #[derive(Module, Debug)]
 pub struct ConformalMobiusLayer {
     fc1: Linear,
-    boost_head: Linear,
+    boost_gate: Linear,
     dim: usize,
     max_radius: f32,
 }
@@ -183,12 +190,12 @@ impl ConformalMobiusLayer {
             "ConformalMobiusLayer max_radius must be in (0, 0.99), got {max_radius}"
         );
         let fc1 = LinearConfig::new(cond_dim, hidden_dim).init(device);
-        let boost_head = LinearConfig::new(hidden_dim, dim)
+        let boost_gate = LinearConfig::new(hidden_dim, dim)
             .with_initializer(Initializer::Zeros)
             .init(device);
         Self {
             fc1,
-            boost_head,
+            boost_gate,
             dim,
             max_radius,
         }
@@ -198,7 +205,7 @@ impl ConformalMobiusLayer {
     #[must_use]
     pub fn predict_boost(&self, cond: Tensor<2>) -> Tensor<2> {
         let h = silu(self.fc1.forward(cond));
-        let a_raw = self.boost_head.forward(h);
+        let a_raw = self.boost_gate.forward(h);
         project_open_ball(a_raw, self.max_radius)
     }
 
@@ -461,6 +468,26 @@ mod tests {
         {
             assert!((a - b).abs() < 1e-5);
         }
+
+        // Verify optimizer routing protects boost_gate strictly as ScalarOrHead (never Muon)
+        assert_eq!(
+            crate::optimizers::classify_param_group("layers.0.boost_gate.weight", 2),
+            crate::optimizers::ParamGroupKind::ScalarOrHead
+        );
+
+        // Burn f32 antiparallel stress test at max_radius = 0.92 and ||u|| = 1e3
+        let u_anti = Tensor::<1>::from_floats([1_000.0_f32, 0.0, 0.0, 0.0].as_slice(), &dev_plain)
+            .reshape([1, 4]);
+        let a_anti = Tensor::<1>::from_floats([-0.92_f32, 0.0, 0.0, 0.0].as_slice(), &dev_plain)
+            .reshape([1, 4]);
+        let (v_anti, ld_anti) = conformal_mobius_burn(u_anti.clone(), a_anti.clone());
+        let (u_anti_rec, ld_anti_inv) = conformal_mobius_burn(v_anti, a_anti.neg());
+        let rec_a: Vec<f32> = u_anti_rec.into_data().try_to_vec().unwrap();
+        let ld_a: Vec<f32> = ld_anti.into_data().try_to_vec().unwrap();
+        let ldi_a: Vec<f32> = ld_anti_inv.into_data().try_to_vec().unwrap();
+        assert!(rec_a.iter().all(|v| v.is_finite()));
+        assert!((rec_a[0] - 1_000.0).abs() / 1_000.0 < 1e-3, "got {}", rec_a[0]);
+        assert!((ld_a[0] + ldi_a[0]).abs() < 1e-3);
     }
 
     #[cfg(feature = "wgpu")]
