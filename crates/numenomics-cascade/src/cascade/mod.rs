@@ -40,7 +40,10 @@ pub use harmonic_window::{
 pub use heavy_tail_probe::{HeavyTailProbeResult, probe_affine_radial_score};
 pub use multichart_tail::{
     BridgeBuildConfig, BridgeChart, BridgeRun, BridgeRunConfig, BridgeState, ChartScale,
-    MultiChartResidualBridge, RadialF2, RadialProfile,
+    DEFAULT_SKEW_FIT_EPS, DEFAULT_SKEW_TILT_DELTA, DEFAULT_SKEW_TILT_GAMMA, MAX_SKEW_FIT_DIM,
+    MIN_SKEW_FROB_NORM, MultiChartResidualBridge, RadialF2, RadialProfile, SkewCubicTilt,
+    StudentTComponent, StudentTMixture, d_log_skew_tilt_dg, fit_skew_cubic_tilt, log_skew_tilt,
+    skew_sign_flip_keep_prob,
 };
 pub use plan::{
     BudgetedTarget, ChainBudgetGuard, Deadline, EvalBudget, LocalBudgetGuard, Stopwatch,

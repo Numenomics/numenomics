@@ -945,6 +945,7 @@ fn frozen_student_imh_delayed_guard_drop_cannot_starve_sibling_chain() {
         pilot_imh_accept: 0.99,
         pilot_max_lw_excess: 1.0,
         pilot_k_hat: 0.0,
+        skew_tilted: false,
     };
     let cfg = CascadeConfig {
         n_chains: 2,
@@ -973,4 +974,668 @@ fn frozen_student_imh_delayed_guard_drop_cannot_starve_sibling_chain() {
         "sibling chain was starved of its per_chain_evals allocation"
     );
     assert!(budget.used() <= 1_000);
+}
+
+#[test]
+fn frozen_student_imh_skew_t_edgeworth_improves_unimodal_log_gamma_and_skew_normal_e2e() {
+    use crate::target::FnTarget;
+    use numenomics_core::special::{digamma, lgamma, normal_lcdf};
+    use numenomics_diag::rhat::rank_split_rhat;
+
+    // 1. 1D Log-Gamma(alpha=1.5) & 4D Log-Gamma(alpha=2.5) (`x_i = log G_i`, `G_i ~ Gamma(alpha, 1)`):
+    //    exact mean = digamma(alpha), exact var = trigamma(alpha)
+    //    (`trigamma(1.5) = pi^2/2 - 4`, `trigamma(2.5) = trigamma(1.5) - 1 / 1.5^2`).
+    let trigamma_1_5 = 0.5 * std::f64::consts::PI * std::f64::consts::PI - 4.0;
+    for &(d, alpha, exact_lg_var) in &[
+        (1_usize, 1.5_f64, trigamma_1_5),
+        (4_usize, 2.5_f64, trigamma_1_5 - 1.0 / (1.5 * 1.5)),
+    ] {
+        let exact_lg_mean = digamma(alpha);
+        let lg_const = -lgamma(alpha);
+        let target = FnTarget::new(
+            d,
+            move |x: &[f64]| x.iter().map(|&xi| alpha * xi - xi.exp() + lg_const).sum(),
+            move |x: &[f64], g: &mut [f64]| {
+                let mut lp = 0.0;
+                for (gi, &xi) in g.iter_mut().zip(x) {
+                    let ex = xi.exp();
+                    lp += alpha * xi - ex + lg_const;
+                    *gi = alpha - ex;
+                }
+                lp
+            },
+        );
+
+        // Compare held-out symmetric Student-t vs Skew-t Edgeworth proposal directly on the
+        // exact same held-out evaluation split to verify strictly higher rel_ess and imh_accept.
+        let mode = vec![alpha.ln(); d];
+        let mut lap_chol = vec![0.0_f64; d * d];
+        for i in 0..d {
+            lap_chol[i * d + i] = 1.0 / alpha.sqrt();
+        }
+        let nu_d = (5.0 + 1.5 * ((d - 1) as f64)).min(15.0);
+        let sym_comp =
+            StudentTComponent::from_scale(mode, lap_chol, nu_d, ChartScale::LaplacePrecision)
+                .unwrap();
+        let tilt = crate::cascade::multichart_tail::fit_skew_cubic_tilt(
+            &target,
+            &sym_comp.center,
+            &sym_comp.chol,
+            crate::cascade::multichart_tail::DEFAULT_SKEW_FIT_EPS,
+            crate::cascade::multichart_tail::DEFAULT_SKEW_TILT_DELTA,
+            crate::cascade::multichart_tail::DEFAULT_SKEW_TILT_GAMMA,
+        )
+        .expect("log-Gamma must yield non-negligible skew cubic tilt");
+        let skew_comp = sym_comp.clone().with_skew_tilt(tilt).unwrap();
+        let sym_mix = StudentTMixture::new(vec![sym_comp], &[1.0]).unwrap();
+        let skew_mix = StudentTMixture::new(vec![skew_comp], &[1.0]).unwrap();
+        let eval_ess_acc = |mix: &StudentTMixture, stream_id: u64| -> (f64, f64) {
+            let mut rng = crate::sampling::stream(
+                101,
+                numenomics_core::rng::PhaseDomain::Pilot,
+                stream_id,
+                crate::sampling::StreamTag::Proposal,
+                0,
+            );
+            let n = 1_000_usize;
+            let mut lws = Vec::with_capacity(n);
+            let mut buf = vec![0.0_f64; d];
+            for _ in 0..n {
+                let lq = mix.sample_with_log_density_into(&mut rng, &mut buf);
+                lws.push(target.log_density(&buf) - lq);
+            }
+            let lw_max = lws.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let w: Vec<f64> = lws.iter().map(|lw| (lw - lw_max).exp()).collect();
+            let sw: f64 = w.iter().sum();
+            let sw2: f64 = w.iter().map(|v| v * v).sum();
+            let rel_ess = (sw * sw / sw2) / (n as f64);
+            let acc = empirical_stationary_imh_accept(&lws);
+            (rel_ess, acc)
+        };
+        let (sym_ess, sym_acc) = eval_ess_acc(&sym_mix, 1);
+        let (skew_ess, skew_acc) = eval_ess_acc(&skew_mix, 2);
+        assert!(
+            skew_ess > sym_ess * 1.10 && skew_acc > sym_acc + 0.05,
+            "d={d} log-Gamma: Skew-t (ess={skew_ess:.3}, acc={skew_acc:.3}) must strictly beat \
+             symmetric Student-t (ess={sym_ess:.3}, acc={sym_acc:.3})"
+        );
+
+        // End-to-end `run_cascade`: routes to `FrozenStudentImh` with `skew_t=true`, achieves
+        // R-hat < 1.02, accurate posterior mean & variance, and respects EvalBudget.
+        let cfg = CascadeConfig {
+            n_chains: 4,
+            draws_per_chain: 800,
+            max_evals: 20_000,
+            seed: 42,
+            ..CascadeConfig::default()
+        };
+        let out = run_cascade(&target, &cfg);
+        assert!(
+            !out.abstained,
+            "d={d} log-Gamma abstained: {:?}",
+            out.abstain_reason
+        );
+        assert_eq!(
+            out.diagnostics.kernel,
+            Some(CascadeKernel::FrozenStudentImh),
+            "d={d} log-Gamma should route to FrozenStudentImh, got {:?}, notes={:?}",
+            out.diagnostics.kernel,
+            out.diagnostics.notes
+        );
+        assert!(
+            out.diagnostics
+                .notes
+                .iter()
+                .any(|n| n.contains("skew_t=true")),
+            "d={d} log-Gamma should log skew_t=true, got {:?}",
+            out.diagnostics.notes
+        );
+        assert!(
+            out.diagnostics.total_evals <= 20_000,
+            "d={d} log-Gamma exceeded max_evals: {}",
+            out.diagnostics.total_evals
+        );
+        let n_tot = (cfg.n_chains * cfg.draws_per_chain) as f64;
+        for coord in 0..d {
+            let per_chain: Vec<Vec<f64>> = out
+                .chains
+                .iter()
+                .map(|ch| ch.iter().map(|draw| draw[coord]).collect())
+                .collect();
+            let refs: Vec<&[f64]> = per_chain.iter().map(Vec::as_slice).collect();
+            let rhat = rank_split_rhat(&refs).value;
+            assert!(rhat < 1.02, "d={d} coord {coord}: R-hat={rhat:.4} >= 1.02");
+            let mean: f64 = per_chain.iter().flatten().sum::<f64>() / n_tot;
+            let var: f64 = per_chain
+                .iter()
+                .flatten()
+                .map(|&v| (v - mean).powi(2))
+                .sum::<f64>()
+                / n_tot;
+            assert!(
+                (mean - exact_lg_mean).abs() < 0.08,
+                "d={d} coord {coord}: mean={mean:.4} vs exact={exact_lg_mean:.4}"
+            );
+            assert!(
+                (var - exact_lg_var).abs() < 0.15,
+                "d={d} coord {coord}: var={var:.4} vs exact={exact_lg_var:.4}"
+            );
+        }
+    }
+
+    // 2. 1D Skew-Normal(alpha=3.0) & 4D Skew-Normal(alpha=2.0): exact mean & variance parity.
+    let sn_log_const = 2.0_f64.ln() - numenomics_core::special::HALF_LN_2PI;
+    for &(d_sn, sn_alpha) in &[(1_usize, 3.0_f64), (4_usize, 2.0_f64)] {
+        let delta_sn = sn_alpha / (1.0 + sn_alpha * sn_alpha).sqrt();
+        let exact_sn_mean = delta_sn * (2.0 / std::f64::consts::PI).sqrt();
+        let exact_sn_var = 1.0 - 2.0 * delta_sn * delta_sn / std::f64::consts::PI;
+        let sn_target = FnTarget::new(
+            d_sn,
+            move |x: &[f64]| {
+                x.iter()
+                    .map(|&xi| sn_log_const - 0.5 * xi * xi + normal_lcdf(sn_alpha * xi))
+                    .sum()
+            },
+            move |x: &[f64], g: &mut [f64]| {
+                let mut lp = 0.0;
+                for (gi, &xi) in g.iter_mut().zip(x) {
+                    let ax = sn_alpha * xi;
+                    let lcdf = normal_lcdf(ax);
+                    let lpdf = -numenomics_core::special::HALF_LN_2PI - 0.5 * ax * ax;
+                    lp += sn_log_const - 0.5 * xi * xi + lcdf;
+                    let ratio = if lcdf.is_finite() {
+                        (lpdf - lcdf).exp()
+                    } else {
+                        -ax
+                    };
+                    *gi = -xi + sn_alpha * ratio;
+                }
+                lp
+            },
+        );
+        let cfg_sn = CascadeConfig {
+            n_chains: 4,
+            draws_per_chain: 800,
+            max_evals: 25_000,
+            seed: 55,
+            ..CascadeConfig::default()
+        };
+        let out_sn = run_cascade(&sn_target, &cfg_sn);
+        assert!(
+            !out_sn.abstained,
+            "d={d_sn} skew-normal abstained: {:?}",
+            out_sn.abstain_reason
+        );
+        assert_eq!(
+            out_sn.diagnostics.kernel,
+            Some(CascadeKernel::FrozenStudentImh),
+            "d={d_sn} skew-normal should route to FrozenStudentImh, got {:?}, notes={:?}",
+            out_sn.diagnostics.kernel,
+            out_sn.diagnostics.notes
+        );
+        assert!(
+            out_sn
+                .diagnostics
+                .notes
+                .iter()
+                .any(|n| n.contains("skew_t=true")),
+            "d={d_sn} skew-normal should use skew_t=true, got {:?}",
+            out_sn.diagnostics.notes
+        );
+        assert!(out_sn.diagnostics.total_evals <= 25_000);
+        let n_sn = (cfg_sn.n_chains * cfg_sn.draws_per_chain) as f64;
+        for coord in 0..d_sn {
+            let per_chain: Vec<Vec<f64>> = out_sn
+                .chains
+                .iter()
+                .map(|ch| ch.iter().map(|draw| draw[coord]).collect())
+                .collect();
+            let refs: Vec<&[f64]> = per_chain.iter().map(Vec::as_slice).collect();
+            let rhat = rank_split_rhat(&refs).value;
+            assert!(
+                rhat < 1.02,
+                "d={d_sn} skew-normal coord {coord}: R-hat={rhat:.4} >= 1.02"
+            );
+            let mean: f64 = per_chain.iter().flatten().sum::<f64>() / n_sn;
+            let var: f64 = per_chain
+                .iter()
+                .flatten()
+                .map(|&v| (v - mean).powi(2))
+                .sum::<f64>()
+                / n_sn;
+            assert!(
+                (mean - exact_sn_mean).abs() < 0.06,
+                "d={d_sn} skew-normal coord {coord}: mean={mean:.4} vs exact={exact_sn_mean:.4}"
+            );
+            assert!(
+                (var - exact_sn_var).abs() < 0.08,
+                "d={d_sn} skew-normal coord {coord}: var={var:.4} vs exact={exact_sn_var:.4}"
+            );
+        }
+    }
+}
+
+#[test]
+fn frozen_student_imh_skew_t_regression_zero_extra_evals_and_clean_declines() {
+    use crate::target::FnTarget;
+    // 1. Symmetric Student-t_3 (4D): symmetric pilot hits near-optimal fast path (`skew_t=false`),
+    //    never fitting the cubic tensor.
+    let nu = 3.0_f64;
+    let d_sym = 4_usize;
+    let sym_t = FnTarget::new(
+        d_sym,
+        move |x: &[f64]| {
+            let r2: f64 = x.iter().map(|v| v * v).sum();
+            -0.5 * (nu + d_sym as f64) * (r2 / nu).ln_1p()
+        },
+        move |x: &[f64], g: &mut [f64]| {
+            let r2: f64 = x.iter().map(|v| v * v).sum();
+            let factor = -(nu + d_sym as f64) / (nu + r2);
+            for (gi, &xi) in g.iter_mut().zip(x) {
+                *gi = factor * xi;
+            }
+            -0.5 * (nu + d_sym as f64) * (r2 / nu).ln_1p()
+        },
+    );
+    let out_sym = run_cascade(
+        &sym_t,
+        &CascadeConfig {
+            n_chains: 2,
+            draws_per_chain: 200,
+            seed: 42,
+            ..CascadeConfig::default()
+        },
+    );
+    assert_eq!(
+        out_sym.diagnostics.kernel,
+        Some(CascadeKernel::FrozenStudentImh)
+    );
+    assert!(
+        out_sym
+            .diagnostics
+            .notes
+            .iter()
+            .any(|n| n.contains("skew_t=false")),
+        "symmetric Student-t must keep skew_t=false (zero extra cubic-fit evals), got {:?}",
+        out_sym.diagnostics.notes
+    );
+
+    // 2. High-dimension skewed unimodal (`d = 10 > MAX_SKEW_FIT_DIM = 8`): must NOT route to
+    //    `FrozenStudentImh` via Skew-t Edgeworth.
+    let alpha = 1.5_f64;
+    let lg10 = FnTarget::new(
+        10,
+        move |x: &[f64]| x.iter().map(|&xi| alpha * xi - xi.exp()).sum(),
+        move |x: &[f64], g: &mut [f64]| {
+            let mut lp = 0.0;
+            for (gi, &xi) in g.iter_mut().zip(x) {
+                let ex = xi.exp();
+                lp += alpha * xi - ex;
+                *gi = alpha - ex;
+            }
+            lp
+        },
+    );
+    let out_lg10 = run_cascade(
+        &lg10,
+        &CascadeConfig {
+            n_chains: 2,
+            draws_per_chain: 100,
+            seed: 42,
+            ..CascadeConfig::default()
+        },
+    );
+    assert_ne!(
+        out_lg10.diagnostics.kernel,
+        Some(CascadeKernel::FrozenStudentImh),
+        "d=10 > 8 skewed log-Gamma must NOT trigger Skew-t FrozenStudentImh"
+    );
+
+    // 3. Tight EvalBudget cap on 4D log-Gamma must never be exceeded.
+    let lg4 = FnTarget::new(
+        4,
+        move |x: &[f64]| x.iter().map(|&xi| alpha * xi - xi.exp()).sum(),
+        move |x: &[f64], g: &mut [f64]| {
+            let mut lp = 0.0;
+            for (gi, &xi) in g.iter_mut().zip(x) {
+                let ex = xi.exp();
+                lp += alpha * xi - ex;
+                *gi = alpha - ex;
+            }
+            lp
+        },
+    );
+    for cap in [120_usize, 600_usize] {
+        let out_cap = run_cascade(
+            &lg4,
+            &CascadeConfig {
+                n_chains: 2,
+                draws_per_chain: 100,
+                max_evals: cap,
+                seed: 19,
+                ..CascadeConfig::default()
+            },
+        );
+        assert!(
+            out_cap.diagnostics.total_evals <= cap as u64,
+            "cap={cap}: total_evals={} exceeded EvalBudget",
+            out_cap.diagnostics.total_evals
+        );
+    }
+
+    // 4. Heavy-tailed skewed unimodal 4D Student-t_4 (Wang-Boyer-Genton tilted target):
+    //    passes the heavy-tail radial probe, upgrades from symmetric Student-t to Skew-t
+    //    Edgeworth (`skew_t=true`), and recovers accurate posterior moments with R-hat < 1.02.
+    let d_ht = 4_usize;
+    let chol_ht = vec![
+        1.0, 0.0, 0.0, 0.0, //
+        0.2, 0.9, 0.0, 0.0, //
+        0.0, 0.15, 1.1, 0.0, //
+        -0.1, 0.0, 0.2, 0.95,
+    ];
+    let mut packed_ht =
+        vec![0.0_f64; crate::cascade::multichart_tail::SkewCubicTilt::num_packed_triples(d_ht)];
+    packed_ht[0] = 2.4; // T_{000}
+    packed_ht[10] = -2.0; // T_{111}
+    let tilt_ht = crate::cascade::multichart_tail::SkewCubicTilt::from_packed_tensor(
+        d_ht, &packed_ht, 0.08, 0.25,
+    )
+    .unwrap();
+    let truth_comp = StudentTComponent::new(vec![0.0; d_ht], chol_ht, 4.0)
+        .unwrap()
+        .with_skew_tilt(tilt_ht)
+        .unwrap();
+    let truth_lp = truth_comp.clone();
+    let truth_lpg = truth_comp.clone();
+    let ht_target = FnTarget::new(
+        d_ht,
+        move |x: &[f64]| truth_lp.log_density(x),
+        move |x: &[f64], g: &mut [f64]| {
+            let (lp, grad) = truth_lpg.log_density_grad(x);
+            g.copy_from_slice(&grad);
+            lp
+        },
+    );
+    let out_ht = run_cascade(
+        &ht_target,
+        &CascadeConfig {
+            n_chains: 4,
+            draws_per_chain: 800,
+            max_evals: 20_000,
+            seed: 73,
+            ..CascadeConfig::default()
+        },
+    );
+    assert!(
+        !out_ht.abstained,
+        "heavy-tail skew-t abstained: {:?}",
+        out_ht.abstain_reason
+    );
+    assert_eq!(
+        out_ht.diagnostics.kernel,
+        Some(CascadeKernel::FrozenStudentImh)
+    );
+    assert!(
+        out_ht
+            .diagnostics
+            .notes
+            .iter()
+            .any(|n| n.contains("skew_t=true")),
+        "heavy-tail skewed Student-t_4 should upgrade to skew_t=true, got {:?}",
+        out_ht.diagnostics.notes
+    );
+    // Exact reference mean via direct i.i.d. draws from `truth_comp`.
+    let mut ref_rng = crate::sampling::stream(
+        999,
+        numenomics_core::rng::PhaseDomain::Production,
+        0,
+        crate::sampling::StreamTag::Proposal,
+        0,
+    );
+    let n_ref = 30_000_usize;
+    let mut ref_mean = [0.0_f64; 4];
+    let mut buf = [0.0_f64; 4];
+    for _ in 0..n_ref {
+        truth_comp.sample_with_log_density_into(&mut ref_rng, &mut buf);
+        for j in 0..d_ht {
+            ref_mean[j] += buf[j] / (n_ref as f64);
+        }
+    }
+    let n_ht = (out_ht.n_chains() * out_ht.draws_per_chain()) as f64;
+    for coord in 0..d_ht {
+        let per_chain: Vec<Vec<f64>> = out_ht
+            .chains
+            .iter()
+            .map(|ch| ch.iter().map(|draw| draw[coord]).collect())
+            .collect();
+        let refs: Vec<&[f64]> = per_chain.iter().map(Vec::as_slice).collect();
+        let rhat = numenomics_diag::rhat::rank_split_rhat(&refs).value;
+        assert!(rhat < 1.02, "ht skew-t coord {coord}: R-hat={rhat:.4}");
+        let mean: f64 = per_chain.iter().flatten().sum::<f64>() / n_ht;
+        assert!(
+            (mean - ref_mean[coord]).abs() < 0.12,
+            "ht skew-t coord {coord}: mean={mean:.4} vs ref={:.4}",
+            ref_mean[coord]
+        );
+    }
+}
+
+#[test]
+fn frozen_student_imh_rejects_symmetric_tied_weight_missed_mode_mixture() {
+    use std::sync::Mutex;
+
+    use crate::cascade::engine::frozen_imh::eval_frozen_imh_pilot;
+    use crate::cascade::plan::BudgetedTarget;
+    use crate::target::FnTarget;
+
+    // Constant-offset missed-mode mixture `pi(x) = 0.5 * q(x) + 0.5 * q_far(x)`: every draw from
+    // the symmetric proposal `q` yields exact constant tied log-weights `lws[i] == ln(0.5)`
+    // (`rel_ess == 1.0`, `imh_accept == 1.0`, tied PSIS `k_hat = +inf`). With
+    // `allow_flat_tied_khat = false`, the symmetric pilot MUST be rejected!
+    let d = 4_usize;
+    let mut chol = vec![0.0_f64; d * d];
+    for i in 0..d {
+        chol[i * d + i] = 1.0;
+    }
+    let q_comp = StudentTComponent::new(vec![0.0; d], chol, 3.0).unwrap();
+    let q_mix = StudentTMixture::new(vec![q_comp], &[1.0]).unwrap();
+    // Pre-record exact `lq` values produced by `eval_frozen_imh_pilot`'s RNG stream so `lp - lq`
+    // is bit-identically `ln(0.5)` (zero 1-ULP `dot(z,z)/w` vs `dot(u,u)` jitter).
+    let mut pre_rng = sampling::stream(42, PhaseDomain::Pilot, 98, StreamTag::Proposal, 0);
+    let mut pre_buf = vec![0.0_f64; d];
+    let exact_lqs: Vec<f64> = (0..96)
+        .map(|_| q_mix.sample_with_log_density_into(&mut pre_rng, &mut pre_buf))
+        .collect();
+    let idx = Mutex::new(0_usize);
+    let lqs_lp = exact_lqs.clone();
+    let missed_mode_target = FnTarget::new(
+        d,
+        move |_x: &[f64]| {
+            let mut k = idx.lock().unwrap();
+            let lq = lqs_lp[*k % lqs_lp.len()];
+            *k += 1;
+            // Exact constant-offset unnormalized log-density (e.g. `log(0.5 q + 0.5 q_far) - ln 0.5`):
+            // `lp - lq == 0.0` bit-identically across all 96 draws -> tied PSIS `k_hat = +inf`.
+            lq
+        },
+        move |_x: &[f64], g: &mut [f64]| {
+            g.fill(0.0);
+            0.0
+        },
+    );
+    let budget = EvalBudget::new(u64::MAX);
+    let guard = BudgetedTarget::new(&missed_mode_target, &budget, u64::MAX, u64::MAX, None);
+    let mut rng = sampling::stream(42, PhaseDomain::Pilot, 98, StreamTag::Proposal, 0);
+    let sym_pilot = eval_frozen_imh_pilot(&q_mix, &guard, &mut rng, false)
+        .expect("pilot should produce metrics");
+    assert!((sym_pilot.rel_ess - 1.0).abs() < 1e-12);
+    assert!((sym_pilot.imh_accept - 1.0).abs() < 1e-12);
+    assert!(
+        !sym_pilot.k_hat.is_finite(),
+        "expected tied-weight infinite k_hat, got {}",
+        sym_pilot.k_hat
+    );
+    assert!(
+        !sym_pilot.admitted,
+        "symmetric missed-mode constant-offset mixture MUST be rejected (no flat-weight bypass)"
+    );
+    // Contrast: with `allow_flat_tied_khat = true` (only enabled for gradient-validated Skew-t),
+    // the flat-weight guard admits the exact-match pilot.
+    let mut rng2 = sampling::stream(42, PhaseDomain::Pilot, 98, StreamTag::Proposal, 0);
+    let validated_pilot = eval_frozen_imh_pilot(&q_mix, &guard, &mut rng2, true)
+        .expect("pilot should produce metrics");
+    assert!(validated_pilot.admitted);
+}
+
+#[test]
+fn frozen_student_imh_skew_t_zero_extra_evals_exact_budget_and_trap_shape_rejects() {
+    use crate::cascade::engine::frozen_imh::try_admit_frozen_student_imh;
+    use crate::cascade::engine::scout::DiscoveredBasin;
+    use crate::target::FnTarget;
+
+    // 1. Near-optimal symmetric 4D Student-t_3: `try_admit_frozen_student_imh` hits the
+    //    `sym_near_optimal` fast path and spends EXACTLY `16 (probe) + 12 (grad gate) + 96 (pilot) = 124`
+    //    evaluations — ZERO Skew-t cubic-fit (33), mid-field grad (16), or 2nd-pilot (96) evals!
+    let d = 4_usize;
+    let nu = 3.0_f64;
+    let sym_t = FnTarget::new(
+        d,
+        move |x: &[f64]| {
+            let r2: f64 = x.iter().map(|v| v * v).sum();
+            -0.5 * (nu + d as f64) * (r2 / nu).ln_1p()
+        },
+        move |x: &[f64], g: &mut [f64]| {
+            let r2: f64 = x.iter().map(|v| v * v).sum();
+            let factor = -(nu + d as f64) / (nu + r2);
+            for (gi, &xi) in g.iter_mut().zip(x) {
+                *gi = factor * xi;
+            }
+            -0.5 * (nu + d as f64) * (r2 / nu).ln_1p()
+        },
+    );
+    let lap_s = (nu / (nu + d as f64)).sqrt();
+    let mut lap_chol = vec![0.0_f64; d * d];
+    for i in 0..d {
+        lap_chol[i * d + i] = lap_s;
+    }
+    let basin = DiscoveredBasin {
+        mode: vec![0.0; d],
+        mode_lp: 0.0,
+        diag_scale: vec![lap_s; d],
+        local_chol: Some(lap_chol),
+        elbo: 0.0,
+        weight: 1.0,
+        hit_count: 1,
+        converged: true,
+    };
+    let budget_sym = EvalBudget::new(u64::MAX);
+    let plan = try_admit_frozen_student_imh(
+        &sym_t,
+        &[basin],
+        None,
+        &budget_sym,
+        u64::MAX,
+        None,
+        42,
+        false,
+    )
+    .expect("symmetric 4D t_3 must be admitted");
+    assert!(!plan.skew_tilted);
+    assert_eq!(
+        budget_sym.used(),
+        124,
+        "expected exactly 124 evals (16 probe + 12 grad gate + 96 sym pilot, 0 Skew-t evals), used {}",
+        budget_sym.used()
+    );
+
+    // 2. High-dimension skewed unimodal (`d = 10 > MAX_SKEW_FIT_DIM = 8`): declines right after
+    //    `probe_affine_radial_score` (`<= 32` evals, zero asymmetry/cubic/pilot evals).
+    let d10 = 10_usize;
+    let alpha = 2.0_f64;
+    let lg10 = FnTarget::new(
+        d10,
+        move |x: &[f64]| x.iter().map(|&xi| alpha * xi - xi.exp()).sum(),
+        move |x: &[f64], g: &mut [f64]| {
+            let mut lp = 0.0;
+            for (gi, &xi) in g.iter_mut().zip(x) {
+                let ex = xi.exp();
+                lp += alpha * xi - ex;
+                *gi = alpha - ex;
+            }
+            lp
+        },
+    );
+    let s10 = 1.0 / alpha.sqrt();
+    let mut chol10 = vec![0.0_f64; d10 * d10];
+    for i in 0..d10 {
+        chol10[i * d10 + i] = s10;
+    }
+    let basin10 = DiscoveredBasin {
+        mode: vec![alpha.ln(); d10],
+        mode_lp: (d10 as f64) * (alpha * alpha.ln() - alpha),
+        diag_scale: vec![s10; d10],
+        local_chol: Some(chol10),
+        elbo: 0.0,
+        weight: 1.0,
+        hit_count: 1,
+        converged: true,
+    };
+    let budget_10 = EvalBudget::new(u64::MAX);
+    assert!(
+        try_admit_frozen_student_imh(
+            &lg10,
+            &[basin10],
+            None,
+            &budget_10,
+            u64::MAX,
+            None,
+            42,
+            false,
+        )
+        .is_none()
+    );
+    assert!(
+        budget_10.used() <= 32,
+        "d=10 > 8 must decline immediately after radial probe (<= 32 evals), used {}",
+        budget_10.used()
+    );
+
+    // 3. Strongly curved 2D Rosenbrock (`b = 25`): rejected cleanly by the tilted mid-field
+    //    gradient-residual shape gate before admitting `FrozenStudentImh`.
+    let b_rosen = 25.0_f64;
+    let rosen2d = FnTarget::new(
+        2,
+        move |x: &[f64]| -0.5 * (x[0] - 1.0).powi(2) - 0.5 * b_rosen * (x[1] - x[0] * x[0]).powi(2),
+        move |x: &[f64], g: &mut [f64]| {
+            let r = x[1] - x[0] * x[0];
+            g[0] = -(x[0] - 1.0) + 2.0 * b_rosen * r * x[0];
+            g[1] = -b_rosen * r;
+            -0.5 * (x[0] - 1.0).powi(2) - 0.5 * b_rosen * r * r
+        },
+    );
+    let rosen_basin = DiscoveredBasin {
+        mode: vec![1.0, 1.0],
+        mode_lp: 0.0,
+        diag_scale: vec![1.0, 0.2],
+        local_chol: Some(vec![1.0, 0.0, 2.0, 0.2]),
+        elbo: 0.0,
+        weight: 1.0,
+        hit_count: 1,
+        converged: true,
+    };
+    let budget_rosen = EvalBudget::new(u64::MAX);
+    assert!(
+        try_admit_frozen_student_imh(
+            &rosen2d,
+            &[rosen_basin],
+            None,
+            &budget_rosen,
+            u64::MAX,
+            None,
+            42,
+            false,
+        )
+        .is_none(),
+        "curved 2D Rosenbrock (b=25) must be declined by Skew-t shape/pilot gates"
+    );
 }

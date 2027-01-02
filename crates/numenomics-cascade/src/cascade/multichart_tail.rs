@@ -31,7 +31,9 @@ use crate::linalg;
 use crate::sampling::{self, StreamTag};
 use crate::target::Target;
 use crate::tce::pathfinder::MultipathReference;
-use numenomics_core::special::{HALF_LN_2PI, lgamma, log_sum_exp};
+use numenomics_core::special::{
+    HALF_LN_2PI, lgamma, log_add_exp, log_sigmoid, log_sum_exp, sigmoid,
+};
 
 /// Stack scratch capacity before falling back to thread-local reusable buffers.
 const STACK_SCRATCH_CAP: usize = 128;
@@ -814,7 +816,747 @@ const NU_GRID: [f64; 12] = [
 /// Wilks 95% profile-likelihood ratio cutoff `chi^2_{1, 0.95} / 2`.
 const WILKS_95_HALF: f64 = 1.92;
 
-/// One multivariate Student-`t_nu(center, L L^T)` component.
+/// Default defensive tail floor `delta in [0, 1)` for [`SkewCubicTilt`], matching
+/// `NumenomicsPPL.V011CirculantSkewT` (`skewTilt δ g u = δ + 2 (1 - δ) σ(2 (1 - δ)⁻¹ g u)`)
+/// and `harlequin#86` (`delta = 0.08`, skew weight `1 - delta = 0.92`, heavy-tail envelope
+/// `0.08 * t_nu(u) <= q(u) <= 1.92 * t_nu(u)`).
+pub const DEFAULT_SKEW_TILT_DELTA: f64 = 0.08;
+
+/// Default quadratic radial damping `gamma >= 0` for [`SkewCubicTilt`] (`dampedCubicJet`).
+pub const DEFAULT_SKEW_TILT_GAMMA: f64 = 0.25;
+
+/// Default whitened gradient finite-difference step for [`fit_skew_cubic_tilt`].
+pub const DEFAULT_SKEW_FIT_EPS: f64 = 1e-3;
+
+/// Maximum dimension supported by [`fit_skew_cubic_tilt`] (`2 * d^2 + 1 <= 129` gradient evals).
+pub const MAX_SKEW_FIT_DIM: usize = 8;
+
+/// Minimum Frobenius norm `||T||_F` below which [`fit_skew_cubic_tilt`] treats skewness as
+/// negligible and fails closed (`None`).
+pub const MIN_SKEW_FROB_NORM: f64 = 1e-4;
+
+/// Numerically stable log skew-tilt `log(delta + 2 * (1 - delta) * sigmoid(2 / (1 - delta) * g))`
+/// matching `V011CirculantSkewT.lean` (`skewLogTiltLink`).
+///
+/// Finite for all finite `g` and `delta in [0, 1)` (overflow- and underflow-free at extreme
+/// arguments `|g| = 1e100`). For `delta > 0`, bounded in `[ln(delta), ln(2 - delta)]`.
+#[inline]
+pub fn log_skew_tilt(delta: f64, g: f64) -> f64 {
+    if !delta.is_finite() || !(0.0..1.0).contains(&delta) || g.is_nan() {
+        return f64::NAN;
+    }
+    if g == 0.0 {
+        return 0.0;
+    }
+    let one_minus = 1.0 - delta;
+    let z = (2.0 / one_minus) * g;
+    let log_sig_term = (2.0 * one_minus).ln() + log_sigmoid(z);
+    if delta == 0.0 {
+        log_sig_term
+    } else {
+        log_add_exp(delta.ln(), log_sig_term)
+    }
+}
+
+/// Exact derivative `d/dg log(delta + 2 * (1 - delta) * sigmoid(2 / (1 - delta) * g))`
+/// matching `V011CirculantSkewT.lean` (`hasDerivAt_skewLogTiltLink`).
+#[inline]
+pub fn d_log_skew_tilt_dg(delta: f64, g: f64) -> f64 {
+    if !delta.is_finite() || !(0.0..1.0).contains(&delta) || g.is_nan() {
+        return f64::NAN;
+    }
+    let one_minus = 1.0 - delta;
+    let z = (2.0 / one_minus) * g;
+    if delta == 0.0 {
+        2.0 * sigmoid(-z)
+    } else {
+        let s = sigmoid(z);
+        let s_neg = sigmoid(-z);
+        let denom = delta + 2.0 * one_minus * s;
+        (4.0 * s * s_neg) / denom
+    }
+}
+
+/// Exact `O(1)` rejection-free sign-flip keep probability
+/// `p_keep(g) = 0.5 * (delta + 2 * (1 - delta) * sigmoid(2 / (1 - delta) * g))`
+/// matching `V011CirculantSkewT.lean` (`skewSignFlipKeepProb`).
+///
+/// Returns `f64::NAN` if `delta` is non-finite or outside `[0, 1)`, or if `g` is non-finite.
+#[inline]
+pub fn skew_sign_flip_keep_prob(delta: f64, g: f64) -> f64 {
+    if !delta.is_finite() || !(0.0..1.0).contains(&delta) || !g.is_finite() {
+        return f64::NAN;
+    }
+    let one_minus = 1.0 - delta;
+    let z = (2.0 / one_minus) * g;
+    let raw = 0.5 * delta + one_minus * sigmoid(z);
+    raw.clamp(0.5 * delta, 1.0 - 0.5 * delta)
+}
+
+/// Compact symmetric 3rd-order cubic skewness tilt for [`StudentTComponent`], matching
+/// `NumenomicsPPL.V011CirculantSkewT` Section 2 (`Numenomics/pudding@9e06b892`, `harlequin#86`).
+///
+/// In the component's whitened coordinates `u = L^{-1} (theta - mu)` (where `L = comp.chol` is
+/// the component's exact Student-`t` scale factor):
+///
+/// * `c_3(u) = (1/6) sum_{i,j,k} T_{ijk} u_i u_j u_k` is stored compactly over unique sorted
+///   triples `0 <= i <= j <= k < d` with exact combinatorial weights (`1/6` for `i == j == k`,
+///   `1/2` for two equal, `1` for all distinct).
+/// * `g(u) = c_3(u) / (1 + gamma * ||u||^2)` (`dampedCubicJet`, strictly odd: `g(-u) = -g(u)`).
+/// * `q(theta) = t_nu(theta; mu, L L^T) * (delta + 2 * (1 - delta) * sigmoid(2 / (1 - delta) * g(u)))`.
+///
+/// Because `u = L^{-1}(theta - mu)` is linear in `theta`, estimating
+/// `T_{ijk} = d^3 log pi(mu + L u) / (du_i du_j du_k) |_{u=0}` using the same `L = comp.chol`
+/// guarantees exact 3rd-order mode-jet matching in `theta`-space regardless of whether `L` came
+/// from [`ChartScale::LaplacePrecision`] (`L = sqrt((nu + d) / nu) * L_lap`, which simultaneously
+/// matches 2nd-order mode curvature) or [`ChartScale::StudentScale`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct SkewCubicTilt {
+    dim: usize,
+    /// Defensive tail floor `delta in [0, 1)` (Lean `δ`, default `0.08`).
+    delta: f64,
+    /// Quadratic radial damping `gamma >= 0` (Lean `γ`, default `0.25`).
+    gamma: f64,
+    /// Pre-weighted symmetric cubic coefficients in lexicographic order over `0 <= i <= j <= k < d`.
+    weighted_coeffs: Vec<f64>,
+    /// Exact Frobenius norm `||T||_F = sqrt(sum_{a,b,c} T_{abc}^2)`.
+    frob_norm: f64,
+}
+
+impl SkewCubicTilt {
+    /// Overflow-checked number of unique sorted triples `0 <= i <= j <= k < dim`:
+    /// `dim * (dim + 1) * (dim + 2) / 6`, returning `None` on `usize` overflow.
+    #[inline]
+    pub const fn checked_num_packed_triples(dim: usize) -> Option<usize> {
+        let Some(d1) = dim.checked_add(1) else {
+            return None;
+        };
+        let Some(d2) = dim.checked_add(2) else {
+            return None;
+        };
+        let (a, b) = if dim % 2 == 0 {
+            (dim / 2, d1)
+        } else {
+            (dim, d1 / 2)
+        };
+        let Some(ab) = a.checked_mul(b) else {
+            return None;
+        };
+        let (p, q) = if ab % 3 == 0 {
+            (ab / 3, d2)
+        } else {
+            (ab, d2 / 3)
+        };
+        p.checked_mul(q)
+    }
+
+    /// Number of unique sorted triples `0 <= i <= j <= k < dim`: `dim * (dim + 1) * (dim + 2) / 6`.
+    ///
+    /// # Panics
+    /// Panics if the count overflows `usize`. Use [`Self::checked_num_packed_triples`] for
+    /// unchecked/untrusted dimensions.
+    #[inline]
+    pub const fn num_packed_triples(dim: usize) -> usize {
+        match Self::checked_num_packed_triples(dim) {
+            Some(n) => n,
+            None => panic!("skew cubic tilt packed triple count overflow"),
+        }
+    }
+
+    /// Construct from raw symmetric tensor entries `T_{ijk}` in lexicographic order over
+    /// `0 <= i <= j <= k < dim`.
+    ///
+    /// # Errors
+    /// [`VNextError::InvalidInput`] on `dim == 0`, dimension overflow, length mismatch, non-finite
+    /// entries, `delta` outside `[0, 1)`, or `gamma < 0` / non-finite.
+    pub fn from_packed_tensor(
+        dim: usize,
+        packed_t_ijk: &[f64],
+        delta: f64,
+        gamma: f64,
+    ) -> Result<Self, VNextError> {
+        if dim == 0 {
+            return Err(VNextError::InvalidInput(
+                "skew cubic tilt requires dim >= 1".into(),
+            ));
+        }
+        let expected = Self::checked_num_packed_triples(dim).ok_or_else(|| {
+            VNextError::InvalidInput(format!("skew cubic tilt dim={dim} overflows triple count"))
+        })?;
+        if packed_t_ijk.len() != expected {
+            return Err(VNextError::InvalidInput(format!(
+                "skew cubic tilt expected {expected} packed triples for dim={dim}, got {}",
+                packed_t_ijk.len()
+            )));
+        }
+        if !delta.is_finite() || !(0.0..1.0).contains(&delta) {
+            return Err(VNextError::InvalidInput(
+                "skew cubic tilt delta must be finite and in [0, 1)".into(),
+            ));
+        }
+        if !gamma.is_finite() || gamma < 0.0 {
+            return Err(VNextError::InvalidInput(
+                "skew cubic tilt gamma must be finite and >= 0".into(),
+            ));
+        }
+        if packed_t_ijk.iter().any(|v| !v.is_finite()) {
+            return Err(VNextError::InvalidInput(
+                "skew cubic tilt tensor entries must be finite".into(),
+            ));
+        }
+        let mut weighted_coeffs = Vec::with_capacity(expected);
+        let mut frob_sq = 0.0_f64;
+        let mut idx = 0_usize;
+        for i in 0..dim {
+            // j == i, k == i: multiplicity 1, weight 1/6
+            let t_iii = packed_t_ijk[idx];
+            idx += 1;
+            weighted_coeffs.push(t_iii / 6.0);
+            frob_sq += t_iii * t_iii;
+            // j == i, k > i: multiplicity 3, weight 1/2
+            for _k in (i + 1)..dim {
+                let t_iik = packed_t_ijk[idx];
+                idx += 1;
+                weighted_coeffs.push(0.5 * t_iik);
+                frob_sq += 3.0 * t_iik * t_iik;
+            }
+            // j > i
+            for j in (i + 1)..dim {
+                // k == j: multiplicity 3, weight 1/2
+                let t_ijj = packed_t_ijk[idx];
+                idx += 1;
+                weighted_coeffs.push(0.5 * t_ijj);
+                frob_sq += 3.0 * t_ijj * t_ijj;
+                // k > j: multiplicity 6, weight 1
+                for _k in (j + 1)..dim {
+                    let t_ijk = packed_t_ijk[idx];
+                    idx += 1;
+                    weighted_coeffs.push(t_ijk);
+                    frob_sq += 6.0 * t_ijk * t_ijk;
+                }
+            }
+        }
+        Ok(Self {
+            dim,
+            delta,
+            gamma,
+            weighted_coeffs,
+            frob_norm: frob_sq.sqrt(),
+        })
+    }
+
+    /// Construct from a full row-major `dim * dim * dim` tensor `full_t[i * d^2 + j * d + k]`,
+    /// symmetrizing across all 6 permutations of `(i, j, k)`.
+    ///
+    /// # Errors
+    /// Propagates [`Self::from_packed_tensor`] errors or length mismatch.
+    pub fn from_full_tensor(
+        dim: usize,
+        full_t: &[f64],
+        delta: f64,
+        gamma: f64,
+    ) -> Result<Self, VNextError> {
+        let Some(d3) = dim.checked_mul(dim).and_then(|d2| d2.checked_mul(dim)) else {
+            return Err(VNextError::InvalidInput(
+                "skew cubic tilt full tensor dim^3 overflow".into(),
+            ));
+        };
+        if dim == 0 || full_t.len() != d3 {
+            return Err(VNextError::InvalidInput(
+                "skew cubic tilt full tensor must have length dim^3 with dim >= 1".into(),
+            ));
+        }
+        let n_packed = Self::checked_num_packed_triples(dim).ok_or_else(|| {
+            VNextError::InvalidInput(format!("skew cubic tilt dim={dim} overflows triple count"))
+        })?;
+        let mut packed = Vec::with_capacity(n_packed);
+        let at = |a: usize, b: usize, c: usize| full_t[(a * dim + b) * dim + c];
+        for i in 0..dim {
+            for j in i..dim {
+                for k in j..dim {
+                    let sym = (at(i, j, k)
+                        + at(i, k, j)
+                        + at(j, i, k)
+                        + at(j, k, i)
+                        + at(k, i, j)
+                        + at(k, j, i))
+                        / 6.0;
+                    packed.push(sym);
+                }
+            }
+        }
+        Self::from_packed_tensor(dim, &packed, delta, gamma)
+    }
+
+    /// Dimension `d`.
+    #[inline]
+    pub const fn dim(&self) -> usize {
+        self.dim
+    }
+
+    /// Defensive tail floor `delta in [0, 1)`.
+    #[inline]
+    pub const fn delta(&self) -> f64 {
+        self.delta
+    }
+
+    /// Quadratic radial damping `gamma >= 0`.
+    #[inline]
+    pub const fn gamma(&self) -> f64 {
+        self.gamma
+    }
+
+    /// Exact Frobenius norm `||T||_F = sqrt(sum_{a,b,c} T_{abc}^2)`.
+    #[inline]
+    pub const fn frob_norm(&self) -> f64 {
+        self.frob_norm
+    }
+
+    /// Recover the symmetric tensor entry `T_{ijk}` for any `0 <= i, j, k < dim`.
+    ///
+    /// # Panics
+    /// Panics if `max(i, j, k) >= self.dim()`.
+    pub fn tensor_entry(&self, i: usize, j: usize, k: usize) -> f64 {
+        let mut triple = [i, j, k];
+        triple.sort_unstable();
+        let [a, b, c] = triple;
+        assert!(
+            c < self.dim,
+            "tensor_entry index ({i}, {j}, {k}) out of bounds for dim {}",
+            self.dim
+        );
+        let d = self.dim;
+        let mut idx = 0_usize;
+        for ii in 0..d {
+            for jj in ii..d {
+                for kk in jj..d {
+                    if ii == a && jj == b && kk == c {
+                        let w = self.weighted_coeffs[idx];
+                        return if a == b && b == c {
+                            6.0 * w
+                        } else if a == b || b == c {
+                            2.0 * w
+                        } else {
+                            w
+                        };
+                    }
+                    idx += 1;
+                }
+            }
+        }
+        0.0
+    }
+
+    /// Evaluate the homogeneous odd cubic form `c_3(u) = (1/6) sum_{i,j,k} T_{ijk} u_i u_j u_k`
+    /// with zero heap allocations.
+    ///
+    /// # Panics
+    /// Panics if `u.len() != self.dim()`.
+    #[inline]
+    pub fn eval_c3(&self, u: &[f64]) -> f64 {
+        let d = self.dim;
+        assert_eq!(
+            u.len(),
+            d,
+            "eval_c3 expected slice length {d}, got {}",
+            u.len()
+        );
+        let mut idx = 0_usize;
+        let mut c3 = 0.0_f64;
+        for i in 0..d {
+            let ui = u[i];
+            let ui2 = ui * ui;
+            // j == i, k == i
+            let w_iii = self.weighted_coeffs[idx];
+            idx += 1;
+            c3 += w_iii * ui2 * ui;
+            // j == i, k > i
+            for k in (i + 1)..d {
+                let w_iik = self.weighted_coeffs[idx];
+                idx += 1;
+                c3 += w_iik * ui2 * u[k];
+            }
+            // j > i
+            for j in (i + 1)..d {
+                let uj = u[j];
+                let ui_uj = ui * uj;
+                // k == j
+                let w_ijj = self.weighted_coeffs[idx];
+                idx += 1;
+                c3 += w_ijj * ui_uj * uj;
+                // k > j
+                for k in (j + 1)..d {
+                    let w_ijk = self.weighted_coeffs[idx];
+                    idx += 1;
+                    c3 += w_ijk * ui_uj * u[k];
+                }
+            }
+        }
+        c3
+    }
+
+    /// Evaluate `c_3(u)` and write `grad_u c_3(u)` into `grad_c3` in a single pass with zero
+    /// heap allocations.
+    ///
+    /// # Panics
+    /// Panics if `u.len() != self.dim()` or `grad_c3.len() != self.dim()`.
+    #[inline]
+    pub fn eval_c3_and_grad(&self, u: &[f64], grad_c3: &mut [f64]) -> f64 {
+        let d = self.dim;
+        assert_eq!(
+            u.len(),
+            d,
+            "eval_c3_and_grad expected u.len() == {d}, got {}",
+            u.len()
+        );
+        assert_eq!(
+            grad_c3.len(),
+            d,
+            "eval_c3_and_grad expected grad_c3.len() == {d}, got {}",
+            grad_c3.len()
+        );
+        grad_c3.fill(0.0);
+        let mut idx = 0_usize;
+        let mut c3 = 0.0_f64;
+        for i in 0..d {
+            let ui = u[i];
+            let ui2 = ui * ui;
+            // j == i, k == i: term = w * u_i^3
+            let w_iii = self.weighted_coeffs[idx];
+            idx += 1;
+            c3 += w_iii * ui2 * ui;
+            grad_c3[i] += 3.0 * w_iii * ui2;
+            // j == i, k > i: term = w * u_i^2 * u_k
+            for k in (i + 1)..d {
+                let uk = u[k];
+                let w_iik = self.weighted_coeffs[idx];
+                idx += 1;
+                c3 += w_iik * ui2 * uk;
+                grad_c3[i] += 2.0 * w_iik * ui * uk;
+                grad_c3[k] += w_iik * ui2;
+            }
+            // j > i
+            for j in (i + 1)..d {
+                let uj = u[j];
+                let ui_uj = ui * uj;
+                // k == j: term = w * u_i * u_j^2
+                let w_ijj = self.weighted_coeffs[idx];
+                idx += 1;
+                c3 += w_ijj * ui_uj * uj;
+                grad_c3[i] += w_ijj * uj * uj;
+                grad_c3[j] += 2.0 * w_ijj * ui_uj;
+                // k > j: term = w * u_i * u_j * u_k
+                for k in (j + 1)..d {
+                    let uk = u[k];
+                    let w_ijk = self.weighted_coeffs[idx];
+                    idx += 1;
+                    c3 += w_ijk * ui_uj * uk;
+                    grad_c3[i] += w_ijk * uj * uk;
+                    grad_c3[j] += w_ijk * ui * uk;
+                    grad_c3[k] += w_ijk * ui_uj;
+                }
+            }
+        }
+        c3
+    }
+
+    /// Evaluate the damped odd cubic jet `g(u) = c_3(u) / (1 + gamma * ||u||^2)`, rescaling by
+    /// `max_i |u_i|` when raw `c_3(u)` or `r2` overflows at extreme radii so `inf / inf = NaN`
+    /// cannot occur.
+    ///
+    /// # Panics
+    /// Panics if `u.len() != self.dim()`.
+    #[inline]
+    pub fn damped_g(&self, u: &[f64], r2: f64) -> f64 {
+        let c3 = self.eval_c3(u);
+        let denom = 1.0 + self.gamma * r2;
+        if c3.is_finite() && denom.is_finite() {
+            return c3 / denom;
+        }
+        self.damped_g_rescaled(u)
+    }
+
+    /// Overflow-safe homogeneous evaluation of `g(u) = c_3(u) / (1 + gamma * ||u||^2)` for
+    /// extreme `||u||` (`u_hat = u / u_max`).
+    fn damped_g_rescaled(&self, u: &[f64]) -> f64 {
+        let u_max = u.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+        if !u_max.is_finite() || u_max == 0.0 {
+            return if u.iter().any(|v| v.is_nan()) {
+                f64::NAN
+            } else {
+                0.0
+            };
+        }
+        let inv_max = 1.0 / u_max;
+        let d = self.dim;
+        let mut u_hat_stack = [0.0_f64; MAX_SKEW_FIT_DIM];
+        let mut u_hat_vec;
+        let u_hat: &mut [f64] = if d <= MAX_SKEW_FIT_DIM {
+            &mut u_hat_stack[..d]
+        } else {
+            u_hat_vec = vec![0.0_f64; d];
+            &mut u_hat_vec
+        };
+        let mut r2_hat = 0.0_f64;
+        for (uh, &ui) in u_hat.iter_mut().zip(u) {
+            let v = ui * inv_max;
+            *uh = v;
+            r2_hat += v * v;
+        }
+        let c3_hat = self.eval_c3(u_hat);
+        if c3_hat == 0.0 {
+            return 0.0;
+        }
+        if self.gamma == 0.0 {
+            let scaled = (c3_hat * u_max) * u_max * u_max;
+            return scaled;
+        }
+        let denom_hat = inv_max * inv_max + self.gamma * r2_hat;
+        (c3_hat / denom_hat) * u_max
+    }
+
+    /// Evaluate `log skewTilt(delta, g(u))` from precomputed `g`.
+    #[inline]
+    pub fn log_tilt_from_g(&self, g: f64) -> f64 {
+        log_skew_tilt(self.delta, g)
+    }
+
+    /// Evaluate `log skewTilt(delta, g(u))` at whitened coordinate `u` with `r2 = ||u||^2`.
+    #[inline]
+    pub fn log_tilt_at_whitened(&self, u: &[f64], r2: f64) -> f64 {
+        log_skew_tilt(self.delta, self.damped_g(u, r2))
+    }
+
+    /// Sign-flip keep probability `p_keep(g)` for exact `O(1)` rejection-free sampling.
+    #[inline]
+    pub fn keep_prob_from_g(&self, g: f64) -> f64 {
+        skew_sign_flip_keep_prob(self.delta, g)
+    }
+
+    /// Evaluate `log skewTilt(delta, g(u))` and write `grad_u log skewTilt(delta, g(u))` into
+    /// `grad_u_out` with zero heap allocations.
+    ///
+    /// Short-circuits to exact zero gradient when `d/dg log_skew_tilt == 0` and uses homogeneous
+    /// rescaling at extreme `||u||` so `0.0 * inf = NaN` cannot occur.
+    ///
+    /// # Panics
+    /// Panics if `u.len() != self.dim()` or `grad_u_out.len() != self.dim()`.
+    #[inline]
+    pub fn log_tilt_and_grad_u(&self, u: &[f64], r2: f64, grad_u_out: &mut [f64]) -> f64 {
+        let c3 = self.eval_c3_and_grad(u, grad_u_out);
+        let denom = 1.0 + self.gamma * r2;
+        if c3.is_finite() && denom.is_finite() && grad_u_out.iter().all(|v| v.is_finite()) {
+            let inv_denom = 1.0 / denom;
+            let g = c3 * inv_denom;
+            let dlog_dg = d_log_skew_tilt_dg(self.delta, g);
+            if dlog_dg == 0.0 {
+                grad_u_out.fill(0.0);
+                return log_skew_tilt(self.delta, g);
+            }
+            let scale = dlog_dg * inv_denom;
+            let damp_coeff = 2.0 * self.gamma * g;
+            for (go, &ui) in grad_u_out.iter_mut().zip(u) {
+                let val = scale * (*go - damp_coeff * ui);
+                *go = if val.is_finite() { val } else { 0.0 };
+            }
+            return log_skew_tilt(self.delta, g);
+        }
+        self.log_tilt_and_grad_u_rescaled(u, grad_u_out)
+    }
+
+    /// Overflow-safe homogeneous evaluation of `(log_tilt, grad_u log_tilt)` for extreme `||u||`.
+    fn log_tilt_and_grad_u_rescaled(&self, u: &[f64], grad_u_out: &mut [f64]) -> f64 {
+        let u_max = u.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+        if !u_max.is_finite() || u_max == 0.0 {
+            grad_u_out.fill(0.0);
+            return if u.iter().any(|v| v.is_nan()) {
+                f64::NAN
+            } else {
+                0.0
+            };
+        }
+        let inv_max = 1.0 / u_max;
+        let d = self.dim;
+        let mut u_hat_stack = [0.0_f64; MAX_SKEW_FIT_DIM];
+        let mut u_hat_vec;
+        let u_hat: &mut [f64] = if d <= MAX_SKEW_FIT_DIM {
+            &mut u_hat_stack[..d]
+        } else {
+            u_hat_vec = vec![0.0_f64; d];
+            &mut u_hat_vec
+        };
+        let mut r2_hat = 0.0_f64;
+        for (uh, &ui) in u_hat.iter_mut().zip(u) {
+            let v = ui * inv_max;
+            *uh = v;
+            r2_hat += v * v;
+        }
+        let c3_hat = self.eval_c3_and_grad(u_hat, grad_u_out);
+        let denom_hat = inv_max * inv_max + self.gamma * r2_hat;
+        let g = if c3_hat == 0.0 {
+            0.0
+        } else if self.gamma == 0.0 {
+            (c3_hat * u_max) * u_max * u_max
+        } else {
+            (c3_hat / denom_hat) * u_max
+        };
+        let dlog_dg = d_log_skew_tilt_dg(self.delta, g);
+        if dlog_dg == 0.0 {
+            grad_u_out.fill(0.0);
+            return log_skew_tilt(self.delta, g);
+        }
+        if self.gamma == 0.0 {
+            let scale = dlog_dg * u_max * u_max;
+            for go in grad_u_out.iter_mut() {
+                *go = if *go == 0.0 { 0.0 } else { *go * scale };
+            }
+        } else {
+            let inv_denom_hat = 1.0 / denom_hat;
+            let g_hat = if c3_hat == 0.0 {
+                0.0
+            } else {
+                c3_hat * inv_denom_hat
+            };
+            let scale = dlog_dg * inv_denom_hat;
+            let damp_coeff = 2.0 * self.gamma * g_hat;
+            for (go, &uh) in grad_u_out.iter_mut().zip(u_hat.iter()) {
+                let damp = if damp_coeff == 0.0 || uh == 0.0 {
+                    0.0
+                } else {
+                    damp_coeff * uh
+                };
+                let diff = *go - damp;
+                *go = if diff == 0.0 { 0.0 } else { scale * diff };
+            }
+        }
+        log_skew_tilt(self.delta, g)
+    }
+}
+
+/// Estimate the whitened 3rd-order cubic tensor `T_{ijk} = d^3 log pi(mu + L u) / (du_i du_j du_k)`
+/// at `u = 0` using exact `O(d^2)` (`2 * d^2 + 1`) gradient finite differences in whitened
+/// coordinates `G(v) = L^T grad_theta log pi(mu + L v)`.
+///
+/// Fails closed (returns `None`) if `dim == 0`, `dim > MAX_SKEW_FIT_DIM`, inputs are invalid,
+/// any target evaluation is non-finite (including budget exhaustion via [`BudgetedTarget`]), or
+/// `||T||_F < MIN_SKEW_FROB_NORM` (negligible skewness).
+pub fn fit_skew_cubic_tilt(
+    target: &dyn Target,
+    center: &[f64],
+    chol: &[f64],
+    eps: f64,
+    delta: f64,
+    gamma: f64,
+) -> Option<SkewCubicTilt> {
+    let d = target.dim();
+    if d == 0
+        || d > MAX_SKEW_FIT_DIM
+        || center.len() != d
+        || chol.len() != d * d
+        || !eps.is_finite()
+        || !(eps > 0.0)
+        || !delta.is_finite()
+        || !(0.0..1.0).contains(&delta)
+        || !gamma.is_finite()
+        || gamma < 0.0
+        || center.iter().chain(chol).any(|v| !v.is_finite())
+    {
+        return None;
+    }
+
+    let mut x_buf = vec![0.0_f64; d];
+    let mut grad_theta = vec![0.0_f64; d];
+    let mut eval_grad_u = |v: &[f64], out_gu: &mut [f64]| -> bool {
+        linalg::mul_lower_into(chol, d, v, &mut x_buf);
+        for (xi, &ci) in x_buf.iter_mut().zip(center) {
+            *xi += ci;
+        }
+        let lp = target.log_density_grad(&x_buf, &mut grad_theta);
+        if !lp.is_finite() || grad_theta.iter().any(|g| !g.is_finite()) {
+            return false;
+        }
+        linalg::mul_lower_t_into(chol, d, &grad_theta, out_gu);
+        out_gu.iter().all(|g| g.is_finite())
+    };
+
+    let mut v = vec![0.0_f64; d];
+    let mut g0 = vec![0.0_f64; d];
+    if !eval_grad_u(&v, &mut g0) {
+        return None;
+    }
+
+    // `raw[(i * d + j) * d + k] = d^2 G_i / (du_j du_k)` (symmetric in `(j, k)`).
+    let mut raw = vec![0.0_f64; d * d * d];
+    let inv_eps2 = 1.0 / (eps * eps);
+    let inv_4eps2 = 0.25 * inv_eps2;
+    let mut gp = vec![0.0_f64; d];
+    let mut gm = vec![0.0_f64; d];
+    let mut gpp = vec![0.0_f64; d];
+    let mut gpm = vec![0.0_f64; d];
+    let mut gmp = vec![0.0_f64; d];
+    let mut gmm = vec![0.0_f64; d];
+
+    for j in 0..d {
+        // j == k: (G(+eps e_j) - 2 * G(0) + G(-eps e_j)) / eps^2
+        v[j] = eps;
+        if !eval_grad_u(&v, &mut gp) {
+            return None;
+        }
+        v[j] = -eps;
+        if !eval_grad_u(&v, &mut gm) {
+            return None;
+        }
+        v[j] = 0.0;
+        for i in 0..d {
+            let val = (gp[i] - 2.0 * g0[i] + gm[i]) * inv_eps2;
+            if !val.is_finite() {
+                return None;
+            }
+            raw[(i * d + j) * d + j] = val;
+        }
+
+        // j < k: (G(+e_j+e_k) - G(+e_j-e_k) - G(-e_j+e_k) + G(-e_j-e_k)) / (4 * eps^2)
+        for k in (j + 1)..d {
+            v[j] = eps;
+            v[k] = eps;
+            if !eval_grad_u(&v, &mut gpp) {
+                return None;
+            }
+            v[k] = -eps;
+            if !eval_grad_u(&v, &mut gpm) {
+                return None;
+            }
+            v[j] = -eps;
+            v[k] = eps;
+            if !eval_grad_u(&v, &mut gmp) {
+                return None;
+            }
+            v[k] = -eps;
+            if !eval_grad_u(&v, &mut gmm) {
+                return None;
+            }
+            v[j] = 0.0;
+            v[k] = 0.0;
+            for i in 0..d {
+                let val = (gpp[i] - gpm[i] - gmp[i] + gmm[i]) * inv_4eps2;
+                if !val.is_finite() {
+                    return None;
+                }
+                raw[(i * d + j) * d + k] = val;
+                raw[(i * d + k) * d + j] = val;
+            }
+        }
+    }
+
+    let tilt = SkewCubicTilt::from_full_tensor(d, &raw, delta, gamma).ok()?;
+    if !tilt.frob_norm().is_finite() || tilt.frob_norm() < MIN_SKEW_FROB_NORM {
+        return None;
+    }
+    Some(tilt)
+}
+
+/// One multivariate Student-`t_nu(center, L L^T)` component, optionally carrying an exact
+/// Wang–Boyer–Genton 3rd-order cubic skewness tilt ([`SkewCubicTilt`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct StudentTComponent {
     /// Center `mu`.
@@ -827,6 +1569,8 @@ pub struct StudentTComponent {
     norm_const: f64,
     /// Optional `O(D)` diagonal fast-path `(scale, inv_scale)` when `chol` is strictly diagonal.
     diag: Option<(Vec<f64>, Vec<f64>)>,
+    /// Optional Wang–Boyer–Genton 3rd-order cubic skewness tilt in whitened coordinates `u`.
+    skew_tilt: Option<SkewCubicTilt>,
 }
 
 impl StudentTComponent {
@@ -875,7 +1619,30 @@ impl StudentTComponent {
             nu,
             norm_const,
             diag,
+            skew_tilt: None,
         })
+    }
+
+    /// Attach an exact Wang–Boyer–Genton 3rd-order cubic skewness tilt [`SkewCubicTilt`].
+    ///
+    /// # Errors
+    /// [`VNextError::InvalidInput`] if `tilt.dim() != self.center.len()`.
+    pub fn with_skew_tilt(mut self, tilt: SkewCubicTilt) -> Result<Self, VNextError> {
+        if tilt.dim() != self.center.len() {
+            return Err(VNextError::InvalidInput(format!(
+                "skew cubic tilt dim {} does not match student-t component dim {}",
+                tilt.dim(),
+                self.center.len()
+            )));
+        }
+        self.skew_tilt = Some(tilt);
+        Ok(self)
+    }
+
+    /// Optional 3rd-order cubic skewness tilt attached to this component.
+    #[inline]
+    pub const fn skew_tilt(&self) -> Option<&SkewCubicTilt> {
+        self.skew_tilt.as_ref()
     }
 
     /// Construct a multivariate Student-`t` component respecting the provenance [`ChartScale`]
@@ -905,10 +1672,12 @@ impl StudentTComponent {
         Self::new(center, scaled, nu)
     }
 
-    /// Log density `log t_nu(x; center, L L^T)`.
+    /// Log density `log q(x)` (`log t_nu(x; center, L L^T)` plus optional [`SkewCubicTilt`]).
     pub fn log_density(&self, x: &[f64]) -> f64 {
         let d = self.center.len();
-        if let Some((_, inv_scale)) = &self.diag {
+        if self.skew_tilt.is_none()
+            && let Some((_, inv_scale)) = &self.diag
+        {
             let r2: f64 = x
                 .iter()
                 .zip(&self.center)
@@ -921,54 +1690,72 @@ impl StudentTComponent {
             return self.norm_const - 0.5 * (self.nu + d as f64) * (r2 / self.nu).ln_1p();
         }
         with_scratch(&SCRATCH_A, d, |u| {
-            for ((ui, &xi), &ci) in u.iter_mut().zip(x).zip(&self.center) {
-                *ui = xi - ci;
-            }
-            linalg::solve_lower(&self.chol, d, u);
-            let r2 = dot(u, u);
-            self.norm_const - 0.5 * (self.nu + d as f64) * (r2 / self.nu).ln_1p()
+            let (lp, _r2) = self.whiten_and_log_density_into(x, u);
+            lp
         })
     }
 
-    /// Compute whitened residual `u_out = L^{-1} (x - center)` and return `(log t_nu(x), r^2)`.
+    /// Compute whitened residual `u_out = L^{-1} (x - center)` and return `(log q(x), r^2)`.
     fn whiten_and_log_density_into(&self, x: &[f64], u_out: &mut [f64]) -> (f64, f64) {
         let d = self.center.len();
-        if let Some((_, inv_scale)) = &self.diag {
-            let mut r2 = 0.0;
+        let r2 = if let Some((_, inv_scale)) = &self.diag {
+            let mut sum = 0.0;
             for (((ui, &xi), &ci), &inv) in u_out.iter_mut().zip(x).zip(&self.center).zip(inv_scale)
             {
                 let v = (xi - ci) * inv;
                 *ui = v;
-                r2 += v * v;
+                sum += v * v;
             }
-            let lp = self.norm_const - 0.5 * (self.nu + d as f64) * (r2 / self.nu).ln_1p();
-            return (lp, r2);
+            sum
+        } else {
+            for ((ui, &xi), &ci) in u_out.iter_mut().zip(x).zip(&self.center) {
+                *ui = xi - ci;
+            }
+            linalg::solve_lower(&self.chol, d, u_out);
+            dot(u_out, u_out)
+        };
+        let mut lp = self.norm_const - 0.5 * (self.nu + d as f64) * (r2 / self.nu).ln_1p();
+        if let Some(tilt) = &self.skew_tilt {
+            lp += tilt.log_tilt_at_whitened(u_out, r2);
         }
-        for ((ui, &xi), &ci) in u_out.iter_mut().zip(x).zip(&self.center) {
-            *ui = xi - ci;
-        }
-        linalg::solve_lower(&self.chol, d, u_out);
-        let r2 = dot(u_out, u_out);
-        let lp = self.norm_const - 0.5 * (self.nu + d as f64) * (r2 / self.nu).ln_1p();
         (lp, r2)
     }
 
     /// Log density and gradient into `grad` with zero heap allocations.
     fn log_density_grad_into(&self, x: &[f64], grad: &mut [f64]) -> f64 {
         let d = self.center.len();
-        let (lp, r2) = self.whiten_and_log_density_into(x, grad);
-        let factor = -(self.nu + d as f64) / (self.nu + r2);
-        if let Some((_, inv_scale)) = &self.diag {
-            for (v, &inv) in grad.iter_mut().zip(inv_scale) {
-                *v *= inv * factor;
-            }
+        if let Some(tilt) = &self.skew_tilt {
+            with_scratch(&SCRATCH_A, d, |u| {
+                let (lp, r2) = self.whiten_and_log_density_into(x, u);
+                let _ = tilt.log_tilt_and_grad_u(u, r2, grad);
+                let factor = -(self.nu + d as f64) / (self.nu + r2);
+                for (gi, &ui) in grad.iter_mut().zip(u.iter()) {
+                    *gi += factor * ui;
+                }
+                if let Some((_, inv_scale)) = &self.diag {
+                    for (v, &inv) in grad.iter_mut().zip(inv_scale) {
+                        *v *= inv;
+                    }
+                } else {
+                    linalg::solve_upper_t(&self.chol, d, grad);
+                }
+                lp
+            })
         } else {
-            linalg::solve_upper_t(&self.chol, d, grad);
-            for v in grad.iter_mut() {
-                *v *= factor;
+            let (lp, r2) = self.whiten_and_log_density_into(x, grad);
+            let factor = -(self.nu + d as f64) / (self.nu + r2);
+            if let Some((_, inv_scale)) = &self.diag {
+                for (v, &inv) in grad.iter_mut().zip(inv_scale) {
+                    *v *= inv * factor;
+                }
+            } else {
+                linalg::solve_upper_t(&self.chol, d, grad);
+                for v in grad.iter_mut() {
+                    *v *= factor;
+                }
             }
+            lp
         }
-        lp
     }
 
     /// Log density and gradient `(log t_nu(x), grad_x log t_nu(x))`.
@@ -978,8 +1765,9 @@ impl StudentTComponent {
         (lp, grad)
     }
 
-    /// Exact draw `x = center + (L z) / sqrt(chi2(nu) / nu)` written into `x_out`, returning
-    /// `log t_nu(x)` directly from `r^2 = ||z||^2 / w` with zero heap allocations and zero
+    /// Exact draw `x = center +/- (L z) / sqrt(chi2(nu) / nu)` written into `x_out`, returning
+    /// `log q(x)` directly from `r^2 = ||z||^2 / w` (plus the exact Wang–Boyer–Genton `O(1)`
+    /// sign-flip step when [`SkewCubicTilt`] is attached) with zero heap allocations and zero
     /// triangular solves.
     pub fn sample_with_log_density_into(&self, rng: &mut Substream, x_out: &mut [f64]) -> f64 {
         let d = self.center.len();
@@ -995,9 +1783,35 @@ impl StudentTComponent {
                 }
             };
             let r2 = dot(z, z) / w;
-            let lp = self.norm_const - 0.5 * (self.nu + d as f64) * (r2 / self.nu).ln_1p();
+            let mut lp = self.norm_const - 0.5 * (self.nu + d as f64) * (r2 / self.nu).ln_1p();
             let inv_sqrt_w = w.sqrt().recip();
-            if let Some((scale, _)) = &self.diag {
+            if let Some(tilt) = &self.skew_tilt {
+                // Convert `z` in-place to whitened `u = z / sqrt(w)`.
+                for zi in z.iter_mut() {
+                    *zi *= inv_sqrt_w;
+                }
+                let mut g = tilt.damped_g(z, r2);
+                let p_keep = tilt.keep_prob_from_g(g);
+                if rng.uniform_f64() >= p_keep {
+                    for ui in z.iter_mut() {
+                        *ui = -*ui;
+                    }
+                    g = -g;
+                }
+                lp += tilt.log_tilt_from_g(g);
+                if let Some((scale, _)) = &self.diag {
+                    for (((xi, &s), &ui), &c) in
+                        x_out.iter_mut().zip(scale).zip(z.iter()).zip(&self.center)
+                    {
+                        *xi = c + s * ui;
+                    }
+                } else {
+                    linalg::mul_lower_into(&self.chol, d, z, x_out);
+                    for (xi, &c) in x_out.iter_mut().zip(&self.center) {
+                        *xi += c;
+                    }
+                }
+            } else if let Some((scale, _)) = &self.diag {
                 for (((xi, &s), &zi), &c) in
                     x_out.iter_mut().zip(scale).zip(z.iter()).zip(&self.center)
                 {
@@ -1121,18 +1935,39 @@ impl StudentTMixture {
                         let resp = diff.exp();
                         if resp > 0.0 {
                             let c = &self.components[j];
-                            let factor = resp * (-(c.nu + d_f) / (c.nu + r2));
+                            let base_factor = -(c.nu + d_f) / (c.nu + r2);
                             let uj = &us[j * d..(j + 1) * d];
-                            if let Some((_, inv_scale)) = &c.diag {
-                                for ((out, &u_val), &inv) in grad.iter_mut().zip(uj).zip(inv_scale)
-                                {
-                                    *out += factor * u_val * inv;
+                            if let Some(tilt) = &c.skew_tilt {
+                                let _ = tilt.log_tilt_and_grad_u(uj, r2, g_tmp);
+                                for (gi, &u_val) in g_tmp.iter_mut().zip(uj) {
+                                    *gi += base_factor * u_val;
+                                }
+                                if let Some((_, inv_scale)) = &c.diag {
+                                    for ((out, &gi), &inv) in
+                                        grad.iter_mut().zip(g_tmp.iter()).zip(inv_scale)
+                                    {
+                                        *out += resp * gi * inv;
+                                    }
+                                } else {
+                                    linalg::solve_upper_t(&c.chol, d, g_tmp);
+                                    for (out, &gi) in grad.iter_mut().zip(g_tmp.iter()) {
+                                        *out += resp * gi;
+                                    }
                                 }
                             } else {
-                                g_tmp.copy_from_slice(uj);
-                                linalg::solve_upper_t(&c.chol, d, g_tmp);
-                                for (out, &gi) in grad.iter_mut().zip(g_tmp.iter()) {
-                                    *out += factor * gi;
+                                let factor = resp * base_factor;
+                                if let Some((_, inv_scale)) = &c.diag {
+                                    for ((out, &u_val), &inv) in
+                                        grad.iter_mut().zip(uj).zip(inv_scale)
+                                    {
+                                        *out += factor * u_val * inv;
+                                    }
+                                } else {
+                                    g_tmp.copy_from_slice(uj);
+                                    linalg::solve_upper_t(&c.chol, d, g_tmp);
+                                    for (out, &gi) in grad.iter_mut().zip(g_tmp.iter()) {
+                                        *out += factor * gi;
+                                    }
                                 }
                             }
                         }
@@ -3400,5 +4235,757 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// 10-point Gauss-Legendre nodes and weights on `[-1, 1]` for high-precision 1D quadrature.
+    const GL10_NODES: [f64; 10] = [
+        -0.973_906_528_517_171_7,
+        -0.865_063_366_688_984_5,
+        -0.679_409_568_299_024_4,
+        -0.433_395_394_129_247_2,
+        -0.148_874_338_981_631_22,
+        0.148_874_338_981_631_22,
+        0.433_395_394_129_247_2,
+        0.679_409_568_299_024_4,
+        0.865_063_366_688_984_5,
+        0.973_906_528_517_171_7,
+    ];
+    const GL10_WEIGHTS: [f64; 10] = [
+        0.066_671_344_308_688_14,
+        0.149_451_349_150_580_6,
+        0.219_086_362_515_982_04,
+        0.269_266_719_309_996_35,
+        0.295_524_224_714_752_87,
+        0.295_524_224_714_752_87,
+        0.269_266_719_309_996_35,
+        0.219_086_362_515_982_04,
+        0.149_451_349_150_580_6,
+        0.066_671_344_308_688_14,
+    ];
+
+    /// Composite 10-point Gauss-Legendre integral of `f(x)` over `(a, b)`.
+    fn quad_gl10(a: f64, b: f64, panels: usize, f: impl Fn(f64) -> f64) -> f64 {
+        let h = (b - a) / (panels as f64);
+        let mut total = 0.0_f64;
+        for p in 0..panels {
+            let lo = a + (p as f64) * h;
+            let mid = lo + 0.5 * h;
+            let half = 0.5 * h;
+            let mut sum = 0.0_f64;
+            for (&xi, &wi) in GL10_NODES.iter().zip(&GL10_WEIGHTS) {
+                sum += wi * f(mid + half * xi);
+            }
+            total += half * sum;
+        }
+        total
+    }
+
+    #[test]
+    fn skew_cubic_tilt_exact_normalization_1d_quadrature_and_4d_mc() {
+        // 1D exact normalization via `x = center + scale * tan(theta)` on `(-pi/2, pi/2)` (< 1e-12).
+        for &(nu, delta, gamma, t000) in &[
+            (1.0_f64, 0.25, 1.0, 6.0), // Lean Cauchy witness (`mvStudentT_skewDensity_cauchy_witness`)
+            (5.0, DEFAULT_SKEW_TILT_DELTA, DEFAULT_SKEW_TILT_GAMMA, -1.8),
+            (3.0, 0.0, 0.25, 2.4),  // pure skew (`delta = 0.0`)
+            (12.0, 0.15, 0.0, 0.9), // undamped cubic (`gamma = 0.0`)
+        ] {
+            let center = 0.7_f64;
+            let scale = 1.3_f64;
+            let tilt = SkewCubicTilt::from_packed_tensor(1, &[t000], delta, gamma).unwrap();
+            let comp = StudentTComponent::new(vec![center], vec![scale], nu)
+                .unwrap()
+                .with_skew_tilt(tilt)
+                .unwrap();
+            let half_pi = std::f64::consts::FRAC_PI_2;
+            let eps_edge = 1e-12;
+            let integral = quad_gl10(-half_pi + eps_edge, half_pi - eps_edge, 64, |theta| {
+                let t = theta.tan();
+                let x = center + scale * t;
+                let sec2 = 1.0 + t * t;
+                comp.log_density(&[x]).exp() * scale * sec2
+            });
+            assert!(
+                (integral - 1.0).abs() < 1e-12,
+                "1D normalization failed for nu={nu}, delta={delta}, gamma={gamma}, t000={t000}: got {integral:.15}"
+            );
+        }
+
+        // 4D exact normalization via MC importance ratio `E_{x ~ t_nu}[q(x) / t_nu(x)] == 1`.
+        let d = 4_usize;
+        let mut chol = vec![0.0_f64; d * d];
+        for i in 0..d {
+            chol[i * d + i] = 0.8 + 0.15 * (i as f64);
+            for j in 0..i {
+                chol[i * d + j] = 0.12 * ((i - j) as f64);
+            }
+        }
+        let center = vec![0.4, -0.6, 0.2, 1.1];
+        let packed: Vec<f64> = (0..SkewCubicTilt::num_packed_triples(d))
+            .map(|k| 0.35 * ((k as f64) * 1.7 - 3.0).sin())
+            .collect();
+        let tilt = SkewCubicTilt::from_packed_tensor(
+            d,
+            &packed,
+            DEFAULT_SKEW_TILT_DELTA,
+            DEFAULT_SKEW_TILT_GAMMA,
+        )
+        .unwrap();
+        let base = StudentTComponent::new(center.clone(), chol.clone(), 5.0).unwrap();
+        let tilted = base.clone().with_skew_tilt(tilt).unwrap();
+
+        let mut rng = Substream::new(2027, PhaseDomain::Pilot, 1, 0);
+        let n_mc = 40_000_usize;
+        let mut sum_ratio = 0.0_f64;
+        let mut x = vec![0.0_f64; d];
+        for _ in 0..n_mc {
+            let lp_base = base.sample_with_log_density_into(&mut rng, &mut x);
+            let lp_tilt = tilted.log_density(&x);
+            sum_ratio += (lp_tilt - lp_base).exp();
+        }
+        let z_hat = sum_ratio / (n_mc as f64);
+        assert!(
+            (z_hat - 1.0).abs() < 1e-2,
+            "4D MC normalization failed: got {z_hat:.5}"
+        );
+    }
+
+    #[test]
+    fn skew_cubic_tilt_sampling_density_parity_moments_and_ks() {
+        // 1D: exact KS test against numerical CDF + empirical mean/skewness parity.
+        let center = -0.35_f64;
+        let scale = 1.4_f64;
+        let nu = 5.0_f64;
+        let tilt1 = SkewCubicTilt::from_packed_tensor(
+            1,
+            &[-2.1],
+            DEFAULT_SKEW_TILT_DELTA,
+            DEFAULT_SKEW_TILT_GAMMA,
+        )
+        .unwrap();
+        let comp1 = StudentTComponent::new(vec![center], vec![scale], nu)
+            .unwrap()
+            .with_skew_tilt(tilt1)
+            .unwrap();
+
+        let mut rng = Substream::new(777, PhaseDomain::Production, 0, 0);
+        let n_draws = 25_000_usize;
+        let mut draws = Vec::with_capacity(n_draws);
+        let mut x = [0.0_f64; 1];
+        for _ in 0..n_draws {
+            let lq_samp = comp1.sample_with_log_density_into(&mut rng, &mut x);
+            let lq_eval = comp1.log_density(&x);
+            assert!(
+                (lq_samp - lq_eval).abs() < 1e-12,
+                "1D sample_with_log_density mismatch: {lq_samp} vs {lq_eval}"
+            );
+            draws.push(x[0]);
+        }
+        let emp_mean = draws.iter().sum::<f64>() / (n_draws as f64);
+        let emp_var = draws.iter().map(|&v| (v - emp_mean).powi(2)).sum::<f64>() / (n_draws as f64);
+        let emp_m3 = draws.iter().map(|&v| (v - emp_mean).powi(3)).sum::<f64>() / (n_draws as f64);
+        let emp_skew = emp_m3 / emp_var.powf(1.5);
+
+        let half_pi = std::f64::consts::FRAC_PI_2;
+        let eps_edge = 1e-11;
+        let exact_mean = quad_gl10(-half_pi + eps_edge, half_pi - eps_edge, 64, |th| {
+            let t = th.tan();
+            let xv = center + scale * t;
+            xv * comp1.log_density(&[xv]).exp() * scale * (1.0 + t * t)
+        });
+        let exact_var = quad_gl10(-half_pi + eps_edge, half_pi - eps_edge, 64, |th| {
+            let t = th.tan();
+            let xv = center + scale * t;
+            (xv - exact_mean).powi(2) * comp1.log_density(&[xv]).exp() * scale * (1.0 + t * t)
+        });
+        let exact_m3 = quad_gl10(-half_pi + eps_edge, half_pi - eps_edge, 64, |th| {
+            let t = th.tan();
+            let xv = center + scale * t;
+            (xv - exact_mean).powi(3) * comp1.log_density(&[xv]).exp() * scale * (1.0 + t * t)
+        });
+        let exact_skew = exact_m3 / exact_var.powf(1.5);
+        assert!(
+            (emp_mean - exact_mean).abs() < 0.04,
+            "1D mean parity failed: emp={emp_mean:.4} vs exact={exact_mean:.4}"
+        );
+        assert!(
+            emp_skew < -0.1 && (emp_skew - exact_skew).abs() < 0.15,
+            "1D skewness parity failed: emp={emp_skew:.4} vs exact={exact_skew:.4}"
+        );
+
+        // Two-sided Kolmogorov-Smirnov statistic vs exact CDF at 40 empirical quantiles.
+        draws.sort_by(f64::total_cmp);
+        let mut ks = 0.0_f64;
+        for q_idx in 1..40 {
+            let frac = (q_idx as f64) / 40.0;
+            let idx = ((frac * (n_draws as f64)) as usize).min(n_draws - 1);
+            let xq = draws[idx];
+            let th_hi = ((xq - center) / scale).atan();
+            let exact_cdf = quad_gl10(-half_pi + eps_edge, th_hi, 32, |th| {
+                let t = th.tan();
+                let xv = center + scale * t;
+                comp1.log_density(&[xv]).exp() * scale * (1.0 + t * t)
+            });
+            let emp_cdf = ((idx + 1) as f64) / (n_draws as f64);
+            ks = ks.max((emp_cdf - exact_cdf).abs());
+        }
+        assert!(
+            ks < 0.015,
+            "1D KS statistic too large: {ks:.5} (n={n_draws})"
+        );
+
+        // 4D dense tilted component + 2-component tilted mixture: exact draw log-density parity
+        // and empirical mean parity against exact importance-weighted expectation under base t_nu.
+        let d = 4_usize;
+        let chol = vec![
+            1.1, 0.0, 0.0, 0.0, //
+            0.3, 0.9, 0.0, 0.0, //
+            -0.2, 0.25, 1.2, 0.0, //
+            0.1, -0.15, 0.2, 0.85,
+        ];
+        let center4 = vec![0.2, -0.5, 0.8, -0.1];
+        let mut packed4 = vec![0.0_f64; SkewCubicTilt::num_packed_triples(d)];
+        packed4[0] = 1.6; // T_{000}
+        packed4[1] = -0.9; // T_{001}
+        packed4[5] = 0.7; // T_{012}
+        packed4[10] = -1.4; // T_{111}
+        let tilt4 = SkewCubicTilt::from_packed_tensor(
+            d,
+            &packed4,
+            DEFAULT_SKEW_TILT_DELTA,
+            DEFAULT_SKEW_TILT_GAMMA,
+        )
+        .unwrap();
+        let base4 = StudentTComponent::new(center4.clone(), chol.clone(), 6.0).unwrap();
+        let comp4 = base4.clone().with_skew_tilt(tilt4).unwrap();
+        let mix4 = StudentTMixture::new(vec![comp4.clone(), base4.clone()], &[0.65, 0.35]).unwrap();
+
+        let mut rng4 = Substream::new(909, PhaseDomain::Production, 1, 0);
+        let mut emp_mean4 = [0.0_f64; 4];
+        let mut x4 = vec![0.0_f64; d];
+        for _ in 0..n_draws {
+            let lq_s = comp4.sample_with_log_density_into(&mut rng4, &mut x4);
+            let lq_e = comp4.log_density(&x4);
+            assert!(
+                (lq_s - lq_e).abs() < 1e-12,
+                "4D sample_with_log_density mismatch: {lq_s} vs {lq_e}"
+            );
+            for j in 0..d {
+                emp_mean4[j] += x4[j] / (n_draws as f64);
+            }
+        }
+        // Mixture parity check for `sample_with_log_density_into` vs `log_density`.
+        for _ in 0..256 {
+            let lq_s = mix4.sample_with_log_density_into(&mut rng4, &mut x4);
+            let lq_e = mix4.log_density(&x4);
+            assert!(
+                (lq_s - lq_e).abs() < 1e-12,
+                "4D tilted mixture sample_with_log_density mismatch: {lq_s} vs {lq_e}"
+            );
+        }
+        // Reference mean via antithetic importance weighting on base4.
+        let mut rng_ref = Substream::new(1001, PhaseDomain::Pilot, 2, 0);
+        let mut ref_mean4 = [0.0_f64; 4];
+        let mut w_sum = 0.0_f64;
+        for _ in 0..n_draws {
+            let lp_b = base4.sample_with_log_density_into(&mut rng_ref, &mut x4);
+            let w_pos = (comp4.log_density(&x4) - lp_b).exp();
+            w_sum += w_pos;
+            for j in 0..d {
+                ref_mean4[j] += w_pos * x4[j];
+            }
+        }
+        for j in 0..d {
+            ref_mean4[j] /= w_sum;
+            assert!(
+                (emp_mean4[j] - ref_mean4[j]).abs() < 0.05,
+                "4D coord {j} mean parity failed: emp={:.4} vs ref={:.4}",
+                emp_mean4[j],
+                ref_mean4[j]
+            );
+        }
+    }
+
+    #[test]
+    fn skew_cubic_tilt_tail_envelope_and_extreme_argument_safety() {
+        let delta = DEFAULT_SKEW_TILT_DELTA;
+        let ln_lo = delta.ln();
+        let ln_hi = (2.0 - delta).ln();
+
+        // Extreme arguments `z = +-1e100` for `log_skew_tilt` and `d_log_skew_tilt_dg`.
+        for &g in &[-1e100_f64, -1e10, -50.0, 0.0, 50.0, 1e10, 1e100] {
+            let lt = log_skew_tilt(delta, g);
+            let dt = d_log_skew_tilt_dg(delta, g);
+            assert!(lt.is_finite(), "log_skew_tilt({delta}, {g}) not finite");
+            assert!(
+                dt.is_finite() && dt >= 0.0,
+                "d_log_skew_tilt_dg({delta}, {g})={dt}"
+            );
+            assert!(
+                lt >= ln_lo - 1e-12 && lt <= ln_hi + 1e-12,
+                "envelope violated at g={g}: lt={lt} not in [{ln_lo}, {ln_hi}]"
+            );
+        }
+        assert_eq!(log_skew_tilt(delta, 0.0), 0.0);
+        assert!((d_log_skew_tilt_dg(delta, 0.0) - 1.0).abs() < 1e-15);
+        assert!((log_skew_tilt(delta, 1e100) - ln_hi).abs() < 1e-12);
+        assert!((log_skew_tilt(delta, -1e100) - ln_lo).abs() < 1e-12);
+
+        // Pure skew (`delta = 0.0`): derivative never divides by 0 at `-1e100`.
+        assert!(log_skew_tilt(0.0, 1e100).is_finite());
+        assert!(log_skew_tilt(0.0, -1e100).is_finite());
+        assert!((d_log_skew_tilt_dg(0.0, -1e100) - 2.0).abs() < 1e-15);
+        assert_eq!(d_log_skew_tilt_dg(0.0, 1e100), 0.0);
+
+        // Strict tail dominance `delta * t_nu(u) <= q(u) <= (2 - delta) * t_nu(u)` at small,
+        // medium, and extreme radii (`||u|| = 1e6`).
+        let d = 3_usize;
+        let chol = vec![
+            1.2, 0.0, 0.0, //
+            0.3, 0.8, 0.0, //
+            -0.2, 0.1, 1.5,
+        ];
+        let center = vec![0.5, -1.0, 0.25];
+        let packed = vec![1.5, -0.7, 0.4, 0.8, -0.5, 0.3, -1.2, 0.6, -0.4, 0.9];
+        let tilt =
+            SkewCubicTilt::from_packed_tensor(d, &packed, delta, DEFAULT_SKEW_TILT_GAMMA).unwrap();
+        let base = StudentTComponent::new(center.clone(), chol.clone(), 4.0).unwrap();
+        let tilted = base.clone().with_skew_tilt(tilt).unwrap();
+
+        let dirs = [
+            [1.0_f64, 0.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [
+                0.577_350_269_189_625_8,
+                -0.577_350_269_189_625_8,
+                0.577_350_269_189_625_8,
+            ],
+            [
+                -0.577_350_269_189_625_8,
+                0.577_350_269_189_625_8,
+                -0.577_350_269_189_625_8,
+            ],
+        ];
+        for &r in &[1e-2_f64, 3.0, 1e3, 1e6] {
+            for dir in &dirs {
+                let u = [r * dir[0], r * dir[1], r * dir[2]];
+                let mut x = vec![0.0; d];
+                linalg::mul_lower_into(&chol, d, &u, &mut x);
+                for (xi, &ci) in x.iter_mut().zip(&center) {
+                    *xi += ci;
+                }
+                let lp_base = base.log_density(&x);
+                let lp_tilt = tilted.log_density(&x);
+                assert!(lp_base.is_finite() && lp_tilt.is_finite());
+                let ratio = (lp_tilt - lp_base).exp();
+                assert!(
+                    ratio >= delta * (1.0 - 1e-12) && ratio <= (2.0 - delta) * (1.0 + 1e-12),
+                    "envelope violated at r={r}: ratio={ratio} not in [{delta}, {}]",
+                    2.0 - delta
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn skew_cubic_tilt_mode_jet_o_s5_and_grad_fd_parity() {
+        let d = 4_usize;
+        let packed: Vec<f64> = (0..SkewCubicTilt::num_packed_triples(d))
+            .map(|k| 0.4 * ((k as f64) * 1.3 + 0.5).cos())
+            .collect();
+        let tilt = SkewCubicTilt::from_packed_tensor(
+            d,
+            &packed,
+            DEFAULT_SKEW_TILT_DELTA,
+            DEFAULT_SKEW_TILT_GAMMA,
+        )
+        .unwrap();
+
+        // 1. Directional 1st/2nd/3rd derivatives at u = 0 and O(s^5) remainder along ray `s * v`.
+        let v = [0.6_f64, -0.4, 0.5, 0.48];
+        let v2 = dot(&v, &v);
+        let c3_v = tilt.eval_c3(&v);
+        assert!(c3_v.abs() > 1e-3);
+        let f_ray = |s: f64| -> f64 {
+            let u = [s * v[0], s * v[1], s * v[2], s * v[3]];
+            tilt.log_tilt_at_whitened(&u, s * s * v2)
+        };
+        assert_eq!(f_ray(0.0), 0.0);
+        let h = 1e-3_f64;
+        let d1 = (f_ray(h) - f_ray(-h)) / (2.0 * h);
+        let d2 = (f_ray(h) - 2.0 * f_ray(0.0) + f_ray(-h)) / (h * h);
+        let d3 = (f_ray(2.0 * h) - 2.0 * f_ray(h) + 2.0 * f_ray(-h) - f_ray(-2.0 * h))
+            / (2.0 * h * h * h);
+        assert!(d1.abs() < 1e-5, "1st deriv at 0 should vanish: {d1}");
+        assert!(d2.abs() < 1e-8, "2nd deriv at 0 should vanish: {d2}");
+        assert!(
+            (d3 - 6.0 * c3_v).abs() < 1e-5,
+            "3rd deriv at 0 mismatch: got {d3}, expected {}",
+            6.0 * c3_v
+        );
+        // Verify exact O(s^5) remainder ratio stays bounded as `s -> 0`.
+        let rem_1 = (f_ray(0.1) - c3_v * 0.1_f64.powi(3)).abs() / 0.1_f64.powi(5);
+        let rem_2 = (f_ray(0.05) - c3_v * 0.05_f64.powi(3)).abs() / 0.05_f64.powi(5);
+        let rem_3 = (f_ray(0.025) - c3_v * 0.025_f64.powi(3)).abs() / 0.025_f64.powi(5);
+        assert!(
+            (rem_2 - rem_3).abs() < 0.05 * rem_3.max(1e-3) && rem_1 < 2.0 * rem_3.max(1e-3),
+            "remainder not O(s^5): rem(0.1)={rem_1}, rem(0.05)={rem_2}, rem(0.025)={rem_3}"
+        );
+
+        // 2. Analytic `grad_log_density` vs central finite differences (< 1e-7) for diagonal,
+        //    dense single-component, and multi-component tilted mixtures.
+        let center = vec![0.3, -0.7, 0.5, -0.2];
+        let diag_chol = vec![
+            1.2, 0.0, 0.0, 0.0, //
+            0.0, 0.8, 0.0, 0.0, //
+            0.0, 0.0, 1.4, 0.0, //
+            0.0, 0.0, 0.0, 0.9,
+        ];
+        let dense_chol = vec![
+            1.2, 0.0, 0.0, 0.0, //
+            0.25, 0.85, 0.0, 0.0, //
+            -0.15, 0.3, 1.1, 0.0, //
+            0.2, -0.1, 0.18, 0.95,
+        ];
+        let c_diag = StudentTComponent::new(center.clone(), diag_chol, 5.0)
+            .unwrap()
+            .with_skew_tilt(tilt.clone())
+            .unwrap();
+        let c_dense = StudentTComponent::new(vec![-0.4, 0.6, -0.3, 0.9], dense_chol, 4.0)
+            .unwrap()
+            .with_skew_tilt(tilt)
+            .unwrap();
+        let mix =
+            StudentTMixture::new(vec![c_diag.clone(), c_dense.clone()], &[0.45, 0.55]).unwrap();
+
+        let eps_fd = 1e-6_f64;
+        for pt in [
+            vec![0.8, -0.2, 1.1, -0.6],
+            vec![-1.3, 1.5, -0.9, 0.4],
+            vec![0.31, -0.69, 0.51, -0.19],
+        ] {
+            for (name, (lp, grad), eval_lp) in [
+                (
+                    "diag",
+                    c_diag.log_density_grad(&pt),
+                    Box::new(|p: &[f64]| c_diag.log_density(p)) as Box<dyn Fn(&[f64]) -> f64>,
+                ),
+                (
+                    "dense",
+                    c_dense.log_density_grad(&pt),
+                    Box::new(|p: &[f64]| c_dense.log_density(p)) as Box<dyn Fn(&[f64]) -> f64>,
+                ),
+                (
+                    "mix",
+                    mix.log_density_grad(&pt),
+                    Box::new(|p: &[f64]| mix.log_density(p)) as Box<dyn Fn(&[f64]) -> f64>,
+                ),
+            ] {
+                assert!((lp - eval_lp(&pt)).abs() < 1e-12);
+                for j in 0..d {
+                    let mut p_plus = pt.clone();
+                    let mut p_minus = pt.clone();
+                    p_plus[j] += eps_fd;
+                    p_minus[j] -= eps_fd;
+                    let fd = (eval_lp(&p_plus) - eval_lp(&p_minus)) / (2.0 * eps_fd);
+                    assert!(
+                        (grad[j] - fd).abs() < 1e-7,
+                        "{name} grad[{j}] mismatch at {pt:?}: analytic={} vs fd={fd}",
+                        grad[j]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fit_skew_cubic_tilt_recovers_analytic_cubic_and_log_gamma_and_respects_budget() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Exact recovery on a 3D analytic cubic polynomial with non-diagonal `L` + exact
+        //    `2 * d^2 + 1` evaluation count.
+        let d = 3_usize;
+        let center = vec![0.5, -0.3, 0.8];
+        let chol = vec![
+            1.2, 0.0, 0.0, //
+            0.35, 0.9, 0.0, //
+            -0.25, 0.2, 1.1,
+        ];
+        let true_packed = vec![1.2, -0.5, 0.4, 0.7, -0.8, 0.6, -1.1, 0.3, -0.2, 0.9];
+        let true_tilt = SkewCubicTilt::from_packed_tensor(
+            d,
+            &true_packed,
+            DEFAULT_SKEW_TILT_DELTA,
+            DEFAULT_SKEW_TILT_GAMMA,
+        )
+        .unwrap();
+        let evals = Arc::new(AtomicUsize::new(0));
+        let evals_c = Arc::clone(&evals);
+        let center_c = center.clone();
+        let chol_c = chol.clone();
+        let true_tilt_c = true_tilt.clone();
+        let poly_target = FnTarget::new(
+            d,
+            move |x: &[f64]| {
+                let mut u: Vec<f64> = x.iter().zip(&center_c).map(|(a, b)| a - b).collect();
+                linalg::solve_lower(&chol_c, d, &mut u);
+                -0.5 * dot(&u, &u) + true_tilt_c.eval_c3(&u)
+            },
+            {
+                let center_g = center.clone();
+                let chol_g = chol.clone();
+                let tilt_g = true_tilt.clone();
+                move |x: &[f64], grad: &mut [f64]| {
+                    evals_c.fetch_add(1, Ordering::Relaxed);
+                    let mut u: Vec<f64> = x.iter().zip(&center_g).map(|(a, b)| a - b).collect();
+                    linalg::solve_lower(&chol_g, d, &mut u);
+                    let mut gc3 = vec![0.0; d];
+                    let c3 = tilt_g.eval_c3_and_grad(&u, &mut gc3);
+                    for j in 0..d {
+                        grad[j] = -u[j] + gc3[j];
+                    }
+                    linalg::solve_upper_t(&chol_g, d, grad);
+                    -0.5 * dot(&u, &u) + c3
+                }
+            },
+        );
+        let fitted = fit_skew_cubic_tilt(
+            &poly_target,
+            &center,
+            &chol,
+            DEFAULT_SKEW_FIT_EPS,
+            DEFAULT_SKEW_TILT_DELTA,
+            DEFAULT_SKEW_TILT_GAMMA,
+        )
+        .expect("must recover analytic cubic tensor");
+        assert_eq!(evals.load(Ordering::Relaxed), 2 * d * d + 1);
+        for i in 0..d {
+            for j in i..d {
+                for k in j..d {
+                    let got = fitted.tensor_entry(i, j, k);
+                    let want = true_tilt.tensor_entry(i, j, k);
+                    assert!(
+                        (got - want).abs() < 1e-6,
+                        "T[{i},{j},{k}] mismatch: got={got}, want={want}"
+                    );
+                }
+            }
+        }
+
+        // 2. Exact recovery on 2D log-Gamma(alpha=1.5) and 1D log-Weibull(k=2.5), plus verify
+        //    simultaneous 2nd + 3rd order mode-jet match under `ChartScale::LaplacePrecision`.
+        let alpha = 1.5_f64;
+        let lg_mode = vec![alpha.ln(); 2];
+        let lg_lap_chol = vec![1.0 / alpha.sqrt(), 0.0, 0.0, 1.0 / alpha.sqrt()];
+        let lg_target = FnTarget::new(
+            2,
+            move |x: &[f64]| x.iter().map(|&xi| alpha * xi - xi.exp()).sum(),
+            move |x: &[f64], g: &mut [f64]| {
+                let mut lp = 0.0;
+                for (gi, &xi) in g.iter_mut().zip(x) {
+                    let ex = xi.exp();
+                    lp += alpha * xi - ex;
+                    *gi = alpha - ex;
+                }
+                lp
+            },
+        );
+        let comp_base = StudentTComponent::from_scale(
+            lg_mode.clone(),
+            lg_lap_chol,
+            5.0,
+            ChartScale::LaplacePrecision,
+        )
+        .unwrap();
+        let lg_tilt = fit_skew_cubic_tilt(
+            &lg_target,
+            &comp_base.center,
+            &comp_base.chol,
+            DEFAULT_SKEW_FIT_EPS,
+            DEFAULT_SKEW_TILT_DELTA,
+            DEFAULT_SKEW_TILT_GAMMA,
+        )
+        .expect("must fit log-Gamma cubic tilt");
+        // Exact analytical T_{iii} = -alpha * L_ii^3 where L_ii = sqrt((5 + 2)/5) / sqrt(alpha).
+        let l_ii = comp_base.chol[0];
+        let want_t = -alpha * l_ii.powi(3);
+        assert!((lg_tilt.tensor_entry(0, 0, 0) - want_t).abs() < 1e-6);
+        assert!((lg_tilt.tensor_entry(1, 1, 1) - want_t).abs() < 1e-6);
+        assert!(lg_tilt.tensor_entry(0, 0, 1).abs() < 1e-6);
+
+        // Verify 2nd + 3rd order mode jet in theta-space matches target log-density!
+        let comp_tilted = comp_base.with_skew_tilt(lg_tilt).unwrap();
+        let h = 1e-3_f64;
+        let diff_at = |s: f64| -> f64 {
+            let x = [lg_mode[0] + s, lg_mode[1] - 0.5 * s];
+            (lg_target.log_density(&x) - lg_target.log_density(&lg_mode))
+                - (comp_tilted.log_density(&x) - comp_tilted.log_density(&lg_mode))
+        };
+        let d2_err = (diff_at(h) - 2.0 * diff_at(0.0) + diff_at(-h)) / (h * h);
+        let d3_err = (diff_at(2.0 * h) - 2.0 * diff_at(h) + 2.0 * diff_at(-h) - diff_at(-2.0 * h))
+            / (2.0 * h * h * h);
+        assert!(
+            d2_err.abs() < 1e-5,
+            "2nd-order mode curvature error: {d2_err}"
+        );
+        assert!(
+            d3_err.abs() < 1e-4,
+            "3rd-order mode skewness error: {d3_err}"
+        );
+
+        // 3. Fail-closed on symmetric Gaussian (`||T||_F == 0`) and on budget exhaustion.
+        let gauss = FnTarget::new(
+            2,
+            |x: &[f64]| -0.5 * dot(x, x),
+            |x: &[f64], g: &mut [f64]| {
+                for (gi, &xi) in g.iter_mut().zip(x) {
+                    *gi = -xi;
+                }
+                -0.5 * dot(x, x)
+            },
+        );
+        assert!(
+            fit_skew_cubic_tilt(
+                &gauss,
+                &[0.0, 0.0],
+                &[1.0, 0.0, 0.0, 1.0],
+                DEFAULT_SKEW_FIT_EPS,
+                DEFAULT_SKEW_TILT_DELTA,
+                DEFAULT_SKEW_TILT_GAMMA,
+            )
+            .is_none(),
+            "symmetric Gaussian must return None"
+        );
+        let tiny_budget = crate::cascade::plan::EvalBudget::new(3);
+        let guarded =
+            crate::cascade::plan::BudgetedTarget::new(&lg_target, &tiny_budget, 3, u64::MAX, None);
+        assert!(
+            fit_skew_cubic_tilt(
+                &guarded,
+                &lg_mode,
+                &[1.0, 0.0, 0.0, 1.0],
+                DEFAULT_SKEW_FIT_EPS,
+                DEFAULT_SKEW_TILT_DELTA,
+                DEFAULT_SKEW_TILT_GAMMA,
+            )
+            .is_none(),
+            "exhausted budget must fail closed"
+        );
+        guarded.flush();
+        assert!(tiny_budget.used() <= 3);
+    }
+
+    #[test]
+    fn skew_cubic_tilt_public_api_hardening_and_extreme_u_1e150_no_nan() {
+        // 1. `skew_sign_flip_keep_prob` returns NaN instead of panicking on invalid inputs.
+        for &(delta, g) in &[
+            (1.5_f64, 0.0),
+            (-0.1, 0.0),
+            (1.0, 0.0),
+            (f64::NAN, 0.0),
+            (f64::INFINITY, 0.0),
+            (0.08, f64::NAN),
+            (0.08, f64::INFINITY),
+            (0.08, f64::NEG_INFINITY),
+        ] {
+            assert!(
+                skew_sign_flip_keep_prob(delta, g).is_nan(),
+                "expected NaN for delta={delta}, g={g}"
+            );
+        }
+        assert!((skew_sign_flip_keep_prob(0.08, 0.0) - 0.5).abs() < 1e-15);
+
+        // 2. Overflow-checked triple count and constructors never wrap/panic on huge `dim`.
+        assert_eq!(SkewCubicTilt::checked_num_packed_triples(usize::MAX), None);
+        assert_eq!(SkewCubicTilt::checked_num_packed_triples(10_000_000), None);
+        assert_eq!(SkewCubicTilt::checked_num_packed_triples(8), Some(120));
+        assert!(SkewCubicTilt::from_packed_tensor(usize::MAX, &[], 0.08, 0.25).is_err());
+        assert!(SkewCubicTilt::from_full_tensor(usize::MAX, &[], 0.08, 0.25).is_err());
+
+        // 3. Extreme `||u|| = 1e150` (`r2` finite, `c_3` overflows) and `||u|| = 1e200` (`r2` and
+        //    `c_3` both overflow): finite `log_tilt` and exact zero gradient (never `0 * inf = NaN`).
+        let d = 3_usize;
+        let packed = vec![1.5, -0.4, 0.3, 0.6, -0.2, 0.5, 1.5, -0.3, 0.2, -0.8];
+        let tilt = SkewCubicTilt::from_packed_tensor(
+            d,
+            &packed,
+            DEFAULT_SKEW_TILT_DELTA,
+            DEFAULT_SKEW_TILT_GAMMA,
+        )
+        .unwrap();
+        let mut grad = vec![f64::NAN; d];
+        for &mag in &[1e150_f64, 1e200_f64] {
+            for sign in [1.0_f64, -1.0_f64] {
+                let u = [sign * mag, -sign * 0.5 * mag, sign * 0.25 * mag];
+                let r2 = dot(&u, &u);
+                if mag >= 1e200 {
+                    assert!(r2.is_infinite());
+                }
+                let lt = tilt.log_tilt_and_grad_u(&u, r2, &mut grad);
+                let want_lt = if sign > 0.0 {
+                    (2.0 - DEFAULT_SKEW_TILT_DELTA).ln()
+                } else {
+                    DEFAULT_SKEW_TILT_DELTA.ln()
+                };
+                assert!(
+                    lt.is_finite() && (lt - want_lt).abs() < 1e-12,
+                    "mag={mag:e}, sign={sign}: expected lt={want_lt}, got {lt}"
+                );
+                assert_eq!(
+                    grad,
+                    vec![0.0; d],
+                    "mag={mag:e}, sign={sign}: expected exact zero grad"
+                );
+                let lt_only = tilt.log_tilt_at_whitened(&u, r2);
+                assert!(lt_only.is_finite() && (lt_only - want_lt).abs() < 1e-12);
+            }
+        }
+
+        // 4. Zero-contour at `||u|| = 1e150` (`c_3(u) == 0` while `grad c_3 != 0`): still finite!
+        let mut zero_packed = vec![0.0_f64; SkewCubicTilt::num_packed_triples(d)];
+        zero_packed[0] = 6.0; // T_{000} = 6 -> u_0^3
+        zero_packed[6] = 6.0; // T_{111} = 6 -> u_1^3
+        let ztilt = SkewCubicTilt::from_packed_tensor(
+            d,
+            &zero_packed,
+            DEFAULT_SKEW_TILT_DELTA,
+            DEFAULT_SKEW_TILT_GAMMA,
+        )
+        .unwrap();
+        let u_zero = [1e150, -1e150, 0.0];
+        let mut g_zero = vec![f64::NAN; d];
+        let lt_z = ztilt.log_tilt_and_grad_u(&u_zero, dot(&u_zero, &u_zero), &mut g_zero);
+        assert_eq!(lt_z, 0.0);
+        // At `u_hat = [1, -1, 0]`, `r2_hat = 2`, `denom_hat = 0.25 * 2 = 0.5`,
+        // `grad_c3(u_hat) = [3, 3, 0]`, so `grad_u = [6, 6, 0]`.
+        assert!((g_zero[0] - 6.0).abs() < 1e-12);
+        assert!((g_zero[1] - 6.0).abs() < 1e-12);
+        assert_eq!(g_zero[2], 0.0);
+
+        // 5. Undamped (`gamma = 0.0`) zero-contour at `u = [1e200, -1e200, 0.0]` where
+        //    `u_max^2` overflows to `+inf`: zero component MUST remain `0.0` (never `0 * inf = NaN`).
+        let ztilt_undamped =
+            SkewCubicTilt::from_packed_tensor(d, &zero_packed, DEFAULT_SKEW_TILT_DELTA, 0.0)
+                .unwrap();
+        let u_undamped = [1e200, -1e200, 0.0];
+        let mut g_undamped = vec![f64::NAN; d];
+        let lt_undamped = ztilt_undamped.log_tilt_and_grad_u(
+            &u_undamped,
+            dot(&u_undamped, &u_undamped),
+            &mut g_undamped,
+        );
+        assert_eq!(lt_undamped, 0.0);
+        assert_eq!(g_undamped[2], 0.0);
+        assert!(
+            !g_undamped.iter().any(|x| x.is_nan()),
+            "undamped zero-contour grad contained NaN: {g_undamped:?}"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "eval_c3 expected slice length")]
+    fn skew_cubic_tilt_eval_c3_panics_on_wrong_length() {
+        let tilt = SkewCubicTilt::from_packed_tensor(2, &[1.0, 0.0, 0.0, 0.0], 0.08, 0.25).unwrap();
+        let _ = tilt.eval_c3(&[1.0]);
     }
 }

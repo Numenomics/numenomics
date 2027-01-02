@@ -12,7 +12,10 @@ use super::scout::{self, DiscoveredBasin, keeps_basin_for_unfold, with_all_copie
 use crate::cascade::heavy_tail_probe::{
     probe_affine_radial_score, probe_affine_radial_score_at_radius,
 };
-use crate::cascade::multichart_tail::{ChartScale, StudentTComponent, StudentTMixture};
+use crate::cascade::multichart_tail::{
+    ChartScale, DEFAULT_SKEW_FIT_EPS, DEFAULT_SKEW_TILT_DELTA, DEFAULT_SKEW_TILT_GAMMA,
+    MAX_SKEW_FIT_DIM, StudentTComponent, StudentTMixture, fit_skew_cubic_tilt,
+};
 use crate::cascade::plan::{BudgetedTarget, Deadline, EvalBudget, LocalBudgetGuard, Stopwatch};
 use crate::par::par_map;
 use crate::sampling::{self, StreamTag};
@@ -35,6 +38,8 @@ pub(super) struct FrozenImhPlan {
     pub(super) pilot_imh_accept: f64,
     pub(super) pilot_max_lw_excess: f64,
     pub(super) pilot_k_hat: f64,
+    /// `true` iff the admitted proposal uses a Wang–Boyer–Genton 3rd-order [`SkewCubicTilt`].
+    pub(super) skew_tilted: bool,
 }
 
 /// Maximum number of surviving basins individually probed by [`probe_affine_radial_score`].
@@ -62,6 +67,402 @@ const FROZEN_IMH_LIGHT_TAIL_MAX_DIM: usize = 16;
 /// High degrees of freedom (`nu = 30.0`, near-Gaussian with safe polynomial tail dominance) used
 /// for clean light-tailed multimodal mixture proposals.
 const FROZEN_IMH_LIGHT_TAIL_NU: f64 = 30.0;
+/// Base degrees of freedom (`nu = 5.0`, matching `harlequin#86`) used for light-tailed skewed
+/// unimodal Skew-`t` Edgeworth proposals with exact 2nd-order mode curvature matching and
+/// polynomial tail dominance over exponential/super-exponential tails.
+const FROZEN_IMH_SKEW_LIGHT_TAIL_NU: f64 = 5.0;
+/// Minimum antipodal log-density asymmetry `|log pi(m + L u) - log pi(m - L u)|` (in nats)
+/// required to attempt Skew-`t` Edgeworth on a unimodal light-tailed target.
+const FROZEN_IMH_SKEW_MIN_ASYM_NATS: f64 = 0.05;
+/// Symmetric pilot thresholds above which the symmetric Student-`t` proposal is already
+/// near-optimal and Skew-`t` Edgeworth skips fitting with zero extra evaluations.
+const FROZEN_IMH_SKEW_NEAR_OPT_ESS: f64 = 0.85;
+const FROZEN_IMH_SKEW_NEAR_OPT_KHAT: f64 = 0.35;
+const FROZEN_IMH_SKEW_NEAR_OPT_ACCEPT: f64 = 0.85;
+/// Minimum relative held-out ESS improvement multiplier required to adopt Skew-`t` Edgeworth
+/// over an already-admitted symmetric Student-`t` proposal (`1.05` = +5%).
+const FROZEN_IMH_SKEW_MIN_ESS_GAIN: f64 = 1.05;
+/// Maximum whitened gradient residual `||L^T (grad_pi - grad_q_skew)|| / ||L^T grad_q_skew||`
+/// admitted for tilted Skew-`t` proposals at mid-field shell `r = 1.0` (`<= 0.37` on skewed
+/// log-Gamma / Skew-Normal; `>= 1.02` on funnel / curved banana traps).
+const FROZEN_IMH_SKEW_MIDFIELD_MAX_RES_R1: f64 = 0.75;
+/// Maximum whitened gradient residual admitted for tilted Skew-`t` proposals at mid-field shell
+/// `r = 1.5` (`<= 0.88` on skewed log-Gamma / Skew-Normal; `>= 4.17` on funnel / banana traps).
+const FROZEN_IMH_SKEW_MIDFIELD_MAX_RES_R15: f64 = 1.25;
+/// Maximum gradient evaluations spent by [`passes_skew_midfield_grad_check`] (`2 * min(d, 4) + 8`).
+const FROZEN_IMH_SKEW_MIDFIELD_MAX_EVALS: usize = 16;
+
+/// Held-out pilot diagnostics for a candidate [`StudentTMixture`] proposal.
+pub(super) struct PilotMetrics {
+    pub(super) rel_ess: f64,
+    pub(super) imh_accept: f64,
+    pub(super) max_lw_excess: f64,
+    pub(super) k_hat: f64,
+    pub(super) admitted: bool,
+    pub(super) all_finite: bool,
+}
+
+/// Compute the exact local inverse-Hessian lower Cholesky factor `L` (`L L^T = (-H)^{-1}`) at
+/// `mode` via fine central gradient differences (`2 * d` grad evals). Used for light-tailed
+/// Skew-`t` Edgeworth proposals where `scout`'s bulk secant Hessian (`H = 0.5 * scale`) is biased
+/// by strong skewness.
+fn exact_mode_laplace_chol(
+    target: &BudgetedTarget<'_>,
+    mode: &[f64],
+    diag_scale: &[f64],
+) -> Option<Vec<f64>> {
+    let d = mode.len();
+    if d == 0 || diag_scale.len() != d {
+        return None;
+    }
+    let mut x = mode.to_vec();
+    let mut gp = vec![0.0_f64; d];
+    let mut gm = vec![0.0_f64; d];
+    let mut neg_h = vec![0.0_f64; d * d];
+    for j in 0..d {
+        let step = (1e-4 * diag_scale[j].abs().max(1e-3)).clamp(1e-7, 1e-2);
+        x[j] = mode[j] + step;
+        let lp_p = target.log_density_grad(&x, &mut gp);
+        if target.exhausted() || !lp_p.is_finite() || gp.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        x[j] = mode[j] - step;
+        let lp_m = target.log_density_grad(&x, &mut gm);
+        x[j] = mode[j];
+        if target.exhausted() || !lp_m.is_finite() || gm.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        let inv_2h = 0.5 / step;
+        for i in 0..d {
+            let col_ij = -(gp[i] - gm[i]) * inv_2h;
+            neg_h[i * d + j] += 0.5 * col_ij;
+            neg_h[j * d + i] += 0.5 * col_ij;
+        }
+    }
+    if neg_h.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    numenomics_ir::linalg::cholesky_f64(&mut neg_h, d).ok()?;
+    let mut cov = crate::linalg::chol_inverse(&neg_h, d);
+    if cov.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    numenomics_ir::linalg::cholesky_f64(&mut cov, d).ok()?;
+    Some(cov)
+}
+
+/// Run a cheap antipodal log-density asymmetry prescreen (`x = center +/- r * L u`, 6 scalar
+/// `log_density` evals: 1 axis direction at `r = 1.5` plus 2 random unit directions at typical-set
+/// radius `r = sqrt(d).max(1.5)`) to filter out symmetric targets before fitting a cubic skewness
+/// tensor.
+fn has_antipodal_asymmetry(
+    target: &BudgetedTarget<'_>,
+    center: &[f64],
+    chol: &[f64],
+    seed: u64,
+    stream_id: u64,
+) -> bool {
+    let d = center.len();
+    let mut asym_rng =
+        sampling::stream(seed, PhaseDomain::Pilot, stream_id, StreamTag::Proposal, 0);
+    let r_rand = (d as f64).sqrt().max(1.5);
+    let mut max_asym = 0.0_f64;
+
+    let check_dir = |unit: &[f64], radius: f64| -> Option<f64> {
+        let dir = crate::linalg::mul_lower(chol, d, unit);
+        let x_pos: Vec<f64> = center
+            .iter()
+            .zip(&dir)
+            .map(|(m, v)| m + radius * v)
+            .collect();
+        let x_neg: Vec<f64> = center
+            .iter()
+            .zip(&dir)
+            .map(|(m, v)| m - radius * v)
+            .collect();
+        let lp_pos = target.log_density(&x_pos);
+        let lp_neg = target.log_density(&x_neg);
+        if target.exhausted() || !lp_pos.is_finite() || !lp_neg.is_finite() {
+            return None;
+        }
+        Some((lp_pos - lp_neg).abs())
+    };
+
+    // 1. Coordinate axis `e_0` at `r = 1.5` (immune to cross-coordinate sign cancellation in i.i.d.
+    //    skewed targets).
+    let mut e0 = vec![0.0_f64; d];
+    e0[0] = 1.0;
+    let Some(a0) = check_dir(&e0, 1.5) else {
+        return false;
+    };
+    max_asym = max_asym.max(a0);
+
+    // 2. Two random unit directions at typical-set radius `sqrt(d).max(1.5)` to catch off-axis /
+    //    cross-term skewness without `d^{-3/2}` radial shrinkage.
+    for _ in 0..2 {
+        let u = sampling::std_normal_vec(&mut asym_rng, d);
+        let nrm = simd::dot(&u, &u).sqrt();
+        if !(nrm.is_finite() && nrm > 0.0) {
+            continue;
+        }
+        let unit: Vec<f64> = u.into_iter().map(|v| v / nrm).collect();
+        let Some(a) = check_dir(&unit, r_rand) else {
+            return false;
+        };
+        max_asym = max_asym.max(a);
+    }
+    !target.exhausted() && max_asym.is_finite() && max_asym >= FROZEN_IMH_SKEW_MIN_ASYM_NATS
+}
+
+/// Check far-field whitened gradient residuals `||L^T (grad_pi - grad_q)|| / ||L^T grad_q||`
+/// across `check_pts` against `grad_ref`.
+fn passes_heavy_tail_grad_residual_gate(
+    probe_guard: &BudgetedTarget<'_>,
+    grad_ref: &StudentTMixture,
+    dom_comp_center: &[f64],
+    dom_comp_chol: &[f64],
+    check_pts: &[(f64, Vec<f64>)],
+    r_far: f64,
+    is_multimodal: bool,
+) -> bool {
+    let d = dom_comp_center.len();
+    let mut inner_residuals: Vec<f64> = Vec::with_capacity(check_pts.len());
+    let mut max_grad_residual = 0.0_f64;
+    let mut valid_pts = 0_usize;
+    let mut grad_pi = vec![0.0_f64; d];
+    for (radius, unit) in check_pts {
+        if probe_guard.exhausted() {
+            return false;
+        }
+        let dir = crate::linalg::mul_lower(dom_comp_chol, d, unit);
+        let x: Vec<f64> = dom_comp_center
+            .iter()
+            .zip(dir)
+            .map(|(m, v)| m + radius * v)
+            .collect();
+        let lp_pi = probe_guard.log_density_grad(&x, &mut grad_pi);
+        if probe_guard.exhausted() {
+            return false;
+        }
+        if !lp_pi.is_finite() || grad_pi.iter().any(|v| !v.is_finite()) {
+            return false;
+        }
+        let (lp_q, grad_q) = grad_ref.log_density_grad(&x);
+        if !lp_q.is_finite() || grad_q.iter().any(|v| !v.is_finite()) {
+            continue;
+        }
+        let diff: Vec<f64> = grad_pi.iter().zip(&grad_q).map(|(a, b)| a - b).collect();
+        let lt_diff = crate::linalg::mul_lower_t(dom_comp_chol, d, &diff);
+        let lt_q = crate::linalg::mul_lower_t(dom_comp_chol, d, &grad_q);
+        let num = simd::dot(&lt_diff, &lt_diff).sqrt();
+        let den = simd::dot(&lt_q, &lt_q).sqrt();
+        if !num.is_finite() || !den.is_finite() || den <= 1e-12 {
+            continue;
+        }
+        valid_pts += 1;
+        let res = num / den;
+        if is_multimodal && *radius <= r_far * 1.01 {
+            inner_residuals.push(res);
+        } else {
+            if res > max_grad_residual {
+                max_grad_residual = res;
+            }
+            if max_grad_residual > FROZEN_IMH_MAX_GRAD_RESIDUAL {
+                return false;
+            }
+        }
+    }
+    if valid_pts < 4 {
+        return false;
+    }
+    if is_multimodal && !inner_residuals.is_empty() {
+        inner_residuals.sort_by(f64::total_cmp);
+        let med = inner_residuals[inner_residuals.len() / 2];
+        if !med.is_finite() || med > FROZEN_IMH_MAX_GRAD_RESIDUAL {
+            return false;
+        }
+    }
+    true
+}
+
+/// Mid-field tilted gradient-residual shape check for unimodal Skew-`t` Edgeworth proposals.
+///
+/// Evaluates `||L^T (grad_pi(x) - grad_q(x))|| / ||L^T grad_q(x)||` at `x = center + r * L u`
+/// along `+/- e_k` (`k < min(d, 4)`) and 4 random unit directions at `r = 1.0` (must be
+/// `<= FROZEN_IMH_SKEW_MIDFIELD_MAX_RES_R1`) plus 4 random unit directions at `r = 1.5` (must be
+/// `<= FROZEN_IMH_SKEW_MIDFIELD_MAX_RES_R15`). Costs at most `16` gradient evaluations, charged
+/// cleanly through `guard`, and rejects curved bananas, funnels, and severely non-elliptical traps
+/// before the Skew-`t` pilot runs.
+fn passes_skew_midfield_grad_check(
+    guard: &BudgetedTarget<'_>,
+    tilted_proposal: &StudentTMixture,
+    seed: u64,
+) -> bool {
+    let comp = &tilted_proposal.components()[0];
+    let d = comp.center.len();
+    let center = &comp.center;
+    let chol = &comp.chol;
+
+    let mut rng = sampling::stream(seed, PhaseDomain::Pilot, 91, StreamTag::Proposal, 0);
+    let mut rand_dirs: Vec<Vec<f64>> = Vec::with_capacity(4);
+    for _ in 0..4 {
+        let u = sampling::std_normal_vec(&mut rng, d);
+        let nrm = simd::dot(&u, &u).sqrt();
+        if nrm.is_finite() && nrm > 1e-12 {
+            rand_dirs.push(u.into_iter().map(|v| v / nrm).collect());
+        }
+    }
+
+    let mut grad_pi = vec![0.0_f64; d];
+    let mut valid_pts = 0_usize;
+    let mut check_point = |unit: &[f64], radius: f64, max_res: f64| -> bool {
+        if guard.exhausted() {
+            return false;
+        }
+        let dir = crate::linalg::mul_lower(chol, d, unit);
+        let x: Vec<f64> = center
+            .iter()
+            .zip(dir)
+            .map(|(m, v)| m + radius * v)
+            .collect();
+        let lp_pi = guard.log_density_grad(&x, &mut grad_pi);
+        if guard.exhausted() || !lp_pi.is_finite() || grad_pi.iter().any(|v| !v.is_finite()) {
+            return false;
+        }
+        let (lp_q, grad_q) = tilted_proposal.log_density_grad(&x);
+        if !lp_q.is_finite() || grad_q.iter().any(|v| !v.is_finite()) {
+            return false;
+        }
+        let diff: Vec<f64> = grad_pi.iter().zip(&grad_q).map(|(a, b)| a - b).collect();
+        let lt_diff = crate::linalg::mul_lower_t(chol, d, &diff);
+        let lt_q = crate::linalg::mul_lower_t(chol, d, &grad_q);
+        let num = simd::dot(&lt_diff, &lt_diff).sqrt();
+        let den = simd::dot(&lt_q, &lt_q).sqrt();
+        if !num.is_finite() || !den.is_finite() {
+            return false;
+        }
+        if den <= 1e-12 {
+            return num <= 1e-6;
+        }
+        valid_pts += 1;
+        (num / den) <= max_res
+    };
+
+    let n_axes = d.min(4);
+    for k in 0..n_axes {
+        let idx = (k * d) / n_axes;
+        let mut e_pos = vec![0.0_f64; d];
+        e_pos[idx] = 1.0;
+        if !check_point(&e_pos, 1.0, FROZEN_IMH_SKEW_MIDFIELD_MAX_RES_R1) {
+            return false;
+        }
+        e_pos[idx] = -1.0;
+        if !check_point(&e_pos, 1.0, FROZEN_IMH_SKEW_MIDFIELD_MAX_RES_R1) {
+            return false;
+        }
+    }
+    for unit in &rand_dirs {
+        if !check_point(unit, 1.0, FROZEN_IMH_SKEW_MIDFIELD_MAX_RES_R1) {
+            return false;
+        }
+        if !check_point(unit, 1.5, FROZEN_IMH_SKEW_MIDFIELD_MAX_RES_R15) {
+            return false;
+        }
+    }
+    valid_pts >= 2
+}
+
+/// Evaluate a frozen candidate proposal on `FROZEN_IMH_PILOT_DRAWS` independent draws from
+/// `pilot_rng` under `pilot_guard`.
+///
+/// `allow_flat_tied_khat` MUST be `false` for all symmetric or unvalidated proposals so constant
+/// tied log-weights (e.g. a symmetric proposal covering only one mode of a mixture) are never
+/// bypassed. It may be `true` ONLY for gradient-validated Skew-`t` Edgeworth proposals whose
+/// `O(u^5)` mode-jet match can cluster top weights tightly enough (`max_w_ratio <= 1.5`,
+/// `rel_ess >= 0.95`, `imh_accept >= 0.90`) to trigger a scale-invariant GPD `k_hat` singularity.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub(super) fn eval_frozen_imh_pilot(
+    proposal: &StudentTMixture,
+    pilot_guard: &BudgetedTarget<'_>,
+    pilot_rng: &mut numenomics_core::rng::Substream,
+    allow_flat_tied_khat: bool,
+) -> Option<PilotMetrics> {
+    let d = proposal.components()[0].center.len();
+    let mut x_buf = vec![0.0_f64; d];
+    let mut lws = Vec::with_capacity(FROZEN_IMH_PILOT_DRAWS);
+    let mut all_finite = true;
+    for _ in 0..FROZEN_IMH_PILOT_DRAWS {
+        let lq = proposal.sample_with_log_density_into(pilot_rng, &mut x_buf);
+        let lp = pilot_guard.log_density(&x_buf);
+        if !lp.is_finite() || !lq.is_finite() {
+            all_finite = false;
+            if pilot_guard.exhausted() {
+                break;
+            }
+            continue;
+        }
+        lws.push(lp - lq);
+    }
+    if pilot_guard.exhausted() || lws.len() < 16 {
+        return None;
+    }
+
+    let lw_max = lws.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let log_mean_w = numenomics_core::special::log_sum_exp(&lws) - (lws.len() as f64).ln();
+    let max_lw_excess = lw_max - log_mean_w;
+    let max_w_ratio = max_lw_excess.exp();
+    let raw_w: Vec<f64> = lws.iter().map(|lw| (lw - lw_max).exp()).collect();
+    let sum_w: f64 = raw_w.iter().sum::<f64>().max(1e-300);
+    let sum_w2: f64 = raw_w.iter().map(|w| w * w).sum::<f64>().max(1e-300);
+    let rel_ess = (sum_w * sum_w / sum_w2) / (lws.len() as f64);
+    let k_hat = if lws.len() >= 25 {
+        numenomics_diag::psis::compute_hz_psis(
+            &lws,
+            numenomics_diag::psis::TiedWeightsPolicy::Undefined,
+        )
+        .k_hat
+        .unwrap_or(f64::INFINITY)
+    } else {
+        0.0
+    };
+
+    let imh_accept = empirical_stationary_imh_accept(&lws);
+    let emp_acc_milli = (imh_accept.clamp(0.0, 1.0) * 1000.0).floor() as u32;
+    let imh_acc_admitted = numenomics_kernels::heavy_tail::imh_admit(
+        emp_acc_milli,
+        1000,
+        FROZEN_IMH_MIN_PILOT_TRIALS,
+        FROZEN_IMH_MIN_ACCEPT_MILLI,
+        u32::from(pilot_guard.exhausted()),
+    ) == 1;
+    // Scoped strictly to gradient-validated Skew-`t` Edgeworth proposals (`allow_flat_tied_khat`):
+    // an `O(u^5)` mode-jet match can cluster the top tail of `lws` within a few hundredths of a
+    // nat (`max_w_ratio <= 1.5`, `rel_ess >= 0.95`, `imh_accept >= 0.90`), triggering scale-invariant
+    // GPD `k_hat` blowup on near-constant weights. Never enabled for symmetric proposals.
+    let flat_near_exact_weights = allow_flat_tied_khat
+        && rel_ess >= 0.95
+        && imh_accept >= 0.90
+        && max_w_ratio.is_finite()
+        && max_w_ratio <= 1.5;
+    let k_hat_ok = lws.len() < 25
+        || flat_near_exact_weights
+        || (k_hat.is_finite() && k_hat <= FROZEN_IMH_MAX_PILOT_KHAT);
+    let admitted = all_finite
+        && imh_acc_admitted
+        && rel_ess >= FROZEN_IMH_MIN_REL_ESS
+        && max_w_ratio.is_finite()
+        && max_w_ratio <= FROZEN_IMH_MAX_PILOT_W_RATIO
+        && k_hat_ok;
+
+    Some(PilotMetrics {
+        rel_ess,
+        imh_accept,
+        max_lw_excess,
+        k_hat,
+        admitted,
+        all_finite,
+    })
+}
 
 /// Deterministic `O(n log n)` empirical stationary IMH acceptance rate from held-out
 /// unnormalized log-weights `lws`:
@@ -164,6 +565,7 @@ pub(super) fn try_admit_frozen_student_imh(
     let mut probed_nu_hats = Vec::with_capacity(n_probe);
     let mut probed_nu_cons = Vec::with_capacity(n_probe);
     let mut light_tail_multimodal = false;
+    let mut light_tail_unimodal_skew = false;
     for (j, b) in valid.iter().take(n_probe).enumerate() {
         let (chol_j, scale_j) = chol_for(b);
         let mut probe_rng =
@@ -285,6 +687,32 @@ pub(super) fn try_admit_frozen_student_imh(
                 light_tail_multimodal = true;
                 break;
             }
+            // Conservative unimodal light-tailed Skew-`t` Edgeworth candidate (`1 <= d <= 8`):
+            // require a certified Laplace factor, adequate remaining warmup budget, and an
+            // immediate 6-eval antipodal asymmetry prescreen so symmetric light-tailed targets
+            // (e.g. hyperbolic, high-nu t) decline in 6 scalar evals without fitting a cubic tensor.
+            let skew_eval_need = (2 * d * d
+                + 1
+                + FROZEN_IMH_SKEW_MIDFIELD_MAX_EVALS
+                + 2 * FROZEN_IMH_PILOT_DRAWS
+                + 256) as u64;
+            if j == 0
+                && valid.len() == 1
+                && !has_symmetric_orbit
+                && d <= MAX_SKEW_FIT_DIM
+                && !probe.is_heavy_tailed
+                && !probe.rejected_by_product_t_guard
+                && valid[0].local_chol.is_some()
+                && (warm_stop == u64::MAX
+                    || warm_stop.saturating_sub(budget.used()) >= skew_eval_need)
+                && has_antipodal_asymmetry(&probe_guard, &b.mode, &chol_j, seed, 93)
+            {
+                light_tail_unimodal_skew = true;
+                break;
+            }
+            if probe_guard.exhausted() {
+                return None;
+            }
             return None;
         }
         probed_nu_hats.push(probe.nu_hat.unwrap_or(3.0));
@@ -292,6 +720,13 @@ pub(super) fn try_admit_frozen_student_imh(
     }
     let (nu_hat, min_nu_cons, mut valid_with_nu) = if light_tail_multimodal {
         let nu = FROZEN_IMH_LIGHT_TAIL_NU;
+        let pairs: Vec<(DiscoveredBasin, f64)> = valid.into_iter().map(|b| (b, nu)).collect();
+        (nu, nu, pairs)
+    } else if light_tail_unimodal_skew {
+        // Scale light-tail Skew-`t` degrees of freedom gently with dimension (`d=1 -> 5.0`,
+        // `d=4 -> 9.5`, `d=8 -> 15.0`) so `chi^2(nu)/nu` radial fluctuations stay matched to
+        // the `d`-dimensional typical set while preserving polynomial tail dominance.
+        let nu = (FROZEN_IMH_SKEW_LIGHT_TAIL_NU + 1.5 * ((d - 1) as f64)).min(15.0);
         let pairs: Vec<(DiscoveredBasin, f64)> = valid.into_iter().map(|b| (b, nu)).collect();
         (nu, nu, pairs)
     } else {
@@ -349,6 +784,9 @@ pub(super) fn try_admit_frozen_student_imh(
     if light_tail_multimodal && valid_with_nu.len() < 2 {
         return None;
     }
+    if light_tail_unimodal_skew && valid_with_nu.len() != 1 {
+        return None;
+    }
 
     // 2. Build the frozen Student-t mixture proposal (plus small defensive component if multimodal).
     // If a basin lacked a certified Laplace factor during scout (e.g. d > 32 or multimodal with an
@@ -358,7 +796,15 @@ pub(super) fn try_admit_frozen_student_imh(
     let mut mode_laplace_masses: Vec<Option<f64>> = Vec::with_capacity(valid_with_nu.len());
     let mut mode_raw_elbos: Vec<f64> = Vec::with_capacity(valid_with_nu.len());
     for (b, nu_j) in &valid_with_nu {
-        let (l, scale) = if b.local_chol.is_some() {
+        let (l, scale) = if light_tail_unimodal_skew {
+            if let Some(exact_l) = exact_mode_laplace_chol(&probe_guard, &b.mode, &b.diag_scale) {
+                (exact_l, ChartScale::LaplacePrecision)
+            } else if probe_guard.exhausted() {
+                return None;
+            } else {
+                chol_for(b)
+            }
+        } else if b.local_chol.is_some() {
             chol_for(b)
         } else if d <= 96 && !probe_guard.exhausted() {
             let (_lap_mass, lap_chol, _) =
@@ -475,6 +921,11 @@ pub(super) fn try_admit_frozen_student_imh(
     //     directions and coordinate axes at `r_far`, plus 2 random directions at `4.0 * r_far`
     //     and 2 random directions at `16.0 * r_far`. Rejects low-D rotated product-t, Hadamard
     //     product-t, mixed-tail, and contaminated far-tail traps before the pilot ever runs.
+    //     For unimodal heavy-tailed skewed targets (`d <= 8`) where the symmetric gradient gate
+    //     fails only because of non-zero cubic skewness along zero-contours of `c_3(u)`, retry
+    //     once with a fitted `SkewCubicTilt` after verifying antipodal asymmetry.
+    let mut prefitted_skew_proposal: Option<StudentTMixture> = None;
+    let mut sym_passed_grad_gate = true;
     if !forced {
         let grad_ref = grad_check_proposal.as_ref().unwrap_or(&proposal);
         let r_far = 3.0 * (d as f64).sqrt().max(2.0);
@@ -504,78 +955,79 @@ pub(super) fn try_admit_frozen_student_imh(
             check_pts.push((r_far, e));
         }
 
-        if light_tail_multimodal {
-            // 1. Per-basin whitened Gaussian gradient check: in each basin's own whitened chart
-            // `x = m + L z`, an exact Gaussian mode satisfies `L^T grad log pi(x) = -z`, so
-            // `||L^T grad log pi(x) + z|| / ||z|| <= 0.25`. Check shells `{1, 2, 3} * sqrt(d)`
-            // along 6 random directions per basin (skipping points where another basin has higher
-            // proposal density), rejecting banana, wide-core, or non-Gaussian secondary basins.
-            let sqrt_d = (d as f64).sqrt();
-            let mut shape_dirs: Vec<Vec<f64>> = Vec::with_capacity(6);
-            for _ in 0..6 {
-                let mut u = sampling::std_normal_vec(&mut grad_rng, d);
-                let nrm = simd::dot(&u, &u).sqrt();
-                if nrm > 1e-12 {
-                    for v in &mut u {
-                        *v /= nrm;
-                    }
-                    shape_dirs.push(u);
-                }
-            }
-            let mut grad_pi = vec![0.0_f64; d];
-            let mode_comps_ref = grad_ref.components();
-            for (b_idx, (center, chol)) in basin_geom.iter().enumerate() {
-                let mut basin_checked = 0_usize;
-                for &shell_mult in &[1.0_f64, 2.0, 3.0] {
-                    let r_shell = shell_mult * sqrt_d;
-                    for unit in &shape_dirs {
-                        if probe_guard.exhausted() {
-                            return None;
+        if light_tail_multimodal || light_tail_unimodal_skew {
+            if light_tail_multimodal {
+                // 1. Per-basin whitened Gaussian gradient check: in each basin's own whitened chart
+                // `x = m + L z`, an exact Gaussian mode satisfies `L^T grad log pi(x) = -z`, so
+                // `||L^T grad log pi(x) + z|| / ||z|| <= 0.25`. Check shells `{1, 2, 3} * sqrt(d)`
+                // along 6 random directions per basin (skipping points where another basin has higher
+                // proposal density), rejecting banana, wide-core, or non-Gaussian secondary basins.
+                let sqrt_d = (d as f64).sqrt();
+                let mut shape_dirs: Vec<Vec<f64>> = Vec::with_capacity(6);
+                for _ in 0..6 {
+                    let mut u = sampling::std_normal_vec(&mut grad_rng, d);
+                    let nrm = simd::dot(&u, &u).sqrt();
+                    if nrm > 1e-12 {
+                        for v in &mut u {
+                            *v /= nrm;
                         }
-                        let dir = crate::linalg::mul_lower(chol, d, unit);
-                        let x: Vec<f64> = center
-                            .iter()
-                            .zip(dir)
-                            .map(|(m, v)| m + r_shell * v)
-                            .collect();
-                        // Skip points owned by another basin (where mixture overlap bends grad).
-                        if b_idx < mode_comps_ref.len() {
-                            let self_lp = mode_comps_ref[b_idx].log_density(&x);
-                            let owned_by_other = mode_comps_ref
-                                .iter()
-                                .enumerate()
-                                .any(|(k, c)| k != b_idx && c.log_density(&x) + 3.0 > self_lp);
-                            if owned_by_other {
-                                continue;
+                        shape_dirs.push(u);
+                    }
+                }
+                let mut grad_pi = vec![0.0_f64; d];
+                let mode_comps_ref = grad_ref.components();
+                for (b_idx, (center, chol)) in basin_geom.iter().enumerate() {
+                    let mut basin_checked = 0_usize;
+                    for &shell_mult in &[1.0_f64, 2.0, 3.0] {
+                        let r_shell = shell_mult * sqrt_d;
+                        for unit in &shape_dirs {
+                            if probe_guard.exhausted() {
+                                return None;
                             }
+                            let dir = crate::linalg::mul_lower(chol, d, unit);
+                            let x: Vec<f64> = center
+                                .iter()
+                                .zip(dir)
+                                .map(|(m, v)| m + r_shell * v)
+                                .collect();
+                            // Skip points owned by another basin (where mixture overlap bends grad).
+                            if b_idx < mode_comps_ref.len() {
+                                let self_lp = mode_comps_ref[b_idx].log_density(&x);
+                                let owned_by_other = mode_comps_ref
+                                    .iter()
+                                    .enumerate()
+                                    .any(|(k, c)| k != b_idx && c.log_density(&x) + 3.0 > self_lp);
+                                if owned_by_other {
+                                    continue;
+                                }
+                            }
+                            let lp_pi = probe_guard.log_density_grad(&x, &mut grad_pi);
+                            if probe_guard.exhausted() {
+                                return None;
+                            }
+                            if !lp_pi.is_finite() || grad_pi.iter().any(|v| !v.is_finite()) {
+                                return None;
+                            }
+                            let lt_g = crate::linalg::mul_lower_t(chol, d, &grad_pi);
+                            let mut res_sq = 0.0_f64;
+                            for j in 0..d {
+                                let diff = lt_g[j] + r_shell * unit[j];
+                                res_sq += diff * diff;
+                            }
+                            if !res_sq.is_finite() || (res_sq.sqrt() / r_shell) > 0.25 {
+                                return None;
+                            }
+                            basin_checked += 1;
                         }
-                        let lp_pi = probe_guard.log_density_grad(&x, &mut grad_pi);
-                        if probe_guard.exhausted() {
-                            return None;
-                        }
-                        if !lp_pi.is_finite() || grad_pi.iter().any(|v| !v.is_finite()) {
-                            return None;
-                        }
-                        let lt_g = crate::linalg::mul_lower_t(chol, d, &grad_pi);
-                        let mut res_sq = 0.0_f64;
-                        for j in 0..d {
-                            let diff = lt_g[j] + r_shell * unit[j];
-                            res_sq += diff * diff;
-                        }
-                        if !res_sq.is_finite() || (res_sq.sqrt() / r_shell) > 0.25 {
-                            return None;
-                        }
-                        basin_checked += 1;
                     }
-                }
-                if basin_checked == 0 {
-                    return None;
+                    if basin_checked == 0 {
+                        return None;
+                    }
                 }
             }
 
-            // 2. Far-shell tail-dominance check on every basin: for high-`nu` (`nu = 30`) modes +
-            // 5% defensive `nu = 3` component, the polynomial proposal strictly dominates faster-
-            // than-polynomial targets in the far field (`lp_pi - lp_q <= mode_lw + 2.0`).
+            // 2. Far-shell tail-dominance check on every basin: polynomial Student-t tails strictly
+            // dominate faster-than-polynomial targets in the far field (`lp_pi - lp_q <= mode_lw + 2.0`).
             let mode_lw = valid_with_nu
                 .iter()
                 .map(|(b, _)| b.mode_lp - proposal.log_density(&b.mode))
@@ -609,65 +1061,59 @@ pub(super) fn try_admit_frozen_student_imh(
             }
         } else {
             let is_multimodal = grad_check_proposal.is_some();
-            let mut inner_residuals: Vec<f64> = Vec::with_capacity(check_pts.len());
-            let mut max_grad_residual = 0.0_f64;
-            let mut valid_pts = 0_usize;
-            let mut grad_pi = vec![0.0_f64; d];
-            for (radius, unit) in &check_pts {
+            if !passes_heavy_tail_grad_residual_gate(
+                &probe_guard,
+                grad_ref,
+                dom_comp_center,
+                dom_comp_chol,
+                &check_pts,
+                r_far,
+                is_multimodal,
+            ) {
+                sym_passed_grad_gate = false;
+                let skew_rescue_need = (2 * d * d + 1 + 2 * FROZEN_IMH_PILOT_DRAWS + 256) as u64;
+                let can_try_skew_grad_rescue = !is_multimodal
+                    && d <= MAX_SKEW_FIT_DIM
+                    && proposal.components().len() == 1
+                    && !probe_guard.exhausted()
+                    && (warm_stop == u64::MAX
+                        || warm_stop.saturating_sub(budget.used()) >= skew_rescue_need)
+                    && has_antipodal_asymmetry(
+                        &probe_guard,
+                        dom_comp_center,
+                        dom_comp_chol,
+                        seed,
+                        92,
+                    );
+                if !can_try_skew_grad_rescue {
+                    return None;
+                }
+                let base_comp = &proposal.components()[0];
+                let tilt = fit_skew_cubic_tilt(
+                    &probe_guard,
+                    &base_comp.center,
+                    &base_comp.chol,
+                    DEFAULT_SKEW_FIT_EPS,
+                    DEFAULT_SKEW_TILT_DELTA,
+                    DEFAULT_SKEW_TILT_GAMMA,
+                )?;
                 if probe_guard.exhausted() {
                     return None;
                 }
-                let dir = crate::linalg::mul_lower(dom_comp_chol, d, unit);
-                let x: Vec<f64> = dom_comp_center
-                    .iter()
-                    .zip(dir)
-                    .map(|(m, v)| m + radius * v)
-                    .collect();
-                let lp_pi = probe_guard.log_density_grad(&x, &mut grad_pi);
-                if probe_guard.exhausted() {
+                let tilted_comp = base_comp.clone().with_skew_tilt(tilt).ok()?;
+                let tilted_proposal = StudentTMixture::new(vec![tilted_comp], &[1.0]).ok()?;
+                if !passes_heavy_tail_grad_residual_gate(
+                    &probe_guard,
+                    &tilted_proposal,
+                    dom_comp_center,
+                    dom_comp_chol,
+                    &check_pts,
+                    r_far,
+                    false,
+                ) {
                     return None;
                 }
-                if !lp_pi.is_finite() || grad_pi.iter().any(|v| !v.is_finite()) {
-                    return None;
-                }
-                let (lp_q, grad_q) = grad_ref.log_density_grad(&x);
-                if !lp_q.is_finite() || grad_q.iter().any(|v| !v.is_finite()) {
-                    continue;
-                }
-                let diff: Vec<f64> = grad_pi.iter().zip(&grad_q).map(|(a, b)| a - b).collect();
-                let lt_diff = crate::linalg::mul_lower_t(dom_comp_chol, d, &diff);
-                let lt_q = crate::linalg::mul_lower_t(dom_comp_chol, d, &grad_q);
-                let num = simd::dot(&lt_diff, &lt_diff).sqrt();
-                let den = simd::dot(&lt_q, &lt_q).sqrt();
-                if !num.is_finite() || !den.is_finite() || den <= 1e-12 {
-                    continue;
-                }
-                valid_pts += 1;
-                let res = num / den;
-                if is_multimodal && *radius <= r_far * 1.01 {
-                    // On multimodal mixtures, individual inner-shell points can land near an
-                    // inter-mode saddle where `||grad_q|| ~ 0`; gate the inner shell by its median
-                    // residual while keeping the strict max gate on the true far shells (`4*r_far`,
-                    // `16*r_far`).
-                    inner_residuals.push(res);
-                } else {
-                    if res > max_grad_residual {
-                        max_grad_residual = res;
-                    }
-                    if max_grad_residual > FROZEN_IMH_MAX_GRAD_RESIDUAL {
-                        return None;
-                    }
-                }
-            }
-            if valid_pts < 4 {
-                return None;
-            }
-            if is_multimodal && !inner_residuals.is_empty() {
-                inner_residuals.sort_by(f64::total_cmp);
-                let med = inner_residuals[inner_residuals.len() / 2];
-                if !med.is_finite() || med > FROZEN_IMH_MAX_GRAD_RESIDUAL {
-                    return None;
-                }
+                prefitted_skew_proposal = Some(tilted_proposal);
             }
         }
     }
@@ -684,65 +1130,140 @@ pub(super) fn try_admit_frozen_student_imh(
     }
     let pilot_guard = BudgetedTarget::new(target, budget, warm_stop, u64::MAX, warm_deadline);
     let mut pilot_rng = sampling::stream(seed, PhaseDomain::Pilot, 98, StreamTag::Proposal, 0);
-    let mut lws = Vec::with_capacity(FROZEN_IMH_PILOT_DRAWS);
-    let mut all_finite = true;
-    for _ in 0..FROZEN_IMH_PILOT_DRAWS {
-        let (x, lq) = proposal.sample_with_log_density(&mut pilot_rng);
-        let lp = pilot_guard.log_density(&x);
-        if !lp.is_finite() || !lq.is_finite() {
-            all_finite = false;
-            if pilot_guard.exhausted() {
-                break;
-            }
-            continue;
+    // Symmetric proposals NEVER use the flat-weight `k_hat` bypass so missed-mode constant-offset
+    // mixtures (`lws == ln c` -> tied PSIS `k_hat = +inf`) are always rejected.
+    let sym_pilot = eval_frozen_imh_pilot(&proposal, &pilot_guard, &mut pilot_rng, false)?;
+    pilot_guard.flush();
+
+    // Fast path: when symmetric Student-`t` passed the gradient gate and is already near-optimal,
+    // skip Skew-`t` Edgeworth with zero extra target evaluations.
+    let sym_near_optimal = sym_passed_grad_gate
+        && sym_pilot.admitted
+        && sym_pilot.rel_ess >= FROZEN_IMH_SKEW_NEAR_OPT_ESS
+        && sym_pilot.k_hat <= FROZEN_IMH_SKEW_NEAR_OPT_KHAT
+        && sym_pilot.imh_accept >= FROZEN_IMH_SKEW_NEAR_OPT_ACCEPT;
+    if sym_near_optimal {
+        if light_tail_unimodal_skew {
+            return None;
         }
-        lws.push(lp - lq);
-    }
-    if pilot_guard.exhausted() || lws.len() < 16 {
-        return None;
-    }
-    if !forced && !all_finite {
-        return None;
+        return Some(FrozenImhPlan {
+            proposal,
+            rescue_chols,
+            rescue_weights,
+            fallback_center,
+            nu_hat,
+            nu_cons: min_nu_cons,
+            pilot_rel_ess: sym_pilot.rel_ess,
+            pilot_imh_accept: sym_pilot.imh_accept,
+            pilot_max_lw_excess: sym_pilot.max_lw_excess,
+            pilot_k_hat: sym_pilot.k_hat,
+            skew_tilted: false,
+        });
     }
 
-    let lw_max = lws.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let log_mean_w = numenomics_core::special::log_sum_exp(&lws) - (lws.len() as f64).ln();
-    let pilot_max_lw_excess = lw_max - log_mean_w;
-    let pilot_max_w_ratio = pilot_max_lw_excess.exp();
-    let raw_w: Vec<f64> = lws.iter().map(|lw| (lw - lw_max).exp()).collect();
-    let sum_w: f64 = raw_w.iter().sum::<f64>().max(1e-300);
-    let sum_w2: f64 = raw_w.iter().map(|w| w * w).sum::<f64>().max(1e-300);
-    let pilot_rel_ess = (sum_w * sum_w / sum_w2) / (lws.len() as f64);
-    let pilot_k_hat = if lws.len() >= 25 {
-        numenomics_diag::psis::compute_hz_psis(
-            &lws,
-            numenomics_diag::psis::TiedWeightsPolicy::Undefined,
-        )
-        .k_hat
-        .unwrap_or(f64::INFINITY)
+    // 3b. Self-gated Wang–Boyer–Genton 3rd-order Skew-`t` Edgeworth upgrade (`1 <= d <= 8`,
+    //     unimodal single component, symmetric pilot NOT already near-optimal). Fit the whitened
+    //     cubic tensor under the warmup budget guard (reusing any tilt already fitted in Step 2b),
+    //     validate the tilted proposal with a mid-field gradient-residual check when not already
+    //     gradient-validated in Step 2b, and evaluate on a strictly held-out fresh pilot split
+    //     (independent substream 99). Adopt ONLY if it passes all admission gates and improves
+    //     held-out `rel_ess` meaningfully (or rescues a declined heavy-tail pilot).
+    let already_grad_validated = prefitted_skew_proposal.is_some();
+    let fit_cost = if already_grad_validated {
+        0
     } else {
-        0.0
+        2 * d * d + 1 + FROZEN_IMH_SKEW_MIDFIELD_MAX_EVALS
     };
+    let skew_eval_need = (fit_cost + FROZEN_IMH_PILOT_DRAWS + 128) as u64;
+    let skew_eligible = d <= MAX_SKEW_FIT_DIM
+        && proposal.components().len() == 1
+        && !light_tail_multimodal
+        && (forced
+            || warm_stop == u64::MAX
+            || warm_stop.saturating_sub(budget.used()) >= skew_eval_need);
+    if skew_eligible {
+        let maybe_tilted_proposal = if let Some(p) = prefitted_skew_proposal {
+            Some(p)
+        } else {
+            let skew_fit_guard =
+                BudgetedTarget::new(target, budget, warm_stop, u64::MAX, warm_deadline);
+            let base_comp = &proposal.components()[0];
+            let maybe_tilt = fit_skew_cubic_tilt(
+                &skew_fit_guard,
+                &base_comp.center,
+                &base_comp.chol,
+                DEFAULT_SKEW_FIT_EPS,
+                DEFAULT_SKEW_TILT_DELTA,
+                DEFAULT_SKEW_TILT_GAMMA,
+            );
+            let fit_exhausted = skew_fit_guard.exhausted();
+            skew_fit_guard.flush();
+            if !fit_exhausted
+                && let Some(tilt) = maybe_tilt
+                && let Ok(tilted_comp) = base_comp.clone().with_skew_tilt(tilt)
+                && let Ok(tilted_proposal) = StudentTMixture::new(vec![tilted_comp], &[1.0])
+            {
+                Some(tilted_proposal)
+            } else {
+                None
+            }
+        };
+        if let Some(tilted_proposal) = maybe_tilted_proposal {
+            let skew_grad_validated = if already_grad_validated {
+                true
+            } else if forced {
+                false
+            } else {
+                let skew_grad_guard =
+                    BudgetedTarget::new(target, budget, warm_stop, u64::MAX, warm_deadline);
+                let ok = passes_skew_midfield_grad_check(&skew_grad_guard, &tilted_proposal, seed);
+                let grad_exhausted = skew_grad_guard.exhausted();
+                skew_grad_guard.flush();
+                ok && !grad_exhausted
+            };
+            if !light_tail_unimodal_skew || skew_grad_validated {
+                let skew_pilot_guard =
+                    BudgetedTarget::new(target, budget, warm_stop, u64::MAX, warm_deadline);
+                let mut skew_rng =
+                    sampling::stream(seed, PhaseDomain::Pilot, 99, StreamTag::Proposal, 0);
+                let maybe_skew_pilot = eval_frozen_imh_pilot(
+                    &tilted_proposal,
+                    &skew_pilot_guard,
+                    &mut skew_rng,
+                    skew_grad_validated,
+                );
+                skew_pilot_guard.flush();
+                if let Some(skew_pilot) = maybe_skew_pilot {
+                    let ess_improved = skew_pilot.rel_ess.is_finite()
+                        && skew_pilot.rel_ess > sym_pilot.rel_ess * FROZEN_IMH_SKEW_MIN_ESS_GAIN;
+                    let sym_usable = sym_passed_grad_gate && sym_pilot.admitted;
+                    let adopt_skew = if light_tail_unimodal_skew {
+                        skew_pilot.admitted && ess_improved
+                    } else {
+                        (skew_pilot.admitted || (forced && skew_pilot.all_finite))
+                            && (!sym_usable || ess_improved)
+                    };
+                    if adopt_skew {
+                        return Some(FrozenImhPlan {
+                            proposal: tilted_proposal,
+                            rescue_chols,
+                            rescue_weights,
+                            fallback_center,
+                            nu_hat,
+                            nu_cons: min_nu_cons,
+                            pilot_rel_ess: skew_pilot.rel_ess,
+                            pilot_imh_accept: skew_pilot.imh_accept,
+                            pilot_max_lw_excess: skew_pilot.max_lw_excess,
+                            pilot_k_hat: skew_pilot.k_hat,
+                            skew_tilted: true,
+                        });
+                    }
+                }
+            }
+        }
+    }
 
-    // Deterministic O(n log n) empirical stationary IMH acceptance rate on the held-out pilot
-    // draws (0 extra target evals, zero Monte Carlo jitter).
-    let pilot_imh_accept = empirical_stationary_imh_accept(&lws);
-    let emp_acc_milli = (pilot_imh_accept.clamp(0.0, 1.0) * 1000.0).floor() as u32;
-    let imh_acc_admitted = numenomics_kernels::heavy_tail::imh_admit(
-        emp_acc_milli,
-        1000,
-        FROZEN_IMH_MIN_PILOT_TRIALS,
-        FROZEN_IMH_MIN_ACCEPT_MILLI,
-        u32::from(pilot_guard.exhausted()),
-    ) == 1;
-    if !forced
-        && (!imh_acc_admitted
-            || pilot_rel_ess < FROZEN_IMH_MIN_REL_ESS
-            || !pilot_max_w_ratio.is_finite()
-            || pilot_max_w_ratio > FROZEN_IMH_MAX_PILOT_W_RATIO
-            || (lws.len() >= 25
-                && (!pilot_k_hat.is_finite() || pilot_k_hat > FROZEN_IMH_MAX_PILOT_KHAT)))
-    {
+    if light_tail_unimodal_skew || !sym_passed_grad_gate || (!forced && !sym_pilot.admitted) {
         return None;
     }
 
@@ -753,10 +1274,11 @@ pub(super) fn try_admit_frozen_student_imh(
         fallback_center,
         nu_hat,
         nu_cons: min_nu_cons,
-        pilot_rel_ess,
-        pilot_imh_accept,
-        pilot_max_lw_excess,
-        pilot_k_hat,
+        pilot_rel_ess: sym_pilot.rel_ess,
+        pilot_imh_accept: sym_pilot.imh_accept,
+        pilot_max_lw_excess: sym_pilot.max_lw_excess,
+        pilot_k_hat: sym_pilot.k_hat,
+        skew_tilted: false,
     })
 }
 
@@ -1124,11 +1646,12 @@ pub(super) fn run_frozen_student_imh<T: Target + Sync>(
         0.0
     };
     diag.notes.push(format!(
-        "FrozenStudentImh: nu_hat={:.2}, nu_cons={:.2}, pilot_ess={:.2}, pilot_acc={:.2}, \
+        "FrozenStudentImh: nu_hat={:.2}, nu_cons={:.2}, skew_t={}, pilot_ess={:.2}, pilot_acc={:.2}, \
          pilot_k_hat={:.2}, max_lw_excess={:.2}, prod_imh_acc={:.3}, prod_rw_acc={:.3}, \
          prod_k_hat={:.2}",
         plan.nu_hat,
         plan.nu_cons,
+        plan.skew_tilted,
         plan.pilot_rel_ess,
         plan.pilot_imh_accept,
         plan.pilot_k_hat,
