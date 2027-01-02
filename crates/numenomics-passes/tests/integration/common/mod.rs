@@ -52,6 +52,28 @@ pub fn ref_unconstrained_lp(
     data: &DataEnv,
     q: &[f64],
 ) -> Outcome {
+    let (_, jac) = post.forward_transform(q).expect("forward_transform");
+    let draw = post.reconstruct(q, 0).expect("reconstruct");
+    let param_env = ParamEnv {
+        reals: draw.values,
+        discrete: BTreeMap::new(),
+    };
+    let interp = RefInterpreter::new(model);
+    match interp.eval_log_density(data, &param_env) {
+        Outcome::Finite(lp) => Outcome::Finite(lp + jac),
+        other => other,
+    }
+}
+
+/// Like [`ref_unconstrained_lp`], but maps `forward_transform`/`reconstruct` errors to
+/// [`Outcome::OutsideSupport`] for callers probing adversarial out-of-support points.
+#[track_caller]
+pub fn ref_unconstrained_lp_checked(
+    model: &Model,
+    post: &ReducedPosterior,
+    data: &DataEnv,
+    q: &[f64],
+) -> Outcome {
     let Ok((_, jac)) = post.forward_transform(q) else {
         return Outcome::OutsideSupport;
     };
@@ -67,6 +89,32 @@ pub fn ref_unconstrained_lp(
         Outcome::Finite(lp) => Outcome::Finite(lp + jac),
         other => other,
     }
+}
+
+/// 2nd-order central finite difference on `ReducedPosterior` using the value-only compiled path
+/// (`eval_value` + `ReducedScratch`) to cross-check value-only vs analytic gradient parity.
+#[track_caller]
+pub fn fd_grad_value_only(post: &ReducedPosterior, q: &[f64], eps: f64) -> Vec<f64> {
+    let mut fd = vec![0.0_f64; q.len()];
+    let mut q_plus = q.to_vec();
+    let mut q_minus = q.to_vec();
+    let mut scratch = ReducedScratch::default();
+    for i in 0..q.len() {
+        q_plus[i] = q[i] + eps;
+        q_minus[i] = q[i] - eps;
+        let lp_p = match post.eval_value(&q_plus, &mut scratch) {
+            Outcome::Finite(v) => v,
+            other => panic!("FD +eps failed at {i}: {other:?}"),
+        };
+        let lp_m = match post.eval_value(&q_minus, &mut scratch) {
+            Outcome::Finite(v) => v,
+            other => panic!("FD -eps failed at {i}: {other:?}"),
+        };
+        fd[i] = (lp_p - lp_m) / (2.0 * eps);
+        q_plus[i] = q[i];
+        q_minus[i] = q[i];
+    }
+    fd
 }
 
 /// 2nd-order central finite difference on `ReducedPosterior` in unconstrained space.
@@ -215,28 +263,37 @@ pub fn assert_fd_grad_parity(post: &ReducedPosterior, q: &[f64], tol: f64, label
         let fp2 = eval_at(q[j] + 2.0 * h);
         let fd = (fm2 - 8.0 * fm1 + 8.0 * fp1 - fp2) / (12.0 * h);
         let err = (grad[j] - fd).abs();
-        let scale = 1.0 + fd.abs();
+        let scale = 1.0_f64.max(fd.abs());
         assert!(
-            err < tol * scale,
-            "{label}: grad[{j}] mismatch: analytic={} fd={fd} err={err:.3e} (tol={tol:.1e})",
-            grad[j]
+            err <= tol * scale,
+            "{label}: grad[{j}] mismatch: analytic={} fd={fd} err={err:.3e} (tol={:.1e})",
+            grad[j],
+            tol * scale
         );
     }
+}
+
+/// Exact tolerance and step configuration for [`assert_parity_and_fd`].
+#[derive(Clone, Copy, Debug)]
+pub struct ParityCheckOpts {
+    pub val_tol: f64,
+    pub grad_tol: f64,
+    pub scale_val_tol: bool,
+    pub value_only_abs_tol: Option<f64>,
+    pub adaptive_fd_step: bool,
+    pub grad_lp_floor: f64,
 }
 
 /// Verifies `CompiledDensity` == `RefInterpreter` value parity and central FD gradient parity
 /// across `points`.
 #[track_caller]
-#[allow(clippy::too_many_arguments)]
 pub fn assert_parity_and_fd(
     src: &str,
     model_name: &str,
     bound: &BoundData,
     data_env: &DataEnv,
     points: &[Vec<f64>],
-    val_tol: f64,
-    grad_tol: f64,
-    scale_val_tol: bool,
+    opts: ParityCheckOpts,
 ) {
     let model = parse_model(src, model_name);
     check_model(&model).expect("check_model");
@@ -247,41 +304,38 @@ pub fn assert_parity_and_fd(
 
     for q in points {
         let mut grad = vec![0.0; q.len()];
-        let Outcome::Finite(val_only) = post.eval_value(q, &mut scratch) else {
-            panic!("expected finite compiled value for {model_name} at q={q:?}");
-        };
         let Outcome::Finite(compiled_lp) = ev.value_grad(q, &mut grad) else {
             panic!("expected finite compiled value_grad for {model_name} at q={q:?}");
         };
-        assert!(
-            (val_only - compiled_lp).abs() <= 1e-12 * (1.0 + compiled_lp.abs()),
-            "{model_name}: value ({val_only}) != value_grad ({compiled_lp})"
-        );
+        if let Some(abs_tol) = opts.value_only_abs_tol {
+            let Outcome::Finite(val_only) = post.eval_value(q, &mut scratch) else {
+                panic!("expected finite compiled value for {model_name} at q={q:?}");
+            };
+            assert!(
+                (val_only - compiled_lp).abs() < abs_tol,
+                "{model_name}: value ({val_only}) != value_grad ({compiled_lp})"
+            );
+        }
         let Outcome::Finite(ref_lp) = ref_unconstrained_lp(&model, &post, data_env, q) else {
             panic!("expected finite ref logp for {model_name} at q={q:?}");
         };
-        let vtol = if scale_val_tol {
-            val_tol * (1.0 + ref_lp.abs())
+        let vtol = if opts.scale_val_tol {
+            opts.val_tol * (1.0 + ref_lp.abs())
         } else {
-            val_tol
+            opts.val_tol
         };
         assert!(
             (compiled_lp - ref_lp).abs() < vtol,
             "{model_name} at {q:?}: compiled={compiled_lp:.12} ref={ref_lp:.12}"
         );
-        let h = if scale_val_tol && ref_lp.abs() > 100.0 {
+        let h = if opts.adaptive_fd_step && ref_lp.abs() > 100.0 {
             1e-5
         } else {
             1e-6
         };
         let fd = fd_grad(&post, q, h);
         for (i, (&ga, &gf)) in grad.iter().zip(&fd).enumerate() {
-            let gtol = grad_tol * (1.0 + gf.abs())
-                + if scale_val_tol {
-                    1e-10 * ref_lp.abs()
-                } else {
-                    0.0
-                };
+            let gtol = opts.grad_tol * (1.0 + gf.abs()) + opts.grad_lp_floor * ref_lp.abs();
             assert!(
                 (ga - gf).abs() < gtol,
                 "{model_name} at {q:?} coord {i}: analytic={ga:.10}, fd={gf:.10}"

@@ -2,7 +2,7 @@
 //! per-element `CondBranch` support guards on plated non-Normal/Bernoulli families) and
 //! `Stage::Data` `ArrayMap` constant folding in `ProgramBuilder::call`.
 
-use super::common::{fd_grad, ref_unconstrained_lp};
+use super::common::{fd_grad, ref_unconstrained_lp_checked as ref_unconstrained_lp};
 use numenomics_model::{Model, Outcome};
 use numenomics_passes::{
     BoundData, CompileOptions, ReducedPosterior, ReducedScratch, compile_plan,

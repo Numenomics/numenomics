@@ -81,9 +81,28 @@ fn make_ar1_gaussian(d: usize, rho: f64, shift: f64) -> impl Target {
     })
 }
 
-use super::common::{
-    min_bulk_ess_and_max_rhat as summarize_chains, neals_funnel as make_neals_funnel,
-};
+use super::common::min_bulk_ess_and_max_rhat as summarize_chains;
+
+/// Standard Neal's funnel: `v ~ N(0, 3^2)`, `x_i | v ~ N(0, exp(v))` for `i = 1..d-1`.
+fn make_neals_funnel(d: usize) -> impl Target {
+    GradTarget::new(d, move |x: &[f64], g: &mut [f64]| {
+        let v = x[0];
+        if !v.is_finite() || v.abs() > 40.0 {
+            g.fill(0.0);
+            return f64::NEG_INFINITY;
+        }
+        let inv_var = (-v).exp();
+        let mut sum_sq = 0.0_f64;
+        for j in 1..d {
+            sum_sq += x[j] * x[j];
+            g[j] = -x[j] * inv_var;
+        }
+        let m = (d - 1) as f64;
+        let lp = -0.5 * (v * v) / 9.0 - 0.5 * m * v - 0.5 * sum_sq * inv_var;
+        g[0] = -v / 9.0 - 0.5 * m + 0.5 * sum_sq * inv_var;
+        lp
+    })
+}
 
 /// Ill-conditioned 1-hidden-layer `tanh` binary classification BNN with `S_H ⋉ (Z/2)^H` symmetry.
 /// Layout: `W1` (`H * d_in`), `b1` (`H`), `w2` (`H`), `b2` (`1`), `lt1` (`1`), `lt2` (`1`).

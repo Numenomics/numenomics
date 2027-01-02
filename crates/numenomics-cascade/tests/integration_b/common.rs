@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use numenomics_cascade::cascade::engine::TraceSink;
-use numenomics_cascade::target::{FnTarget, Target};
+use numenomics_cascade::target::Target;
 use numenomics_core::oracle::{DensityEvaluator, EvalOutcome, GradEvaluator, OracleError};
 use numenomics_diag::ess::bulk_tail_ess;
 use numenomics_diag::rhat::rank_split_rhat;
@@ -28,6 +28,7 @@ impl RecordingTrace {
     }
 }
 
+/// Worst coordinate rank-split R-hat, propagating non-finite (`+inf`/`NaN`) values as failure.
 pub fn max_rhat(chains: &[Vec<Vec<f64>>]) -> f64 {
     let d = chains[0][0].len();
     let mut worst = 0.0_f64;
@@ -38,11 +39,30 @@ pub fn max_rhat(chains: &[Vec<Vec<f64>>]) -> f64 {
             .collect();
         let refs: Vec<&[f64]> = cols.iter().map(Vec::as_slice).collect();
         let rh = rank_split_rhat(&refs).value;
-        if rh.is_finite() {
-            worst = worst.max(rh);
+        if rh.is_nan() {
+            return f64::NAN;
         }
+        worst = worst.max(rh);
     }
     worst
+}
+
+/// Worst finite coordinate rank-split R-hat (matches callers that skip constant/non-finite coords).
+pub fn max_rhat_finite(chains: &[Vec<Vec<f64>>]) -> f64 {
+    let d = chains[0][0].len();
+    let mut best = 0.0_f64;
+    for j in 0..d {
+        let cols: Vec<Vec<f64>> = chains
+            .iter()
+            .map(|ch| ch.iter().map(|x| x[j]).collect())
+            .collect();
+        let refs: Vec<&[f64]> = cols.iter().map(Vec::as_slice).collect();
+        let rh = rank_split_rhat(&refs).value;
+        if rh.is_finite() {
+            best = best.max(rh);
+        }
+    }
+    best
 }
 
 pub fn min_bulk_ess_and_max_rhat(chains: &[Vec<Vec<f64>>]) -> (f64, f64) {
@@ -100,37 +120,4 @@ impl<T: Target + ?Sized> GradEvaluator for TargetGradEval<'_, T> {
             EvalOutcome::OutsideSupport
         })
     }
-}
-
-/// Standard Neal's funnel: `v = x[0] ~ N(0, 3^2)`, `x[1..] | v ~ N(0, exp(v))`.
-#[allow(clippy::cast_precision_loss)]
-pub fn neals_funnel(d: usize) -> impl Target {
-    let n_children = (d - 1) as f64;
-    FnTarget::new(
-        d,
-        move |x: &[f64]| {
-            let v = x[0];
-            if !v.is_finite() || v.abs() > 40.0 {
-                return f64::NEG_INFINITY;
-            }
-            let inv_var = (-v).exp();
-            let sum_sq: f64 = x[1..].iter().map(|&xi| xi * xi).sum();
-            -0.5 * v * v / 9.0 - 0.5 * n_children * v - 0.5 * sum_sq * inv_var
-        },
-        move |x: &[f64], g: &mut [f64]| {
-            let v = x[0];
-            if !v.is_finite() || v.abs() > 40.0 {
-                g.fill(0.0);
-                return f64::NEG_INFINITY;
-            }
-            let inv_var = (-v).exp();
-            let mut sum_sq = 0.0_f64;
-            for j in 1..d {
-                sum_sq += x[j] * x[j];
-                g[j] = -x[j] * inv_var;
-            }
-            g[0] = -v / 9.0 - 0.5 * n_children + 0.5 * sum_sq * inv_var;
-            -0.5 * v * v / 9.0 - 0.5 * n_children * v - 0.5 * sum_sq * inv_var
-        },
-    )
 }

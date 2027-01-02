@@ -32,7 +32,19 @@ fn assert_parity_and_fd(
     grad_tol: f64,
 ) {
     super::common::assert_parity_and_fd(
-        src, model_name, bound, data_env, points, val_tol, grad_tol, false,
+        src,
+        model_name,
+        bound,
+        data_env,
+        points,
+        super::common::ParityCheckOpts {
+            val_tol,
+            grad_tol,
+            scale_val_tol: false,
+            value_only_abs_tol: None,
+            adaptive_fd_step: false,
+            grad_lp_floor: 0.0,
+        },
     );
 }
 

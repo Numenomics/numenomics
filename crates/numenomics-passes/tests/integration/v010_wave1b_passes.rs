@@ -19,7 +19,7 @@
     clippy::too_many_lines
 )]
 
-use super::common::{fd_grad as central_fd_grad, parse_model};
+use super::common::{fd_grad_value_only as central_fd_grad, parse_model};
 use numenomics_core::simd::cholesky_in_place;
 use numenomics_model::{DecisionStatus, Outcome, Posterior};
 use numenomics_passes::{

@@ -10,7 +10,7 @@
 //!    `potential += normal_lpdf(...)` and inside `log_mix(theta, normal_lpdf(...), normal_lpdf(...))`.
 //! 3. Non-positive scale counterexamples (`sd ~ flat()`) remain guarded and rejected.
 
-use super::common::{fd_grad, ref_unconstrained_lp};
+use super::common::{fd_grad, ref_unconstrained_lp_checked as ref_unconstrained_lp};
 use numenomics_model::{Outcome, Posterior};
 use numenomics_passes::{
     BoundData, CompileOptions, ReducedPosterior, ReducedScratch, compile_plan,
@@ -26,7 +26,19 @@ fn assert_parity_and_fd(
     points: &[Vec<f64>],
 ) {
     super::common::assert_parity_and_fd(
-        src, model_name, bound, data_env, points, 1e-10, 1e-5, true,
+        src,
+        model_name,
+        bound,
+        data_env,
+        points,
+        super::common::ParityCheckOpts {
+            val_tol: 1e-10,
+            grad_tol: 1e-5,
+            scale_val_tol: true,
+            value_only_abs_tol: Some(1e-12),
+            adaptive_fd_step: false,
+            grad_lp_floor: 0.0,
+        },
     );
 }
 

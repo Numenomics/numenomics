@@ -258,7 +258,31 @@ fn ar1_gauss(d: usize, rho: f64, quartic_eps: f64) -> impl Target {
     )
 }
 
-use super::common::{TargetGradEval, neals_funnel};
+use super::common::TargetGradEval;
+
+/// Neal's Funnel in `d` dimensions: `v = x[0] ~ N(0, 3^2)`, `x[1..] | v ~ N(0, exp(v))`.
+fn neals_funnel(d: usize) -> impl Target {
+    let n_children = (d - 1) as f64;
+    FnTarget::new(
+        d,
+        move |x: &[f64]| {
+            let v = x[0];
+            let inv_var = (-v).exp();
+            let sum_sq: f64 = x[1..].iter().map(|&xi| xi * xi).sum();
+            -0.5 * v * v / 9.0 - 0.5 * n_children * v - 0.5 * sum_sq * inv_var
+        },
+        move |x: &[f64], g: &mut [f64]| {
+            let v = x[0];
+            let inv_var = (-v).exp();
+            let sum_sq: f64 = x[1..].iter().map(|&xi| xi * xi).sum();
+            g[0] = -v / 9.0 - 0.5 * n_children + 0.5 * sum_sq * inv_var;
+            for j in 1..d {
+                g[j] = -x[j] * inv_var;
+            }
+            -0.5 * v * v / 9.0 - 0.5 * n_children * v - 0.5 * sum_sq * inv_var
+        },
+    )
+}
 
 /// Separated unequal-scale two-Gaussian mixture (`0.7 N(-4, s1^2 I) + 0.3 N(+4, s2^2 I)`).
 fn bimodal_gauss(d: usize, s1: f64, s2: f64) -> impl Target {
@@ -389,7 +413,7 @@ fn student_t_mix(d: usize) -> impl Target {
 }
 
 fn max_rhat(chains: &[Vec<Vec<f64>>], _d: usize) -> f64 {
-    super::common::max_rhat(chains)
+    super::common::max_rhat_finite(chains)
 }
 
 #[test]
