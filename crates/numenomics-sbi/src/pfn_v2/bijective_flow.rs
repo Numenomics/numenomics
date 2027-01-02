@@ -417,33 +417,42 @@ impl FrozenPfnV2 {
     /// Householder QR, and validate the complete model graph (`1e-12` strict orthogonality).
     pub fn canonicalize_and_validate(&mut self) -> Result<()> {
         let d = self.theta_dim;
-        if d > 0 {
-            for layer in &mut self.flow.layers {
-                if layer.q_orth.len() != d * d || !layer.q_orth.iter().all(|v| v.is_finite()) {
-                    return Err(invalid("coupling layer Q shape or finiteness mismatch"));
-                }
-                let mut frob_sq = 0.0_f64;
-                for i in 0..d {
-                    for j in 0..=i {
-                        let mut dot_ij = 0.0_f64;
-                        for k in 0..d {
-                            dot_ij += layer.q_orth[k * d + i] * layer.q_orth[k * d + j];
-                        }
-                        let diff = dot_ij - if i == j { 1.0 } else { 0.0 };
-                        frob_sq += if i == j {
-                            diff * diff
-                        } else {
-                            2.0 * diff * diff
-                        };
-                    }
-                }
-                if frob_sq.sqrt() > 1e-4 {
-                    return Err(invalid(
-                        "exported coupling Q exceeds 1e-4 Frobenius orthogonality tolerance",
-                    ));
-                }
-                orthogonalize_square_preserving_sign(&mut layer.q_orth, d)?;
+        if d == 0 || self.x_dim == 0 || self.y_dim == 0 || self.flow.layers.is_empty() {
+            return Err(invalid(
+                "FrozenPfnV2 requires positive dimensions and >= 1 flow layer",
+            ));
+        }
+        let d_sq = d
+            .checked_mul(d)
+            .ok_or_else(|| invalid("FrozenPfnV2 theta_dim^2 overflow"))?;
+        for layer in &mut self.flow.layers {
+            if layer.q_orth.len() != d_sq || !layer.q_orth.iter().all(|v| v.is_finite()) {
+                return Err(invalid("coupling layer Q shape or finiteness mismatch"));
             }
+            let mut frob_sq = 0.0_f64;
+            for i in 0..d {
+                for j in 0..=i {
+                    let mut dot_ij = 0.0_f64;
+                    for k in 0..d {
+                        dot_ij += layer.q_orth[k * d + i] * layer.q_orth[k * d + j];
+                    }
+                    if !dot_ij.is_finite() {
+                        return Err(invalid("non-finite inner product in coupling layer Q"));
+                    }
+                    let diff = dot_ij - if i == j { 1.0 } else { 0.0 };
+                    frob_sq += if i == j {
+                        diff * diff
+                    } else {
+                        2.0 * diff * diff
+                    };
+                }
+            }
+            if !frob_sq.is_finite() || frob_sq.sqrt() > 1e-4 {
+                return Err(invalid(
+                    "exported coupling Q exceeds 1e-4 Frobenius orthogonality tolerance",
+                ));
+            }
+            orthogonalize_square_preserving_sign(&mut layer.q_orth, d)?;
         }
         self.validate()
     }
@@ -593,11 +602,17 @@ impl FrozenPfnV2 {
         if n == 0 {
             return Err(invalid("empty context for FrozenPfnV2::condition"));
         }
-        if ctx.context_x.len() != n * self.x_dim || ctx.context_y.len() != n * self.y_dim {
+        let expected_x = n
+            .checked_mul(self.x_dim)
+            .ok_or_else(|| invalid("context_x length overflow"))?;
+        let expected_y = n
+            .checked_mul(self.y_dim)
+            .ok_or_else(|| invalid("context_y length overflow"))?;
+        if ctx.context_x.len() != expected_x || ctx.context_y.len() != expected_y {
             return Err(invalid("context_x or context_y slice length mismatch"));
         }
         if let Some(cm) = ctx.context_mask
-            && cm.len() != n * self.x_dim
+            && cm.len() != expected_x
         {
             return Err(invalid("context_mask slice length mismatch"));
         }
@@ -992,5 +1007,22 @@ mod hardening_tests {
             fc2: overflow_lin,
         };
         assert!(overflow_layer.validate(usize::MAX, 2).is_err());
+
+        // 5) BornRuleFtt::from_mixture_components handles opposite-sign extreme means cleanly
+        let ext_res = crate::pfn_v2::BornRuleFtt::from_mixture_components(
+            &[0.5, 0.5],
+            &[-1.0e200, 1.0e200],
+            &[1.0e199, 1.0e199],
+            1,
+            2,
+            1e-4,
+        );
+        assert!(
+            ext_res.is_ok(),
+            "opposite-sign 1e200 means must not overflow: {ext_res:?}"
+        );
+
+        // 6) detect_bimodal_regime_ftt rejects mismatched slice lengths without OOB panic
+        assert!(detect_bimodal_regime_ftt(&[0.0; 10], &[0.0; 32], &[0.0; 4], 32, 2, 2, 2).is_err());
     }
 }

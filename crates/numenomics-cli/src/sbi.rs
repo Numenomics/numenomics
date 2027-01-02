@@ -1194,15 +1194,45 @@ fn validate_graph_ir_config_for_verify(
             detail: "NUMSBI_INVALID_GRAPH_IR_CONFIG: config_json must be a JSON object".to_owned(),
         });
     };
-    // Structured / TarFlow / SpectralMultiscale snapshots have distinct schemas handled by
-    // their respective decoders; validate header param_dim consistency if present.
-    if obj.contains_key("encoder")
-        || obj.contains_key("tarflow")
-        || obj.contains_key("spectral_multiscale")
-    {
-        if let Some(pd) = obj.get("param_dim").and_then(Value::as_u64)
-            && pd != ir.param_dim as u64
-        {
+
+    let has_encoder = obj.contains_key("encoder");
+    let has_tarflow = obj.contains_key("tarflow");
+    let has_spectral = obj.contains_key("spectral_multiscale");
+    let has_dense_keys = obj.contains_key("flow")
+        || obj.contains_key("stage0")
+        || obj.contains_key("bounds")
+        || obj.contains_key("scaler");
+
+    // Reject non-object discriminator injections (e.g. `"encoder": null` appended to a corrupt
+    // dense posterior to bypass validation) and reject ambiguous mixed-schema payloads.
+    let n_special = usize::from(has_encoder) + usize::from(has_tarflow) + usize::from(has_spectral);
+    if n_special > 1 {
+        return Err(numenomics_sbi::SbiError::InvalidConfig {
+            detail: "NUMSBI_INVALID_GRAPH_IR_CONFIG: ambiguous mixed GraphIr schema keys"
+                .to_owned(),
+        });
+    }
+    if has_tarflow || has_spectral {
+        let key = if has_tarflow {
+            "tarflow"
+        } else {
+            "spectral_multiscale"
+        };
+        if !obj.get(key).is_some_and(Value::is_object) || obj.contains_key("flow") {
+            return Err(numenomics_sbi::SbiError::InvalidConfig {
+                detail: format!(
+                    "NUMSBI_INVALID_GRAPH_IR_CONFIG: invalid or mixed `{key}` GraphIr schema"
+                ),
+            });
+        }
+        let Some(pd) = obj.get("param_dim").and_then(Value::as_u64) else {
+            return Err(numenomics_sbi::SbiError::InvalidConfig {
+                detail: format!(
+                    "NUMSBI_INVALID_GRAPH_IR_CONFIG: `{key}` snapshot requires integer param_dim"
+                ),
+            });
+        };
+        if pd != ir.param_dim as u64 {
             return Err(numenomics_sbi::SbiError::InvalidConfig {
                 detail: format!(
                     "NUMSBI_INVALID_GRAPH_IR_CONFIG: config param_dim {pd} != header param_dim {}",
@@ -1212,6 +1242,34 @@ fn validate_graph_ir_config_for_verify(
         }
         return Ok(());
     }
+    if has_encoder {
+        // Validate embedded structured GraphIr posterior snapshots strictly via ExportedStructuredPosterior.
+        let posterior: ExportedStructuredPosterior =
+            serde_json::from_str(&ir.config_json).map_err(|e| SbiError::InvalidConfig {
+                detail: format!(
+                    "NUMSBI_INVALID_GRAPH_IR_CONFIG: failed to decode ExportedStructuredPosterior: {e}"
+                ),
+            })?;
+        if posterior.param_dim != ir.param_dim {
+            return Err(SbiError::InvalidConfig {
+                detail: format!(
+                    "NUMSBI_INVALID_GRAPH_IR_CONFIG: config param_dim {} != header param_dim {}",
+                    posterior.param_dim, ir.param_dim
+                ),
+            });
+        }
+        return posterior.validate().map_err(|e| SbiError::InvalidConfig {
+            detail: format!("NUMSBI_INVALID_GRAPH_IR_CONFIG: {e}"),
+        });
+    }
+
+    // Preserve compatibility with generic metadata-only GraphIr contract artifacts (`{}` or
+    // `{"blocks": 2}` used across FFI/Python verification suites) when no embedded posterior
+    // snapshot fields are present.
+    if !has_dense_keys {
+        return Ok(());
+    }
+
     // Validate embedded dense GraphIr posterior snapshots strictly during `sbi verify`.
     let posterior: ExportedDensePosterior = serde_json::from_str(&ir.config_json).map_err(|e| {
         numenomics_sbi::SbiError::InvalidConfig {
@@ -3527,6 +3585,37 @@ mod tests {
             corrupt_v["errors"][0]["code"],
             json!("NUMSBI_INVALID_GRAPH_IR_CONFIG")
         );
+
+        // Extra-key injection (`"encoder": null`) cannot bypass dense GraphIr verification
+        let mut bypass_val: Value = serde_json::to_value(&bad_post).unwrap();
+        bypass_val["encoder"] = Value::Null;
+        let bypass_art = make_art(
+            ArtifactCapability::NormalizedPosterior,
+            bypass_val.to_string(),
+        );
+        let bypass_path = dir.join("bypass_graph_ir.numsbi.json");
+        fs::write(&bypass_path, serde_json::to_string(&bypass_art).unwrap()).unwrap();
+        let bypass_err = run_cli(&s(&[
+            "sbi",
+            "verify",
+            bypass_path.to_str().unwrap(),
+            "--json",
+        ]))
+        .expect_err("injected encoder:null must not bypass dense GraphIr validation");
+        assert!(bypass_err.contains("NUMSBI_INVALID_GRAPH_IR_CONFIG"));
+
+        // Generic metadata-only GraphIr (`{}`) stays accepted for FFI/Python parity
+        let generic_art = make_art(ArtifactCapability::NormalizedPosterior, "{}".to_owned());
+        let generic_path = dir.join("generic_graph_ir.numsbi.json");
+        fs::write(&generic_path, serde_json::to_string(&generic_art).unwrap()).unwrap();
+        let gen_out = run_cli(&s(&[
+            "sbi",
+            "verify",
+            generic_path.to_str().unwrap(),
+            "--json",
+        ]))
+        .expect("generic metadata-only GraphIr should remain accepted");
+        assert!(gen_out.contains("ACCEPTED"));
 
         let _ = fs::remove_dir_all(&dir);
     }

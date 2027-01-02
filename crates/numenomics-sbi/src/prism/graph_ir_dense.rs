@@ -2385,8 +2385,11 @@ impl CpuRqsEnsembleSnapshot {
     /// Exact pure-Rust CPU `f64` draw from the stacked `M`-member RQS ensemble.
     #[must_use]
     pub fn sample_u_f64(&self, cond: &[f64], rng: &mut Substream) -> Vec<f64> {
+        if self.members.is_empty() {
+            return Vec::new();
+        }
         let chosen = pick_positive_weight_member(&self.stack_weights, rng)
-            .unwrap_or_else(|| self.members.len().saturating_sub(1));
+            .unwrap_or_else(|| self.members.len() - 1);
         self.members[chosen].sample_u_f64(cond, rng)
     }
 }
@@ -3092,8 +3095,11 @@ impl CpuDualCouplingEnsembleSnapshot {
     /// Exact pure-Rust CPU `f64` draw from the stacked `M`-member ensemble.
     #[must_use]
     pub fn sample_z_f64(&self, cond: &[f64], rng: &mut Substream) -> Vec<f64> {
+        if self.members.is_empty() {
+            return Vec::new();
+        }
         let chosen = pick_positive_weight_member(&self.stack_weights, rng)
-            .unwrap_or_else(|| self.members.len().saturating_sub(1));
+            .unwrap_or_else(|| self.members.len() - 1);
         self.members[chosen].sample_z_f64(cond, self.dim, rng)
     }
 

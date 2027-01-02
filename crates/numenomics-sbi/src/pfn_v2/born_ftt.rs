@@ -308,8 +308,23 @@ impl BornRuleFtt {
         eps_floor: f64,
     ) -> Result<Self> {
         let r_cnt = comp_weights.len();
-        if r_cnt == 0 || m == 0 || comp_means.len() != r_cnt * m || comp_stds.len() != r_cnt * m {
+        let expected_len = r_cnt
+            .checked_mul(m)
+            .ok_or_else(|| invalid("FTT mixture component size overflow"))?;
+        if r_cnt == 0
+            || m == 0
+            || comp_means.len() != expected_len
+            || comp_stds.len() != expected_len
+        {
             return Err(invalid("invalid FTT mixture component dimensions"));
+        }
+        if !comp_weights.iter().all(|&v| v.is_finite() && v >= 0.0)
+            || !comp_means.iter().all(|v| v.is_finite())
+            || !comp_stds.iter().all(|&v| v.is_finite() && v >= 0.0)
+        {
+            return Err(invalid(
+                "non-finite or negative FTT mixture component parameters",
+            ));
         }
         let w_sum: f64 = comp_weights.iter().sum::<f64>().max(1e-12);
         let w: Vec<f64> = comp_weights.iter().map(|&v| v / w_sum).collect();
@@ -317,39 +332,36 @@ impl BornRuleFtt {
         let mut locs = vec![0.0; m];
         let mut scales = vec![0.0; m];
         for j in 0..m {
-            let mut max_m = 0.0_f64;
+            // Single shared scale `sc = max(1, max_r |mu_r|, max_r |sd_r|)` ensures both mean
+            // accumulation AND `(mu_r - mu)` differences happen in O(1) scaled units, preventing
+            // `(+1.7e308) - (-1.7e308) = +inf` overflow.
+            let mut max_abs = 0.0_f64;
             for r in 0..r_cnt {
-                max_m = max_m.max(comp_means[r * m + j].abs());
+                max_abs = max_abs
+                    .max(comp_means[r * m + j].abs())
+                    .max(comp_stds[r * m + j].abs());
             }
-            let sc_m = if max_m > 1.0 && max_m.is_finite() {
-                max_m
-            } else {
-                1.0
-            };
+            if !max_abs.is_finite() {
+                return Err(invalid("non-finite FTT mixture component scale"));
+            }
+            let sc = if max_abs > 1.0 { max_abs } else { 1.0 };
             let mut mu_s = 0.0;
             for r in 0..r_cnt {
-                mu_s += w[r] * (comp_means[r * m + j] / sc_m);
+                mu_s += w[r] * (comp_means[r * m + j] / sc);
             }
-            let mu = mu_s * sc_m;
-            locs[j] = mu;
-            let mut max_s = 0.0_f64;
-            for r in 0..r_cnt {
-                max_s = max_s
-                    .max(comp_stds[r * m + j].abs())
-                    .max((comp_means[r * m + j] - mu).abs());
-            }
-            let sc = if max_s > 1.0 && max_s.is_finite() {
-                max_s
-            } else {
-                1.0
-            };
             let mut var_s = 0.0;
             for r in 0..r_cnt {
-                let sd = comp_stds[r * m + j] / sc;
-                let d = (comp_means[r * m + j] - mu) / sc;
-                var_s += w[r] * (sd * sd + d * d);
+                let sd_s = comp_stds[r * m + j] / sc;
+                let d_s = (comp_means[r * m + j] / sc) - mu_s;
+                var_s += w[r] * (sd_s * sd_s + d_s * d_s);
             }
-            scales[j] = (2.2 * var_s.sqrt() * sc).max(1e-3);
+            let loc = mu_s * sc;
+            let scale = (2.2 * var_s.sqrt() * sc).max(1e-3);
+            if !loc.is_finite() || !scale.is_finite() {
+                return Err(invalid("FTT mixture loc/scale overflowed finite f64 range"));
+            }
+            locs[j] = loc;
+            scales[j] = scale;
         }
 
         let q_ord = (4 * k_deg).max(64);
@@ -812,6 +824,15 @@ pub fn detect_bimodal_regime_ftt(
 ) -> Result<Option<(BornRuleFtt, f64)>> {
     if n < 24 || p == 0 || p > 32 || m == 0 {
         return Ok(None);
+    }
+    let exp_xc = n
+        .checked_mul(p)
+        .ok_or_else(|| invalid("detect_bimodal_regime_ftt n * p overflow"))?;
+    let exp_xq = m
+        .checked_mul(p)
+        .ok_or_else(|| invalid("detect_bimodal_regime_ftt m * p overflow"))?;
+    if x_ctx.len() != exp_xc || y_ctx.len() != n || x_query.len() != exp_xq {
+        return Err(invalid("detect_bimodal_regime_ftt slice length mismatch"));
     }
     if !x_ctx.iter().all(|v| v.is_finite())
         || !y_ctx.iter().all(|v| v.is_finite())
