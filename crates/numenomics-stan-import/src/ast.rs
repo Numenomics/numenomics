@@ -11,7 +11,7 @@ pub(crate) struct StanFnParam {
 }
 
 /// A pure straight-line function parsed from the `functions {}` block
-/// (supporting ODE RHS functions for `integrate_ode_rk45` and pure helpers).
+/// (supporting ODE RHS functions for `integrate_ode_rk45`/`ode_rk45` and pure helpers/densities).
 #[derive(Debug, Clone)]
 pub(crate) struct StanFnDef {
     pub(crate) name: String,
@@ -22,6 +22,17 @@ pub(crate) struct StanFnDef {
     pub(crate) locals: Vec<(String, Option<StanFnParam>, StanExpr)>,
     pub(crate) ret: StanExpr,
     pub(crate) line: usize,
+}
+
+/// A structured function definition parsed from `functions {}` (supporting `if`/`else`,
+/// `for` loops, and early `return`s), retained solely for structurally-verified recognition
+/// of canonical `brms` helpers (never matched by name alone).
+#[derive(Debug, Clone)]
+pub(crate) struct ParsedFn {
+    pub(crate) name: String,
+    pub(crate) ret_ty: Option<StanFnParam>,
+    pub(crate) params: Vec<(String, StanFnParam)>,
+    pub(crate) body: Vec<StanStmt>,
 }
 
 /// A loop-bearing helper retained only for structural reduction checks.
@@ -43,6 +54,8 @@ pub(crate) struct StanProgram {
     pub(crate) overloaded_functions: BTreeSet<String>,
     /// Pure straight-line functions eligible for ODE RHS or inline expansion.
     pub(crate) pure_functions: BTreeMap<String, StanFnDef>,
+    /// Structured functions eligible for AST-verified `brms` helper recognition.
+    pub(crate) parsed_functions: BTreeMap<String, ParsedFn>,
     pub(crate) loop_helpers: BTreeMap<String, LoopHelper>,
     pub(crate) data: Vec<StanDecl>,
     pub(crate) transformed_data: Vec<StanStmt>,
@@ -188,6 +201,11 @@ pub(crate) enum StanStmt {
         cond: StanExpr,
         then_body: Vec<StanStmt>,
         else_body: Vec<StanStmt>,
+        line: usize,
+    },
+    /// `return expr;` inside a `functions {}` body (refused in model/data blocks).
+    Return {
+        expr: StanExpr,
         line: usize,
     },
     /// Control flow outside the subset. `body` is kept to see what it assigns.

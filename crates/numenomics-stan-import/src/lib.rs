@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 mod ast;
+mod brms_helpers;
 mod dims;
 mod dists;
 mod emit;

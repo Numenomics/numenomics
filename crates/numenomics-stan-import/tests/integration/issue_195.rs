@@ -1120,7 +1120,7 @@ parameters { real a; real<lower=0> s; vector[N] v; }";
         ));
     }
     refused(
-        "functions { real foo_lpdf(real y, real m) { return -y * m; } } parameters { real a; } model { a ~ foo(1); }",
+        "functions { real foo_lpdf(real y, real m) { real s = 0; while (s < 1) s = s + 1; return -y * m; } } parameters { real a; } model { a ~ foo(1); }",
     );
 }
 

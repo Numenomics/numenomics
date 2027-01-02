@@ -135,6 +135,10 @@ impl Emitter {
                 else_body,
                 line,
             } => self.if_stmt(cond, then_body, else_body, *line),
+            StanStmt::Return { line, .. } => {
+                refuse("return", "`return` is only valid inside `functions {}`")
+                    .map_err(|r| r.at(*line))
+            }
             StanStmt::Unsupported {
                 construct,
                 hint,

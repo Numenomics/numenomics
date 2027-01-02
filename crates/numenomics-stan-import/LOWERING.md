@@ -301,9 +301,16 @@ accumulators. Static-sized last-axis element builds (`xi[i, 1] = ...; xi[i, 2] =
 lower to `vec_like`.
 
 Straight-line pure functions in `functions {}` (no control flow, no `target +=`,
-no `_lp`/`_lpdf`/`_lpmf`/`_rng` suffix) are supported for inline calls and as
-ODE RHS definitions in `integrate_ode_rk45(...)`, which lowers to `.num`'s
-`ode_rk45(y0, t0, ts) with |t, y| { ... }`.
+no `_lp` or `_rng` side effects; including pure `_lpdf`/`_lpmf`/`_lupdf`/`_lupmf`
+custom density wrappers such as `beta_binomial2_lpmf`, `normal_fcor_hom_lpdf`,
+`normal_fcor_het_lpdf`, and `custom_normal_lpdf`) are supported via capture-free
+closed-scope inlining for expression calls, `target +=`, `~`, and as ODE RHS
+definitions in `integrate_ode_rk45` / `ode_rk45` / `ode_bdf` (including inside
+pure wrapper functions), which lower to `.num`'s `ode_rk45(y0, t0, ts) with |t, y| { ... }`.
+Canonical `brms` helpers with control flow (`zero_inflated_*_lpmf`, `hurdle_*_lpmf`,
+`gp_exp_quad` / `gp_matern32` / `gp_matern52` / `gp_exponential`, and `mo`) are
+recognized only after strict signature, AST-body, and built-in shadow verification
+(failing closed on any semantic mismatch).
 
 A first-order 1D recurrence written as `x[1] = init;` followed by
 `for (t in 2:T) { ... x[t] = step(t, x[t - 1]); }` (optionally with non-recursive

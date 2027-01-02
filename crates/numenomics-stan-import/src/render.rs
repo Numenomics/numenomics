@@ -349,6 +349,14 @@ impl Facts {
                 self.seq.insert(plate.dim.clone());
                 self.dims.insert(plate.dim.clone());
             }
+            Node::Map("select", args)
+                if args.len() == 3
+                    && idx.ty.is_scalar()
+                    && idx.ty.scalar == crate::expr::Scalar::Int
+                    && !idx.depends_on_param() =>
+            {
+                self.check(idx)?;
+            }
             _ => {
                 return refuse(
                     "index expression",
@@ -423,7 +431,7 @@ impl Renderer<'_> {
             if self.dims.is_data_dim(name) {
                 return call("sum", format!("ones({name})"));
             }
-            let raw = self.index(expr);
+            let raw = self.raw_int_data(expr);
             return if self.index_types.contains_key(name) {
                 (format!("{raw} + 1"), prec::ADD)
             } else {
@@ -631,33 +639,59 @@ impl Renderer<'_> {
             .map(|l| l.printed.as_str())
     }
 
+    /// Prints an `int_data` variable or indexed access verbatim without shifting its value.
+    fn raw_int_data(&self, expr: &Expr) -> String {
+        match &expr.node {
+            Node::Var { name, .. } => name.clone(),
+            Node::Index { base, subs } => self.subscripts(self.raw_int_data(base), subs),
+            _ => unreachable!("called only on `int_data` expressions"),
+        }
+    }
+
     /// Prints `expr` as a 0-based index.
     pub(crate) fn index(&self, expr: &Expr) -> String {
+        if let Some((name, _)) = int_data(expr) {
+            let raw = self.raw_int_data(expr);
+            return if self.index_types.contains_key(name) {
+                raw
+            } else {
+                format!("{raw} - 1")
+            };
+        }
         match &expr.node {
             Node::Plate(p) => p.var.clone(),
             Node::Int(n) => (n - 1).to_string(),
             Node::Var { name, .. } => name.clone(),
             Node::Local { def, .. } => self.index(def),
             Node::Index { base, subs } => self.subscripts(self.index(base), subs),
+            Node::Map("select", args) if args.len() == 3 => format!(
+                "select({}, {}, {})",
+                self.value(&args[0]),
+                self.index(&args[1]),
+                self.index(&args[2])
+            ),
             _ => {
-                let (plate, a, b) = affine_index(expr).expect("checked index expression");
-                let var = &plate.var;
-                // Convert 1-based Stan `a * (p_0 + 1) + b` to 0-based `.num`: `a * p_0 + (a + b - 1)`.
-                let c0 = a + b - 1;
-                if a == 1 {
-                    match c0 {
-                        // Keep `+ 0` explicitly so `Index(other_dim) + 0` has `Dtype::Int`
-                        // when indexing across a different `seq` dimension.
-                        0 => format!("{var} + 0"),
-                        o if o < 0 => format!("{var} - {}", o.unsigned_abs()),
-                        o => format!("{var} + {o}"),
+                if let Some((plate, a, b)) = affine_index(expr) {
+                    let var = &plate.var;
+                    // Convert 1-based Stan `a * (p_0 + 1) + b` to 0-based `.num`: `a * p_0 + (a + b - 1)`.
+                    let c0 = a + b - 1;
+                    if a == 1 {
+                        match c0 {
+                            // Keep `+ 0` explicitly so `Index(other_dim) + 0` has `Dtype::Int`
+                            // when indexing across a different `seq` dimension.
+                            0 => format!("{var} + 0"),
+                            o if o < 0 => format!("{var} - {}", o.unsigned_abs()),
+                            o => format!("{var} + {o}"),
+                        }
+                    } else {
+                        match c0 {
+                            0 => format!("{a} * {var}"),
+                            o if o < 0 => format!("{a} * {var} - {}", o.unsigned_abs()),
+                            o => format!("{a} * {var} + {o}"),
+                        }
                     }
                 } else {
-                    match c0 {
-                        0 => format!("{a} * {var}"),
-                        o if o < 0 => format!("{a} * {var} - {}", o.unsigned_abs()),
-                        o => format!("{a} * {var} + {o}"),
-                    }
+                    format!("{} - 1", self.at_least(expr, prec::ADD))
                 }
             }
         }

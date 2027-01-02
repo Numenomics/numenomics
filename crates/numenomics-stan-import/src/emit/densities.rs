@@ -3,14 +3,17 @@ use super::{
     CDF_FAMILIES, Density, Emitter, Factor, Frame, Leaf, LeafKind, Modifier, Param, Res, Role,
     Support, check_counted, plates, repeated,
 };
-use crate::ast::{StanBinOp, StanExpr, StanIndex, StanProgram, StanStmt, StanUnOp};
+use crate::ast::{
+    StanBaseType, StanBinOp, StanExpr, StanFnParam, StanIndex, StanProgram, StanStmt, StanUnOp,
+};
+use crate::brms_helpers::{CountKernelKind, ZeroInflatedHurdleSpec, ZeroModelKind, ZeroProbLink};
 use crate::dims::DimTable;
 use crate::dists::{self, Category};
 use crate::expr::{BinOp, Dim, Expr, Node, Plate, Scalar, Tri, VarKind};
 use crate::functions::NOT_SYMMETRIC;
 use crate::range::Need;
 use crate::refusal::{Refusal, refuse};
-use crate::translate::Name;
+use crate::translate::{Name, UserDensityFn, coerce_fn_arg};
 use numenomics_model::DistFamily;
 use std::collections::BTreeSet;
 
@@ -479,7 +482,15 @@ impl Emitter {
         args: &[StanExpr],
         line: usize,
     ) -> Res<Vec<Leaf>> {
-        self.scope.check_not_user_defined(name, line)?;
+        let at = |r: Refusal| r.at(line);
+        if let Some(user_fn) = self.scope.resolve_user_density_fn(name).map_err(at)? {
+            let val_expr = self.scope.expr(value, line)?;
+            let arg_exprs = self.scope.exprs(args, line)?;
+            return self.user_density_leaves(
+                user_fn, name, val_expr, arg_exprs, negative, weight, trunc_zero, line,
+            );
+        }
+        self.scope.check_not_user_defined_density(name, line)?;
         let (dist, suffix) = density_name(name).expect("`split_weight` found a density");
         let cumulative = matches!(suffix, "lcdf" | "lccdf");
         let unnormalized = matches!(suffix, "lupdf" | "lupmf");
@@ -632,6 +643,277 @@ impl Emitter {
         Ok(frames)
     }
 
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn user_density_leaves(
+        &mut self,
+        user_fn: UserDensityFn,
+        name: &str,
+        val_expr: Expr,
+        arg_exprs: Vec<Expr>,
+        negative: bool,
+        weight: Option<Expr>,
+        trunc_zero: bool,
+        line: usize,
+    ) -> Res<Vec<Leaf>> {
+        let at = |r: Refusal| r.at(line);
+        let unnormalized = name.ends_with("_lupdf") || name.ends_with("_lupmf");
+        match user_fn {
+            UserDensityFn::ZeroInflatedOrHurdle(spec) => {
+                let refusal = match &weight {
+                    _ if negative => Some((
+                        format!("subtracted {name}"),
+                        "for truncation write `y ~ d(...) T[lower, upper]`",
+                    )),
+                    Some(w) if !w.range().is_nonnegative() => Some((
+                        format!("weight of {name} that may be negative"),
+                        "`.num` weights must be nonnegative; declare the weight with `<lower=0>`",
+                    )),
+                    Some(w) if unnormalized && w.depends_on_param() => Some((
+                        format!("{name} with a parameter as weight"),
+                        "the weight multiplies the constants that Stan drops here; use the normalized density",
+                    )),
+                    _ => None,
+                };
+                if !val_expr.depends_on_param()
+                    && !arg_exprs.iter().any(Expr::depends_on_param)
+                    && !weight.as_ref().is_some_and(Expr::depends_on_param)
+                {
+                    self.warnings.push(format!(
+                        "Line {line}: `{name}(...)` does not depend on parameters; the constant is dropped from `target`."
+                    ));
+                    return Ok(Vec::new());
+                }
+                if let Some((construct, hint)) = refusal {
+                    return refuse(construct, hint).map_err(at);
+                }
+                let (family, y, num_args) = Self::transform_zero_inflated_or_hurdle_args(
+                    name, spec, val_expr, arg_exprs, line,
+                )?;
+                self.warnings.push(format!(
+                    "Line {line}: lowered verified `{name}` helper to native `{}` factor.",
+                    family.as_str()
+                ));
+                self.factor_evaled(
+                    y,
+                    family.as_str(),
+                    num_args,
+                    Some(family),
+                    line,
+                    Role::Target(weight, false),
+                )
+            }
+            UserDensityFn::Pure(fn_def) => {
+                let mut all_args = Vec::with_capacity(1 + arg_exprs.len());
+                all_args.push(val_expr);
+                all_args.extend(arg_exprs);
+                if !negative
+                    && let Some((inner_name, inner_val, inner_args)) = self
+                        .scope
+                        .eval_pure_fn_to_dist_call(&fn_def, all_args.clone(), line)?
+                {
+                    if let Some(w) = &weight {
+                        if !w.range().is_nonnegative() {
+                            return refuse(
+                                format!("weight of {name} that may be negative"),
+                                "`.num` weights must be nonnegative; declare the weight with `<lower=0>`",
+                            )
+                            .map_err(at);
+                        }
+                        if unnormalized && w.depends_on_param() {
+                            return refuse(
+                                format!("{name} with a parameter as weight"),
+                                "the weight multiplies the constants that Stan drops here; use the normalized density",
+                            )
+                            .map_err(at);
+                        }
+                    }
+                    if let Some(nested_fn) = self
+                        .scope
+                        .resolve_user_density_fn(&inner_name)
+                        .map_err(at)?
+                    {
+                        if self.scope.active_inlines.contains(&fn_def.name)
+                            || self.scope.inline_depth >= 16
+                        {
+                            return refuse(
+                                format!("recursive user-defined function {}", fn_def.name),
+                                "recursive functions cannot be inlined into `.num`",
+                            )
+                            .map_err(at);
+                        }
+                        self.scope.inline_depth += 1;
+                        self.scope.active_inlines.push(fn_def.name.clone());
+                        let nested = self.user_density_leaves(
+                            nested_fn,
+                            &inner_name,
+                            inner_val,
+                            inner_args,
+                            false,
+                            weight,
+                            trunc_zero,
+                            line,
+                        );
+                        self.scope.active_inlines.pop();
+                        self.scope.inline_depth -= 1;
+                        return nested;
+                    }
+                    self.scope
+                        .check_not_user_defined_density(&inner_name, line)?;
+                    let (inner_dist, inner_suffix) =
+                        density_name(&inner_name).ok_or_else(|| {
+                            Refusal::new(
+                                format!("density call {inner_name}"),
+                                "expected a supported `_lpdf` / `_lpmf` density",
+                            )
+                            .at(line)
+                        })?;
+                    if unnormalized || matches!(inner_suffix, "lupdf" | "lupmf") {
+                        self.warnings.push(format!(
+                            "Line {line}: `{name}` drops normalizing constants; emitted as normalized `{inner_dist}` factor."
+                        ));
+                    }
+                    if !inner_val.depends_on_param()
+                        && !inner_args.iter().any(Expr::depends_on_param)
+                        && !weight.as_ref().is_some_and(Expr::depends_on_param)
+                    {
+                        self.warnings.push(format!(
+                            "Line {line}: `{name}(...)` does not depend on parameters; the constant is dropped from `target`."
+                        ));
+                        return Ok(Vec::new());
+                    }
+                    return self.factor_evaled(
+                        inner_val,
+                        inner_dist,
+                        inner_args,
+                        None,
+                        line,
+                        Role::Target(weight, trunc_zero),
+                    );
+                }
+                let mut lp = self.scope.inline_pure_fn_evaled(&fn_def, all_args, line)?;
+                if !lp.ty.is_scalar() {
+                    return refuse(
+                        format!("non-scalar return from density function {name}"),
+                        "a user-defined `_lpdf` / `_lpmf` function must return scalar `real`",
+                    )
+                    .map_err(at);
+                }
+                if let Some(w) = weight {
+                    lp = Expr::bin(BinOp::Mul, w, lp).map_err(at)?;
+                }
+                if negative {
+                    lp = Expr::neg(lp);
+                }
+                Ok(self.potential(lp, line)?.into_iter().collect())
+            }
+        }
+    }
+
+    fn transform_zero_inflated_or_hurdle_args(
+        fn_name: &str,
+        spec: ZeroInflatedHurdleSpec,
+        y: Expr,
+        args: Vec<Expr>,
+        line: usize,
+    ) -> Res<(DistFamily, Expr, Vec<Expr>)> {
+        let at = |r: Refusal| r.at(line);
+        let expected = match spec.count {
+            CountKernelKind::Poisson | CountKernelKind::PoissonLog => 2,
+            CountKernelKind::NegBin2 | CountKernelKind::NegBin2Log => 3,
+        };
+        if args.len() != expected {
+            return refuse(
+                format!("{fn_name} with {} argument(s)", 1 + args.len()),
+                format!("expected {} argument(s)", 1 + expected),
+            )
+            .map_err(at);
+        }
+        let y = coerce_fn_arg(
+            fn_name,
+            1,
+            StanFnParam {
+                base: StanBaseType::Int,
+                array_rank: 0,
+            },
+            y,
+        )
+        .map_err(at)?;
+        let mut coerced = Vec::with_capacity(args.len());
+        for (i, a) in args.into_iter().enumerate() {
+            coerced.push(
+                coerce_fn_arg(
+                    fn_name,
+                    i + 2,
+                    StanFnParam {
+                        base: StanBaseType::Real,
+                        array_rank: 0,
+                    },
+                    a,
+                )
+                .map_err(at)?,
+            );
+        }
+        let prob_raw = coerced.pop().expect("zi/hu arg");
+        let theta = match spec.zero_prob {
+            ZeroProbLink::Prob => prob_raw,
+            ZeroProbLink::Logit => Expr::map1("sigmoid", prob_raw),
+        };
+        let (family, num_args) = match (spec.kind, spec.count) {
+            (ZeroModelKind::ZeroInflated, CountKernelKind::Poisson) => (
+                DistFamily::ZeroInflatedPoisson,
+                vec![theta, coerced.remove(0)],
+            ),
+            (ZeroModelKind::ZeroInflated, CountKernelKind::PoissonLog) => (
+                DistFamily::ZeroInflatedPoisson,
+                vec![theta, Expr::map1("exp", coerced.remove(0))],
+            ),
+            (ZeroModelKind::ZeroInflated, CountKernelKind::NegBin2) => {
+                let mut it = coerced.into_iter();
+                (
+                    DistFamily::ZeroInflatedNegBinomial,
+                    vec![theta, it.next().expect("mu"), it.next().expect("phi")],
+                )
+            }
+            (ZeroModelKind::ZeroInflated, CountKernelKind::NegBin2Log) => {
+                let mut it = coerced.into_iter();
+                (
+                    DistFamily::ZeroInflatedNegBinomial,
+                    vec![
+                        theta,
+                        Expr::map1("exp", it.next().expect("eta")),
+                        it.next().expect("phi"),
+                    ],
+                )
+            }
+            (ZeroModelKind::Hurdle, CountKernelKind::Poisson) => {
+                (DistFamily::HurdlePoisson, vec![theta, coerced.remove(0)])
+            }
+            (ZeroModelKind::Hurdle, CountKernelKind::PoissonLog) => (
+                DistFamily::HurdlePoisson,
+                vec![theta, Expr::map1("exp", coerced.remove(0))],
+            ),
+            (ZeroModelKind::Hurdle, CountKernelKind::NegBin2) => {
+                let mut it = coerced.into_iter();
+                (
+                    DistFamily::HurdleNegBinomial,
+                    vec![theta, it.next().expect("mu"), it.next().expect("phi")],
+                )
+            }
+            (ZeroModelKind::Hurdle, CountKernelKind::NegBin2Log) => {
+                let mut it = coerced.into_iter();
+                (
+                    DistFamily::HurdleNegBinomial,
+                    vec![
+                        theta,
+                        Expr::map1("exp", it.next().expect("eta")),
+                        it.next().expect("phi"),
+                    ],
+                )
+            }
+        };
+        Ok((family, y, num_args))
+    }
+
     #[allow(clippy::too_many_lines)]
     pub(super) fn factor(&mut self, factor: Factor<'_>) -> Res<Vec<Leaf>> {
         let Factor {
@@ -642,6 +924,56 @@ impl Emitter {
             role,
         } = factor;
         let at = |r: Refusal| r.at(line);
+        let cont_name = format!("{raw_dist}_lpdf");
+        let disc_name = format!("{raw_dist}_lpmf");
+        if self.scope.functions.contains(&cont_name) && self.scope.functions.contains(&disc_name) {
+            return refuse(
+                format!("overloaded user-defined distribution {raw_dist}"),
+                "both `_lpdf` and `_lpmf` are defined for this name",
+            )
+            .map_err(at);
+        }
+        let user_cont = self.scope.resolve_user_density_fn(&cont_name).map_err(at)?;
+        let user_disc = self.scope.resolve_user_density_fn(&disc_name).map_err(at)?;
+        let resolved_user = match (user_cont, user_disc) {
+            (Some(user_fn), None) => Some((user_fn, cont_name)),
+            (None, Some(user_fn)) => Some((user_fn, disc_name)),
+            (Some(_), Some(_)) => unreachable!("checked above"),
+            (None, None) => None,
+        };
+        if let Some((user_fn, density_call_name)) = resolved_user {
+            if let Role::Sample(Some(_)) = role {
+                return refuse(
+                    format!("truncated user-defined distribution {raw_dist}"),
+                    "truncation `T[...]` is only supported on built-in continuous distributions with exact CDFs",
+                )
+                .map_err(at);
+            }
+            if matches!(role, Role::AtMost | Role::AtLeast) {
+                return refuse(
+                    format!("{raw_dist} CDF on user-defined distribution"),
+                    "CDF/CCDF censoring is only supported on built-in continuous distributions",
+                )
+                .map_err(at);
+            }
+            let (weight, trunc_zero) = match role {
+                Role::Target(w, tz) => (w, tz),
+                Role::Sample(None) => (None, false),
+                _ => unreachable!(),
+            };
+            let val_expr = self.scope.expr(target, line)?;
+            let arg_exprs = self.scope.exprs(args, line)?;
+            return self.user_density_leaves(
+                user_fn,
+                &density_call_name,
+                val_expr,
+                arg_exprs,
+                false,
+                weight,
+                trunc_zero,
+                line,
+            );
+        }
         for suffix in ["lpdf", "lpmf"] {
             self.scope
                 .check_not_user_defined(&format!("{raw_dist}_{suffix}"), line)?;
@@ -650,77 +982,98 @@ impl Emitter {
             return Err(repeated_plate(dim).at(line));
         }
 
-        let mut args = self.scope.exprs(args, line)?;
-        let mut override_family: Option<DistFamily> = None;
-        let dist = match dists::glm_base(raw_dist) {
-            Some(base) if args.len() >= 3 => {
-                let rest = args.split_off(3);
-                let mut head = args.into_iter();
-                let (x, alpha, beta) = (head.next(), head.next(), head.next());
-                let (Some(x), Some(alpha), Some(beta)) = (x, alpha, beta) else {
-                    unreachable!("three arguments")
-                };
-                let slope = Expr::mul(x, beta).map_err(at)?;
-                args = vec![Expr::bin(BinOp::Add, alpha, slope).map_err(at)?];
-                args.extend(rest);
-                base
-            }
-            _ if raw_dist == "std_normal" => {
-                args = vec![Expr::int(0), Expr::int(1)];
-                "normal"
-            }
-            _ if raw_dist == "chi_square" && args.len() == 1 => {
-                let nu = args.pop().expect("1 arg");
-                let half_nu = Expr::bin(BinOp::Mul, Expr::real(0.5), nu).map_err(at)?;
-                args = vec![half_nu, Expr::real(0.5)];
-                "gamma"
-            }
-            _ if raw_dist == "inv_chi_square" && args.len() == 1 => {
-                let nu = args.pop().expect("1 arg");
-                let half_nu = Expr::bin(BinOp::Mul, Expr::real(0.5), nu).map_err(at)?;
-                args = vec![half_nu, Expr::real(0.5)];
-                "inv_gamma"
-            }
-            _ if raw_dist == "rayleigh" && args.len() == 1 => {
-                let sigma = args.pop().expect("1 arg");
-                let scale = Expr::bin(BinOp::Mul, Expr::real(std::f64::consts::SQRT_2), sigma)
-                    .map_err(at)?;
-                args = vec![Expr::real(2.0), scale];
-                "weibull"
-            }
-            _ if raw_dist == "exp_mod_normal" && args.len() == 3 => {
-                let mut it = args.into_iter();
-                let (mu, sigma, lambda) = (
-                    it.next().expect("mu"),
-                    it.next().expect("sigma"),
-                    it.next().expect("lambda"),
-                );
-                if !lambda.is_valid_scale(self.scope.need) {
-                    return refuse(
-                        "exp_mod_normal with possibly non-positive lambda",
-                        "Stan rejects `lambda <= 0`; declare it with `<lower=0>`",
-                    )
-                    .map_err(at);
+        let args = self.scope.exprs(args, line)?;
+        let target_raw = self.scope.expr(target, line)?;
+        self.factor_evaled(target_raw, raw_dist, args, None, line, role)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn factor_evaled(
+        &mut self,
+        target_raw: Expr,
+        raw_dist: &str,
+        mut args: Vec<Expr>,
+        mut override_family: Option<DistFamily>,
+        line: usize,
+        role: Role<'_>,
+    ) -> Res<Vec<Leaf>> {
+        let at = |r: Refusal| r.at(line);
+        if let Some(dim) = repeated(self.loops.iter().map(|f| &f.plate.dim)) {
+            return Err(repeated_plate(dim).at(line));
+        }
+        let dist = if override_family.is_some() {
+            raw_dist
+        } else {
+            match dists::glm_base(raw_dist) {
+                Some(base) if args.len() >= 3 => {
+                    let rest = args.split_off(3);
+                    let mut head = args.into_iter();
+                    let (x, alpha, beta) = (head.next(), head.next(), head.next());
+                    let (Some(x), Some(alpha), Some(beta)) = (x, alpha, beta) else {
+                        unreachable!("three arguments")
+                    };
+                    let slope = Expr::mul(x, beta).map_err(at)?;
+                    args = vec![Expr::bin(BinOp::Add, alpha, slope).map_err(at)?];
+                    args.extend(rest);
+                    base
                 }
-                args = vec![mu, sigma, Expr::map1("inv", lambda)];
-                override_family = Some(DistFamily::ExGaussian);
-                "exp_mod_normal"
-            }
-            _ if raw_dist == "neg_binomial" && args.len() == 2 => {
-                let mut it = args.into_iter();
-                let (alpha, beta) = (it.next().expect("alpha"), it.next().expect("beta"));
-                if !beta.is_valid_scale(self.scope.need) {
-                    return refuse(
-                        "neg_binomial with possibly non-positive beta",
-                        "Stan rejects `beta <= 0`; declare it with `<lower=0>`",
-                    )
-                    .map_err(at);
+                _ if raw_dist == "std_normal" => {
+                    args = vec![Expr::int(0), Expr::int(1)];
+                    "normal"
                 }
-                let mu = Expr::real_div(alpha.clone(), beta).map_err(at)?;
-                args = vec![mu, alpha];
-                "neg_binomial_2"
+                _ if raw_dist == "chi_square" && args.len() == 1 => {
+                    let nu = args.pop().expect("1 arg");
+                    let half_nu = Expr::bin(BinOp::Mul, Expr::real(0.5), nu).map_err(at)?;
+                    args = vec![half_nu, Expr::real(0.5)];
+                    "gamma"
+                }
+                _ if raw_dist == "inv_chi_square" && args.len() == 1 => {
+                    let nu = args.pop().expect("1 arg");
+                    let half_nu = Expr::bin(BinOp::Mul, Expr::real(0.5), nu).map_err(at)?;
+                    args = vec![half_nu, Expr::real(0.5)];
+                    "inv_gamma"
+                }
+                _ if raw_dist == "rayleigh" && args.len() == 1 => {
+                    let sigma = args.pop().expect("1 arg");
+                    let scale = Expr::bin(BinOp::Mul, Expr::real(std::f64::consts::SQRT_2), sigma)
+                        .map_err(at)?;
+                    args = vec![Expr::real(2.0), scale];
+                    "weibull"
+                }
+                _ if raw_dist == "exp_mod_normal" && args.len() == 3 => {
+                    let mut it = args.into_iter();
+                    let (mu, sigma, lambda) = (
+                        it.next().expect("mu"),
+                        it.next().expect("sigma"),
+                        it.next().expect("lambda"),
+                    );
+                    if !lambda.is_valid_scale(self.scope.need) {
+                        return refuse(
+                            "exp_mod_normal with possibly non-positive lambda",
+                            "Stan rejects `lambda <= 0`; declare it with `<lower=0>`",
+                        )
+                        .map_err(at);
+                    }
+                    args = vec![mu, sigma, Expr::map1("inv", lambda)];
+                    override_family = Some(DistFamily::ExGaussian);
+                    "exp_mod_normal"
+                }
+                _ if raw_dist == "neg_binomial" && args.len() == 2 => {
+                    let mut it = args.into_iter();
+                    let (alpha, beta) = (it.next().expect("alpha"), it.next().expect("beta"));
+                    if !beta.is_valid_scale(self.scope.need) {
+                        return refuse(
+                            "neg_binomial with possibly non-positive beta",
+                            "Stan rejects `beta <= 0`; declare it with `<lower=0>`",
+                        )
+                        .map_err(at);
+                    }
+                    let mu = Expr::real_div(alpha.clone(), beta).map_err(at)?;
+                    args = vec![mu, alpha];
+                    "neg_binomial_2"
+                }
+                _ => raw_dist,
             }
-            _ => raw_dist,
         };
         let Some(mut family) = override_family.or_else(|| dists::family(dist)) else {
             return refuse(
@@ -800,7 +1153,6 @@ impl Emitter {
             .map_err(at);
         }
 
-        let target_raw = self.scope.expr(target, line)?;
         let (mut target, target_slices) = target_raw.unwrap_slices();
         if target.any(&|n| matches!(n, Node::Slice { .. })) {
             return refuse(
@@ -1692,10 +2044,18 @@ fn safe_sliced_dist_arg(
             | DistFamily::BetaProportion
             | DistFamily::SkewNormal
             | DistFamily::VonMises
-            | DistFamily::NegBinomial2Log,
+            | DistFamily::NegBinomial2Log
+            | DistFamily::ZeroInflatedPoisson
+            | DistFamily::HurdlePoisson,
             1,
         )
-        | (DistFamily::ExGaussian | DistFamily::BetaBinomial, 1 | 2)
+        | (
+            DistFamily::ExGaussian
+            | DistFamily::BetaBinomial
+            | DistFamily::ZeroInflatedNegBinomial
+            | DistFamily::HurdleNegBinomial,
+            1 | 2,
+        )
         | (DistFamily::StudentT, 0 | 2)
         | (DistFamily::Exponential | DistFamily::Poisson | DistFamily::LkjCorrChol, 0)
         | (
@@ -1710,9 +2070,16 @@ fn safe_sliced_dist_arg(
             0 | 1,
         ) => Expr::real(1.0),
         // Open unit-interval probability `(0, 1)`.
-        (DistFamily::Bernoulli | DistFamily::BetaProportion, 0) | (DistFamily::Binomial, 1) => {
-            Expr::real(0.5)
-        }
+        (
+            DistFamily::Bernoulli
+            | DistFamily::BetaProportion
+            | DistFamily::ZeroInflatedPoisson
+            | DistFamily::ZeroInflatedNegBinomial
+            | DistFamily::HurdlePoisson
+            | DistFamily::HurdleNegBinomial,
+            0,
+        )
+        | (DistFamily::Binomial, 1) => Expr::real(0.5),
         // Non-negative integer trial count `n >= 0` (compatible with `x = 0` dummy).
         (DistFamily::Binomial | DistFamily::BinomialLogit | DistFamily::BetaBinomial, 0) => {
             if arg.ty.scalar == Scalar::Int {
@@ -1778,7 +2145,11 @@ fn safe_sliced_observe_value(
         | DistFamily::Poisson
         | DistFamily::PoissonLog
         | DistFamily::NegBinomial2
-        | DistFamily::NegBinomial2Log => Expr::int(0),
+        | DistFamily::NegBinomial2Log
+        | DistFamily::ZeroInflatedPoisson
+        | DistFamily::ZeroInflatedNegBinomial
+        | DistFamily::HurdlePoisson
+        | DistFamily::HurdleNegBinomial => Expr::int(0),
         DistFamily::Uniform => {
             if args.len() != 2 || args[0].depends_on_param() || args[1].depends_on_param() {
                 return refuse(

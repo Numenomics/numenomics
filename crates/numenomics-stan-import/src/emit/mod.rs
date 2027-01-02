@@ -466,6 +466,7 @@ pub(crate) fn emit_num(
         .collect();
 
     let unconditional_prior_params = collect_unconditional_prior_params(program);
+    let verified_helpers = crate::brms_helpers::verify_all(program);
     let mut emitter = Emitter {
         scope: Translator {
             names: BTreeMap::new(),
@@ -473,8 +474,10 @@ pub(crate) fn emit_num(
             functions: program.functions.clone(),
             overloaded_functions: program.overloaded_functions.clone(),
             pure_functions: program.pure_functions.clone(),
+            verified_helpers,
             warnings: Vec::new(),
             inline_depth: 0,
+            active_inlines: Vec::new(),
             reads: BTreeSet::new(),
             need: Need::EveryDraw,
             recurrence_carry: None,

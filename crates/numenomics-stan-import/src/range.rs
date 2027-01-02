@@ -421,8 +421,10 @@ impl Expr {
                 }
             }
             // Stan rejects a matrix that is not positive definite / symmetric / positive-diagonal.
-            Node::Cholesky(_)
-            | Node::Call(
+            // A sum of valid PSD covariance kernels and a strictly positive diagonal (e.g.
+            // `rbf(...) + diag(1e-12, N)`) is provably SPD for every finite draw.
+            Node::Cholesky(k) => is_provably_spd(k, need),
+            Node::Call(
                 "solve_lower" | "log_determinant" | "eigenvalues_sym" | "eigenvectors_sym",
                 _,
             ) => false,
@@ -462,6 +464,40 @@ impl Expr {
     /// The same for "must be nonnegative".
     pub(crate) fn is_valid_nonnegative(&self, need: Need) -> bool {
         self.range().is_nonnegative() || self.is_valid_scale(need)
+    }
+}
+
+fn is_provably_psd(expr: &Expr, need: Need) -> bool {
+    match &expr.node {
+        Node::Kernel(_, args) => args[1..].iter().all(|a| a.is_valid_scale(need)),
+        Node::Diag(v, _) => v.is_valid_nonnegative(need),
+        Node::Bin(BinOp::Add, a, b) => is_provably_psd(a, need) && is_provably_psd(b, need),
+        Node::Bin(BinOp::Mul, a, b) if a.ty.is_scalar() => {
+            a.is_valid_nonnegative(need) && is_provably_psd(b, need)
+        }
+        Node::Bin(BinOp::Mul, a, b) if b.ty.is_scalar() => {
+            b.is_valid_nonnegative(need) && is_provably_psd(a, need)
+        }
+        Node::Local { def, .. } => is_provably_psd(def, need),
+        _ => false,
+    }
+}
+
+fn is_provably_spd(expr: &Expr, need: Need) -> bool {
+    match &expr.node {
+        Node::Diag(v, _) => v.is_valid_scale(need),
+        Node::Bin(BinOp::Add, a, b) => {
+            (is_provably_spd(a, need) && is_provably_psd(b, need))
+                || (is_provably_psd(a, need) && is_provably_spd(b, need))
+        }
+        Node::Bin(BinOp::Mul, a, b) if a.ty.is_scalar() => {
+            a.is_valid_scale(need) && is_provably_spd(b, need)
+        }
+        Node::Bin(BinOp::Mul, a, b) if b.ty.is_scalar() => {
+            b.is_valid_scale(need) && is_provably_spd(a, need)
+        }
+        Node::Local { def, .. } => is_provably_spd(def, need),
+        _ => false,
     }
 }
 

@@ -1057,6 +1057,17 @@ impl Expr {
                         let scale = v.at_broadcast(0, &idx)?;
                         return Self::bin(BinOp::Mul, scale, rhs.at(0, idx)?);
                     }
+                    if matches!(lhs.node, Node::Cholesky(_)) {
+                        let mut subs = vec![None; self.ty.rank()];
+                        subs[axis] = Some(idx);
+                        return Ok(Self::new(
+                            Node::Index {
+                                base: Box::new(Self::new(Node::MatMul { lhs, rhs, dot }, self.ty)),
+                                subs,
+                            },
+                            ty,
+                        ));
+                    }
                     Node::MatMul {
                         lhs: Box::new(lhs.at(0, idx)?),
                         rhs,

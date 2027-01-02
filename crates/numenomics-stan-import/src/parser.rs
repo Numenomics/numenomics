@@ -2,7 +2,7 @@
 
 use crate::StanImportError;
 use crate::ast::{
-    LoopHelper, StanBaseType, StanBinOp, StanConstraint, StanDecl, StanExpr, StanFnDef,
+    LoopHelper, ParsedFn, StanBaseType, StanBinOp, StanConstraint, StanDecl, StanExpr, StanFnDef,
     StanFnParam, StanIndex, StanNum, StanProgram, StanStmt, StanTrunc, StanType, StanUnOp,
 };
 use crate::lexer::{Token, TokenKind, lex};
@@ -20,12 +20,53 @@ pub(crate) fn parse_stan(source: &str) -> Result<StanProgram, StanImportError> {
     parser.parse_program()
 }
 
-fn has_effectful_suffix(name: &str) -> bool {
-    [
-        "_lp", "_lpdf", "_lpmf", "_lupdf", "_lupmf", "_rng", "_lcdf", "_lccdf",
-    ]
-    .iter()
-    .any(|suffix| name.ends_with(suffix))
+fn has_side_effect_suffix(name: &str) -> bool {
+    name.ends_with("_lp") || name.ends_with("_rng")
+}
+
+fn has_unsupported_pure_suffix(name: &str) -> bool {
+    has_side_effect_suffix(name) || name.ends_with("_lcdf") || name.ends_with("_lccdf")
+}
+
+fn expr_has_side_effect(expr: &StanExpr) -> bool {
+    match expr {
+        StanExpr::Num(_) | StanExpr::Ident(_) => false,
+        StanExpr::Unary { expr, .. } | StanExpr::Paren(expr) | StanExpr::Transpose(expr) => {
+            expr_has_side_effect(expr)
+        }
+        StanExpr::Binary { lhs, rhs, .. } => expr_has_side_effect(lhs) || expr_has_side_effect(rhs),
+        StanExpr::Ternary {
+            cond,
+            then,
+            otherwise,
+        } => {
+            expr_has_side_effect(cond)
+                || expr_has_side_effect(then)
+                || expr_has_side_effect(otherwise)
+        }
+        StanExpr::Call { name, args } => {
+            has_side_effect_suffix(name)
+                || name == "target"
+                || args.iter().any(expr_has_side_effect)
+        }
+        StanExpr::DistCall { name, value, args } => {
+            has_side_effect_suffix(name)
+                || expr_has_side_effect(value)
+                || args.iter().any(expr_has_side_effect)
+        }
+        StanExpr::Index { base, indices } => {
+            expr_has_side_effect(base)
+                || indices.iter().any(|idx| match idx {
+                    StanIndex::At(e) => expr_has_side_effect(e),
+                    StanIndex::All => false,
+                    StanIndex::Range { start, end } => {
+                        start.as_ref().is_some_and(expr_has_side_effect)
+                            || end.as_ref().is_some_and(expr_has_side_effect)
+                    }
+                })
+        }
+        StanExpr::Literal { elements, .. } => elements.iter().any(expr_has_side_effect),
+    }
 }
 
 type FnHeader = (Option<StanFnParam>, String, Vec<(String, StanFnParam)>);
@@ -229,6 +270,7 @@ impl Parser {
     /// `program.pure_functions`. Functions with side effects, control flow,
     /// `_lp`/`_lpdf`/`_lpmf`/`_rng` suffixes, or unsupported syntax are skipped
     /// cleanly and refused if called outside `generated quantities`.
+    #[allow(clippy::too_many_lines)]
     fn parse_functions(
         &mut self,
         program: &mut StanProgram,
@@ -253,9 +295,11 @@ impl Parser {
                 if !defined_names.insert(name.clone()) {
                     program.overloaded_functions.insert(name.clone());
                     program.pure_functions.remove(&name);
+                    program.loop_helpers.remove(&name);
+                    program.parsed_functions.remove(&name);
                     continue;
                 }
-                if !has_effectful_suffix(&name) {
+                if !has_unsupported_pure_suffix(&name) {
                     program.pure_functions.insert(name, fn_def);
                 }
                 continue;
@@ -268,6 +312,24 @@ impl Parser {
                 } else {
                     program.overloaded_functions.insert(name.clone());
                     program.pure_functions.remove(&name);
+                    program.loop_helpers.remove(&name);
+                    program.parsed_functions.remove(&name);
+                }
+                continue;
+            }
+            self.pos = saved;
+            if let Some(parsed_fn) = self.try_parse_structured_fn() {
+                let name = parsed_fn.name.clone();
+                program.functions.insert(name.clone());
+                if !defined_names.insert(name.clone()) {
+                    program.overloaded_functions.insert(name.clone());
+                    program.pure_functions.remove(&name);
+                    program.loop_helpers.remove(&name);
+                    program.parsed_functions.remove(&name);
+                    continue;
+                }
+                if !has_side_effect_suffix(&name) {
+                    program.parsed_functions.insert(name, parsed_fn);
                 }
                 continue;
             }
@@ -306,6 +368,8 @@ impl Parser {
                     {
                         program.overloaded_functions.insert(name.clone());
                         program.pure_functions.remove(&name);
+                        program.loop_helpers.remove(&name);
+                        program.parsed_functions.remove(&name);
                     }
                     self.advance();
                     let mut depth = 1usize;
@@ -441,13 +505,45 @@ impl Parser {
         ))
     }
 
+    fn try_parse_structured_fn(&mut self) -> Option<ParsedFn> {
+        let (ret_ty, name, params) = self.fn_header()?;
+        let mut seen_params = std::collections::BTreeSet::new();
+        if !params.iter().all(|(p, _)| seen_params.insert(p.as_str())) {
+            return None;
+        }
+        let mut body = Vec::new();
+        while self.peek().kind != TokenKind::RBrace {
+            if self.peek().kind == TokenKind::Eof {
+                return None;
+            }
+            if self.match_kind(&TokenKind::Semi) {
+                continue;
+            }
+            body.push(self.parse_stmt().ok()?);
+        }
+        self.expect(&TokenKind::RBrace, "`}`").ok()?;
+        Some(ParsedFn {
+            name,
+            ret_ty,
+            params,
+            body,
+        })
+    }
+
     #[allow(clippy::too_many_lines)]
     fn try_parse_pure_fn(&mut self) -> Option<StanFnDef> {
         let fn_line = self.peek().line;
         let (ret_ty, name, params) = self.fn_header()?;
+        let mut seen_params = std::collections::BTreeSet::new();
+        if !params.iter().all(|(p, _)| seen_params.insert(p.as_str())) {
+            return None;
+        }
         let mut locals = Vec::new();
+        // Track uninitialized local declarations awaiting a whole assignment `name = expr;`.
+        let mut declared_uninit: std::collections::BTreeMap<String, StanFnParam> =
+            std::collections::BTreeMap::new();
         // Track uninitialized fixed-size 1D vector/array local builders:
-        // `vector[K] z; z[1] = e1; ...; z[K] = eK; return z;`
+        // `vector[K] z; z[1] = e1; ...; z[K] = eK;` (flushed immediately once complete).
         let mut pending_vecs: std::collections::BTreeMap<
             String,
             (StanFnParam, bool, Vec<Option<StanExpr>>),
@@ -461,8 +557,109 @@ impl Parser {
                 continue;
             }
             if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "return") {
-                // Flush any completed element-wise vector/array builders before `return`.
-                for (vname, (vty, is_col_vec, slots)) in std::mem::take(&mut pending_vecs) {
+                if !pending_vecs.is_empty() {
+                    return None;
+                }
+                self.advance();
+                let expr = self.parse_expr(0).ok()?;
+                if expr_has_side_effect(&expr) {
+                    return None;
+                }
+                self.expect(&TokenKind::Semi, "`;`").ok()?;
+                ret = Some(expr);
+                // Must be the final statement in the function body.
+                while self.match_kind(&TokenKind::Semi) {}
+                if self.peek().kind != TokenKind::RBrace {
+                    return None;
+                }
+                break;
+            }
+            // Allow straight-line `T name = expr;`, `T name;` followed by `name = expr;`,
+            // `name = expr;`, and fixed-size 1D `vector[K] z;` / `array[K] real z;`
+            // followed by `z[1] = ...; ...; z[K] = ...;`.
+            if self.is_type_start() {
+                let decl = self.parse_decl().ok()?;
+                if decl.ty.is_constrained() {
+                    return None;
+                }
+                let local_ty = StanFnParam {
+                    base: decl.ty.base,
+                    array_rank: decl.ty.array_dims.len(),
+                };
+                if let Some(init) = decl.init {
+                    if expr_has_side_effect(&init) {
+                        return None;
+                    }
+                    locals.push((decl.name, Some(local_ty), init));
+                } else {
+                    declared_uninit.insert(decl.name.clone(), local_ty);
+                    // Uninitialized 1D fixed-size `vector[K]` or `array[K] real` may also be
+                    // constructed element-by-element before being used.
+                    let fixed_1d =
+                        if decl.ty.base == StanBaseType::Vector && decl.ty.array_dims.is_empty() {
+                            decl.ty.type_dims.first().map(|e| (e, true))
+                        } else if decl.ty.base == StanBaseType::Real
+                            && decl.ty.array_dims.len() == 1
+                            && decl.ty.type_dims.is_empty()
+                        {
+                            decl.ty.array_dims.first().map(|e| (e, false))
+                        } else {
+                            None
+                        };
+                    if let Some((StanExpr::Num(StanNum::Int(k)), is_col_vec)) = fixed_1d
+                        && let Ok(k_usize) = usize::try_from(*k)
+                        && (1..=256).contains(&k_usize)
+                    {
+                        pending_vecs.insert(decl.name, (local_ty, is_col_vec, vec![None; k_usize]));
+                    }
+                }
+            } else if let TokenKind::Ident(lhs) = self.peek().kind.clone()
+                && self.peek_at(1).kind == TokenKind::Eq
+            {
+                self.advance();
+                self.advance();
+                let rhs = self.parse_expr(0).ok()?;
+                if expr_has_side_effect(&rhs) {
+                    return None;
+                }
+                self.expect(&TokenKind::Semi, "`;`").ok()?;
+                if let Some((_, _, slots)) = pending_vecs.get(&lhs) {
+                    if slots.iter().any(Option::is_some) {
+                        return None;
+                    }
+                    pending_vecs.remove(&lhs);
+                }
+                let ty = declared_uninit.remove(&lhs);
+                locals.push((lhs, ty, rhs));
+            } else if let TokenKind::Ident(lhs) = self.peek().kind.clone()
+                && self.peek_at(1).kind == TokenKind::LBracket
+                && pending_vecs.contains_key(&lhs)
+            {
+                self.advance(); // ident
+                self.advance(); // `[`
+                let idx_expr = self.parse_expr(0).ok()?;
+                self.expect(&TokenKind::RBracket, "`]`").ok()?;
+                self.expect(&TokenKind::Eq, "`=`").ok()?;
+                let rhs = self.parse_expr(0).ok()?;
+                if expr_has_side_effect(&rhs) {
+                    return None;
+                }
+                self.expect(&TokenKind::Semi, "`;`").ok()?;
+                let StanExpr::Num(StanNum::Int(idx_1based)) = idx_expr else {
+                    return None;
+                };
+                let idx0 = usize::try_from(idx_1based - 1).ok()?;
+                let is_complete = {
+                    let (_, _, slots) = pending_vecs.get_mut(&lhs)?;
+                    if idx0 >= slots.len() {
+                        return None;
+                    }
+                    slots[idx0] = Some(rhs);
+                    slots.iter().all(Option::is_some)
+                };
+                if is_complete {
+                    let (vty, is_col_vec, slots) = pending_vecs.remove(&lhs)?;
+                    declared_uninit.remove(&lhs);
                     let mut elems = Vec::with_capacity(slots.len());
                     for slot in slots {
                         elems.push(slot?);
@@ -476,82 +673,8 @@ impl Parser {
                     } else {
                         lit
                     };
-                    locals.push((vname, Some(vty), expr));
+                    locals.push((lhs, Some(vty), expr));
                 }
-                self.advance();
-                let expr = self.parse_expr(0).ok()?;
-                self.expect(&TokenKind::Semi, "`;`").ok()?;
-                ret = Some(expr);
-                // Must be the final statement in the function body.
-                while self.match_kind(&TokenKind::Semi) {}
-                if self.peek().kind != TokenKind::RBrace {
-                    return None;
-                }
-                break;
-            }
-            // Allow straight-line `T name = expr;`, `name = expr;`, and fixed-size 1D
-            // `vector[K] z;` / `array[K] real z;` followed by `z[1] = ...; ...; z[K] = ...;`.
-            if self.is_type_start() {
-                let decl = self.parse_decl().ok()?;
-                if decl.ty.is_constrained() {
-                    return None;
-                }
-                let local_ty = StanFnParam {
-                    base: decl.ty.base,
-                    array_rank: decl.ty.array_dims.len(),
-                };
-                if let Some(init) = decl.init {
-                    locals.push((decl.name, Some(local_ty), init));
-                } else {
-                    // Uninitialized 1D fixed-size `vector[K]` or `array[K] real`.
-                    let (len_expr, is_col_vec) =
-                        if decl.ty.base == StanBaseType::Vector && decl.ty.array_dims.is_empty() {
-                            (decl.ty.type_dims.first()?, true)
-                        } else if decl.ty.base == StanBaseType::Real
-                            && decl.ty.array_dims.len() == 1
-                            && decl.ty.type_dims.is_empty()
-                        {
-                            (decl.ty.array_dims.first()?, false)
-                        } else {
-                            return None;
-                        };
-                    let StanExpr::Num(StanNum::Int(k)) = len_expr else {
-                        return None;
-                    };
-                    let k_usize = usize::try_from(*k).ok()?;
-                    if k_usize == 0 || k_usize > 256 {
-                        return None;
-                    }
-                    pending_vecs.insert(decl.name, (local_ty, is_col_vec, vec![None; k_usize]));
-                }
-            } else if let TokenKind::Ident(lhs) = self.peek().kind.clone()
-                && self.peek_at(1).kind == TokenKind::Eq
-            {
-                self.advance();
-                self.advance();
-                let rhs = self.parse_expr(0).ok()?;
-                self.expect(&TokenKind::Semi, "`;`").ok()?;
-                locals.push((lhs, None, rhs));
-            } else if let TokenKind::Ident(lhs) = self.peek().kind.clone()
-                && self.peek_at(1).kind == TokenKind::LBracket
-                && pending_vecs.contains_key(&lhs)
-            {
-                self.advance(); // ident
-                self.advance(); // `[`
-                let idx_expr = self.parse_expr(0).ok()?;
-                self.expect(&TokenKind::RBracket, "`]`").ok()?;
-                self.expect(&TokenKind::Eq, "`=`").ok()?;
-                let rhs = self.parse_expr(0).ok()?;
-                self.expect(&TokenKind::Semi, "`;`").ok()?;
-                let StanExpr::Num(StanNum::Int(idx_1based)) = idx_expr else {
-                    return None;
-                };
-                let idx0 = usize::try_from(idx_1based - 1).ok()?;
-                let (_, _, slots) = pending_vecs.get_mut(&lhs)?;
-                if idx0 >= slots.len() {
-                    return None;
-                }
-                slots[idx0] = Some(rhs);
             } else {
                 return None;
             }
@@ -834,6 +957,12 @@ impl Parser {
                     let expr = self.parse_expr(0)?;
                     self.expect(&TokenKind::Semi, "`;`")?;
                     return Ok(StanStmt::TargetPlusEq { expr, line });
+                }
+                "return" => {
+                    self.advance();
+                    let expr = self.parse_expr(0)?;
+                    self.expect(&TokenKind::Semi, "`;`")?;
+                    return Ok(StanStmt::Return { expr, line });
                 }
                 _ => {}
             }
