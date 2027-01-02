@@ -46,9 +46,13 @@ impl LinearWeights {
         if self.in_dim == 0 || self.out_dim == 0 {
             return Err(invalid("linear layer dimensions must be positive"));
         }
-        if self.weight.len() != self.out_dim * self.in_dim {
+        let expected_w = self
+            .out_dim
+            .checked_mul(self.in_dim)
+            .ok_or_else(|| invalid("linear layer weight size overflow"))?;
+        if self.weight.len() != expected_w {
             return Err(SbiError::DimensionMismatch {
-                expected: self.out_dim * self.in_dim,
+                expected: expected_w,
                 actual: self.weight.len(),
             });
         }
@@ -101,6 +105,9 @@ impl LayerNormWeights {
         }
         if !(self.eps > 0.0 && self.eps.is_finite()) {
             return Err(invalid("layer norm eps must be finite and positive"));
+        }
+        if !self.weight.iter().all(|v| v.is_finite()) || !self.bias.iter().all(|v| v.is_finite()) {
+            return Err(numerical("non-finite layer norm weights or bias"));
         }
         Ok(())
     }

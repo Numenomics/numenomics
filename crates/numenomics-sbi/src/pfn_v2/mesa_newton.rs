@@ -47,8 +47,12 @@ impl ScoreNewtonMesaFiber {
         if self.p_dim == 0 || self.p_dim > 64 {
             return Err(invalid("mesa fiber p_dim must be in 1..=64"));
         }
+        let p_sq = self
+            .p_dim
+            .checked_mul(self.p_dim)
+            .ok_or_else(|| invalid("mesa fiber p_dim^2 overflow"))?;
         if self.prior_mu.len() != self.p_dim
-            || self.prior_l_raw.len() != self.p_dim * self.p_dim
+            || self.prior_l_raw.len() != p_sq
             || !self.prior_mu.iter().all(|v| v.is_finite())
             || !self.prior_l_raw.iter().all(|v| v.is_finite())
             || !self.log_tau_lik.is_finite()

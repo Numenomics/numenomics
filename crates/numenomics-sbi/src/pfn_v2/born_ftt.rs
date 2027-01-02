@@ -308,8 +308,23 @@ impl BornRuleFtt {
         eps_floor: f64,
     ) -> Result<Self> {
         let r_cnt = comp_weights.len();
-        if r_cnt == 0 || m == 0 || comp_means.len() != r_cnt * m || comp_stds.len() != r_cnt * m {
+        let expected_len = r_cnt
+            .checked_mul(m)
+            .ok_or_else(|| invalid("FTT mixture component size overflow"))?;
+        if r_cnt == 0
+            || m == 0
+            || comp_means.len() != expected_len
+            || comp_stds.len() != expected_len
+        {
             return Err(invalid("invalid FTT mixture component dimensions"));
+        }
+        if !comp_weights.iter().all(|&v| v.is_finite() && v >= 0.0)
+            || !comp_means.iter().all(|v| v.is_finite())
+            || !comp_stds.iter().all(|&v| v.is_finite() && v >= 0.0)
+        {
+            return Err(invalid(
+                "non-finite or negative FTT mixture component parameters",
+            ));
         }
         let w_sum: f64 = comp_weights.iter().sum::<f64>().max(1e-12);
         let w: Vec<f64> = comp_weights.iter().map(|&v| v / w_sum).collect();
@@ -317,18 +332,36 @@ impl BornRuleFtt {
         let mut locs = vec![0.0; m];
         let mut scales = vec![0.0; m];
         for j in 0..m {
-            let mut mu = 0.0;
+            // Single shared scale `sc = max(1, max_r |mu_r|, max_r |sd_r|)` ensures both mean
+            // accumulation AND `(mu_r - mu)` differences happen in O(1) scaled units, preventing
+            // `(+1.7e308) - (-1.7e308) = +inf` overflow.
+            let mut max_abs = 0.0_f64;
             for r in 0..r_cnt {
-                mu += w[r] * comp_means[r * m + j];
+                max_abs = max_abs
+                    .max(comp_means[r * m + j].abs())
+                    .max(comp_stds[r * m + j].abs());
             }
-            locs[j] = mu;
-            let mut var = 0.0;
+            if !max_abs.is_finite() {
+                return Err(invalid("non-finite FTT mixture component scale"));
+            }
+            let sc = if max_abs > 1.0 { max_abs } else { 1.0 };
+            let mut mu_s = 0.0;
             for r in 0..r_cnt {
-                let sd = comp_stds[r * m + j];
-                let d = comp_means[r * m + j] - mu;
-                var += w[r] * (sd * sd + d * d);
+                mu_s += w[r] * (comp_means[r * m + j] / sc);
             }
-            scales[j] = (2.2 * var.sqrt()).max(1e-3);
+            let mut var_s = 0.0;
+            for r in 0..r_cnt {
+                let sd_s = comp_stds[r * m + j] / sc;
+                let d_s = (comp_means[r * m + j] / sc) - mu_s;
+                var_s += w[r] * (sd_s * sd_s + d_s * d_s);
+            }
+            let loc = mu_s * sc;
+            let scale = (2.2 * var_s.sqrt() * sc).max(1e-3);
+            if !loc.is_finite() || !scale.is_finite() {
+                return Err(invalid("FTT mixture loc/scale overflowed finite f64 range"));
+            }
+            locs[j] = loc;
+            scales[j] = scale;
         }
 
         let q_ord = (4 * k_deg).max(64);
@@ -792,28 +825,82 @@ pub fn detect_bimodal_regime_ftt(
     if n < 24 || p == 0 || p > 32 || m == 0 {
         return Ok(None);
     }
+    let exp_xc = n
+        .checked_mul(p)
+        .ok_or_else(|| invalid("detect_bimodal_regime_ftt n * p overflow"))?;
+    let exp_xq = m
+        .checked_mul(p)
+        .ok_or_else(|| invalid("detect_bimodal_regime_ftt m * p overflow"))?;
+    if x_ctx.len() != exp_xc || y_ctx.len() != n || x_query.len() != exp_xq {
+        return Err(invalid("detect_bimodal_regime_ftt slice length mismatch"));
+    }
+    if !x_ctx.iter().all(|v| v.is_finite())
+        || !y_ctx.iter().all(|v| v.is_finite())
+        || !x_query.iter().all(|v| v.is_finite())
+    {
+        return Ok(None);
+    }
 
-    // Standardize X and y (exact row & column permutation invariant)
+    // Overflow-safe standardization of X and y (max|x| scaling prevents (1e200)^2 -> +inf)
     let mut xm = vec![0.0; p];
     let mut xs = vec![0.0; p];
+    let mut x_scale = vec![1.0; p];
+    let mut xm_s = vec![0.0; p];
     for j in 0..p {
+        let mut max_abs = 0.0_f64;
+        for i in 0..n {
+            max_abs = max_abs.max(x_ctx[i * p + j].abs());
+        }
+        if !max_abs.is_finite() {
+            return Ok(None);
+        }
+        let sc = if max_abs > 1.0 { max_abs } else { 1.0 };
+        x_scale[j] = sc;
         let mut s = 0.0;
         for i in 0..n {
-            s += x_ctx[i * p + j];
+            s += x_ctx[i * p + j] / sc;
         }
-        xm[j] = s / (n as f64);
+        let mean_s = s / (n as f64);
+        xm_s[j] = mean_s;
+        xm[j] = mean_s * sc;
         let mut v = 0.0;
         for i in 0..n {
-            let d = x_ctx[i * p + j] - xm[j];
+            let d = (x_ctx[i * p + j] / sc) - mean_s;
             v += d * d;
         }
-        xs[j] = (v / (n as f64)).sqrt().max(1e-6);
+        let sd_s = (v / (n as f64)).sqrt();
+        xs[j] = (sd_s * sc).max(1e-6);
+        if !xm[j].is_finite() || !xs[j].is_finite() {
+            return Ok(None);
+        }
     }
-    let ym = y_ctx.iter().sum::<f64>() / (n as f64);
-    let ys = (y_ctx.iter().map(|&v| (v - ym) * (v - ym)).sum::<f64>() / (n as f64))
-        .sqrt()
-        .max(1e-6);
-    let yn: Vec<f64> = y_ctx.iter().map(|&v| (v - ym) / ys).collect();
+    let y_max_abs = y_ctx.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+    if !y_max_abs.is_finite() {
+        return Ok(None);
+    }
+    let y_sc = if y_max_abs > 1.0 { y_max_abs } else { 1.0 };
+    let ym_s = y_ctx.iter().map(|&v| v / y_sc).sum::<f64>() / (n as f64);
+    let ym = ym_s * y_sc;
+    let ys_s = (y_ctx
+        .iter()
+        .map(|&v| {
+            let d = (v / y_sc) - ym_s;
+            d * d
+        })
+        .sum::<f64>()
+        / (n as f64))
+        .sqrt();
+    let ys = (ys_s * y_sc).max(1e-6);
+    if !ym.is_finite() || !ys.is_finite() {
+        return Ok(None);
+    }
+    let yn: Vec<f64> = y_ctx
+        .iter()
+        .map(|&v| ((v / y_sc) - ym_s) / (ys / y_sc))
+        .collect();
+    if !yn.iter().all(|v| v.is_finite()) {
+        return Ok(None);
+    }
 
     let d = p + 1;
     let mut phi = vec![0.0; n * d];
@@ -821,7 +908,11 @@ pub fn detect_bimodal_regime_ftt(
     for i in 0..n {
         phi[i * d] = 1.0;
         for j in 0..p {
-            let z = (x_ctx[i * p + j] - xm[j]) / xs[j];
+            let sc = x_scale[j];
+            let z = ((x_ctx[i * p + j] / sc) - xm_s[j]) / (xs[j] / sc);
+            if !z.is_finite() {
+                return Ok(None);
+            }
             phi[i * d + 1 + j] = z;
             xs_flat[i * p + j] = z;
         }
@@ -830,7 +921,12 @@ pub fn detect_bimodal_regime_ftt(
     for i in 0..m {
         phi_q[i * d] = 1.0;
         for j in 0..p {
-            phi_q[i * d + 1 + j] = (x_query[i * p + j] - xm[j]) / xs[j];
+            let sc = x_scale[j];
+            let z = ((x_query[i * p + j] / sc) - xm_s[j]) / (xs[j] / sc);
+            if !z.is_finite() {
+                return Ok(None);
+            }
+            phi_q[i * d + 1 + j] = z;
         }
     }
 
@@ -1123,8 +1219,10 @@ pub fn detect_bimodal_regime_ftt(
         for i in 0..m {
             mu_c[i] = ym + ys * dot(&phi_q[i * d..(i + 1) * d], &ws[c]);
         }
-        // Epistemic covariance on queries: (ys^2) * Phi_q @ cov_c @ Phi_q^T
-        let mut ep = vec![0.0; m * m];
+        // Epistemic covariance on queries in standardized y-units: Phi_q @ cov_c @ Phi_q^T.
+        // Running sym_eigh in unit scale and multiplying sqrt(eigenvalues) linearly by `ys` avoids
+        // `ys * ys` overflow on extreme-scale targets (e.g. |y| ~ 1e200).
+        let mut ep_unit = vec![0.0; m * m];
         let mut tmp = vec![0.0; m * d];
         for i in 0..m {
             for a in 0..d {
@@ -1137,26 +1235,45 @@ pub fn detect_bimodal_regime_ftt(
         }
         for i in 0..m {
             for j in 0..m {
-                ep[i * m + j] = ys * ys * dot(&tmp[i * d..(i + 1) * d], &phi_q[j * d..(j + 1) * d]);
+                ep_unit[i * m + j] = dot(&tmp[i * d..(i + 1) * d], &phi_q[j * d..(j + 1) * d]);
             }
         }
-        let (evals, evecs) = sym_eigh(&ep, m)?;
-        let top_eval = evals[m - 1].max(0.0).sqrt();
-        let top_v: Vec<f64> = (0..m).map(|i| evecs[i * m + (m - 1)] * top_eval).collect();
+        if !ep_unit.iter().all(|v| v.is_finite()) {
+            return Ok(None);
+        }
+        let (evals, evecs) = sym_eigh(&ep_unit, m)?;
+        let top_eval_unit = evals[m - 1].max(0.0).sqrt();
+        let top_v_unit: Vec<f64> = (0..m)
+            .map(|i| evecs[i * m + (m - 1)] * top_eval_unit)
+            .collect();
+        let top_v: Vec<f64> = top_v_unit.iter().map(|&v| ys * v).collect();
         let sd_c: Vec<f64> = (0..m)
             .map(|i| {
-                ((ep[i * m + i] - top_v[i] * top_v[i]).max(0.0) + ys * ys * s2s[c])
-                    .max(1e-8)
-                    .sqrt()
+                let rem_unit = (ep_unit[i * m + i] - top_v_unit[i] * top_v_unit[i]).max(0.0);
+                (ys * (rem_unit + s2s[c]).max(0.0).sqrt()).max(1e-4)
             })
             .collect();
+        if !mu_c.iter().all(|v| v.is_finite())
+            || !top_v.iter().all(|v| v.is_finite())
+            || !sd_c.iter().all(|v| v.is_finite())
+        {
+            return Ok(None);
+        }
         comp_w.push(0.5 * pi[c]);
         comp_w.push(0.5 * pi[c]);
         for i in 0..m {
-            comp_mu.push(mu_c[i] + top_v[i]);
+            let p_mu = mu_c[i] + top_v[i];
+            if !p_mu.is_finite() {
+                return Ok(None);
+            }
+            comp_mu.push(p_mu);
         }
         for i in 0..m {
-            comp_mu.push(mu_c[i] - top_v[i]);
+            let m_mu = mu_c[i] - top_v[i];
+            if !m_mu.is_finite() {
+                return Ok(None);
+            }
+            comp_mu.push(m_mu);
         }
         comp_sd.extend_from_slice(&sd_c);
         comp_sd.extend_from_slice(&sd_c);

@@ -584,27 +584,39 @@ impl RawPredictivePfn {
         if n == 0 || m == 0 || p == 0 {
             return Err(invalid("empty context, query, or feature dimension"));
         }
-        if req.x_ctx.len() != n * p || req.y_ctx.len() != n || req.x_query.len() != m * p {
+        let expected_xc = n
+            .checked_mul(p)
+            .ok_or_else(|| invalid("predictive request n_context * p_dim overflow"))?;
+        let expected_xq = m
+            .checked_mul(p)
+            .ok_or_else(|| invalid("predictive request m_queries * p_dim overflow"))?;
+        if req.x_ctx.len() != expected_xc
+            || req.y_ctx.len() != n
+            || req.x_query.len() != expected_xq
+        {
             return Err(invalid("predictive request array length mismatch"));
         }
         if let Some(mc) = req.x_ctx_mask
-            && mc.len() != n * p
+            && mc.len() != expected_xc
         {
             return Err(invalid("x_ctx_mask slice length mismatch"));
         }
         if let Some(mq) = req.x_query_mask
-            && mq.len() != m * p
+            && mq.len() != expected_xq
         {
             return Err(invalid("x_query_mask slice length mismatch"));
         }
 
-        // 1. Check strict BIC multimodal regime-switch gate on complete continuous tasks within exact-N budget
+        // 1. Check strict BIC multimodal regime-switch gate on complete finite continuous tasks within exact-N budget
         // (keeps large-N VFE path strictly O(N M^2) with zero O(N^2)/O(N^3) preprocessing)
         if !req.binary
             && n <= self.config.vfe_threshold
             && self.config.enable_bimodal_ftt_gate
             && req.x_ctx_mask.is_none()
             && req.x_query_mask.is_none()
+            && req.x_ctx.iter().all(|v| v.is_finite())
+            && req.y_ctx.iter().all(|v| v.is_finite())
+            && req.x_query.iter().all(|v| v.is_finite())
             && let Some((ftt, sep_sigma)) = detect_bimodal_regime_ftt(
                 req.x_ctx,
                 req.y_ctx,

@@ -28,7 +28,10 @@ pub struct CouplingLayer {
 
 impl CouplingLayer {
     pub fn validate(&self, theta_dim: usize, d_ctx: usize) -> Result<()> {
-        if self.mask.len() != theta_dim || self.q_orth.len() != theta_dim * theta_dim {
+        let q_len = theta_dim
+            .checked_mul(theta_dim)
+            .ok_or_else(|| invalid("coupling layer theta_dim^2 overflow"))?;
+        if self.mask.len() != theta_dim || self.q_orth.len() != q_len {
             return Err(invalid(
                 "coupling layer mask or orthogonal matrix shape mismatch",
             ));
@@ -75,10 +78,16 @@ impl CouplingLayer {
         self.fc0.validate()?;
         self.fc1.validate()?;
         self.fc2.validate()?;
-        if self.fc0.in_dim != theta_dim + d_ctx
+        let fc0_in = theta_dim
+            .checked_add(d_ctx)
+            .ok_or_else(|| invalid("coupling layer theta_dim + d_ctx overflow"))?;
+        let fc2_out = theta_dim
+            .checked_mul(2)
+            .ok_or_else(|| invalid("coupling layer 2 * theta_dim overflow"))?;
+        if self.fc0.in_dim != fc0_in
             || self.fc0.out_dim != self.fc1.in_dim
             || self.fc1.out_dim != self.fc2.in_dim
-            || self.fc2.out_dim != 2 * theta_dim
+            || self.fc2.out_dim != fc2_out
         {
             return Err(invalid(
                 "coupling layer MLP dimensions do not form a valid chain",
@@ -408,33 +417,42 @@ impl FrozenPfnV2 {
     /// Householder QR, and validate the complete model graph (`1e-12` strict orthogonality).
     pub fn canonicalize_and_validate(&mut self) -> Result<()> {
         let d = self.theta_dim;
-        if d > 0 {
-            for layer in &mut self.flow.layers {
-                if layer.q_orth.len() != d * d || !layer.q_orth.iter().all(|v| v.is_finite()) {
-                    return Err(invalid("coupling layer Q shape or finiteness mismatch"));
-                }
-                let mut frob_sq = 0.0_f64;
-                for i in 0..d {
-                    for j in 0..=i {
-                        let mut dot_ij = 0.0_f64;
-                        for k in 0..d {
-                            dot_ij += layer.q_orth[k * d + i] * layer.q_orth[k * d + j];
-                        }
-                        let diff = dot_ij - if i == j { 1.0 } else { 0.0 };
-                        frob_sq += if i == j {
-                            diff * diff
-                        } else {
-                            2.0 * diff * diff
-                        };
-                    }
-                }
-                if frob_sq.sqrt() > 1e-4 {
-                    return Err(invalid(
-                        "exported coupling Q exceeds 1e-4 Frobenius orthogonality tolerance",
-                    ));
-                }
-                orthogonalize_square_preserving_sign(&mut layer.q_orth, d)?;
+        if d == 0 || self.x_dim == 0 || self.y_dim == 0 || self.flow.layers.is_empty() {
+            return Err(invalid(
+                "FrozenPfnV2 requires positive dimensions and >= 1 flow layer",
+            ));
+        }
+        let d_sq = d
+            .checked_mul(d)
+            .ok_or_else(|| invalid("FrozenPfnV2 theta_dim^2 overflow"))?;
+        for layer in &mut self.flow.layers {
+            if layer.q_orth.len() != d_sq || !layer.q_orth.iter().all(|v| v.is_finite()) {
+                return Err(invalid("coupling layer Q shape or finiteness mismatch"));
             }
+            let mut frob_sq = 0.0_f64;
+            for i in 0..d {
+                for j in 0..=i {
+                    let mut dot_ij = 0.0_f64;
+                    for k in 0..d {
+                        dot_ij += layer.q_orth[k * d + i] * layer.q_orth[k * d + j];
+                    }
+                    if !dot_ij.is_finite() {
+                        return Err(invalid("non-finite inner product in coupling layer Q"));
+                    }
+                    let diff = dot_ij - if i == j { 1.0 } else { 0.0 };
+                    frob_sq += if i == j {
+                        diff * diff
+                    } else {
+                        2.0 * diff * diff
+                    };
+                }
+            }
+            if !frob_sq.is_finite() || frob_sq.sqrt() > 1e-4 {
+                return Err(invalid(
+                    "exported coupling Q exceeds 1e-4 Frobenius orthogonality tolerance",
+                ));
+            }
+            orthogonalize_square_preserving_sign(&mut layer.q_orth, d)?;
         }
         self.validate()
     }
@@ -453,6 +471,9 @@ impl FrozenPfnV2 {
             return Err(invalid("base_tau must be positive and finite"));
         }
         if let Some(m) = &self.mesa {
+            if self.y_dim != 1 {
+                return Err(invalid("mesa fiber requires scalar response y_dim == 1"));
+            }
             m.validate()?;
             if m.p_dim != self.x_dim {
                 return Err(invalid("mesa.p_dim must match FrozenPfnV2.x_dim"));
@@ -460,11 +481,13 @@ impl FrozenPfnV2 {
         }
         self.encoder.validate()?;
         self.flow.validate()?;
-        let expected_obs = self.x_dim
-            + self.y_dim
-            + usize::from(self.mesa.is_some())
-            + if self.has_mask { self.x_dim } else { 0 }
-            + usize::from(self.has_group);
+        let expected_obs = self
+            .x_dim
+            .checked_add(self.y_dim)
+            .and_then(|v| v.checked_add(usize::from(self.mesa.is_some())))
+            .and_then(|v| v.checked_add(if self.has_mask { self.x_dim } else { 0 }))
+            .and_then(|v| v.checked_add(usize::from(self.has_group)))
+            .ok_or_else(|| invalid("FrozenPfnV2 expected_obs overflow"))?;
         if self.encoder.obs_dim != expected_obs {
             return Err(invalid(
                 "encoder.obs_dim does not match context feature layout",
@@ -489,7 +512,12 @@ impl FrozenPfnV2 {
             dh.fuse_ln.validate()?;
             dh.res_mu_0.validate()?;
             dh.res_mu_1.validate()?;
-            if dh.fuse_0.in_dim != self.encoder.d_ctx + self.theta_dim
+            let dh_in = self
+                .encoder
+                .d_ctx
+                .checked_add(self.theta_dim)
+                .ok_or_else(|| invalid("direct_head fuse_0 input dim overflow"))?;
+            if dh.fuse_0.in_dim != dh_in
                 || dh.fuse_0.out_dim != dh.fuse_1.in_dim
                 || dh.fuse_1.out_dim != self.flow.d_ctx
                 || dh.fuse_ln.weight.len() != self.flow.d_ctx
@@ -507,18 +535,35 @@ impl FrozenPfnV2 {
             fh.precond_0.validate()?;
             fh.precond_1.validate()?;
             let mesa_stats = if self.mesa.is_some() {
-                2 * self.x_dim + 1
+                self.x_dim
+                    .checked_mul(2)
+                    .and_then(|v| v.checked_add(1))
+                    .ok_or_else(|| invalid("fallback_head mesa_stats overflow"))?
             } else {
                 0
             };
-            let n_tril = self.theta_dim * (self.theta_dim + 1) / 2;
-            if fh.fuse_0.in_dim != self.encoder.d_ctx + mesa_stats
+            let n_tril = self
+                .theta_dim
+                .checked_add(1)
+                .and_then(|v| self.theta_dim.checked_mul(v))
+                .map(|v| v / 2)
+                .ok_or_else(|| invalid("fallback_head n_tril overflow"))?;
+            let fh_in = self
+                .encoder
+                .d_ctx
+                .checked_add(mesa_stats)
+                .ok_or_else(|| invalid("fallback_head fuse_0 input dim overflow"))?;
+            let precond_out = self
+                .theta_dim
+                .checked_add(n_tril)
+                .ok_or_else(|| invalid("fallback_head precond_1 output dim overflow"))?;
+            if fh.fuse_0.in_dim != fh_in
                 || fh.fuse_0.out_dim != fh.fuse_1.in_dim
                 || fh.fuse_1.out_dim != self.flow.d_ctx
                 || fh.fuse_ln.weight.len() != self.flow.d_ctx
                 || fh.precond_0.in_dim != self.flow.d_ctx
                 || fh.precond_0.out_dim != fh.precond_1.in_dim
-                || fh.precond_1.out_dim != self.theta_dim + n_tril
+                || fh.precond_1.out_dim != precond_out
             {
                 return Err(invalid("fallback_head layer dimensions mismatch"));
             }
@@ -557,11 +602,17 @@ impl FrozenPfnV2 {
         if n == 0 {
             return Err(invalid("empty context for FrozenPfnV2::condition"));
         }
-        if ctx.context_x.len() != n * self.x_dim || ctx.context_y.len() != n * self.y_dim {
+        let expected_x = n
+            .checked_mul(self.x_dim)
+            .ok_or_else(|| invalid("context_x length overflow"))?;
+        let expected_y = n
+            .checked_mul(self.y_dim)
+            .ok_or_else(|| invalid("context_y length overflow"))?;
+        if ctx.context_x.len() != expected_x || ctx.context_y.len() != expected_y {
             return Err(invalid("context_x or context_y slice length mismatch"));
         }
         if let Some(cm) = ctx.context_mask
-            && cm.len() != n * self.x_dim
+            && cm.len() != expected_x
         {
             return Err(invalid("context_mask slice length mismatch"));
         }
@@ -864,5 +915,114 @@ impl ConditionedPfnV2<'_> {
             ood_score: Some(self.ood_score),
             loop_residuals: self.loop_residuals.clone(),
         })
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+    use crate::pfn_v2::VisiblePredictiveRequest;
+    use crate::pfn_v2::born_ftt::detect_bimodal_regime_ftt;
+    use crate::pfn_v2::linalg::{LayerNormWeights, LinearWeights};
+    use crate::pfn_v2::lofi_schur::{RawPfnConfig, RawPredictivePfn};
+
+    #[test]
+    fn pfn_v2_hardening_rejects_nan_overflow_and_invalid_layouts() {
+        // 1) RawPredictivePfn::fit_law handles NaN in x_ctx without crashing detect_bimodal_regime_ftt
+        let n = 32_usize;
+        let p = 2_usize;
+        let m = 4_usize;
+        let mut x_ctx = vec![0.0_f64; n * p];
+        let mut y_ctx = vec![0.0_f64; n];
+        for i in 0..n {
+            x_ctx[i * p] = (i as f64) * 0.1 - 1.5;
+            x_ctx[i * p + 1] = ((i as f64) * 0.3).sin();
+            y_ctx[i] = 1.2 * x_ctx[i * p] - 0.4 * x_ctx[i * p + 1];
+        }
+        x_ctx[3] = f64::NAN;
+        let x_query = vec![0.2, -0.1, 0.5, 0.3, -0.4, 0.2, 0.1, 0.0];
+        let pfn = RawPredictivePfn::new(RawPfnConfig::default());
+        let req = VisiblePredictiveRequest {
+            x_ctx: &x_ctx,
+            y_ctx: &y_ctx,
+            x_query: &x_query,
+            x_ctx_mask: None,
+            x_query_mask: None,
+            n_context: n,
+            m_queries: m,
+            p_dim: p,
+            binary: false,
+        };
+        let law = pfn
+            .fit_law(&req, 42)
+            .expect("NaN x_ctx must fall through bimodal FTT cleanly");
+        assert!(!matches!(
+            law,
+            crate::pfn_v2::PredictiveLawV2::BornRuleFtt { .. }
+        ));
+
+        // 2) detect_bimodal_regime_ftt handles 1e200 inputs without (1e200)^2 -> +inf overflow
+        let huge_x: Vec<f64> = (0..(n * p))
+            .map(|i| (((i as f64) * 0.17).sin() + 1.5) * 1.0e200)
+            .collect();
+        let huge_y: Vec<f64> = (0..n)
+            .map(|i| (((i as f64) * 0.23).cos() - 0.5) * 1.0e200)
+            .collect();
+        let huge_q: Vec<f64> = (0..(m * p)).map(|i| (i as f64 + 1.0) * 1.0e200).collect();
+        let ftt_res = detect_bimodal_regime_ftt(&huge_x, &huge_y, &huge_q, n, p, m, 2)
+            .expect("1e200 inputs must not overflow or error in detect_bimodal_regime_ftt");
+        if let Some((ftt, sep)) = ftt_res {
+            assert!(sep.is_finite());
+            let _ = ftt;
+        }
+
+        // 3) LayerNormWeights rejects NaN/Inf weights and bias
+        let bad_ln = LayerNormWeights {
+            weight: vec![1.0, f64::NAN],
+            bias: vec![0.0, 0.0],
+            eps: 1e-5,
+        };
+        assert!(bad_ln.validate().is_err());
+        let bad_ln_b = LayerNormWeights {
+            weight: vec![1.0, 1.0],
+            bias: vec![0.0, f64::INFINITY],
+            eps: 1e-5,
+        };
+        assert!(bad_ln_b.validate().is_err());
+
+        // 4) LinearWeights and CouplingLayer fail closed on usize multiplication overflow
+        let overflow_lin = LinearWeights {
+            in_dim: usize::MAX,
+            out_dim: 2,
+            weight: vec![0.0],
+            bias: vec![0.0, 0.0],
+        };
+        assert!(overflow_lin.validate().is_err());
+
+        let overflow_layer = CouplingLayer {
+            mask: Vec::new(),
+            q_orth: Vec::new(),
+            fc0: overflow_lin.clone(),
+            fc1: overflow_lin.clone(),
+            fc2: overflow_lin,
+        };
+        assert!(overflow_layer.validate(usize::MAX, 2).is_err());
+
+        // 5) BornRuleFtt::from_mixture_components handles opposite-sign extreme means cleanly
+        let ext_res = crate::pfn_v2::BornRuleFtt::from_mixture_components(
+            &[0.5, 0.5],
+            &[-1.0e200, 1.0e200],
+            &[1.0e199, 1.0e199],
+            1,
+            2,
+            1e-4,
+        );
+        assert!(
+            ext_res.is_ok(),
+            "opposite-sign 1e200 means must not overflow: {ext_res:?}"
+        );
+
+        // 6) detect_bimodal_regime_ftt rejects mismatched slice lengths without OOB panic
+        assert!(detect_bimodal_regime_ftt(&[0.0; 10], &[0.0; 32], &[0.0; 4], 32, 2, 2, 2).is_err());
     }
 }
