@@ -865,11 +865,6 @@ class TestNumPyroUnsupportedRejections(unittest.TestCase):
             mu = jax.lax.cond(z > 0, lambda v: v * 2.0, lambda v: v - 1.0, z)
             numpyro.sample("y", dist.Normal(mu, 1.0), obs=jnp.array(0.5))
 
-        def lax_scan():
-            z = numpyro.sample("z", dist.Normal(0.0, 1.0))
-            final, _ = jax.lax.scan(lambda c, _: (c + 0.5, c), z, jnp.arange(3))
-            numpyro.sample("y", dist.Normal(final, 1.0), obs=jnp.array(0.5))
-
         def lax_while():
             z = numpyro.sample("z", dist.Normal(0.0, 1.0))
             out = jax.lax.while_loop(lambda c: c < 2.0, lambda c: c + 1.0, z)
@@ -877,7 +872,6 @@ class TestNumPyroUnsupportedRejections(unittest.TestCase):
 
         self.assert_rejected(py_branch, pattern="control flow")
         self.assert_rejected(lax_cond, pattern="cond")
-        self.assert_rejected(lax_scan, pattern="scan")
         self.assert_rejected(lax_while, pattern="while")
 
     def test_unsupported_jax_primitives_rejected(self) -> None:
@@ -1099,6 +1093,182 @@ class TestNumPyroUnsupportedRejections(unittest.TestCase):
 
         self.assert_rejected(pois_float_obs, pattern="integer observations|non-integer")
         self.assert_rejected(binom_float_obs, pattern="integer observations|non-integer")
+
+
+@unittest.skipUnless(HAS_NUMPYRO, "jax and numpyro are required")
+class TestNumPyroScanLowering(unittest.TestCase):
+    def assert_rejected(
+        self,
+        model_fn: Any,
+        args: tuple[Any, ...] = (),
+        *,
+        pattern: str = "",
+    ) -> None:
+        with self.assertRaisesRegex(UnsupportedNumPyroModelError, pattern):
+            from_numpyro(model_fn, *args)
+
+    def test_scan_single_carry_and_ys_lowers_to_scan_and_checks(self) -> None:
+        def model():
+            z = numpyro.sample("z", dist.Normal(0.0, 1.0))
+            a = numpyro.sample("a", dist.Normal(0.5, 1.0))
+            xs = jnp.array([1.0, -0.5, 0.25])
+            final, ys = jax.lax.scan(lambda c, x: (a * c + x, c + x), z, xs)
+            numpyro.sample("y", dist.Normal(final + jnp.sum(ys), 1.0), obs=jnp.array(0.5))
+
+        mb = from_numpyro(model)
+        src = mb.export_num()
+        self.assertIn("scan_all ", src)
+        if HAS_NATIVE_DENSITY:
+            self.assertTrue(mb.check()["ok"])
+            aud = mb.audit(mb.extracted_data)
+            self.assertTrue(aud["passed"] and aud["grad_passed"], aud)
+
+        def carry_only_model():
+            z = numpyro.sample("z", dist.Normal(0.0, 1.0))
+            final, _ = jax.lax.scan(lambda c, x: (0.5 * c + x, None), z, jnp.array([1.0, 2.0]))
+            numpyro.sample("y", dist.Normal(final, 1.0), obs=jnp.array(0.5))
+
+        mb_c = from_numpyro(carry_only_model)
+        self.assertIn("scan ", mb_c.export_num())
+        if HAS_NATIVE_DENSITY:
+            self.assertTrue(mb_c.check()["ok"])
+
+    def test_scan_multi_carry_xs_none_reverse_and_unroll(self) -> None:
+        def model():
+            z0 = numpyro.sample("z0", dist.Normal(0.0, 1.0))
+            v0 = numpyro.sample("v0", dist.Normal(jnp.zeros(2), 1.0))
+            xs = jnp.array([0.5, -1.0, 2.0])
+
+            def step(carry, x):
+                s, v = carry
+                return (s + x, v * 0.9 + s + x), s - jnp.sum(v)
+
+            (sf, vf), ys = jax.lax.scan(step, (z0, v0), xs, reverse=True, unroll=2)
+            # Also exercise xs=None with explicit length
+            s_none, _ = jax.lax.scan(lambda c, _: (c * 0.8 + 0.1, None), sf, None, length=4)
+            numpyro.sample(
+                "y",
+                dist.Normal(s_none + jnp.sum(vf) + jnp.sum(ys), 1.0),
+                obs=jnp.array(0.2),
+            )
+
+        mb = from_numpyro(model)
+        src = mb.export_num()
+        self.assertIn("scan ", src)
+        if HAS_NATIVE_DENSITY:
+            self.assertTrue(mb.check()["ok"])
+            aud = mb.audit(mb.extracted_data)
+            self.assertTrue(aud["passed"] and aud["grad_passed"], aud)
+
+    def test_scan_fail_closed_on_unsupported_modes(self) -> None:
+        def side_effect_scan():
+            z = numpyro.sample("z", dist.Normal(0.0, 1.0))
+
+            def step(c, x):
+                jax.debug.print("c={c}", c=c)
+                return c + x, c
+
+            final, _ = jax.lax.scan(step, z, jnp.array([1.0, 2.0]))
+            numpyro.sample("y", dist.Normal(final, 1.0), obs=jnp.array(0.0))
+
+        def cond_in_scan():
+            z = numpyro.sample("z", dist.Normal(0.0, 1.0))
+
+            def step(c, x):
+                out = jax.lax.cond(c > 0.0, lambda v: v + x, lambda v: v - x, c)
+                return out, out
+
+            final, _ = jax.lax.scan(step, z, jnp.array([1.0, 2.0]))
+            numpyro.sample("y", dist.Normal(final, 1.0), obs=jnp.array(0.0))
+
+        def rank2_multi_carry_scan():
+            s = numpyro.sample("s", dist.Normal(0.0, 1.0))
+            m = numpyro.sample("m", dist.Normal(jnp.zeros((2, 2)), 1.0))
+            (sf, _), _ = jax.lax.scan(
+                lambda c, x: ((c[0] + x, c[1] + x), None), (s, m), jnp.array([1.0, 2.0])
+            )
+            numpyro.sample("y", dist.Normal(sf, 1.0), obs=jnp.array(0.0))
+
+        def bad_dynamic_slice():
+            w = numpyro.sample("w", dist.Normal(jnp.zeros(4), 1.0))
+            idx = jnp.array(1, dtype=jnp.int32)
+            # Slice size 2 (non-unit) on a dynamic index must fail closed.
+            sl = jax.lax.dynamic_slice(w, (idx,), (2,))
+            numpyro.sample("y", dist.Normal(jnp.sum(sl), 1.0), obs=jnp.array(0.0))
+
+        def escaping_int64_to_int32_cast(idx_arr):
+            x = numpyro.sample("x", dist.Normal(0.0, 1.0))
+            narrowed = idx_arr.astype(jnp.int32)
+            numpyro.sample(
+                "y",
+                dist.Normal(x + jnp.sum(narrowed.astype(jnp.float64)), 1.0),
+                obs=jnp.array(0.0),
+            )
+
+        def concat_leaking_int64_to_int32_cast(idx_arr):
+            x = numpyro.sample("x", dist.Normal(0.0, 1.0))
+            narrowed = idx_arr.astype(jnp.int32)
+            joined = jnp.concatenate([narrowed, jnp.array([3], dtype=jnp.int32)], axis=0)
+            numpyro.sample(
+                "y",
+                dist.Normal(x + jnp.sum(joined.astype(jnp.float64)), 1.0),
+                obs=jnp.array(0.0),
+            )
+
+        def concat_fallthrough_gather_only_cast(idx_arr):
+            # R2 P2 #3: `jnp.where(idx < 0, idx + 3, idx)` sets `is_jax_index_norm_of`, so
+            # `.astype(jnp.int32)` passes `convert_element_type` with `gather_only_cast_error`
+            # and genuinely reaches `concatenate`'s fall-through rejection!
+            x = numpyro.sample("x", dist.Normal(0.0, 1.0))
+            norm = jnp.where(idx_arr < 0, idx_arr + 3, idx_arr)
+            narrowed = norm.astype(jnp.int32)
+            joined = jnp.concatenate([narrowed, jnp.array([1], dtype=jnp.int32)], axis=0)
+            numpyro.sample(
+                "y",
+                dist.Normal(x + jnp.sum(joined.astype(jnp.float64)), 1.0),
+                obs=jnp.array(0.0),
+            )
+
+        def concat_gather_indices_propagated_cast(idx_arr):
+            # R2 P2 #3: `concatenate(..., axis=1)` over shape `(2, 1)` takes the `gather_indices`
+            # branch and propagates `gather_only_cast_error`, which must still fail closed when
+            # consumed outside `gather`!
+            x = numpyro.sample("x", dist.Normal(0.0, 1.0))
+            norm = jnp.where(idx_arr < 0, idx_arr + 3, idx_arr)
+            narrowed = norm.astype(jnp.int32)
+            joined = jnp.concatenate(
+                [narrowed[:, None], jnp.array([[0], [1]], dtype=jnp.int32)], axis=1
+            )
+            numpyro.sample(
+                "y",
+                dist.Normal(x + jnp.sum(joined.astype(jnp.float64)), 1.0),
+                obs=jnp.array(0.0),
+            )
+
+        self.assert_rejected(side_effect_scan, pattern="effect|debug|scan")
+        self.assert_rejected(cond_in_scan, pattern="cond")
+        self.assert_rejected(rank2_multi_carry_scan, pattern="multi-carry|rank")
+        self.assert_rejected(bad_dynamic_slice, pattern="dynamic_slice")
+        self.assert_rejected(
+            escaping_int64_to_int32_cast,
+            (jnp.array([1, 2], dtype=jnp.int64),),
+            pattern="narrowing|cast",
+        )
+        self.assert_rejected(
+            concat_leaking_int64_to_int32_cast,
+            (jnp.array([1, 2], dtype=jnp.int64),),
+            pattern="narrowing|cast",
+        )
+        self.assert_rejected(
+            concat_fallthrough_gather_only_cast,
+            (jnp.array([1, 2], dtype=jnp.int64),),
+            pattern="narrowing|cast",
+        )
+        self.assert_rejected(
+            concat_gather_indices_propagated_cast,
+            (jnp.array([1, 2], dtype=jnp.int64),),
+            pattern="narrowing|cast",
+        )
 
 
 if __name__ == "__main__":

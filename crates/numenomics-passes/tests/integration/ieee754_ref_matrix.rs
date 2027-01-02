@@ -829,3 +829,194 @@ fn pareto_censoring_and_truncation_clamp_at_lower_bound_m() {
         }
     }
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn bessel_ive_value_grad_hvp_and_fail_closed() {
+    use numenomics_syntax::{ModuleRegistry, lower_file, parse_file};
+
+    let src = r"
+model bessel_test(order: int) {
+    x ~ normal(0.0, 10.0)
+    potential(x) += bessel_ive(order, x)
+}
+";
+    let ast = parse_file(src, numenomics_model::FileId(0)).expect("parse");
+    let model = lower_file(&ast, &ModuleRegistry::new(), None).expect("lower");
+    let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
+
+    let xs = [-12.0_f64, -0.7, 0.0, 1e-4, 0.7, 3.5, 15.0, 45.0, 500.0];
+    for order in [0_i64, 1, 2, 5, 19] {
+        let mut bd = BoundData::new();
+        bd.ints.insert("order".to_owned(), vec![order]);
+
+        let post = ReducedPosterior::bind(plan.clone(), &bd).expect("bind");
+        let mut rsc = ReducedScratch::default();
+        let mut ev = post.evaluator();
+        let mut grad = [0.0_f64];
+        let mut hvp = [0.0_f64];
+        let data_env = DataEnv {
+            dim_sizes: BTreeMap::new(),
+            reals: BTreeMap::new(),
+            ints: BTreeMap::from([("order".to_owned(), vec![order])]),
+        };
+
+        for &x in &xs {
+            let ref_out = RefInterpreter::new(&model).eval_log_density(
+                &data_env,
+                &ParamEnv {
+                    reals: BTreeMap::from([("x".to_owned(), vec![x])]),
+                    discrete: BTreeMap::new(),
+                },
+            );
+            let comp_out = ev.value_grad(&[x], &mut grad);
+            let (Outcome::Finite(rv), Outcome::Finite(cv)) = (&ref_out, &comp_out) else {
+                panic!("order={order}, x={x}: non-finite ref={ref_out:?}, comp={comp_out:?}");
+            };
+            let (rv, cv) = (*rv, *cv);
+            assert!(
+                (cv - rv).abs() <= 1e-12 * rv.abs().max(1.0),
+                "order={order}, x={x}: comp={cv} != ref={rv}"
+            );
+
+            // Check analytic grad and HVP against central FD away from the |x| kink at x=0.
+            if x.abs() >= 0.5 {
+                let h = 1e-6 * x.abs().max(1.0);
+                let mut gp = [0.0_f64];
+                let mut gm = [0.0_f64];
+                let Outcome::Finite(vp) = ev.value_grad(&[x + h], &mut gp) else {
+                    panic!("order={order}, x+h non-finite");
+                };
+                let Outcome::Finite(vm) = ev.value_grad(&[x - h], &mut gm) else {
+                    panic!("order={order}, x-h non-finite");
+                };
+                let fd_g = (vp - vm) / (2.0 * h);
+                let fd_h = (gp[0] - gm[0]) / (2.0 * h);
+                assert!(
+                    (grad[0] - fd_g).abs() <= 1e-7 * fd_g.abs().max(1.0),
+                    "order={order}, x={x}: grad={} != fd_g={fd_g}",
+                    grad[0]
+                );
+                let hvp_out = post.eval_hvp(&[x], &[1.0], &mut hvp, &mut rsc);
+                assert!(
+                    matches!(hvp_out, Some(Outcome::Finite(_))),
+                    "order={order}, x={x}: hvp non-finite: {hvp_out:?}"
+                );
+                assert!(
+                    (hvp[0] - fd_h).abs() <= 1e-6 * fd_h.abs().max(1.0),
+                    "order={order}, x={x}: hvp={} != fd_h={fd_h}",
+                    hvp[0]
+                );
+            }
+        }
+    }
+
+    // Fail-closed: dynamic parameter order `v` must be rejected at lowering/bind time.
+    let dyn_src = r"
+model bessel_dyn() {
+    v ~ normal(0.0, 1.0)
+    potential(v) += bessel_ive(v, 1.5)
+}
+";
+    let ast_dyn = parse_file(dyn_src, numenomics_model::FileId(0)).expect("parse dyn");
+    let model_dyn = lower_file(&ast_dyn, &ModuleRegistry::new(), None).expect("lower dyn");
+    let plan_dyn = compile_plan(&model_dyn, CompileOptions::default()).expect("plan dyn");
+    let err_dyn = ReducedPosterior::bind(plan_dyn, &BoundData::new())
+        .expect_err("dynamic bessel_ive order must fail closed");
+    assert!(
+        err_dyn.contains("constant integer order"),
+        "unexpected error for dynamic order: {err_dyn}"
+    );
+
+    // Fail-closed: non-integer constant order `v` must be rejected at lowering/bind time.
+    let frac_src = r"
+model bessel_frac() {
+    x ~ normal(0.0, 1.0)
+    potential(x) += bessel_ive(1.5, x)
+}
+";
+    let ast_frac = parse_file(frac_src, numenomics_model::FileId(0)).expect("parse frac");
+    let model_frac = lower_file(&ast_frac, &ModuleRegistry::new(), None).expect("lower frac");
+    let plan_frac = compile_plan(&model_frac, CompileOptions::default()).expect("plan frac");
+    let err_frac = ReducedPosterior::bind(plan_frac, &BoundData::new())
+        .expect_err("fractional bessel_ive order must fail closed");
+    assert!(
+        err_frac.contains("integer order"),
+        "unexpected error for fractional order: {err_frac}"
+    );
+
+    // P2(c): both-constant invalid order must fail closed instead of folding to NaN!
+    for bad_const_src in [
+        r"
+model bessel_const_frac() {
+    x ~ normal(0.0, 1.0)
+    potential(x) += bessel_ive(1.5, 2.0)
+}
+",
+        r"
+model bessel_const_oob() {
+    x ~ normal(0.0, 1.0)
+    potential(x) += bessel_ive(10001.0, 2.0)
+}
+",
+    ] {
+        let ast_bad = parse_file(bad_const_src, numenomics_model::FileId(0)).expect("parse bad");
+        let model_bad = lower_file(&ast_bad, &ModuleRegistry::new(), None).expect("lower bad");
+        let plan_bad = compile_plan(&model_bad, CompileOptions::default()).expect("plan bad");
+        let err_bad = ReducedPosterior::bind(plan_bad, &BoundData::new())
+            .expect_err("both-constant invalid bessel_ive order must fail closed");
+        assert!(
+            err_bad.contains("integer order"),
+            "unexpected error for both-constant invalid order: {err_bad}"
+        );
+    }
+
+    // P1 + P2(g): independent Debye steepest-descent RefInterpreter vs Olver/Miller/Hankel CompiledDensity
+    // across moderate and large (order, x) up to (10000, 1e8) and x=1e308.
+    let ref_pairs: &[(i64, f64)] = &[
+        (0, 1e308),
+        (30, 25.0),
+        (50, 100.0),
+        (100, 500.0),
+        (1_000, 2.5e6),
+        (10_000, 1e8),
+    ];
+    let src_data_x = r"
+model bessel_large(order: int, xval: real) {
+    theta ~ normal(0.0, 1.0)
+    potential(theta) += bessel_ive(order, xval + 0.0 * theta)
+}
+";
+    let ast_lg = parse_file(src_data_x, numenomics_model::FileId(0)).expect("parse lg");
+    let model_lg = lower_file(&ast_lg, &ModuleRegistry::new(), None).expect("lower lg");
+    let plan_lg = compile_plan(&model_lg, CompileOptions::default()).expect("plan lg");
+    for &(order, xval) in ref_pairs {
+        let mut bd = BoundData::new();
+        bd.ints.insert("order".to_owned(), vec![order]);
+        bd.reals.insert("xval".to_owned(), vec![xval]);
+        let post = ReducedPosterior::bind(plan_lg.clone(), &bd).expect("bind lg");
+        let mut ev = post.evaluator();
+        let mut g = [0.0_f64];
+        let Outcome::Finite(cv) = ev.value_grad(&[0.0], &mut g) else {
+            panic!("compiled non-finite at ({order}, {xval:e})");
+        };
+        let data_env = DataEnv {
+            dim_sizes: BTreeMap::new(),
+            reals: BTreeMap::from([("xval".to_owned(), vec![xval])]),
+            ints: BTreeMap::from([("order".to_owned(), vec![order])]),
+        };
+        let Outcome::Finite(rv) = RefInterpreter::new(&model_lg).eval_log_density(
+            &data_env,
+            &ParamEnv {
+                reals: BTreeMap::from([("theta".to_owned(), vec![0.0])]),
+                discrete: BTreeMap::new(),
+            },
+        ) else {
+            panic!("ref non-finite at ({order}, {xval:e})");
+        };
+        assert!(
+            (cv - rv).abs() <= 1e-11 * rv.abs().max(1.0),
+            "independent ref vs compiled mismatch at ({order}, {xval:e}): comp={cv:.15}, ref={rv:.15}"
+        );
+    }
+}

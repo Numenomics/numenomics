@@ -1710,7 +1710,8 @@ impl<'a> Checker<'a> {
             | MapOp::LogMix
             | MapOp::Hypot
             | MapOp::Floor
-            | MapOp::Ceil => {
+            | MapOp::Ceil
+            | MapOp::BesselIve => {
                 for (i, t) in arg_tys.iter().enumerate() {
                     if !is_numeric(t.dtype) {
                         self.err(

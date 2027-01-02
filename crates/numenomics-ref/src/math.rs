@@ -2166,6 +2166,144 @@ pub fn erfcx_fn(x: f64) -> f64 {
     }
 }
 
+/// Exponentially scaled modified Bessel function of the first kind `ive(v, x) = exp(-|x|) * I_v(x)`
+/// for finite integer order `v` (`|v| <= 10_000`).
+///
+/// Uses a completely independent `O(1)` 64-point trapezoidal quadrature along Debye's
+/// steepest-descent contour (`Im(x cos z - i nu z) = 0`), sharing no Taylor, Miller,
+/// Hankel, or Olver code with `numenomics-core`.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn bessel_ive(v: f64, x: f64) -> f64 {
+    const N_PTS: u32 = 64;
+
+    if !v.is_finite() || v.fract() != 0.0 || v.abs() > 10_000.0 || x.is_nan() {
+        return f64::NAN;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let order = v as i32;
+    let nu = order.unsigned_abs();
+    let ax = x.abs();
+    let val = if ax == 0.0 {
+        if nu == 0 { 1.0 } else { 0.0 }
+    } else if !ax.is_finite() {
+        0.0
+    } else if nu == 0 {
+        if ax > 1e14 {
+            let u_max = 10.0_f64;
+            let du = u_max / f64::from(N_PTS);
+            let inv_12x = (12.0 * ax).recip();
+            let mut sum = 0.5_f64;
+            for idx in 1..N_PTS {
+                let u_val = f64::from(idx) * du;
+                let u2 = u_val * u_val;
+                sum += (-0.5 * u2 * (1.0 - u2 * inv_12x)).exp();
+            }
+            (sum * du) / (PI * ax.sqrt())
+        } else {
+            let a_max = if ax <= 20.0 {
+                PI
+            } else {
+                PI.min(2.0 * (20.0 / ax).sqrt().min(1.0).asin())
+            };
+            let step = a_max / f64::from(N_PTS);
+            let mut sum = 0.5_f64;
+            for idx in 1..N_PTS {
+                let sa = (0.5 * f64::from(idx) * step).sin();
+                sum += (-2.0 * ax * sa * sa).exp();
+            }
+            let sa_end = (0.5 * a_max).sin();
+            sum += 0.5 * (-2.0 * ax * sa_end * sa_end).exp();
+            sum * step / PI
+        }
+    } else {
+        let nf = f64::from(nu);
+        let ratio_z = ax / nf;
+        let (h0, sqrt_r) = if ratio_z <= 1.0 {
+            let r_z = 1.0_f64.hypot(ratio_z);
+            let h0 = nf * ((r_z + ratio_z).recip() + (ratio_z / (1.0 + r_z)).ln());
+            (h0, nf.sqrt() * r_z.sqrt())
+        } else {
+            let u_inv = ratio_z.recip();
+            let r_u = 1.0_f64.hypot(u_inv);
+            let h0 = nf * (u_inv / (r_u + 1.0) - u_inv.asinh());
+            (h0, ax.sqrt() * r_u.sqrt())
+        };
+        if h0 < -745.0 {
+            0.0
+        } else if sqrt_r > 1e7 {
+            let t_max = 10.0_f64;
+            let dt = t_max / f64::from(N_PTS);
+            let saddle_p = if sqrt_r < 1e150 {
+                nf / (sqrt_r * sqrt_r)
+            } else {
+                0.0
+            };
+            let c4 = (1.0 - 3.0 * saddle_p * saddle_p) / 24.0;
+            let inv_sqrt_r = sqrt_r.recip();
+            let inv_r = inv_sqrt_r * inv_sqrt_r;
+            let mut sum = 0.5_f64;
+            for idx in 1..N_PTS {
+                let theta = f64::from(idx) * dt;
+                let t2 = theta * theta;
+                sum += (-0.5 * t2 + c4 * t2 * t2 * inv_r).exp();
+            }
+            h0.exp() * (sum * dt) / (PI * sqrt_r)
+        } else {
+            let rad_sq = sqrt_r * sqrt_r;
+            let pi_lim = PI * (1.0 - 1e-12);
+            let a_max = if rad_sq <= 20.0 {
+                pi_lim
+            } else {
+                pi_lim.min(10.0 / sqrt_r)
+            };
+            let h_step = a_max / f64::from(N_PTS);
+            let sb0 = nf / ax;
+            let cb0 = 1.0_f64.hypot(sb0);
+            let q0 = 1.0_f64.hypot(ratio_z);
+            let mut sum = 0.5_f64;
+            for idx in 1..N_PTS {
+                let angle = f64::from(idx) * h_step;
+                let sa = angle.sin();
+                let ratio = angle / sa;
+                let dh = if sb0 >= 1.0 {
+                    let s_inv = ratio_z / ratio;
+                    let qs = 1.0_f64.hypot(s_inv);
+                    let acot_m1 = if angle < 1e-3 {
+                        let a2 = angle * angle;
+                        -a2 * (1.0 / 3.0 + a2 * (1.0 / 45.0 + a2 * (2.0 / 945.0)))
+                    } else {
+                        (angle * angle.cos() - sa) / sa
+                    };
+                    let dq = (s_inv - ratio_z) * (s_inv + ratio_z) / (qs + q0);
+                    let term1 = acot_m1 * qs + dq;
+                    let db = ratio.ln() + (dq / (1.0 + q0)).ln_1p();
+                    nf * (term1 - db)
+                } else {
+                    let sb = sb0 * ratio;
+                    let cb = 1.0_f64.hypot(sb);
+                    let a_m_sin = if angle < 1e-3 {
+                        let a2 = angle * angle;
+                        angle * a2 * (1.0 / 6.0 - a2 * (1.0 / 120.0 - a2 / 5040.0))
+                    } else {
+                        angle - sa
+                    };
+                    let dsb = sb0 * (a_m_sin / sa);
+                    let dcb = dsb * (sb + sb0) / (cb + cb0);
+                    let db = (dsb * cb0 - dcb * sb0).asinh();
+                    let s_half = (0.5 * angle).sin();
+                    ax * (-2.0 * s_half * s_half * cb + dcb) - nf * db
+                };
+                if dh > -745.0 {
+                    sum += dh.exp();
+                }
+            }
+            h0.exp() * (sum * h_step / PI)
+        }
+    };
+    if x < 0.0 && (nu & 1) == 1 { -val } else { val }
+}
+
 /// Natural log of the modified Bessel function of the first kind `ln I₀(x)`.
 ///
 /// Uses the positive-term Taylor series for `|x| <= 20` (zero cancellation) and

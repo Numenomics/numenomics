@@ -324,6 +324,564 @@ pub fn erfcx(x: f64) -> f64 {
     }
 }
 
+/// Debye polynomials `U_k(p) = p^k * P_k(p^2)` for Olver's uniform asymptotic expansion
+/// (DLMF 10.41.3 / 10.41.10), stored in descending powers of `p^2` for Horner evaluation.
+#[allow(clippy::excessive_precision, clippy::unreadable_literal)]
+const OLVER_U: [&[f64]; 10] = [
+    &[-0.20833333333333334, 0.125],
+    &[0.3342013888888889, -0.4010416666666667, 0.0703125],
+    &[
+        -1.0258125964506173,
+        1.8464626736111112,
+        -0.8912109375,
+        0.0732421875,
+    ],
+    &[
+        4.669584423426247,
+        -11.207002616222994,
+        8.78912353515625,
+        -2.3640869140625,
+        0.112152099609375,
+    ],
+    &[
+        -28.212072558200244,
+        84.63621767460073,
+        -91.81824154324002,
+        42.53499874538846,
+        -7.368794359479632,
+        0.22710800170898438,
+    ],
+    &[
+        212.57013003921713,
+        -765.2524681411817,
+        1059.9904525279999,
+        -699.5796273761325,
+        218.1905117442116,
+        -26.491430486951554,
+        0.5725014209747314,
+    ],
+    &[
+        -1919.457662318407,
+        8061.722181737309,
+        -13586.550006434138,
+        11655.393336864534,
+        -5305.646978613403,
+        1200.9029132163525,
+        -108.09091978839466,
+        1.7277275025844574,
+    ],
+    &[
+        20204.29133096615,
+        -96980.59838863752,
+        192547.00123253153,
+        -203400.17728041555,
+        122200.46498301746,
+        -41192.65496889755,
+        7109.514302489364,
+        -493.915304773088,
+        6.074042001273483,
+    ],
+    &[
+        -242919.18790055133,
+        1311763.6146629772,
+        -2998015.9185381066,
+        3763271.297656404,
+        -2813563.226586534,
+        1268365.2733216248,
+        -331645.1724845636,
+        45218.76898136273,
+        -2499.8304818112097,
+        24.380529699556064,
+    ],
+    &[
+        3284469.853072038,
+        -19706819.118432228,
+        50952602.49266464,
+        -74105148.21153265,
+        66344512.27472903,
+        -37567176.66076335,
+        13288767.166421818,
+        -2785618.1280864547,
+        308186.4046126624,
+        -13886.08975371704,
+        110.01714026924674,
+    ],
+];
+
+/// Difference polynomials `D_k(p) = V_k(p) - U_k(p) = p^k * Q_k(p^2)` for Olver's uniform
+/// derivative expansion (DLMF 10.41.4), stored in descending powers of `p^2`.
+#[allow(clippy::excessive_precision, clippy::unreadable_literal)]
+const OLVER_D: [&[f64]; 10] = [
+    &[0.5, -0.5],
+    &[-0.7291666666666666, 0.9166666666666666, -0.1875],
+    &[
+        2.1723090277777777,
+        -3.9769965277777777,
+        1.98046875,
+        -0.17578125,
+    ],
+    &[
+        -9.745219666280864,
+        23.593689718364196,
+        -18.750130208333335,
+        5.1580078125,
+        -0.25634765625,
+    ],
+    &[
+        58.36980529282809,
+        -176.04333276316953,
+        192.38107751916957,
+        -90.07411499023438,
+        15.871249389648437,
+        -0.5046844482421875,
+    ],
+    &[
+        -437.2871246521038,
+        1579.8760632592137,
+        -2198.49871635437,
+        1459.9922658284506,
+        -459.34844577728757,
+        56.51505170549665,
+        -1.249094009399414,
+    ],
+    &[
+        3932.547405725517,
+        -16559.213130055014,
+        27996.527285985496,
+        -24114.606903857653,
+        11035.745715515879,
+        -2516.17753245331,
+        228.89841837542397,
+        -3.7212592363357544,
+    ],
+    &[
+        -41268.33973984575,
+        198471.92228372328,
+        -394968.20765647496,
+        418423.2218339977,
+        -252284.83093268122,
+        85436.61771326899,
+        -14837.247239977802,
+        1039.8216942591328,
+        -12.95795626938343,
+    ],
+    &[
+        495005.13760867063,
+        -2677068.601353015,
+        6129276.98901124,
+        -7710116.804954584,
+        5779210.9519074755,
+        -2613601.1692688027,
+        686162.4258301315,
+        -94055.03948123447,
+        5237.740057128249,
+        -51.629357010824606,
+    ],
+    &[
+        -6680277.667265162,
+        40130249.84117108,
+        -103903346.25955142,
+        151363706.9852582,
+        -135774815.8180501,
+        77060875.20156585,
+        -27336892.45663917,
+        5750953.554759133,
+        -639201.4317892257,
+        28979.665572974693,
+        -231.6150321457826,
+    ],
+];
+
+#[inline]
+fn horner_desc(coeffs: &[f64], x: f64) -> f64 {
+    let mut acc = 0.0_f64;
+    for &c in coeffs {
+        acc = acc.mul_add(x, c);
+    }
+    acc
+}
+
+/// Olver's uniform asymptotic expansion (DLMF 10.41.3) for `ive(nu, x)` (`nu >= 30`, `x > 0`),
+/// strictly `O(1)` across all `x > 0` including `x = 1e308`.
+fn olver_bessel_ive_pos(nu: u32, x: f64) -> f64 {
+    let nf = f64::from(nu);
+    let z = x / nf;
+    let (p, eta_m_z, pref) = if z <= 1.0 {
+        let r = 1.0_f64.hypot(z);
+        let p = r.recip();
+        let eta_m_z = (r + z).recip() + (z / (1.0 + r)).ln();
+        let pref = ((2.0 * PI * nf).sqrt() * r.sqrt()).recip();
+        (p, eta_m_z, pref)
+    } else {
+        let u = z.recip();
+        let ru = 1.0_f64.hypot(u);
+        let p = u / ru;
+        let eta_m_z = u / (ru + 1.0) - u.asinh();
+        let pref = (2.0 * PI).sqrt().recip() / (x.sqrt() * ru.sqrt());
+        (p, eta_m_z, pref)
+    };
+    let ex = nf * eta_m_z;
+    if ex < -745.0 {
+        return 0.0;
+    }
+    let p2 = p * p;
+    let step = p / nf;
+    let mut scale_k = 1.0_f64;
+    let mut sum = 1.0_f64;
+    for coeffs in OLVER_U {
+        scale_k *= step;
+        let term = horner_desc(coeffs, p2) * scale_k;
+        sum += term;
+        if term.abs() <= sum.abs() * 1e-16 {
+            break;
+        }
+    }
+    pref * ex.exp() * sum
+}
+
+/// Olver's uniform asymptotic expansion (DLMF 10.41.3-4) + exact modified Bessel ODE for
+/// `(ive(nu, x), ive'(nu, x), ive''(nu, x))` (`nu >= 30`, `0 < x <= max(80, 2.5*nu^2)`).
+fn olver_bessel_ive_derivs_pos(nu: u32, x: f64) -> (f64, f64, f64) {
+    let nf = f64::from(nu);
+    let z = x / nf;
+    let (p, eta_m_z, pref, r_over_z_m1) = if z <= 1.0 {
+        let r = 1.0_f64.hypot(z);
+        let p = r.recip();
+        let eta_m_z = (r + z).recip() + (z / (1.0 + r)).ln();
+        let pref = ((2.0 * PI * nf).sqrt() * r.sqrt()).recip();
+        let r_over_z_m1 = (z * (r + z)).recip();
+        (p, eta_m_z, pref, r_over_z_m1)
+    } else {
+        let u = z.recip();
+        let ru = 1.0_f64.hypot(u);
+        let p = u / ru;
+        let eta_m_z = u / (ru + 1.0) - u.asinh();
+        let pref = (2.0 * PI).sqrt().recip() / (x.sqrt() * ru.sqrt());
+        let r_over_z_m1 = (u * u) / (ru + 1.0);
+        (p, eta_m_z, pref, r_over_z_m1)
+    };
+    let ex = nf * eta_m_z;
+    if ex < -745.0 {
+        return (0.0, 0.0, 0.0);
+    }
+    let p2 = p * p;
+    let step = p / nf;
+    let mut scale_k = 1.0_f64;
+    let mut su = 1.0_f64;
+    let mut sfp = r_over_z_m1;
+    for (u_coeffs, d_coeffs) in OLVER_U.iter().zip(OLVER_D.iter()) {
+        scale_k *= step;
+        let uk = horner_desc(u_coeffs, p2);
+        let dk = horner_desc(d_coeffs, p2);
+        let vk = uk + dk;
+        let tu = uk * scale_k;
+        let tfp = (r_over_z_m1 * vk + dk) * scale_k;
+        su += tu;
+        sfp += tfp;
+        if tu.abs() <= su.abs() * 1e-16 && tfp.abs() <= sfp.abs() * 1e-16 {
+            break;
+        }
+    }
+    let scale = pref * ex.exp();
+    let f0 = scale * su;
+    let fp = scale * sfp;
+    let inv_x = x.recip();
+    let ratio = nf * inv_x;
+    let fpp = -(2.0 + inv_x) * fp + (ratio * ratio - inv_x) * f0;
+    (f0, fp, fpp)
+}
+
+/// Exponentially scaled modified Bessel function of the first kind `ive(n, x) = exp(-|x|) * I_n(x)`
+/// for non-negative integer order `nu` and `x >= 0`.
+///
+/// Strictly `O(1)` across all `(nu, x)`:
+/// - `x > max(80, 2.5 * nu^2)`: Hankel asymptotic series (`<= 60` terms, overflow-free up to `1e308`).
+/// - `x <= 20`: log-peak-anchored positive Taylor series.
+/// - `nu >= 30`: Olver's uniform asymptotic expansion (DLMF 10.41.3).
+/// - `nu < 30`, `20 < x <= max(80, 2.5 * nu^2) <= 2102.5`: bounded Miller backward recurrence.
+fn bessel_ive_pos(nu: u32, x: f64) -> f64 {
+    if !x.is_finite() {
+        return if x > 0.0 { 0.0 } else { f64::NAN };
+    }
+    let half_x = 0.5 * x;
+    if half_x == 0.0 {
+        return if nu == 0 { 1.0 } else { 0.0 };
+    }
+    let nf = f64::from(nu);
+    if x > 80.0_f64.max(2.5 * nf * nf) {
+        let inv_8x = (8.0 * x).recip();
+        let four_n2 = 4.0 * nf * nf;
+        let mut term = 1.0_f64;
+        let mut total = 1.0_f64;
+        let mut prev = f64::INFINITY;
+        for k in 1_u32..=60 {
+            let kf = f64::from(k);
+            let odd = 2.0 * kf - 1.0;
+            term *= -(four_n2 - odd * odd) * inv_8x / kf;
+            let at = term.abs();
+            if at > prev {
+                break;
+            }
+            total += term;
+            prev = at;
+            if at <= total.abs() * 1e-16 {
+                break;
+            }
+        }
+        return total / ((2.0 * PI).sqrt() * x.sqrt());
+    }
+    if x <= 20.0 {
+        let log_half_x = half_x.ln();
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let k_peak = (0.5 * ((nf * nf + x * x).sqrt() - nf)).max(0.0) as u32;
+        let kpf = f64::from(k_peak);
+        let log_peak =
+            -x + (nf + 2.0 * kpf) * log_half_x - lgamma(kpf + 1.0) - lgamma(nf + kpf + 1.0);
+        if log_peak < -745.0 {
+            return 0.0;
+        }
+        let half_sq = half_x * half_x;
+        let mut sum = 1.0_f64;
+        let mut term = 1.0_f64;
+        let mut k = k_peak;
+        for _ in 0..500 {
+            k += 1;
+            let kf = f64::from(k);
+            term *= half_sq / (kf * (nf + kf));
+            sum += term;
+            if term <= sum * 1e-16 {
+                break;
+            }
+        }
+        term = 1.0;
+        k = k_peak;
+        while k > 0 {
+            let kf = f64::from(k);
+            term *= (kf * (nf + kf)) / half_sq;
+            k -= 1;
+            sum += term;
+            if term <= sum * 1e-16 {
+                break;
+            }
+        }
+        return log_peak.exp() * sum;
+    }
+    if nu >= 30 {
+        return olver_bessel_ive_pos(nu, x);
+    }
+    // Bounded Miller backward recurrence (`nu < 30`, `x <= 2102.5`, `m_start <= 2555`).
+    let base = nf.max(x.ceil());
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let m_start = (base + (80.0 * base).sqrt().ceil()) as u32 + 40;
+    let inv_x2 = 2.0 / x;
+    let mut y_next = 0.0_f64;
+    let mut y_curr = 1.0_f64;
+    let mut y_n = 0.0_f64;
+    let mut norm_sum = 0.0_f64;
+    for k in (1..=m_start).rev() {
+        if k == nu {
+            y_n = y_curr;
+        }
+        norm_sum += 2.0 * y_curr;
+        let y_prev = f64::from(k) * inv_x2 * y_curr + y_next;
+        y_next = y_curr;
+        y_curr = y_prev;
+        if y_curr > 1e100 {
+            const SCALE: f64 = 1e-100;
+            y_curr *= SCALE;
+            y_next *= SCALE;
+            y_n *= SCALE;
+            norm_sum *= SCALE;
+        }
+    }
+    if nu == 0 {
+        y_n = y_curr;
+    }
+    norm_sum += y_curr;
+    y_n / norm_sum
+}
+
+/// Computes `(ive(nu, x), ive'(nu, x), ive''(nu, x))` for `nu >= 0` and `x >= 0`.
+///
+/// At the `x = 0` cusp of `exp(-|x|) * I_nu(x)`, returns the symmetric midpoint subgradient
+/// matching `UnOp::Abs` (`d|x|/dx = 0` at `x = 0`):
+/// - `nu = 0`: `(1, 0, 1.5)` (left/right `f'` are `+1/-1`, midpoint `0`; both `f''` limits equal `1.5`)
+/// - `nu = 1`: `(0, 0.5, 0)` (smooth `f' = 0.5`; left/right `f''` are `+1/-1`, midpoint `0`)
+/// - `nu = 2`: `(0, 0, 0.25)` (smooth `C^2`)
+/// - `nu >= 3`: `(0, 0, 0)` (smooth `C^2`)
+#[allow(clippy::too_many_lines)]
+fn bessel_ive_derivs_pos(nu: u32, x: f64) -> (f64, f64, f64) {
+    if x == 0.0 {
+        let f0 = if nu == 0 { 1.0 } else { 0.0 };
+        let fp = if nu == 1 { 0.5 } else { 0.0 };
+        let fpp = match nu {
+            0 => 1.5,
+            2 => 0.25,
+            _ => 0.0,
+        };
+        return (f0, fp, fpp);
+    }
+    if !x.is_finite() {
+        return if x > 0.0 {
+            (0.0, 0.0, 0.0)
+        } else {
+            (f64::NAN, f64::NAN, f64::NAN)
+        };
+    }
+    let nf = f64::from(nu);
+    let np2 = f64::from(nu + 2);
+    if x > 80.0_f64.max(2.5 * np2 * np2) {
+        let inv_8x = (8.0 * x).recip();
+        let inv_x = x.recip();
+        let four_n2 = 4.0 * nf * nf;
+        let mut c = 1.0_f64;
+        let mut s0 = 1.0_f64;
+        let mut s1 = 0.5_f64;
+        let mut s2 = 0.75_f64;
+        let mut prev = f64::INFINITY;
+        for k in 1_u32..=60 {
+            let kf = f64::from(k);
+            let odd = 2.0 * kf - 1.0;
+            c *= -(four_n2 - odd * odd) * inv_8x / kf;
+            let ac = c.abs();
+            if ac > prev {
+                break;
+            }
+            let kp = kf + 0.5;
+            s0 += c;
+            s1 += kp * c;
+            s2 += kp * (kp + 1.0) * c;
+            prev = ac;
+            if ac <= 1e-16 {
+                break;
+            }
+        }
+        let pref = (2.0 * PI).sqrt().recip() / x.sqrt();
+        return (pref * s0, -pref * inv_x * s1, pref * inv_x * inv_x * s2);
+    }
+    if x > 20.0 && nu >= 30 {
+        return olver_bessel_ive_derivs_pos(nu, x);
+    }
+    let (fm2, fm1, f0, fp1, fp2) = if x <= 20.0 {
+        (
+            bessel_ive_pos(nu.abs_diff(2), x),
+            bessel_ive_pos(nu.abs_diff(1), x),
+            bessel_ive_pos(nu, x),
+            bessel_ive_pos(nu + 1, x),
+            bessel_ive_pos(nu + 2, x),
+        )
+    } else {
+        // Bounded single-pass Miller recurrence (`nu < 30`, `x <= 2.5*31^2 = 2402.5`).
+        let max_ord = nu + 2;
+        let base = f64::from(max_ord).max(x.ceil());
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let m_start = (base + (80.0 * base).sqrt().ceil()) as u32 + 40;
+        let inv_x2 = 2.0 / x;
+        let nm2 = nu.abs_diff(2);
+        let nm1 = nu.abs_diff(1);
+        let np1 = nu + 1;
+        let np2_u = nu + 2;
+        let mut y_next = 0.0_f64;
+        let mut y_curr = 1.0_f64;
+        let mut vals = [0.0_f64; 5];
+        let mut norm_sum = 0.0_f64;
+        for k in (1..=m_start).rev() {
+            if k == nm2 {
+                vals[0] = y_curr;
+            }
+            if k == nm1 {
+                vals[1] = y_curr;
+            }
+            if k == nu {
+                vals[2] = y_curr;
+            }
+            if k == np1 {
+                vals[3] = y_curr;
+            }
+            if k == np2_u {
+                vals[4] = y_curr;
+            }
+            norm_sum += 2.0 * y_curr;
+            let y_prev = f64::from(k) * inv_x2 * y_curr + y_next;
+            y_next = y_curr;
+            y_curr = y_prev;
+            if y_curr > 1e100 {
+                const SCALE: f64 = 1e-100;
+                y_curr *= SCALE;
+                y_next *= SCALE;
+                for v in &mut vals {
+                    *v *= SCALE;
+                }
+                norm_sum *= SCALE;
+            }
+        }
+        if nm2 == 0 {
+            vals[0] = y_curr;
+        }
+        if nm1 == 0 {
+            vals[1] = y_curr;
+        }
+        if nu == 0 {
+            vals[2] = y_curr;
+        }
+        norm_sum += y_curr;
+        let inv_norm = norm_sum.recip();
+        (
+            vals[0] * inv_norm,
+            vals[1] * inv_norm,
+            vals[2] * inv_norm,
+            vals[3] * inv_norm,
+            vals[4] * inv_norm,
+        )
+    };
+    let fp = f64::midpoint(fm1, fp1) - f0;
+    let fpp = 0.25 * fm2 - fm1 + 1.5 * f0 - fp1 + 0.25 * fp2;
+    (f0, fp, fpp)
+}
+
+/// Exponentially scaled modified Bessel function of the first kind `ive(n, x) = exp(-|x|) * I_n(x)`
+/// for integer order `n`.
+#[inline]
+#[must_use]
+pub fn bessel_ive_int(n: i32, x: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
+    let nu = n.unsigned_abs();
+    let v = bessel_ive_pos(nu, x.abs());
+    if x < 0.0 && (nu & 1) == 1 { -v } else { v }
+}
+
+/// Returns `(ive(n, x), ive'(n, x), ive''(n, x))` for integer order `n`.
+#[inline]
+#[must_use]
+pub fn bessel_ive_int_derivs(n: i32, x: f64) -> (f64, f64, f64) {
+    if x.is_nan() {
+        return (f64::NAN, f64::NAN, f64::NAN);
+    }
+    let nu = n.unsigned_abs();
+    if x >= 0.0 {
+        bessel_ive_derivs_pos(nu, x)
+    } else {
+        let (f0, fp, fpp) = bessel_ive_derivs_pos(nu, -x);
+        let s = if (nu & 1) == 1 { -1.0 } else { 1.0 };
+        (s * f0, -s * fp, s * fpp)
+    }
+}
+
+/// Exponentially scaled modified Bessel function `ive(v, x) = exp(-|x|) * I_v(x)` for integer `v`.
+/// Returns `NaN` when `v` is not a finite integer in `[-10_000, 10_000]`.
+#[inline]
+#[must_use]
+pub fn bessel_ive(v: f64, x: f64) -> f64 {
+    if !v.is_finite() || v.fract() != 0.0 || v.abs() > 10_000.0 {
+        return f64::NAN;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let n = v as i32;
+    bessel_ive_int(n, x)
+}
+
 /// Standard normal distribution function `Phi(x) = erfc(-x / sqrt(2)) / 2`.
 ///
 /// Error below `16 eps` down to the smallest normal result, near `x = -37.5`. A rounded
@@ -3799,6 +4357,94 @@ mod student_t_lccdf_tests {
                         && (rm_da - expected_dlq_da).abs() < 1e-11 * expected_dlq_da.abs().max(1.0),
                     "mirrored ratio grad ({a}, {b:e}, {x:e}): rm_da={rm_da:e}, rm_db={rm_db:e}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn bessel_ive_o1_olver_hankel_1e308_and_cusp_regression() {
+        // P1: strictly O(1) evaluation at huge (nu, x) where Miller would iterate ~1e8 times.
+        let t0 = std::time::Instant::now();
+        let (v1, d1, dd1) = bessel_ive_int_derivs(10_000, 1e8);
+        let (v2, d2, dd2) = bessel_ive_int_derivs(1_000, 2.5e6);
+        let v1_s = bessel_ive_int(10_000, 1e8);
+        let v2_s = bessel_ive_int(1_000, 2.5e6);
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed.as_millis() < 50,
+            "large-(nu, x) bessel_ive must be O(1), took {elapsed:?}"
+        );
+        assert!(v1.is_finite() && v1 > 0.0 && d1.is_finite() && dd1.is_finite());
+        assert!(v2.is_finite() && v2 > 0.0 && d2.is_finite() && dd2.is_finite());
+        assert!((v1 - v1_s).abs() <= 1e-13 * v1.abs(), "{v1} vs {v1_s}");
+        assert!((v2 - v2_s).abs() <= 1e-13 * v2.abs(), "{v2} vs {v2_s}");
+        // At (10000, 1e8): exp(-x) I_nu(x) ~ exp(-nu^2/(2x)) / sqrt(2*pi*x) = exp(-0.5) / sqrt(2e8*pi) ~ 2.419707e-5.
+        let expected_v1 = (-0.5_f64).exp() / ((2.0 * PI).sqrt() * 1e4);
+        assert!(
+            (v1 - expected_v1).abs() < 1e-4 * expected_v1,
+            "v1={v1:e} vs approx {expected_v1:e}"
+        );
+
+        // P2(b): Hankel prefactor must not overflow `(2*PI*x).sqrt()` at x = 1e308.
+        let (vh, dh, ddh) = bessel_ive_int_derivs(0, 1e308);
+        let vh_s = bessel_ive_int(0, 1e308);
+        let expected_vh = (2.0 * PI).sqrt().recip() / 1e308_f64.sqrt();
+        assert!(
+            vh > 0.0 && vh.is_finite() && (vh - expected_vh).abs() <= 1e-14 * expected_vh,
+            "x=1e308 got {vh:e}, expected {expected_vh:e}"
+        );
+        assert!((vh_s - vh).abs() <= 1e-15 * vh);
+        assert!(dh.is_finite() && ddh.is_finite());
+
+        // P2(a): x = 0 cusp midpoint subgradient matching `UnOp::Abs`.
+        assert_eq!(bessel_ive_int_derivs(0, 0.0), (1.0, 0.0, 1.5));
+        assert_eq!(bessel_ive_int_derivs(1, 0.0), (0.0, 0.5, 0.0));
+        assert_eq!(bessel_ive_int_derivs(-1, 0.0), (0.0, 0.5, 0.0));
+        assert_eq!(bessel_ive_int_derivs(2, 0.0), (0.0, 0.0, 0.25));
+        assert_eq!(bessel_ive_int_derivs(3, 0.0), (0.0, 0.0, 0.0));
+
+        // R2 P2 #1: smallest subnormal `±f64::from_bits(1)` (`±5e-324`) where `0.5 * x == 0.0`
+        // must never produce `0.0 * -inf = NaN`.
+        let tiny = f64::from_bits(1);
+        assert_eq!(bessel_ive_int(0, tiny), 1.0);
+        assert_eq!(bessel_ive_int(0, -tiny), 1.0);
+        assert_eq!(bessel_ive_int(1, tiny), 0.0);
+        assert_eq!(bessel_ive_int(1, -tiny), 0.0);
+        assert_eq!(bessel_ive_int(2, tiny), 0.0);
+        assert_eq!(bessel_ive_int_derivs(0, tiny), (1.0, -1.0, 1.5));
+        assert_eq!(bessel_ive_int_derivs(0, -tiny), (1.0, 1.0, 1.5));
+        assert_eq!(bessel_ive_int_derivs(1, tiny), (0.0, 0.5, -1.0));
+        assert_eq!(bessel_ive_int_derivs(1, -tiny), (0.0, 0.5, 1.0));
+        assert_eq!(bessel_ive_int_derivs(2, tiny), (0.0, 0.0, 0.25));
+        assert_eq!(bessel_ive_int_derivs(2, -tiny), (0.0, 0.0, 0.25));
+        assert_eq!(bessel_ive_int_derivs(3, tiny), (0.0, 0.0, 0.0));
+
+        // Continuity & finite-difference derivatives across Taylor, Miller, Olver, and Hankel regimes.
+        for &n in &[0_i32, 1, 2, 10, 29, 30, 50, 100, 1000, -1, -30] {
+            for &x in &[
+                -100.0_f64, -20.5, -0.7, 0.7, 19.9, 20.1, 85.0, 500.0, 2500.0,
+            ] {
+                let f = bessel_ive_int(n, x);
+                let (f0, fp, fpp) = bessel_ive_int_derivs(n, x);
+                assert!(
+                    (f - f0).abs() <= 1e-12 * f0.abs().max(1e-300),
+                    "n={n}, x={x}: {f:e} vs {f0:e}"
+                );
+                if f0.abs() > 1e-100 {
+                    let h = 1e-5 * x.abs().max(1.0);
+                    let f_p = bessel_ive_int(n, x + h);
+                    let f_m = bessel_ive_int(n, x - h);
+                    let fd1 = (f_p - f_m) / (2.0 * h);
+                    let fd2 = (f_p - 2.0 * f0 + f_m) / (h * h);
+                    assert!(
+                        (fp - fd1).abs() <= 1e-5 * fp.abs().max(f0.abs()),
+                        "n={n}, x={x}: fp={fp:e} vs fd1={fd1:e}"
+                    );
+                    assert!(
+                        (fpp - fd2).abs() <= 1e-3 * fpp.abs().max(fp.abs()).max(f0.abs()),
+                        "n={n}, x={x}: fpp={fpp:e} vs fd2={fd2:e}"
+                    );
+                }
             }
         }
     }

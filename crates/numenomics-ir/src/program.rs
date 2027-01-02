@@ -3264,9 +3264,10 @@ impl ProgramBuilder {
                         NONNEGATIVE
                     }
                     UnOp::Sigmoid => (0.0, 1.0),
+                    UnOp::BesselIve(k) if lo >= 0.0 || (k.unsigned_abs() & 1) == 0 => (0.0, 1.0),
                     UnOp::PowI(k) if k > 0 && lo >= 0.0 && hi <= 1.0 => (0.0, 1.0),
                     UnOp::PowI(_) | UnOp::Recip | UnOp::Ln1p if lo >= 0.0 => NONNEGATIVE,
-                    UnOp::Sin | UnOp::Cos => (-1.0, 1.0),
+                    UnOp::BesselIve(_) | UnOp::Sin | UnOp::Cos => (-1.0, 1.0),
                     UnOp::Atan => (lo.atan(), hi.atan()),
                     UnOp::AssertPosFinite => (0.0, 0.0),
                     _ => ANY,

@@ -835,6 +835,10 @@ impl<'a> ProvenanceCtx<'a> {
                         self.eval_pred(args[0], ExprPredicate::Total)
                             && self.eval_pred(args[1], ExprPredicate::Total)
                     }
+                    MapOp::BesselIve => {
+                        expr_const_exact_i64(self.model, args[0]).is_some_and(|n| n.abs() <= 10_000)
+                            && self.eval_pred(args[1], ExprPredicate::Total)
+                    }
                     MapOp::Div => {
                         self.eval_pred(args[0], ExprPredicate::Total)
                             && self.eval_pred(args[1], ExprPredicate::NonZero)

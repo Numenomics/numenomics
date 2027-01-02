@@ -3118,6 +3118,7 @@ impl<'a> LowerCtx<'a> {
                 MapOp::LogAddExp => elems[0].clone().log_add_exp(elems[1].clone()),
                 MapOp::LogDiffExp => elems[0].clone().log_diff_exp(elems[1].clone()),
                 MapOp::Hypot => self.builder.hypot(elems[0].clone(), elems[1].clone())?,
+                MapOp::BesselIve => Self::bessel_ive_expr(&elems[0], &elems[1])?,
                 MapOp::Floor => self.builder.floor(elems[0].clone())?,
                 MapOp::Ceil => self.builder.ceil(elems[0].clone())?,
                 other => {
@@ -4765,6 +4766,7 @@ impl<'a> LowerCtx<'a> {
                         | MapOp::Logit
                         | MapOp::Lgamma
                         | MapOp::Erfcx
+                        | MapOp::BesselIve
                 ) {
                     return false;
                 }
@@ -4899,6 +4901,10 @@ impl<'a> LowerCtx<'a> {
                         MapOp::Erfcx => {
                             let e = numenomics_core::special::erfcx(av[0]);
                             if e.is_finite() { e } else { 1.0 }
+                        }
+                        MapOp::BesselIve => {
+                            let e = numenomics_core::special::bessel_ive(av[0], av[1]);
+                            if e.is_finite() { e } else { 0.0 }
                         }
                         _ => return false,
                     };
@@ -5395,6 +5401,7 @@ impl<'a> LowerCtx<'a> {
                             }
                             MapOp::NormalCdf => elems[0].clone().normal_lcdf().exp(),
                             MapOp::Erfcx => self.erfcx_expr(&elems[0])?,
+                            MapOp::BesselIve => Self::bessel_ive_expr(&elems[0], &elems[1])?,
                             MapOp::Add => elems[0].clone() + elems[1].clone(),
                             MapOp::Sub => elems[0].clone() - elems[1].clone(),
                             MapOp::Mul => elems[0].clone() * elems[1].clone(),
@@ -11478,6 +11485,26 @@ impl<'a> LowerCtx<'a> {
         let s = (Expr::c(1.0) / u.clone()).square();
         let large_lp = (horner(&ERFCX_B_P, &s) / horner(&ERFCX_B_Q, &s)).ln() - u.clone().ln();
         self.cond_or(BranchCmp::Lt, u, Expr::c(4.0), small_lp, large_lp)
+    }
+
+    /// Evaluates `bessel_ive(v, x) = exp(-|x|) * I_v(x)` for a statically constant integer order `v`.
+    fn bessel_ive_expr(v: &Expr, x: &Expr) -> Result<Expr, String> {
+        let Some(cv) = v.as_const() else {
+            return Err(
+                "MapOp::BesselIve requires a statically constant integer order `v`".to_owned(),
+            );
+        };
+        if !cv.is_finite() || cv.fract() != 0.0 || cv.abs() > 10_000.0 {
+            return Err(format!(
+                "MapOp::BesselIve requires a finite integer order `v` in [-10000, 10000], got {cv}"
+            ));
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let n = cv as i32;
+        if let Some(cx) = x.as_const() {
+            return Ok(Expr::c(numenomics_core::special::bessel_ive_int(n, cx)));
+        }
+        Ok(x.clone().apply(UnOp::BesselIve(n)))
     }
 
     /// Evaluates full-domain `erfcx(x) = exp(x^2) * erfc(x)` with exact AD (`< 1e-15`).

@@ -2,15 +2,16 @@
 
 use crate::env::{DataEnv, ParamEnv};
 use crate::math::{
-    cauchit_inv, check_symmetric_covariance, cholesky_lower, cloglog_inv, dirichlet_logp,
-    dirichlet_multinomial_logp, erfcx_fn, is_valid_chol_corr_matrix, is_valid_spd_matrix, lgamma,
-    lkj_corr_chol_logp, log_add_exp, log_bessel_i0, log_diff_exp, log_mix_with_opts, log_sum_exp,
-    matrix_inverse_ref, multinomial_logit_logp, multinomial_logp, mv_normal_chol_logp,
-    mv_normal_logp, mv_normal_mix_logp, mv_normal_prec_logp, mv_student_t_chol_logp,
-    mv_student_t_logp, mv_student_t_mix_logp, ordered_acat_logp, ordered_cratio_logp,
-    ordered_logistic_logp, ordered_probit_logp, ordered_sratio_logp, phi_approx, qr_thin_ref,
-    scalar_dist_cens_logp, scalar_dist_logp, scalar_dist_trunc_logp, sigmoid, softplus,
-    solve_lower, std_normal_lcdf, symmetric_eigen_jacobi, tan_half_inv, wiener_lccdf_logp,
+    bessel_ive, cauchit_inv, check_symmetric_covariance, cholesky_lower, cloglog_inv,
+    dirichlet_logp, dirichlet_multinomial_logp, erfcx_fn, is_valid_chol_corr_matrix,
+    is_valid_spd_matrix, lgamma, lkj_corr_chol_logp, log_add_exp, log_bessel_i0, log_diff_exp,
+    log_mix_with_opts, log_sum_exp, matrix_inverse_ref, multinomial_logit_logp, multinomial_logp,
+    mv_normal_chol_logp, mv_normal_logp, mv_normal_mix_logp, mv_normal_prec_logp,
+    mv_student_t_chol_logp, mv_student_t_logp, mv_student_t_mix_logp, ordered_acat_logp,
+    ordered_cratio_logp, ordered_logistic_logp, ordered_probit_logp, ordered_sratio_logp,
+    phi_approx, qr_thin_ref, scalar_dist_cens_logp, scalar_dist_logp, scalar_dist_trunc_logp,
+    sigmoid, softplus, solve_lower, std_normal_lcdf, symmetric_eigen_jacobi, tan_half_inv,
+    wiener_lccdf_logp,
 };
 use crate::tensor::{
     Scalar, Tensor, axis_positions, combine_broadcast_dims, combine_broadcast_dims_nary,
@@ -3560,6 +3561,7 @@ fn broadcast_flat(coords: &[usize], axis_map: &[usize], strides: &[usize]) -> us
         .sum()
 }
 
+#[allow(clippy::too_many_lines)]
 fn eval_binary_scalar(
     op: MapOp,
     a: Scalar,
@@ -3633,6 +3635,18 @@ fn eval_binary_scalar(
         }
         MapOp::Pow => fa.powf(fb),
         MapOp::Hypot => fa.hypot(fb),
+        MapOp::BesselIve => {
+            if !fa.is_finite() || fa.fract() != 0.0 || fa.abs() > 10_000.0 {
+                return Err(Outcome::Fault {
+                    site,
+                    kind: FaultKind::DomainError,
+                    message: format!(
+                        "bessel_ive({fa}, {fb}) requires finite integer order v in [-10000, 10000]"
+                    ),
+                });
+            }
+            bessel_ive(fa, fb)
+        }
         MapOp::LogAddExp => log_add_exp(fa, fb),
         MapOp::LogDiffExp => {
             if fa < fb {

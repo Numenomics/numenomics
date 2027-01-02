@@ -24,6 +24,25 @@ use crate::graph::OpaqueDensity;
 use crate::wiener;
 use numenomics_core::special;
 
+/// Sound sign enclosure `s(x)` for `ive(n, x) = exp(-|x|) * I_n(x)` derivatives:
+/// `+1` on `x > 0`, `-1` on `x < 0`, `0` at `x = 0`, `[0, 1]` on `[0, hi]`, `[-1, 0]` on `[lo, 0]`,
+/// and `[-1, 1]` when strictly straddling `0`.
+fn bessel_sign_enclosure<T: Real>(v: &T) -> T {
+    if v.lower() > 0.0 {
+        T::cst(1.0)
+    } else if v.upper() < 0.0 {
+        T::cst(-1.0)
+    } else if v.lower() == 0.0 && v.upper() == 0.0 {
+        T::cst(0.0)
+    } else if v.lower() == 0.0 {
+        T::select_cmp(BranchCmp::Gt, v, &T::cst(0.0), &T::cst(1.0), &T::cst(0.0))
+    } else if v.upper() == 0.0 {
+        T::select_cmp(BranchCmp::Lt, v, &T::cst(0.0), &T::cst(-1.0), &T::cst(0.0))
+    } else {
+        T::select_cmp(BranchCmp::Ge, v, &T::cst(0.0), &T::cst(1.0), &T::cst(-1.0))
+    }
+}
+
 /// Ordered derivative tuple `[g, g_u, g_w, g_uu, g_uw, g_ww]` of a bivariate function.
 pub type BivariateDerivs<T> = [T; 6];
 
@@ -80,6 +99,9 @@ pub trait Real:
     /// Integer power.
     #[must_use]
     fn powi(&self, n: i32) -> Self;
+    /// Exponentially scaled modified Bessel function `exp(-|x|) * I_n(x)` for integer order `n`.
+    #[must_use]
+    fn bessel_ive(&self, n: i32) -> Self;
     /// Stable `ln(1 + e^x)`.
     #[must_use]
     fn softplus(&self) -> Self;
@@ -389,6 +411,10 @@ impl Real for f64 {
     #[inline]
     fn powi(&self, n: i32) -> Self {
         f64::powi(*self, n)
+    }
+    #[inline]
+    fn bessel_ive(&self, n: i32) -> Self {
+        special::bessel_ive_int(n, *self)
     }
     #[inline]
     fn softplus(&self) -> Self {
@@ -779,6 +805,28 @@ impl<T: Real> Real for Jet2<T> {
     fn lgamma(&self) -> Self {
         self.chain(self.v.lgamma(), self.v.polygamma(0), self.v.polygamma(1))
     }
+    fn bessel_ive(&self, n: i32) -> Self {
+        if !T::is_enclosure() {
+            let (f0, fp, fpp) = special::bessel_ive_int_derivs(n, self.v.value());
+            return self.chain(T::cst(f0), T::cst(fp), T::cst(fpp));
+        }
+        let nu = n.unsigned_abs();
+        let f0 = self.v.bessel_ive(n);
+        let fm1 = self.v.bessel_ive(nu.abs_diff(1).cast_signed());
+        let fp1 = self.v.bessel_ive((nu + 1).cast_signed());
+        let fm2 = self.v.bessel_ive(nu.abs_diff(2).cast_signed());
+        let fp2 = self.v.bessel_ive((nu + 2).cast_signed());
+        // Exact parity-consistent identities for all `x` (including `x < 0` and the `x = 0` cusp):
+        //   ive'(n, x)  = 0.5 * (ive(|n-1|, x) + ive(n+1, x)) - s * ive(n, x)
+        //   ive''(n, x) = 0.25 * (ive(|n-2|, x) + ive(n+2, x))
+        //                 - s * (ive(|n-1|, x) + ive(n+1, x)) + 1.5 * ive(n, x)
+        // where `s = +1` on `x > 0`, `s = -1` on `x < 0`, and `s = 0` at `x = 0`.
+        let s = bessel_sign_enclosure(&self.v);
+        let sum1 = fm1 + fp1;
+        let fp = sum1.scale(0.5) - s.clone() * f0.clone();
+        let fpp = (fm2 + fp2).scale(0.25) - s * sum1 + f0.scale(1.5);
+        self.chain(f0, fp, fpp)
+    }
     fn polygamma(&self, n: u32) -> Self {
         self.chain(
             self.v.polygamma(n),
@@ -1122,6 +1170,19 @@ impl<T: Real> Real for Dual<T> {
     fn lgamma(&self) -> Self {
         self.chain(self.v.lgamma(), self.v.polygamma(0))
     }
+    fn bessel_ive(&self, n: i32) -> Self {
+        if !T::is_enclosure() {
+            let (f0, fp, _) = special::bessel_ive_int_derivs(n, self.v.value());
+            return self.chain(T::cst(f0), T::cst(fp));
+        }
+        let nu = n.unsigned_abs();
+        let f0 = self.v.bessel_ive(n);
+        let fm1 = self.v.bessel_ive(nu.abs_diff(1).cast_signed());
+        let fp1 = self.v.bessel_ive((nu + 1).cast_signed());
+        let s = bessel_sign_enclosure(&self.v);
+        let fp = (fm1 + fp1).scale(0.5) - s * f0.clone();
+        self.chain(f0, fp)
+    }
     fn polygamma(&self, n: u32) -> Self {
         self.chain(self.v.polygamma(n), self.v.polygamma(n + 1))
     }
@@ -1416,5 +1477,54 @@ mod tests {
         let (d, dd) = fd(f, 0.3);
         assert!((j.d - d).abs() < 1e-8);
         assert!((j.dd - dd).abs() < 1e-5);
+    }
+
+    #[test]
+    fn bessel_ive_dual_and_jet2_interval_enclosure_soundness() {
+        use crate::interval::Interval;
+
+        // P2(d) regression: negative, endpoint-zero, zero-crossing, and unbounded intervals
+        // must soundly enclose (f, f', f'') at every interior and endpoint sample.
+        let intervals = [
+            Interval::new(0.5, 3.0).unwrap(),
+            Interval::new(-3.0, -0.5).unwrap(),
+            Interval::new(0.0, 2.0).unwrap(),
+            Interval::new(-2.0, 0.0).unwrap(),
+            Interval::new(-2.0, 2.0).unwrap(),
+            Interval::new(0.0, 0.0).unwrap(),
+            Interval {
+                lo: 0.0,
+                hi: f64::INFINITY,
+            },
+        ];
+        for n in [0_i32, 1, 2, 5, -1] {
+            for iv in intervals {
+                let d_enc = Dual::seed(iv, Interval::point(1.0)).bessel_ive(n);
+                let j_enc = Jet2::seed(iv, Interval::point(1.0)).bessel_ive(n);
+                let lo = iv.lo.max(-10.0);
+                let hi = iv.hi.min(10.0);
+                for k in 0..=40 {
+                    let x = if hi <= lo {
+                        lo
+                    } else {
+                        lo + (hi - lo) * (f64::from(k) / 40.0)
+                    };
+                    let (f0, fp, fpp) = special::bessel_ive_int_derivs(n, x);
+                    assert!(
+                        d_enc.v.contains(f0) && d_enc.d.contains(fp),
+                        "Dual n={n}, iv={iv:?}, x={x}: ({f0:e}, {fp:e}) not in ({:?}, {:?})",
+                        d_enc.v,
+                        d_enc.d
+                    );
+                    assert!(
+                        j_enc.v.contains(f0) && j_enc.d.contains(fp) && j_enc.dd.contains(fpp),
+                        "Jet2 n={n}, iv={iv:?}, x={x}: ({f0:e}, {fp:e}, {fpp:e}) not in ({:?}, {:?}, {:?})",
+                        j_enc.v,
+                        j_enc.d,
+                        j_enc.dd
+                    );
+                }
+            }
+        }
     }
 }

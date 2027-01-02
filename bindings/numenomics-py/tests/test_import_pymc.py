@@ -9,6 +9,7 @@ from numenomics.import_pymc import (
     PyMcDeterministic,
     PyMcExpr,
     PyMcModel,
+    PyMcPotential,
     PyMcRV,
     from_pymc,
 )
@@ -649,6 +650,103 @@ class TestBambiTensorConstantAutoLift(unittest.TestCase):
         )
         with self.assertRaisesRegex(NotImplementedError, "constant array of shape"):
             from_pymc(pm_model, name="bad_const_shape")
+
+
+class TestPyMcScanAndHsgpUnit(unittest.TestCase):
+    def test_duck_typed_bessel_ive_and_maximum(self) -> None:
+        orders = PyMcData("orders", dtype="int", dims="M")
+        ell = PyMcRV("ell", "LogNormal", 0.0, 1.0)
+        z = 1.0 / (4.0 * (ell**2))
+        iv = PyMcExpr("bessel_ive", (orders, z))
+        clamped = PyMcExpr("maximum", (iv, 1e-12))
+        pot = PyMcPotential("psd", PyMcExpr("sum", (clamped,)))
+        model = PyMcModel(
+            name="bessel_duck",
+            coords={"M": 4},
+            data=[orders],
+            rvs=[ell, pot],
+        )
+        builder = from_pymc(model, name="bessel_duck")
+        src = export_num(builder)
+        self.assertIn("bessel_ive(orders, 1 / (4 * ell ^ 2))", src)
+        self.assertIn("select(", src)
+        import numenomics
+
+        if hasattr(numenomics, "ppl_check"):
+            self.assertTrue(builder.check()["ok"])
+
+    def test_live_pytensor_scan_fail_closed_modes(self) -> None:
+        try:
+            import numpy as np
+            import pymc as pm
+            import pytensor
+            import pytensor.tensor as pt
+        except ImportError:
+            self.skipTest("pymc is not installed")
+
+        # 1. `until` conditional termination (while loop) must fail closed.
+        from pytensor.scan.utils import until as scan_until
+
+        with pm.Model() as m_until:
+            z0 = pm.Normal("z0", 0.0, 1.0)
+            res, _ = pytensor.scan(
+                fn=lambda c: (c + 0.5, scan_until(c > 2.0)),
+                outputs_info=[z0],
+                n_steps=5,
+            )
+            pm.Potential("p", res[-1])
+        with self.assertRaisesRegex(NotImplementedError, "until|while"):
+            from_pymc(m_until)
+
+        # 2. Multi-step taps `[-2, -1]` (mit_sot) must fail closed.
+        with pm.Model() as m_taps:
+            init2 = pm.Normal("init2", 0.0, 1.0, shape=2)
+            res, _ = pytensor.scan(
+                fn=lambda c_m2, c_m1: 0.5 * c_m1 + 0.25 * c_m2,
+                outputs_info=[{"initial": init2, "taps": [-2, -1]}],
+                n_steps=4,
+            )
+            pm.Potential("p", pt.sum(res))
+        with self.assertRaisesRegex(NotImplementedError, "multi-step|tap"):
+            from_pymc(m_taps)
+
+        # 3. Shared-variable update inside scan must fail closed.
+        sh = pytensor.shared(np.float64(0.0))
+        with pm.Model() as m_shared:
+            z0 = pm.Normal("z0", 0.0, 1.0)
+            res, _ = pytensor.scan(
+                fn=lambda c: (c + sh, {sh: sh + 1.0}),
+                outputs_info=[z0],
+                n_steps=3,
+            )
+            pm.Potential("p", res[-1])
+        with self.assertRaises(NotImplementedError):
+            from_pymc(m_shared)
+
+        # 4. Non-unit slice step on sequence must fail closed.
+        with pm.Model() as m_step2:
+            z0 = pm.Normal("z0", 0.0, 1.0)
+            xs = pt.as_tensor_variable(np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]))
+            res, _ = pytensor.scan(
+                fn=lambda x, c: c + x,
+                sequences=[xs[::2]],
+                outputs_info=[z0],
+            )
+            pm.Potential("p", res[-1])
+        with self.assertRaisesRegex(NotImplementedError, "non-unit slice step|step"):
+            from_pymc(m_step2)
+
+        # 5. Dynamic parameter order in `bessel_ive` must fail closed at compile/audit time.
+        import numenomics
+        from pytensor.tensor.math import ive as pt_ive
+
+        if hasattr(numenomics, "ppl_audit"):
+            with pm.Model() as m_dyn_ive:
+                v = pm.Normal("v", 0.0, 1.0)
+                pm.Potential("p", pt_ive(v, 1.5))
+            b_dyn = from_pymc(m_dyn_ive)
+            with self.assertRaises(Exception):
+                b_dyn.audit(b_dyn.extracted_data)
 
 
 if __name__ == "__main__":

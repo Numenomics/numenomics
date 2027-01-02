@@ -1469,6 +1469,410 @@ class TestPotentialParetoAndOps(ModelTestCase):
             pm.Potential("p_i8", z * pt.sqrt(pt.as_tensor_variable(np.int8(2))))
         self.num(m_implicit_i8)
 
+    @unittest.skipIf(pm is None, "pymc is not installed")
+    def test_pytensor_scan_single_multi_carry_reverse_nit_sot_and_hmm_parity(self) -> None:
+        import pytensor
+
+        bench = self._find_num_bench()
+
+        # 1. Single-carry + multi-carry + go_backwards=True + nit_sot exact logp/grad parity
+        xs_np = np.array([0.4, -1.1, 0.7, 0.2], dtype=np.float64)
+
+        def build_scan_suite(constrained: bool) -> Any:
+            kw: dict[str, Any] = {"default_transform": None} if constrained else {}
+            with pm.Model(coords={"D": range(2)}) as m:
+                s0 = pm.Normal("s0", 0.0, 1.0, **kw)
+                v0 = pm.Normal("v0", 0.0, 1.0, dims="D", **kw)
+                phi = pm.Normal("phi", 0.0, 1.0, **kw)
+                xs_t = pt.as_tensor_variable(xs_np)
+
+                # Single carry + non_sequences
+                s_seq, _ = pytensor.scan(
+                    fn=lambda x, c, p: p * c + x,
+                    sequences=[xs_t],
+                    outputs_info=[s0],
+                    non_sequences=[phi],
+                )
+                # Multi-carry (scalar + vector) + nit_sot + go_backwards=True
+                (ms_seq, mv_seq, y_seq), _ = pytensor.scan(
+                    fn=lambda x, s, v, p: (
+                        0.6 * s + x,
+                        0.8 * v + p * s + x,
+                        s - pt.sum(v),
+                    ),
+                    sequences=[xs_t],
+                    outputs_info=[s0, v0, None],
+                    non_sequences=[phi],
+                    go_backwards=True,
+                )
+                pm.Potential(
+                    "scan_ll",
+                    -0.25
+                    * (
+                        s_seq[-1] ** 2
+                        + pt.sum(s_seq**2)
+                        + ms_seq[-1] ** 2
+                        + pt.sum(mv_seq[-1] ** 2)
+                        + pt.sum(y_seq**2)
+                    ),
+                )
+            return m
+
+        m_sc = build_scan_suite(False)
+        m_sc_ref = build_scan_suite(True)
+        b_sc = from_pymc(m_sc, name="pymc_scan_suite")
+        self.assertTrue(b_sc.check()["ok"])
+        aud_sc = b_sc.audit(b_sc.extracted_data)
+        self.assertTrue(aud_sc["passed"] and aud_sc["grad_passed"], aud_sc)
+        if bench is not None:
+            s0_v, v0_v, phi_v = 0.35, np.array([0.6, -0.45]), 0.72
+            pt_d = {"s0": s0_v, "v0": v0_v, "phi": phi_v}
+            lp_ref = float(m_sc_ref.compile_logp(jacobian=False)(pt_d))
+            g_ref = np.asarray(m_sc_ref.compile_dlogp(jacobian=False)(pt_d), dtype=float).reshape(-1)
+            lp_num, g_num = self._probe_num_bench(bench, b_sc, [s0_v, *v0_v.tolist(), phi_v])
+            self.assertAlmostEqual(lp_num, lp_ref, places=11)
+            self.assertTrue(np.allclose(g_num, g_ref, rtol=1e-11, atol=1e-11), (g_num, g_ref))
+
+        # 2. Semi-supervised HMM forward scan (`pytensor.scan` + `Dirichlet` + `logsumexp(axis=0)`)
+        K, V = 3, 4
+        sup_cats = np.array([0, 1, 2, 1, 0], dtype=np.int64)
+        sup_words = np.array([1, 2, 0, 3, 1], dtype=np.int64)
+        unsup_words = np.array([2, 0, 3, 1, 2, 0], dtype=np.int64)
+        log_pi0 = -float(np.log(K))
+        with pm.Model() as m_hmm:
+            T_mat = pm.Dirichlet("transition_prob", a=np.ones((K, K)))
+            E_mat = pm.Dirichlet("emission_prob", a=np.full((K, V), 0.5))
+            pm.Categorical("sup_trans", p=T_mat[sup_cats[:-1]], observed=sup_cats[1:])
+            pm.Categorical("sup_emit", p=E_mat[sup_cats], observed=sup_words)
+            logT, logE = pt.log(T_mat), pt.log(E_mat)
+            init_alpha = log_pi0 + logE[:, unsup_words[0]]
+            alphas, _ = pytensor.scan(
+                fn=lambda w_t, prev_a, lT, lE: lE[:, w_t] + pm.math.logsumexp(prev_a[:, None] + lT, axis=0),
+                sequences=[pt.as_tensor_variable(unsup_words[1:])],
+                outputs_info=[init_alpha],
+                non_sequences=[logT, logE],
+            )
+            pm.Potential("unsup_forward", pm.math.logsumexp(alphas[-1]))
+        b_hmm = from_pymc(m_hmm, name="pymc_hmm")
+        self.assertTrue(b_hmm.check()["ok"])
+        aud_hmm = b_hmm.audit(b_hmm.extracted_data)
+        self.assertTrue(aud_hmm["passed"] and aud_hmm["grad_passed"], aud_hmm)
+        # Verify exact constrained log-density against PyMC using ppl_log_density
+        with pm.Model() as m_hmm_ref:
+            T_r = pm.Dirichlet("transition_prob", a=np.ones((K, K)), default_transform=None)
+            E_r = pm.Dirichlet("emission_prob", a=np.full((K, V), 0.5), default_transform=None)
+            pm.Categorical("sup_trans", p=T_r[sup_cats[:-1]], observed=sup_cats[1:])
+            pm.Categorical("sup_emit", p=E_r[sup_cats], observed=sup_words)
+            logT_r, logE_r = pt.log(T_r), pt.log(E_r)
+            init_r = log_pi0 + logE_r[:, unsup_words[0]]
+            alphas_r, _ = pytensor.scan(
+                fn=lambda w_t, prev_a, lT, lE: lE[:, w_t] + pm.math.logsumexp(prev_a[:, None] + lT, axis=0),
+                sequences=[pt.as_tensor_variable(unsup_words[1:])],
+                outputs_info=[init_r],
+                non_sequences=[logT_r, logE_r],
+            )
+            pm.Potential("unsup_forward", pm.math.logsumexp(alphas_r[-1]))
+        T_pt = np.array([[0.6, 0.25, 0.15], [0.2, 0.5, 0.3], [0.1, 0.3, 0.6]])
+        E_pt = np.array(
+            [[0.4, 0.3, 0.2, 0.1], [0.15, 0.35, 0.25, 0.25], [0.2, 0.1, 0.5, 0.2]]
+        )
+        lp_hmm_ref = float(
+            m_hmm_ref.compile_logp(jacobian=False)({"transition_prob": T_pt, "emission_prob": E_pt})
+        )
+        from numenomics import ppl_log_density
+
+        hmm_doc = json.loads(
+            ppl_log_density(
+                b_hmm.export_num(),
+                json.dumps(b_hmm.extracted_data),
+                json.dumps({"transition_prob": T_pt.tolist(), "emission_prob": E_pt.tolist()}),
+            )
+        )
+        self.assertEqual(hmm_doc["status"], "finite", hmm_doc)
+        self.assertAlmostEqual(float(hmm_doc["log_density"]), lp_hmm_ref, places=11)
+
+    @unittest.skipIf(pm is None, "pymc is not installed")
+    def test_hsgp_hsgp_periodic_bessel_ive_and_concat_parity(self) -> None:
+        bench = self._find_num_bench()
+        x_col = np.linspace(-1.0, 1.0, 12, dtype=np.float64)[:, None]
+        y_obs = np.sin(2.0 * np.pi * x_col[:, 0]) * 0.5 + 0.1
+        dow = np.arange(12, dtype=np.int64) % 7
+        m_tr, m_per = 5, 5
+
+        def build_hsgp(constrained: bool) -> Any:
+            kw: dict[str, Any] = {"default_transform": None} if constrained else {}
+            with pm.Model(
+                coords={
+                    "N": range(12),
+                    "M_tr": range(m_tr),
+                    "M_per": range(m_per),
+                    "M_sin": range(m_per - 1),
+                    "Dow": range(6),
+                }
+            ) as m:
+                amp_tr = pm.HalfNormal("amp_tr", sigma=np.float64(1.0), **kw)
+                ls_tr = pm.LogNormal("ls_tr", mu=np.float64(0.0), sigma=np.float64(0.5), **kw)
+                gp_tr = pm.gp.HSGP(m=[m_tr], c=1.5, cov_func=amp_tr * pm.gp.cov.ExpQuad(1, ls=ls_tr))
+                phi_tr, sqrt_psd_tr = gp_tr.prior_linearized(X=x_col)
+                b_tr = pm.Normal("b_tr", np.float64(0.0), np.float64(1.0), dims="M_tr", **kw)
+                f_tr = pt.dot(phi_tr, sqrt_psd_tr * b_tr)
+
+                amp_yr = pm.HalfNormal("amp_yr", sigma=np.float64(1.0), **kw)
+                ls_yr = pm.LogNormal("ls_yr", mu=np.float64(0.5), sigma=np.float64(0.5), **kw)
+                gp_yr = pm.gp.HSGPPeriodic(
+                    m=m_per, scale=amp_yr, cov_func=pm.gp.cov.Periodic(1, period=1.0, ls=ls_yr)
+                )
+                (phi_cos, phi_sin), psd_yr = gp_yr.prior_linearized(X=x_col)
+                b_cos = pm.Normal("b_cos", np.float64(0.0), np.float64(1.0), dims="M_per", **kw)
+                b_sin = pm.Normal("b_sin", np.float64(0.0), np.float64(1.0), dims="M_sin", **kw)
+                f_yr = pt.dot(phi_cos, psd_yr * b_cos) + pt.dot(phi_sin[:, 1:], psd_yr[1:] * b_sin)
+
+                b_dow_nm = pm.Normal("b_dow_nm", np.float64(0.0), np.float64(1.0), dims="Dow", **kw)
+                b_dow = pt.concatenate([pt.zeros(1), b_dow_nm])
+                sigma = pm.HalfNormal("sigma", sigma=np.float64(0.5), **kw)
+                pm.Normal("y", mu=f_tr + f_yr + b_dow[dow], sigma=sigma, observed=y_obs, dims="N")
+            return m
+
+        m_gp = build_hsgp(False)
+        m_gp_ref = build_hsgp(True)
+        b_gp = from_pymc(m_gp, name="hsgp_periodic_test")
+        src = b_gp.export_num()
+        self.assertIn("bessel_ive(", src)
+        self.assertTrue(b_gp.check()["ok"])
+        aud_gp = b_gp.audit(b_gp.extracted_data)
+        self.assertTrue(aud_gp["passed"] and aud_gp["grad_passed"], aud_gp)
+        if bench is not None:
+            th = {
+                "amp_tr": 0.7,
+                "ls_tr": 0.85,
+                "b_tr": np.array([0.2, -0.3, 0.4, -0.1, 0.25]),
+                "amp_yr": 0.6,
+                "ls_yr": 1.35,
+                "b_cos": np.array([0.1, -0.2, 0.3, -0.15, 0.05]),
+                "b_sin": np.array([-0.25, 0.15, -0.05, 0.3]),
+                "b_dow_nm": np.array([0.1, -0.1, 0.2, -0.2, 0.05, -0.05]),
+                "sigma": 0.4,
+            }
+            lp_ref = float(m_gp_ref.compile_logp(jacobian=False)(th))
+            g_ref = np.asarray(m_gp_ref.compile_dlogp(jacobian=False)(th), dtype=float).reshape(-1)
+            q = [
+                float(np.log(th["amp_tr"])),
+                float(np.log(th["ls_tr"])),
+                *th["b_tr"].tolist(),
+                float(np.log(th["amp_yr"])),
+                float(np.log(th["ls_yr"])),
+                *th["b_cos"].tolist(),
+                *th["b_sin"].tolist(),
+                *th["b_dow_nm"].tolist(),
+                float(np.log(th["sigma"])),
+            ]
+            lp_num, g_unc = self._probe_num_bench(bench, b_gp, q)
+            g_num = np.asarray(g_unc, dtype=float)
+            pos_indices = {
+                0: th["amp_tr"],
+                1: th["ls_tr"],
+                7: th["amp_yr"],
+                8: th["ls_yr"],
+                len(g_num) - 1: th["sigma"],
+            }
+            for idx_p, val_p in pos_indices.items():
+                g_num[idx_p] = (g_num[idx_p] - 1.0) / val_p
+            self.assertAlmostEqual(lp_num, lp_ref, places=11)
+            self.assertTrue(np.allclose(g_num, g_ref, rtol=1e-11, atol=1e-11), (g_num, g_ref))
+
+    @unittest.skipIf(pm is None, "pymc is not installed")
+    def test_nit_sot_slice_one_onward_and_maximum_minimum_nan_tie_parity(self) -> None:
+        import pytensor
+        import pytensor.tensor as pt
+        from numenomics import ppl_log_density
+
+        bench = self._find_num_bench()
+        xs_seq = np.array([1.2, -0.4, 0.8, -1.1], dtype=np.float64)
+
+        # P1 (#3): explicit `ys[1:]` and `ys[1:][1]` on a `nit_sot` scan output must DROP `ys[0]`,
+        # never mis-lower as dropping a non-existent `sit_sot` initial-state row!
+        with pm.Model() as m_nit:
+            a = pm.Normal("a", 0.0, 1.0)
+            b = pm.Normal("b", 0.0, 1.0)
+            outs, _ = pytensor.scan(
+                fn=lambda x_t, c, p: (c * p + x_t, c * 2.0 + x_t * x_t),
+                sequences=[pt.as_tensor_variable(xs_seq)],
+                outputs_info=[a, None],
+                non_sequences=[b],
+            )
+            _, ys = outs
+            pm.Potential("slice_sum", pt.sum(ys[1:]) + 0.5 * ys[1:][1])
+
+        b_nit = from_pymc(m_nit, name="pymc_nit_sot_slice")
+        self.assertTrue(b_nit.check()["ok"])
+        aud_nit = b_nit.audit(b_nit.extracted_data)
+        self.assertTrue(aud_nit["passed"] and aud_nit["grad_passed"], aud_nit)
+        pt_nit = {"a": 0.45, "b": -0.35}
+        lp_nit_ref = float(m_nit.compile_logp(jacobian=False)(pt_nit))
+        g_nit_ref = np.asarray(m_nit.compile_dlogp(jacobian=False)(pt_nit), dtype=float).reshape(-1)
+        doc_nit = json.loads(
+            ppl_log_density(
+                b_nit.export_num(),
+                json.dumps(b_nit.extracted_data),
+                json.dumps(pt_nit),
+            )
+        )
+        self.assertEqual(doc_nit["status"], "finite", doc_nit)
+        self.assertAlmostEqual(float(doc_nit["log_density"]), lp_nit_ref, places=11)
+        if bench is not None:
+            lp_num, g_num = self._probe_num_bench(bench, b_nit, [pt_nit["a"], pt_nit["b"]])
+            self.assertAlmostEqual(lp_num, lp_nit_ref, places=11)
+            self.assertTrue(np.allclose(g_num, g_nit_ref, rtol=1e-11, atol=1e-11), (g_num, g_nit_ref))
+
+        # P1 (#4): `pt.maximum` / `pt.minimum` exact tie-gradient routing (`a == b`) AND NaN propagation.
+        with pm.Model() as m_mm:
+            a = pm.Normal("a", np.float64(0.0), np.float64(2.0))
+            b = pm.Normal("b", np.float64(0.0), np.float64(2.0))
+            pm.Potential("max_term", pt.maximum(a, b))
+            pm.Potential("min_term", np.float64(0.25) * pt.minimum(a, b))
+
+        b_mm = from_pymc(m_mm, name="pymc_max_min_tie")
+        self.assertTrue(b_mm.check()["ok"])
+        aud_mm = b_mm.audit(b_mm.extracted_data)
+        self.assertTrue(aud_mm["passed"] and aud_mm["grad_passed"], aud_mm)
+        if bench is not None:
+            # At tie `a == b = 0.7`, PyTensor routes BOTH max and min tie gradients to `a`.
+            pt_tie = {"a": 0.7, "b": 0.7}
+            lp_tie_ref = float(m_mm.compile_logp(jacobian=False)(pt_tie))
+            g_tie_ref = np.asarray(m_mm.compile_dlogp(jacobian=False)(pt_tie), dtype=float).reshape(-1)
+            lp_tie_num, g_tie_num = self._probe_num_bench(bench, b_mm, [0.7, 0.7])
+            self.assertAlmostEqual(lp_tie_num, lp_tie_ref, places=11)
+            self.assertTrue(
+                np.allclose(g_tie_num, g_tie_ref, rtol=1e-11, atol=1e-11),
+                (g_tie_num, g_tie_ref),
+            )
+        # NaN in EITHER operand (first OR second) of `pt.maximum` / `pt.minimum` must propagate
+        # NaN (OutsideSupport), never drop!
+        for label, build_nan_expr in [
+            ("max_lhs_nan", lambda a, b: pt.maximum(pt.log(a), b)),
+            ("max_rhs_nan", lambda a, b: pt.maximum(b, pt.log(a))),
+            ("min_lhs_nan", lambda a, b: pt.minimum(pt.log(a), b)),
+            ("min_rhs_nan", lambda a, b: pt.minimum(b, pt.log(a))),
+        ]:
+            with self.subTest(label=label):
+                with pm.Model() as m_nan:
+                    a = pm.Normal("a", np.float64(0.0), np.float64(2.0))
+                    b = pm.Normal("b", np.float64(0.0), np.float64(2.0))
+                    pm.Potential("nan_term", build_nan_expr(a, b))
+                b_nan = from_pymc(m_nan, name=f"pymc_{label}")
+                self.assertTrue(b_nan.check()["ok"])
+                doc_nan = json.loads(
+                    ppl_log_density(
+                        b_nan.export_num(),
+                        json.dumps(b_nan.extracted_data),
+                        json.dumps({"a": -1.0, "b": 2.0}),
+                    )
+                )
+                self.assertNotEqual(doc_nan["status"], "finite", (label, doc_nan))
+
+    @unittest.skipIf(pm is None, "pymc is not installed")
+    def test_log_sum_exp_with_new_axis_dimshuffle_parity(self) -> None:
+        """R2 P1 #1: `log(sum(exp(u), axis=...))` with inserted `'x'` axes must remap `axis` cleanly."""
+        import pytensor.tensor as pt
+        from numenomics import ppl_log_density
+
+        bench = self._find_num_bench()
+
+        # Case 1: reduction strictly over the inserted size-1 axis -> identity on `a`!
+        with pm.Model(coords={"N": range(2)}) as m_id:
+            a = pm.Normal("a", np.float64(0.0), np.float64(1.0), dims="N")
+            pm.Potential("lse_x", pt.sum(pt.log(pt.sum(pt.exp(a)[:, None], axis=1))))
+
+        b_id = from_pymc(m_id, name="pymc_lse_x_identity")
+        self.assertTrue(b_id.check()["ok"])
+        aud_id = b_id.audit(b_id.extracted_data)
+        self.assertTrue(aud_id["passed"] and aud_id["grad_passed"], aud_id)
+        a1 = np.array([0.3, -0.8], dtype=np.float64)
+        lp_id_ref = float(m_id.compile_logp(jacobian=False)({"a": a1}))
+        g_id_ref = np.asarray(m_id.compile_dlogp(jacobian=False)({"a": a1}), dtype=float).reshape(-1)
+        doc_id = json.loads(
+            ppl_log_density(
+                b_id.export_num(), json.dumps(b_id.extracted_data), json.dumps({"a": a1.tolist()})
+            )
+        )
+        self.assertEqual(doc_id["status"], "finite", doc_id)
+        self.assertAlmostEqual(float(doc_id["log_density"]), lp_id_ref, places=11)
+        if bench is not None:
+            lp_num, g_num = self._probe_num_bench(bench, b_id, a1.tolist())
+            self.assertAlmostEqual(lp_num, lp_id_ref, places=11)
+            self.assertTrue(np.allclose(g_num, g_id_ref, rtol=1e-11, atol=1e-11), (g_num, g_id_ref))
+
+        # Case 2: 2D `a` with inserted middle axis `(0, 'x', 1)` reduced along axis=2 -> reduces axis=1!
+        with pm.Model(coords={"R": range(2), "C": range(3)}) as m_2d:
+            a = pm.Normal("a", np.float64(0.0), np.float64(1.0), dims=("R", "C"))
+            pm.Potential(
+                "lse_mid_x",
+                pt.log(pt.sum(pt.exp(a).dimshuffle(0, "x", 1), axis=2)),
+            )
+
+        b_2d = from_pymc(m_2d, name="pymc_lse_mid_x")
+        self.assertTrue(b_2d.check()["ok"])
+        aud_2d = b_2d.audit(b_2d.extracted_data)
+        self.assertTrue(aud_2d["passed"] and aud_2d["grad_passed"], aud_2d)
+        a2 = np.array([[0.2, -0.5, 1.1], [-0.4, 0.7, -0.1]], dtype=np.float64)
+        lp_2d_ref = float(m_2d.compile_logp(jacobian=False)({"a": a2}))
+        g_2d_ref = np.asarray(m_2d.compile_dlogp(jacobian=False)({"a": a2}), dtype=float).reshape(-1)
+        doc_2d = json.loads(
+            ppl_log_density(
+                b_2d.export_num(), json.dumps(b_2d.extracted_data), json.dumps({"a": a2.tolist()})
+            )
+        )
+        self.assertEqual(doc_2d["status"], "finite", doc_2d)
+        self.assertAlmostEqual(float(doc_2d["log_density"]), lp_2d_ref, places=11)
+        if bench is not None:
+            lp_num, g_num = self._probe_num_bench(bench, b_2d, a2.reshape(-1).tolist())
+            self.assertAlmostEqual(lp_num, lp_2d_ref, places=11)
+            self.assertTrue(np.allclose(g_num, g_2d_ref, rtol=1e-11, atol=1e-11), (g_num, g_2d_ref))
+
+        # Case 3: reduction over BOTH real axis and inserted `'x'` axis (`axis=(0, 1)` on `(N, 1)`).
+        with pm.Model(coords={"N": range(2)}) as m_both:
+            a = pm.Normal("a", np.float64(0.0), np.float64(1.0), dims="N")
+            pm.Potential("lse_both", pt.log(pt.sum(pt.exp(a)[:, None], axis=(0, 1))))
+
+        b_both = from_pymc(m_both, name="pymc_lse_both_x")
+        self.assertTrue(b_both.check()["ok"])
+        lp_b_ref = float(m_both.compile_logp(jacobian=False)({"a": a1}))
+        g_b_ref = np.asarray(m_both.compile_dlogp(jacobian=False)({"a": a1}), dtype=float).reshape(-1)
+        if bench is not None:
+            lp_num, g_num = self._probe_num_bench(bench, b_both, a1.tolist())
+            self.assertAlmostEqual(lp_num, lp_b_ref, places=11)
+            self.assertTrue(np.allclose(g_num, g_b_ref, rtol=1e-11, atol=1e-11), (g_num, g_b_ref))
+
+        # Case 4: non-trivial axis-reordering `dimshuffle(1, 0)` between `Exp` and `Sum` must NOT
+        # silently mis-apply the `log(sum(exp))` rewrite (must fail closed on transposed dims).
+        with pm.Model(coords={"R": range(2), "C": range(3)}) as m_tr:
+            a = pm.Normal("a", np.float64(0.0), np.float64(1.0), dims=("R", "C"))
+            pm.Potential("lse_tr", pt.log(pt.sum(pt.exp(a).dimshuffle(1, 0), axis=0)))
+        with self.assertRaises(NotImplementedError):
+            from_pymc(m_tr, name="pymc_lse_transposed")
+
+        # Case 5 (R3 P2 #2): 0-d scalar reduction with `axis=0` must be identity (no ZeroDivisionError).
+        with pm.Model() as m_sc:
+            a = pm.Normal("a", np.float64(0.0), np.float64(1.0))
+            pm.Potential("lse_sc", pt.log(pt.sum(pt.exp(a), axis=0)) + np.float64(0.5) * pt.sum(a, axis=0))
+        b_sc = from_pymc(m_sc, name="pymc_lse_scalar_axis0")
+        self.assertTrue(b_sc.check()["ok"])
+        aud_sc = b_sc.audit(b_sc.extracted_data)
+        self.assertTrue(aud_sc["passed"] and aud_sc["grad_passed"], aud_sc)
+        lp_sc_ref = float(m_sc.compile_logp(jacobian=False)({"a": np.float64(0.45)}))
+        g_sc_ref = np.asarray(m_sc.compile_dlogp(jacobian=False)({"a": np.float64(0.45)}), dtype=float).reshape(-1)
+        doc_sc = json.loads(
+            ppl_log_density(
+                b_sc.export_num(), json.dumps(b_sc.extracted_data), json.dumps({"a": 0.45})
+            )
+        )
+        self.assertEqual(doc_sc["status"], "finite", doc_sc)
+        self.assertAlmostEqual(float(doc_sc["log_density"]), lp_sc_ref, places=11)
+        if bench is not None:
+            lp_num, g_num = self._probe_num_bench(bench, b_sc, [0.45])
+            self.assertAlmostEqual(lp_num, lp_sc_ref, places=11)
+            self.assertTrue(np.allclose(g_num, g_sc_ref, rtol=1e-11, atol=1e-11), (g_num, g_sc_ref))
+
 
 if __name__ == "__main__":
     unittest.main()
