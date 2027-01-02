@@ -491,7 +491,7 @@ class TestNumenomicsSbiPolicyAndEscalation(unittest.TestCase):
 
         norm_json = make_graph_ir("NormalizedPosterior")
         self.assertEqual(verify_artifact(norm_json)["status"], "ACCEPTED")
-        model = Prism.load(norm_json)
+        model = Prism.from_json(norm_json)
 
         samp = model.sample([0.1, -0.2], draws=12, seed=7)
         self.assertEqual(samp["payload_kind"], "GraphIr")
@@ -519,7 +519,7 @@ class TestNumenomicsSbiPolicyAndEscalation(unittest.TestCase):
         self.assertIsNone(diag["calibration"])
         self.assertTrue(np.isfinite(diag["observation"]["stage0_log_det_whiten"]))
 
-        sampler_model = Prism.load(make_graph_ir("PosteriorSampler"))
+        sampler_model = Prism.from_json(make_graph_ir("PosteriorSampler"))
         s_out = sampler_model.sample([0.1, -0.2], draws=4, seed=3)
         self.assertIsNone(s_out["log_qs"])
         with self.assertRaisesRegex(ValueError, "NUMSBI_CAPABILITY_VIOLATION"):
