@@ -939,6 +939,7 @@ impl Emitter {
         let new = self.batch_frames(&target.ty.dims()[..batch], line)?;
         let batch_plates = plates(&new);
         let slice_cond = slice_mask(&target_slices, &batch_plates).map_err(at)?;
+        let target_flat_order = target.ty.flat_order();
         let event_dims = target.ty.dims().split_off(batch);
         let target = target.at_plates(&batch_plates).map_err(at)?;
         let mut drawn = Vec::with_capacity(args.len());
@@ -962,6 +963,13 @@ impl Emitter {
                 }
                 arg_base
             } else if arg_base.ty.rank() == rank + batch {
+                if target_flat_order != arg_base.ty.flat_order() {
+                    return refuse(
+                        format!("shape of argument {} of {raw_dist}", index + 1),
+                        "flattened arguments must match the outcome's flatten order (`to_vector` of a matrix is column-major while `to_vector` of an array of vectors is row-major)",
+                    )
+                    .map_err(at);
+                }
                 if arg_slices.is_empty() && target_slices.is_empty() {
                     arg_base.at_plates(&batch_plates).map_err(at)?
                 } else {
@@ -1053,6 +1061,7 @@ impl Emitter {
             && !matches!(density.modifier, Modifier::Cens(..))
             && (self.if_guards.is_empty()
                 || (!self.declared.contains(&param.name)
+                    && !self.unconditional_prior_params.contains(&param.name)
                     && matches!(param.support, Support::Real)
                     && matches!(density.modifier, Modifier::None)
                     && self.loops.is_empty()))

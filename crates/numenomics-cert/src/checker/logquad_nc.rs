@@ -2,7 +2,7 @@
 //! `LogQuadNonCenteredBlockDiagMv`) Gaussian elimination verifiers.
 
 use super::expr_walk::{
-    classify_obs_scale, collect_expr_vars, expr_has_plate_index, expr_plate_indices_subset,
+    classify_obs_scale, collect_expr_vars, expr_has_free_plate_index, expr_plate_indices_subset,
     expr_refs_var, factor_refs_var, is_algebraically_positive, is_const_num, is_direct_var_ref,
     is_plate_gather, is_strictly_data_mask, is_var_ref, matches_indexed_ref,
     matches_opt_expr_or_const, support_bounds_ref_var,
@@ -1057,7 +1057,7 @@ pub(super) fn verify_logquad_nc_2d_block_diag(
                     ));
                 }
                 if let Some(sd_e) = term.sd_expr {
-                    if expr_has_plate_index(pre, sd_e) {
+                    if expr_has_free_plate_index(pre, sd_e) {
                         return Err(CertError::InvalidBlockDiagMv(
                             "uncorrelated 2D term sd_expr must be plate-free".into(),
                         ));

@@ -363,6 +363,10 @@ pub(super) struct Emitter {
     pub(super) params: Vec<Param>,
     /// Parameters that already have their prior.
     pub(super) declared: BTreeSet<String>,
+    /// Parameters targeted by an unconditional (`if`-free) sampling / `*_lpdf` statement in
+    /// `transformed parameters` or `model`, preventing an earlier `if`-guarded sampling statement
+    /// from claiming the parameter's primary declaration.
+    pub(super) unconditional_prior_params: BTreeSet<String>,
     /// Integer data declared `<lower=1, upper=D>`.
     pub(super) category_dims: BTreeMap<String, Dim>,
     pub(super) accumulated: BTreeMap<String, Accumulator>,
@@ -461,6 +465,7 @@ pub(crate) fn emit_num(
         })
         .collect();
 
+    let unconditional_prior_params = collect_unconditional_prior_params(program);
     let mut emitter = Emitter {
         scope: Translator {
             names: BTreeMap::new(),
@@ -486,6 +491,7 @@ pub(crate) fn emit_num(
         next_frame: 0,
         params: Vec::new(),
         declared: BTreeSet::new(),
+        unconditional_prior_params,
         category_dims: BTreeMap::new(),
         accumulated: BTreeMap::new(),
         partial: Vec::new(),
@@ -557,4 +563,96 @@ pub(super) fn check_counted(name: &str, accumulator: &Accumulator) -> Res<()> {
         "Stan ignores its terms; remove them, or add `target += ...` after the last one",
     )
     .map_err(|r| r.at(accumulator.line))
+}
+
+/// Pre-scans `transformed parameters` and `model` for parameter names targeted by an
+/// unconditional (outside any `if`) sampling or density statement (`~`, `*_lpdf`, `*_lupdf`,
+/// `*_lpmf`, `*_lupmf`). Used so an earlier `if (flag) { x ~ d1; }` followed by an unconditional
+/// `x ~ d2;` keeps `x ~ d2` as the primary declaration and emits the guarded branch as a
+/// `select`-gated `potential`.
+fn collect_unconditional_prior_params(program: &StanProgram) -> BTreeSet<String> {
+    fn root_ident(expr: &StanExpr) -> Option<&str> {
+        match expr {
+            StanExpr::Ident(name) => Some(name.as_str()),
+            StanExpr::Paren(inner) | StanExpr::Transpose(inner) => root_ident(inner),
+            StanExpr::Index { base, .. } => root_ident(base),
+            StanExpr::Call { name, args }
+                if matches!(name.as_str(), "to_vector" | "to_row_vector" | "transpose")
+                    && args.len() == 1 =>
+            {
+                root_ident(&args[0])
+            }
+            _ => None,
+        }
+    }
+
+    fn is_density_fn(name: &str) -> bool {
+        name.ends_with("_lpdf")
+            || name.ends_with("_lupdf")
+            || name.ends_with("_lpmf")
+            || name.ends_with("_lupmf")
+    }
+
+    fn scan_expr(expr: &StanExpr, param_names: &BTreeSet<&str>, out: &mut BTreeSet<String>) {
+        match expr {
+            StanExpr::DistCall { name, value, .. } if is_density_fn(name) => {
+                if let Some(id) = root_ident(value)
+                    && param_names.contains(id)
+                {
+                    out.insert(id.to_owned());
+                }
+            }
+            StanExpr::Call { name, args } if is_density_fn(name) && args.len() == 1 => {
+                if let Some(id) = root_ident(&args[0])
+                    && param_names.contains(id)
+                {
+                    out.insert(id.to_owned());
+                }
+            }
+            StanExpr::Binary {
+                op:
+                    crate::ast::StanBinOp::Add | crate::ast::StanBinOp::Sub | crate::ast::StanBinOp::Mul,
+                lhs,
+                rhs,
+            } => {
+                scan_expr(lhs, param_names, out);
+                scan_expr(rhs, param_names, out);
+            }
+            StanExpr::Unary { expr: inner, .. } | StanExpr::Paren(inner) => {
+                scan_expr(inner, param_names, out);
+            }
+            _ => {}
+        }
+    }
+
+    fn scan_stmts(stmts: &[StanStmt], param_names: &BTreeSet<&str>, out: &mut BTreeSet<String>) {
+        for stmt in stmts {
+            match stmt {
+                StanStmt::Sample { target, .. } => {
+                    if let Some(id) = root_ident(target)
+                        && param_names.contains(id)
+                    {
+                        out.insert(id.to_owned());
+                    }
+                }
+                StanStmt::TargetPlusEq { expr, .. } | StanStmt::VarPlusEq { expr, .. } => {
+                    scan_expr(expr, param_names, out);
+                }
+                StanStmt::For { body, .. } => scan_stmts(body, param_names, out),
+                // Do not descend into `if` / `else`: guarded statements are conditional.
+                StanStmt::If { .. }
+                | StanStmt::Decl(_)
+                | StanStmt::Assign { .. }
+                | StanStmt::CheckGrainsize { .. }
+                | StanStmt::IndexPlusEq { .. }
+                | StanStmt::Unsupported { .. } => {}
+            }
+        }
+    }
+
+    let param_names: BTreeSet<&str> = program.parameters.iter().map(|d| d.name.as_str()).collect();
+    let mut out = BTreeSet::new();
+    scan_stmts(&program.transformed_parameters, &param_names, &mut out);
+    scan_stmts(&program.model, &param_names, &mut out);
+    out
 }

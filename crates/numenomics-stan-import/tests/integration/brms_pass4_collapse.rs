@@ -18,7 +18,7 @@
     clippy::too_many_lines
 )]
 
-use crate::common::import;
+use crate::common::{import, log_density, refused};
 use numenomics_model::{Outcome, Posterior, Size};
 use numenomics_passes::{
     AblatablePass, BoundData, CompileOptions, CompiledPlan, ReducedPosterior, ReducedScratch,
@@ -184,8 +184,11 @@ fn verify_nc_2d_collapse_full_parity(
         "{label}: Bayes identity vs RefInterpreter failed: marg({marg_lp:.12}) + cond({cond_lp:.12}) != ref({ref_joint_unconstrained:.12}), diff={bayes_diff_ref:e}"
     );
 
-    // 2b. Uncollapsed `ReducedPosterior` (`AblatablePass::LogQuad`) parity (< 1e-9).
-    let uncollapsed_opts = CompileOptions::default().with_ablated_pass(AblatablePass::LogQuad);
+    // 2b. Uncollapsed `ReducedPosterior` (`AblatablePass::LogQuad` + `PartialCenter` disabled
+    // so `z_1` stays in raw non-centered coordinates for direct point-by-point comparison).
+    let uncollapsed_opts = CompileOptions::default()
+        .with_ablated_pass(AblatablePass::LogQuad)
+        .with_ablated_pass(AblatablePass::PartialCenter);
     let uncollapsed_plan =
         compile_plan_for_data(&imported.model, uncollapsed_opts, Some(bound_data))
             .unwrap_or_else(|e| panic!("{label}: uncollapsed compile_plan_for_data failed: {e}"));
@@ -913,4 +916,286 @@ model {
         plan_param_cov.nc_2d_eliminations.is_empty(),
         "parameter-dependent Z_1_1 must decline Pass 4 nc_2d collapse"
     );
+}
+
+/// P1 #2: `to_vector(array[M] vector[N])` tracks `RowMajor` flatten order separately from
+/// `to_vector(matrix[M, N])` (`ColMajor`), accepting exchangeable priors while failing closed on
+/// mixed-origin elementwise or density pairings.
+#[test]
+fn stan_import_to_vector_row_vs_col_major_order_checked() {
+    // Valid exchangeable prior: `to_vector(array[M] vector[N]) ~ std_normal()`.
+    let valid_stan = r"
+data {
+  int<lower=1> M;
+  int<lower=1> N;
+}
+parameters {
+  array[M] vector[N] z;
+}
+model {
+  to_vector(z) ~ std_normal();
+}
+";
+    let imported = import(valid_stan);
+    assert!(
+        !imported.num_source.contains("flat()"),
+        "to_vector(array[M] vector[N]) ~ std_normal() should emit declarative normal(0, 1) prior:\n{}",
+        imported.num_source
+    );
+    let z_vals = vec![0.3, -0.7, 1.1, -0.2, 0.5, 0.8];
+    let ref_data = DataEnv::new().with_dim("M", 2).with_dim("N", 3);
+    let params = ParamEnv::new().with_reals("z", z_vals.clone());
+    let got = log_density(&imported, &ref_data, &params);
+    let expected: f64 = z_vals
+        .iter()
+        .map(|&v| -0.5 * (2.0 * PI).ln() - 0.5 * v * v)
+        .sum();
+    assert!(
+        (got - expected).abs() < 1e-12,
+        "to_vector(array[M] vector[N]) density mismatch: {got} vs {expected}"
+    );
+
+    // Mixed-origin density pairing: `to_vector(array[M] vector[N]) ~ normal(to_vector(matrix[M, N]), 1)`
+    // MUST fail closed because Stan flattens arrays row-major and matrices column-major.
+    let mixed_density = r"
+data {
+  int<lower=1> M;
+  int<lower=1> N;
+  matrix[M, N] A;
+}
+parameters {
+  array[M] vector[N] z;
+}
+model {
+  to_vector(z) ~ normal(to_vector(A), 1);
+}
+";
+    refused(mixed_density);
+
+    // Mixed-origin elementwise addition: `to_vector(array_of_vec) + to_vector(matrix)` MUST fail closed.
+    let mixed_elwise = r"
+data {
+  int<lower=1> M;
+  int<lower=1> N;
+  matrix[M, N] A;
+}
+parameters {
+  array[M] vector[N] z;
+}
+model {
+  to_vector(z) ~ std_normal();
+  target += sum(to_vector(z) + to_vector(A));
+}
+";
+    refused(mixed_elwise);
+}
+
+/// P2 #4: An `if (flag)`-guarded prior followed by an unconditional prior on the same parameter
+/// (`if (flag) x ~ normal(0, 1); x ~ normal(0, 2);`) must preserve exact Stan log-density parity
+/// for both `flag = 0` and `flag = 1`.
+#[test]
+fn stan_import_if_guarded_prior_plus_unconditional_prior_exact_parity() {
+    let stan = r"
+data {
+  int flag;
+}
+parameters {
+  real x;
+}
+model {
+  if (flag) {
+    x ~ normal(0, 1);
+  }
+  x ~ normal(0, 2);
+}
+";
+    let imported = import(stan);
+    let x = 0.75_f64;
+    let normal_lp = |v: f64, sd: f64| -0.5 * (2.0 * PI).ln() - sd.ln() - 0.5 * (v / sd).powi(2);
+
+    for flag in [0_i64, 1_i64] {
+        let ref_data = DataEnv::new().with_ints("flag", vec![flag]);
+        let params = ParamEnv::new().with_real("x", x);
+        let got_ref = log_density(&imported, &ref_data, &params);
+        let expected = normal_lp(x, 2.0) + if flag != 0 { normal_lp(x, 1.0) } else { 0.0 };
+        assert!(
+            (got_ref - expected).abs() < 1e-12,
+            "flag={flag}: RefInterpreter ({got_ref}) != expected ({expected})\n{}",
+            imported.num_source
+        );
+
+        let bound_data = BoundData::new().with_ints("flag", vec![flag]);
+        let plan = compile_plan_for_data(
+            &imported.model,
+            CompileOptions::default(),
+            Some(&bound_data),
+        )
+        .expect("compile guarded+unconditional prior");
+        let post = ReducedPosterior::bind(plan, &bound_data).expect("bind");
+        let mut scratch = ReducedScratch::default();
+        let Outcome::Finite(got_compiled) = post.eval_value(&[x], &mut scratch) else {
+            panic!("flag={flag}: compiled eval failed");
+        };
+        assert!(
+            (got_compiled - expected).abs() < 1e-12,
+            "flag={flag}: compiled ({got_compiled}) != expected ({expected})"
+        );
+    }
+}
+
+/// P2 #6: Slice-prior consolidation negative controls:
+/// 1. Non-contiguous slices (`z_1[1]` and `z_1[3]` without `z_1[2]`) decline consolidation cleanly.
+/// 2. Non-`std_normal` sibling slice (`z_1[1] ~ std_normal()`, `z_1[2] ~ normal(0, 2)`) declines consolidation cleanly.
+/// 3. Conditional `z_1` slice prior (`if (!prior_only) { target += std_normal_lupdf(z_1[1]); }`) declines consolidation cleanly.
+#[test]
+fn stan_import_slice_prior_consolidation_negative_controls() {
+    let normal_lp = |v: f64, sd: f64| -0.5 * (2.0 * PI).ln() - sd.ln() - 0.5 * (v / sd).powi(2);
+
+    // 1. Non-contiguous slices `z_1[1]` and `z_1[3]` (missing `z_1[2]`).
+    let non_contig = r"
+data {
+  int<lower=1> M_1;
+  int<lower=1> N_1;
+}
+parameters {
+  array[M_1] vector[N_1] z_1;
+}
+model {
+  target += std_normal_lpdf(z_1[1]);
+  target += std_normal_lpdf(z_1[3]);
+}
+";
+    let imp_nc = import(non_contig);
+    assert!(
+        imp_nc.num_source.contains("flat()"),
+        "non-contiguous slice priors must decline consolidation:\n{}",
+        imp_nc.num_source
+    );
+    let z_vals = vec![0.2, -0.4, 9.9, -8.8, 0.5, 0.1]; // 3 x 2; middle row unprioritized
+    let ref_data = DataEnv::new().with_dim("M_1", 3).with_dim("N_1", 2);
+    let got_nc = log_density(
+        &imp_nc,
+        &ref_data,
+        &ParamEnv::new().with_reals("z_1", z_vals.clone()),
+    );
+    let exp_nc =
+        normal_lp(0.2, 1.0) + normal_lp(-0.4, 1.0) + normal_lp(0.5, 1.0) + normal_lp(0.1, 1.0);
+    assert!((got_nc - exp_nc).abs() < 1e-12);
+
+    // 2. Non-`std_normal` sibling slice (`z_1[1]` std_normal + `z_1[2]` normal(0, 2)).
+    let mixed_sibling = r"
+data {
+  int<lower=1> M_1;
+  int<lower=1> N_1;
+}
+parameters {
+  array[M_1] vector[N_1] z_1;
+}
+model {
+  target += std_normal_lpdf(z_1[1]);
+  target += normal_lpdf(z_1[2] | 0, 2);
+}
+";
+    let imp_ms = import(mixed_sibling);
+    assert!(
+        imp_ms.num_source.contains("flat()"),
+        "non-std_normal sibling slice must decline consolidation:\n{}",
+        imp_ms.num_source
+    );
+    let z2_vals = vec![0.3, -0.6, 0.9, -1.2]; // 2 x 2
+    let ref_data2 = DataEnv::new().with_dim("M_1", 2).with_dim("N_1", 2);
+    let got_ms = log_density(
+        &imp_ms,
+        &ref_data2,
+        &ParamEnv::new().with_reals("z_1", z2_vals),
+    );
+    let exp_ms =
+        normal_lp(0.3, 1.0) + normal_lp(-0.6, 1.0) + normal_lp(0.9, 2.0) + normal_lp(-1.2, 2.0);
+    assert!((got_ms - exp_ms).abs() < 1e-12);
+
+    // 3. Conditional `z_1[1]` slice prior inside `if (!prior_only)`.
+    let cond_slice = r"
+data {
+  int<lower=1> M_1;
+  int<lower=1> N_1;
+  int prior_only;
+}
+parameters {
+  array[M_1] vector[N_1] z_1;
+}
+model {
+  if (!prior_only) {
+    target += std_normal_lpdf(z_1[1]);
+  }
+}
+";
+    let imp_cs = import(cond_slice);
+    assert!(
+        imp_cs.num_source.contains("flat()"),
+        "conditional slice prior must decline consolidation:\n{}",
+        imp_cs.num_source
+    );
+    for prior_only in [0_i64, 1_i64] {
+        let rd = DataEnv::new()
+            .with_dim("M_1", 1)
+            .with_dim("N_1", 2)
+            .with_ints("prior_only", vec![prior_only]);
+        let got_cs = log_density(
+            &imp_cs,
+            &rd,
+            &ParamEnv::new().with_reals("z_1", vec![0.4, -0.8]),
+        );
+        let exp_cs = if prior_only == 0 {
+            normal_lp(0.4, 1.0) + normal_lp(-0.8, 1.0)
+        } else {
+            0.0
+        };
+        assert!((got_cs - exp_cs).abs() < 1e-12);
+    }
+
+    // 4. Conditional `z_1[2]` slice use inside `if (flag)` when only `z_1[1]` has a slice prior:
+    // axis-0 index `2 > K = 1` must decline consolidation (`M_1 == 1` would be unsound!).
+    let cond_use = r"
+data {
+  int<lower=1> M_1;
+  int<lower=1> N_1;
+  int flag;
+  real y;
+}
+parameters {
+  array[M_1] vector[N_1] z_1;
+}
+model {
+  target += std_normal_lpdf(z_1[1]);
+  if (flag) {
+    y ~ normal(z_1[2][1], 1);
+  }
+}
+";
+    let imp_cu = import(cond_use);
+    assert!(
+        imp_cu.num_source.contains("flat()"),
+        "conditional out-of-range slice use z_1[2] must decline consolidation:\n{}",
+        imp_cu.num_source
+    );
+    for flag in [0_i64, 1_i64] {
+        let rd = DataEnv::new()
+            .with_dim("M_1", 2)
+            .with_dim("N_1", 2)
+            .with_ints("flag", vec![flag])
+            .with_real("y", 1.2);
+        let got_cu = log_density(
+            &imp_cu,
+            &rd,
+            &ParamEnv::new().with_reals("z_1", vec![0.3, -0.5, 0.7, 0.9]),
+        );
+        let exp_cu = normal_lp(0.3, 1.0)
+            + normal_lp(-0.5, 1.0)
+            + if flag != 0 {
+                normal_lp(1.2 - 0.7, 1.0)
+            } else {
+                0.0
+            };
+        assert!((got_cu - exp_cu).abs() < 1e-12);
+    }
 }

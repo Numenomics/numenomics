@@ -946,6 +946,385 @@ fn red_team_logquad_nc_2d_block_diag_mutants_always_rejected() {
 }
 
 #[test]
+fn red_team_logquad_nc_2d_uncorrelated_sd_det_plate_index_rejected() {
+    let sp = SourceSpan::SYNTHETIC;
+    let mut model = Model::new("nc_2d_uncorr_sd_plate", None, sp);
+    let n_dim = model.add_dim("N", Size::Static(4), DimKind::Set, sp);
+    let g_dim = model.add_dim("N_1", Size::Static(2), DimKind::Set, sp);
+    let m_dim = model.add_dim("M_1", Size::Static(1), DimKind::Seq, sp);
+    let zero_r = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Real(0.0)),
+            dims: vec![],
+        },
+        sp,
+    );
+    let one_r = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Real(1.0)),
+            dims: vec![],
+        },
+        sp,
+    );
+    let zero_i = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Int(0)),
+            dims: vec![],
+        },
+        sp,
+    );
+    let y_var = model.add_var(
+        "Y",
+        VarKind::Data,
+        Ty {
+            dtype: Dtype::Real,
+            dims: vec![n_dim],
+            support: Support::Real,
+            stage: Stage::Data,
+        },
+        None,
+        sp,
+    );
+    let j1_var = model.add_var(
+        "J_1",
+        VarKind::Data,
+        Ty {
+            dtype: Dtype::Index(g_dim),
+            dims: vec![n_dim],
+            support: Support::Real,
+            stage: Stage::Data,
+        },
+        None,
+        sp,
+    );
+    let sigma_var = model.add_var(
+        "sigma",
+        VarKind::Param,
+        Ty {
+            dtype: Dtype::Real,
+            dims: vec![],
+            support: Support::Lower(zero_r),
+            stage: Stage::Param,
+        },
+        None,
+        sp,
+    );
+    let sd_vec_var = model.add_var(
+        "sd_obs",
+        VarKind::Param,
+        Ty {
+            dtype: Dtype::Real,
+            dims: vec![n_dim],
+            support: Support::Lower(zero_r),
+            stage: Stage::Param,
+        },
+        None,
+        sp,
+    );
+    let z_var = model.add_var(
+        "z_1",
+        VarKind::Param,
+        Ty {
+            dtype: Dtype::Real,
+            dims: vec![m_dim, g_dim],
+            support: Support::Real,
+            stage: Stage::Param,
+        },
+        None,
+        sp,
+    );
+
+    // Deterministic variable hiding a free `PlateIndex(n_dim)` inside its initializer:
+    // `bad_sd = sd_obs[PlateIndex(N)]`.
+    let n_idx = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::PlateIndex(n_dim),
+            dims: vec![],
+        },
+        sp,
+    );
+    let sd_vec_ref = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(sd_vec_var),
+            dims: vec![],
+        },
+        sp,
+    );
+    let sd_indexed = model.exprs.push(
+        ExprKind::Gather {
+            source: sd_vec_ref,
+            dim: n_dim,
+            axis: 0,
+            index: n_idx,
+        },
+        sp,
+    );
+    let bad_sd_det = model.add_var(
+        "bad_sd",
+        VarKind::Deterministic,
+        Ty::scalar_real(Stage::Param),
+        Some(sd_indexed),
+        sp,
+    );
+    let bad_sd_ref = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(bad_sd_det),
+            dims: vec![],
+        },
+        sp,
+    );
+
+    // Prior: plate m in M_1 { plate g in N_1 { z_1[m, g] ~ normal(0, 1) } }
+    let z_ref = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(z_var),
+            dims: vec![],
+        },
+        sp,
+    );
+    let m_idx = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::PlateIndex(m_dim),
+            dims: vec![],
+        },
+        sp,
+    );
+    let g_idx = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::PlateIndex(g_dim),
+            dims: vec![],
+        },
+        sp,
+    );
+    let z_m = model.exprs.push(
+        ExprKind::Gather {
+            source: z_ref,
+            dim: m_dim,
+            axis: 0,
+            index: m_idx,
+        },
+        sp,
+    );
+    let z_mg = model.exprs.push(
+        ExprKind::Gather {
+            source: z_m,
+            dim: g_dim,
+            axis: 0,
+            index: g_idx,
+        },
+        sp,
+    );
+    let prior_fid = model.add_factor(
+        vec![m_dim, g_dim],
+        FactorKind::Dist {
+            family: DistFamily::Normal,
+            value: z_mg,
+            args: vec![zero_r, one_r],
+            role: FactorRole::Latent,
+        },
+        sp,
+    );
+
+    // Obs: plate i in N { observe Y[i] ~ normal(bad_sd * z_1[0, J_1[i]], sigma) }
+    let y_ref = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(y_var),
+            dims: vec![],
+        },
+        sp,
+    );
+    let y_i = model.exprs.push(
+        ExprKind::Gather {
+            source: y_ref,
+            dim: n_dim,
+            axis: 0,
+            index: n_idx,
+        },
+        sp,
+    );
+    let j1_ref = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(j1_var),
+            dims: vec![],
+        },
+        sp,
+    );
+    let j1_i = model.exprs.push(
+        ExprKind::Gather {
+            source: j1_ref,
+            dim: n_dim,
+            axis: 0,
+            index: n_idx,
+        },
+        sp,
+    );
+    let z_row0 = model.exprs.push(
+        ExprKind::Gather {
+            source: z_ref,
+            dim: m_dim,
+            axis: 0,
+            index: zero_i,
+        },
+        sp,
+    );
+    let z_0j = model.exprs.push(
+        ExprKind::Gather {
+            source: z_row0,
+            dim: g_dim,
+            axis: 0,
+            index: j1_i,
+        },
+        sp,
+    );
+    let scaled = model.exprs.push(
+        ExprKind::Map {
+            op: MapOp::Mul,
+            args: vec![bad_sd_ref, z_0j],
+        },
+        sp,
+    );
+    let sig_ref = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(sigma_var),
+            dims: vec![],
+        },
+        sp,
+    );
+    let obs_fid = model.add_factor(
+        vec![n_dim],
+        FactorKind::Dist {
+            family: DistFamily::Normal,
+            value: y_i,
+            args: vec![scaled, sig_ref],
+            role: FactorRole::Observed,
+        },
+        sp,
+    );
+
+    let pre = model.to_constrained_density();
+    let mut post = pre.clone();
+    post.state_vars.retain(|v| v.id != z_var);
+    post.factors
+        .retain(|f| f.id != prior_fid && f.id != obs_fid);
+
+    let y_arg = post.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(y_var),
+            dims: vec![],
+        },
+        sp,
+    );
+    let mask_arg = post.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Bool(false)),
+            dims: vec![],
+        },
+        sp,
+    );
+    let cov_arg = post.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Real(1.0)),
+            dims: vec![],
+        },
+        sp,
+    );
+    let neg_arg = post.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Bool(false)),
+            dims: vec![],
+        },
+        sp,
+    );
+    let j_arg = post.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(j1_var),
+            dims: vec![],
+        },
+        sp,
+    );
+    let marg_args = vec![
+        y_arg, zero_r, sig_ref, mask_arg, zero_i, bad_sd_ref, cov_arg, neg_arg, j_arg,
+    ];
+    let prec_args = vec![sig_ref, mask_arg, zero_i, bad_sd_ref, cov_arg, j_arg];
+    let marg_expr = post.exprs.push(
+        ExprKind::Call {
+            kernel: KernelId(KERNEL_LOGQUAD_NC_2D_MARGINAL.into()),
+            args: marg_args.clone(),
+        },
+        sp,
+    );
+    let prec_expr = post.exprs.push(
+        ExprKind::Call {
+            kernel: KernelId(KERNEL_LOGQUAD_NC_2D_COND_PREC.into()),
+            args: prec_args,
+        },
+        sp,
+    );
+    let lin_expr = post.exprs.push(
+        ExprKind::Call {
+            kernel: KernelId(KERNEL_LOGQUAD_NC_2D_COND_LINEAR.into()),
+            args: marg_args,
+        },
+        sp,
+    );
+    let marg_fid = FactorId(10);
+    let mut scope = vec![sigma_var, bad_sd_det, sd_vec_var];
+    scope.sort_unstable();
+    post.factors.push(Factor {
+        id: marg_fid,
+        plates: vec![],
+        kind: FactorKind::Potential {
+            expr: marg_expr,
+            scope,
+            role: PotentialRole::Raw,
+        },
+        modifier: None,
+        span: sp,
+    });
+    let w = LogQuadNonCentered2dBlockDiagWitness {
+        eliminated_var: z_var,
+        feature_dim: m_dim,
+        group_dim: g_dim,
+        prior_factor_id: prior_fid,
+        obs_factor_id: obs_fid,
+        obs_index: ObsIndexSpec::IndexedMap {
+            obs_dim: n_dim,
+            index_map_var: j1_var,
+        },
+        coupling: NonCentered2dCoupling::Uncorrelated,
+        terms: vec![NonCentered2dTermWitness {
+            row_idx: 0,
+            sd_expr: Some(bad_sd_ref),
+            covariate_var: None,
+            negate: false,
+        }],
+        base_offset: None,
+        obs_var: y_var,
+        obs_sd: sig_ref,
+        missing_mask: None,
+        pruned_det_vars: vec![],
+        marginal_factor_id: marg_fid,
+        reconstruct_precision: prec_expr,
+        reconstruct_linear: lin_expr,
+    };
+    let cert = RewriteCertificate::seal(
+        RULE_LOGQUAD_NC_2D_BLOCK_DIAG,
+        THEOREM_LOGQUAD_NC_2D_BLOCK_DIAG,
+        pre.model_hash,
+        pre.content_hash(),
+        post.content_hash(),
+        CertWitness::LogQuadNonCentered2dBlockDiag(w),
+    );
+    assert!(
+        matches!(
+            verify_certificate(&pre, &post, &cert),
+            Err(CertError::InvalidBlockDiagMv(_))
+        ),
+        "uncorrelated 2D sd_expr referencing a det var with a free PlateIndex must be rejected by TCB"
+    );
+}
+
+#[test]
 fn red_team_logquad_multi_obs_prior_missing_mask_mutants_always_rejected() {
     let sp = SourceSpan::SYNTHETIC;
     let mut model = Model::new("multi_obs_prior_mi_redteam", None, sp);
