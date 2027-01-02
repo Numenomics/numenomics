@@ -211,9 +211,11 @@ impl WorkerState {
             } => {
                 let raw = fs::read_to_string(&weights_path)
                     .map_err(|e| format!("failed to read {weights_path}: {e}"))?;
-                let model: FrozenPfnV2 = serde_json::from_str(&raw)
+                let mut model: FrozenPfnV2 = serde_json::from_str(&raw)
                     .map_err(|e| format!("invalid FrozenPfnV2 json: {e}"))?;
-                model.validate().map_err(|e| e.to_string())?;
+                model
+                    .canonicalize_and_validate()
+                    .map_err(|e| e.to_string())?;
                 let theta_dim = model.theta_dim;
                 let checksum = model.weight_checksum.clone();
                 self.models.insert(family_id.clone(), Arc::new(model));

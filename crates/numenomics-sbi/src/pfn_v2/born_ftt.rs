@@ -11,7 +11,7 @@
 
 use super::linalg::{
     Result, cholesky_lower, cholesky_solve_vec, dot, gauss_legendre, invalid, logaddexp,
-    normal_logpdf, quantile, sym_eigh,
+    normal_logpdf, quantile, sym_eigh, thin_qr,
 };
 use crate::SbiError;
 use numenomics_core::rng::Substream;
@@ -156,13 +156,79 @@ impl BornRuleFtt {
             }
         }
 
-        // Canonical right-to-left unit-trace TT gauge: rescales every core G_j, gram_mats[j], and
-        // suffix_r[j] so tr(suffix_r[j]) == 1 and z_norm == 1 identically at ANY dimension m (even m=1000!).
+        // Right-to-left Householder QR (LQ) TT canonicalization BEFORE forming any Gram matrices!
+        // Linear-amplitude orthogonalization avoids squaring condition numbers (e.g. rank-2 cores
+        // with 1e-8 near-cancellation stay exact to 1e-15 instead of losing normalization!).
+        for j in (1..m).rev() {
+            let rl = cores[j].r_left;
+            let rr = cores[j].r_right;
+            let rows = k_deg * rr;
+            let mut a_t = vec![0.0; rows * rl];
+            for a in 0..rl {
+                for k in 0..k_deg {
+                    for b in 0..rr {
+                        a_t[(k * rr + b) * rl + a] = cores[j].get(a, k, b);
+                    }
+                }
+            }
+            let (q_t, r_t, r_new) = thin_qr(&a_t, rows, rl)?;
+            // New right-orthogonal core G_j' has shape (r_new, k_deg, rr): Q = Q_t^T
+            let mut new_data_j = vec![0.0; r_new * k_deg * rr];
+            for a_new in 0..r_new {
+                for k in 0..k_deg {
+                    for b in 0..rr {
+                        new_data_j[(a_new * k_deg + k) * rr + b] =
+                            q_t[(k * rr + b) * r_new + a_new];
+                    }
+                }
+            }
+            cores[j] = FttCore {
+                r_left: r_new,
+                k_deg,
+                r_right: rr,
+                data: new_data_j,
+            };
+
+            // Absorb L = R_t^T (rl x r_new) into cores[j - 1] (r_prev, k_deg, rl) -> (r_prev, k_deg, r_new)
+            let prev = &cores[j - 1];
+            let r_prev = prev.r_left;
+            let mut new_data_prev = vec![0.0; r_prev * k_deg * r_new];
+            for a in 0..r_prev {
+                for k in 0..k_deg {
+                    for b_new in 0..r_new {
+                        let mut s = 0.0;
+                        for b in 0..rl {
+                            s += prev.get(a, k, b) * r_t[b_new * rl + b];
+                        }
+                        new_data_prev[(a * k_deg + k) * r_new + b_new] = s;
+                    }
+                }
+            }
+            cores[j - 1] = FttCore {
+                r_left: r_prev,
+                k_deg,
+                r_right: r_new,
+                data: new_data_prev,
+            };
+        }
+
+        // Normalize root core cores[0] in linear amplitude space (exact L2 norm = sqrt(Z),
+        // because every core j >= 1 is now exact right-orthogonal Q_j Q_j^T = I!).
+        let norm_g0 = cores[0].data.iter().map(|&x| x * x).sum::<f64>().sqrt();
+        if !(norm_g0 > 0.0 && norm_g0.is_finite()) {
+            return Err(invalid("degenerate zero-norm BornRuleFtt"));
+        }
+        for x in &mut cores[0].data {
+            *x /= norm_g0;
+        }
+
+        // Build site Gram matrices and right-orthogonal suffix contractions (suffix_r[j] == I_{r_j}
+        // for j >= 1 and z_norm == suffix_r[0][0] == 1.0 to machine precision!).
         let mut gram_mats = vec![Vec::new(); m];
         let mut suffix_r = vec![Vec::new(); m + 1];
         suffix_r[m] = vec![1.0];
         for j in (0..m).rev() {
-            let g = &mut cores[j];
+            let g = &cores[j];
             let rl = g.r_left;
             let rr = g.r_right;
             let rl2 = rl * rl;
@@ -194,20 +260,6 @@ impl BornRuleFtt {
                     r_cur[a * rl + b] = avg;
                     r_cur[b * rl + a] = avg;
                 }
-            }
-            let trace_r: f64 = (0..rl).map(|a| r_cur[a * rl + a]).sum();
-            if !(trace_r > 0.0 && trace_r.is_finite()) {
-                return Err(invalid("degenerate zero-norm BornRuleFtt"));
-            }
-            let inv_sqrt_tr = 1.0 / trace_r.sqrt();
-            for x in &mut g.data {
-                *x *= inv_sqrt_tr;
-            }
-            for x in &mut m_mat {
-                *x /= trace_r;
-            }
-            for x in &mut r_cur {
-                *x /= trace_r;
             }
             gram_mats[j] = m_mat;
             suffix_r[j] = r_cur;
@@ -386,13 +438,19 @@ impl BornRuleFtt {
             });
         }
         let k_deg = self.cores[0].k_deg;
+        // Accumulate ALL coordinate Jacobians upfront so a vanishing TT amplitude at site j
+        // never drops Jacobians for sites j+1..m (required whenever eps_floor > 0!).
+        let mut us = Vec::with_capacity(m);
+        let mut log_jac_sum = 0.0_f64;
+        for (j, &yj) in y.iter().enumerate() {
+            let (u, lj) = self.y_to_u_and_logjac(yj, j);
+            us.push(u);
+            log_jac_sum += lj;
+        }
         let mut v = vec![1.0_f64];
         let mut log_v_scale = 0.0_f64;
-        let mut log_jac_sum = 0.0_f64;
         let mut vanished = false;
-        for j in 0..m {
-            let (u, lj) = self.y_to_u_and_logjac(y[j], j);
-            log_jac_sum += lj;
+        for (j, &u) in us.iter().enumerate() {
             let psi = orthonormal_legendre(u, k_deg);
             let mat = self.cores[j].contract_basis(&psi);
             let rl = self.cores[j].r_left;
@@ -446,27 +504,27 @@ impl BornRuleFtt {
         }
         let m = self.cores.len();
         let k_deg = self.cores[0].k_deg;
-        let mut obs: Vec<Option<f64>> = vec![None; m];
+        let mut obs_u: Vec<Option<f64>> = vec![None; m];
+        let mut log_jac_sum = 0.0_f64;
         for (&idx, &yv) in subset_idx.iter().zip(y_sub) {
             if idx >= m {
                 return Err(invalid("subset index out of bounds"));
             }
-            if obs[idx].is_some() {
+            if obs_u[idx].is_some() {
                 return Err(invalid("duplicate index in subset_marginal_log_prob"));
             }
-            obs[idx] = Some(yv);
+            let (u, lj) = self.y_to_u_and_logjac(yv, idx);
+            obs_u[idx] = Some(u);
+            log_jac_sum += lj;
         }
 
         let mut rho = vec![1.0_f64];
         let mut log_rho_scale = 0.0_f64;
-        let mut log_jac_sum = 0.0_f64;
         let mut vanished = false;
-        for j in 0..m {
+        for (j, &ou) in obs_u.iter().enumerate() {
             let rl = self.cores[j].r_left;
             let rr = self.cores[j].r_right;
-            let mut rho_next = if let Some(yj) = obs[j] {
-                let (u, lj) = self.y_to_u_and_logjac(yj, j);
-                log_jac_sum += lj;
+            let mut rho_next = if let Some(u) = ou {
                 let psi = orthonormal_legendre(u, k_deg);
                 let mat = self.cores[j].contract_basis(&psi);
                 // rho_next = mat^T @ rho @ mat

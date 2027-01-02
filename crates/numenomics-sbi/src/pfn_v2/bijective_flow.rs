@@ -1,8 +1,8 @@
 //! H3+H7 Bounded-Tail Bijective Conditional Flow + Split-Conformal Calibration (`pfn_kernels::conformal_rank`) + `FrozenPfnV2`.
 
 use super::linalg::{
-    LayerNormWeights, LinearWeights, Result, invalid, probit, quantile_sorted, silu, softplus,
-    solve_lower_vec,
+    LayerNormWeights, LinearWeights, Result, invalid, orthogonalize_square_preserving_sign, probit,
+    quantile_sorted, silu, softplus, solve_lower_vec,
 };
 use super::measure_op::HeavyTailMeasureOpEncoder;
 use super::mesa_newton::ScoreNewtonMesaFiber;
@@ -44,8 +44,8 @@ impl CouplingLayer {
                 ));
             }
         }
-        // Enforce Frobenius & trace orthogonality ||Q^T Q - I||_F <= 1e-5 and |tr(Q^T Q) - d| <= 1e-5
-        // so |log|det Q|| <= 5e-6 independent of dimension d (rejects c * I scaling at any d!).
+        // Enforce machine-tight Frobenius & trace orthogonality ||Q^T Q - I||_F <= 1e-12 and
+        // |tr(Q^T Q) - d| <= 1e-12 so Q^-1 == Q^T and |log|det Q|| <= 5e-13 at any dimension d!
         let mut frob_sq = 0.0;
         let mut trace_err = 0.0;
         for i in 0..theta_dim {
@@ -67,9 +67,9 @@ impl CouplingLayer {
                 }
             }
         }
-        if frob_sq.sqrt() > 1e-5 || trace_err.abs() > 1e-5 {
+        if frob_sq.sqrt() > 1e-12 || trace_err.abs() > 1e-12 {
             return Err(invalid(
-                "coupling layer orthogonal matrix failed strict ||Q^T Q - I||_F / trace check",
+                "coupling layer orthogonal matrix failed strict 1e-12 ||Q^T Q - I||_F / trace check",
             ));
         }
         self.fc0.validate()?;
@@ -393,6 +393,42 @@ pub struct ConditionedPfnV2<'a> {
 }
 
 impl FrozenPfnV2 {
+    /// Verify that deserialized coupling rotations are within `f32` export tolerance
+    /// (`||Q^T Q - I||_F <= 1e-4`), re-orthogonalize them to `< 1e-14` via sign-preserving
+    /// Householder QR, and validate the complete model graph (`1e-12` strict orthogonality).
+    pub fn canonicalize_and_validate(&mut self) -> Result<()> {
+        let d = self.theta_dim;
+        if d > 0 {
+            for layer in &mut self.flow.layers {
+                if layer.q_orth.len() != d * d || !layer.q_orth.iter().all(|v| v.is_finite()) {
+                    return Err(invalid("coupling layer Q shape or finiteness mismatch"));
+                }
+                let mut frob_sq = 0.0_f64;
+                for i in 0..d {
+                    for j in 0..=i {
+                        let mut dot_ij = 0.0_f64;
+                        for k in 0..d {
+                            dot_ij += layer.q_orth[k * d + i] * layer.q_orth[k * d + j];
+                        }
+                        let diff = dot_ij - if i == j { 1.0 } else { 0.0 };
+                        frob_sq += if i == j {
+                            diff * diff
+                        } else {
+                            2.0 * diff * diff
+                        };
+                    }
+                }
+                if frob_sq.sqrt() > 1e-4 {
+                    return Err(invalid(
+                        "exported coupling Q exceeds 1e-4 Frobenius orthogonality tolerance",
+                    ));
+                }
+                orthogonalize_square_preserving_sign(&mut layer.q_orth, d)?;
+            }
+        }
+        self.validate()
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.schema != FROZEN_SCHEMA_V2 {
             return Err(invalid(format!(

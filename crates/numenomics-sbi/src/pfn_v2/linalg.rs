@@ -470,3 +470,110 @@ pub(crate) fn probit(p: f64) -> f64 {
             / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
     }
 }
+
+/// Thin Householder QR factorization of row-major `a` (`rows x cols`), returning `(Q, R, k)`
+/// with `k = rows.min(cols)`, `Q: (rows, k)` orthonormal (`Q^T Q = I_k`), and `R: (k, cols)`
+/// upper triangular (`Q R = A` to machine precision, never squaring condition number!).
+pub(crate) fn thin_qr(a: &[f64], rows: usize, cols: usize) -> Result<(Vec<f64>, Vec<f64>, usize)> {
+    if a.len() != rows * cols {
+        return Err(SbiError::DimensionMismatch {
+            expected: rows * cols,
+            actual: a.len(),
+        });
+    }
+    let k_rank = rows.min(cols);
+    let mut r_work = a.to_vec();
+    let mut vs: Vec<Vec<f64>> = Vec::with_capacity(k_rank);
+    let mut betas: Vec<f64> = Vec::with_capacity(k_rank);
+
+    for j in 0..k_rank {
+        let len = rows - j;
+        let mut norm_sq = 0.0_f64;
+        for i in 0..len {
+            let x = r_work[(j + i) * cols + j];
+            norm_sq += x * x;
+        }
+        let norm_x = norm_sq.sqrt();
+        if norm_x == 0.0 || !norm_x.is_finite() {
+            vs.push(vec![0.0; len]);
+            betas.push(0.0);
+            continue;
+        }
+        let mut v = vec![0.0; len];
+        let x0 = r_work[j * cols + j];
+        let sign = if x0 >= 0.0 { 1.0 } else { -1.0 };
+        v[0] = x0 + sign * norm_x;
+        let mut v_norm_sq = v[0] * v[0];
+        for i in 1..len {
+            let xi = r_work[(j + i) * cols + j];
+            v[i] = xi;
+            v_norm_sq += xi * xi;
+        }
+        let beta = if v_norm_sq > 0.0 {
+            2.0 / v_norm_sq
+        } else {
+            0.0
+        };
+        if beta > 0.0 {
+            for c in j..cols {
+                let mut dot_vc = 0.0;
+                for i in 0..len {
+                    dot_vc += v[i] * r_work[(j + i) * cols + c];
+                }
+                let scale = beta * dot_vc;
+                for i in 0..len {
+                    r_work[(j + i) * cols + c] -= scale * v[i];
+                }
+            }
+            for i in 1..len {
+                r_work[(j + i) * cols + j] = 0.0;
+            }
+        }
+        vs.push(v);
+        betas.push(beta);
+    }
+
+    let mut r = vec![0.0; k_rank * cols];
+    for i in 0..k_rank {
+        r[i * cols..(i + 1) * cols].copy_from_slice(&r_work[i * cols..(i + 1) * cols]);
+    }
+
+    let mut q = vec![0.0; rows * k_rank];
+    for j in 0..k_rank {
+        q[j * k_rank + j] = 1.0;
+    }
+    for j in (0..k_rank).rev() {
+        let beta = betas[j];
+        if beta <= 0.0 {
+            continue;
+        }
+        let v = &vs[j];
+        let len = rows - j;
+        for c in j..k_rank {
+            let mut dot_vc = 0.0;
+            for i in 0..len {
+                dot_vc += v[i] * q[(j + i) * k_rank + c];
+            }
+            let scale = beta * dot_vc;
+            for i in 0..len {
+                q[(j + i) * k_rank + c] -= scale * v[i];
+            }
+        }
+    }
+    Ok((q, r, k_rank))
+}
+
+/// Re-orthogonalize a nearly orthogonal square `d x d` matrix in-place via sign-preserving Householder QR
+/// so `||Q^T Q - I||_F < 1e-14` while preserving orientation and staying within float32 export precision.
+pub(crate) fn orthogonalize_square_preserving_sign(q: &mut [f64], d: usize) -> Result<()> {
+    let (mut q_orth, r, _) = thin_qr(q, d, d)?;
+    for j in 0..d {
+        if r[j * d + j] < 0.0 {
+            for i in 0..d {
+                q_orth[i * d + j] = -q_orth[i * d + j];
+            }
+        }
+    }
+    q.copy_from_slice(&q_orth);
+    Ok(())
+}

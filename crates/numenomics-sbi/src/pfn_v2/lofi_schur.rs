@@ -70,6 +70,12 @@ impl PredictiveLawV2 {
         match self {
             Self::NeuralLoFiSchur(l) => l.marginal_log_prob_all(y_star),
             Self::BornRuleFtt { ftt, .. } => {
+                if y_star.len() != ftt.cores.len() {
+                    return Err(SbiError::DimensionMismatch {
+                        expected: ftt.cores.len(),
+                        actual: y_star.len(),
+                    });
+                }
                 let mut out = Vec::with_capacity(y_star.len());
                 for (j, &yv) in y_star.iter().enumerate() {
                     out.push(ftt.marginal_log_prob(j, yv)?);
@@ -455,28 +461,30 @@ impl SchurStudentTLaw {
             if self.nu_hat >= 40.0 {
                 let sd = self.gauss_cov[j * m + j].max(1e-24).sqrt();
                 out.push(normal_logpdf(y_star[j], self.mean[j], sd));
-            } else if ep_var <= 1e-16 * s_al * s_al {
+            } else if ep_var.sqrt() <= 1e-7 * s_al {
+                // When ep_sd <= 1e-7 * s_al, the Gaussian convolution differs from t_nu(y; mu, s_al)
+                // by O((ep_sd/s_al)^2) <= 1e-14 (below float64 machine precision!).
                 out.push(student_t_logpdf(y_star[j], self.nu_hat, self.mean[j], s_al));
             } else {
-                // Scale-aware geometric knot ladder + composite 48-node Gauss-Legendre resolving
-                // EVERY Student-t shoulder scale across arbitrary ep_sd / s_al ratios (even 10^4+)
-                // alongside the Gaussian bulk around mu!
+                // Scale-aware symmetric geometric knot ladder around BOTH y_star (step s_al) AND
+                // mu (step ep_sd), with zero absolute interval cutoff so EVERY scale ratio from
+                // 1e-20 to 1e+20 resolves both Gaussian and Student-t peaks/shoulders cleanly!
                 let ep_sd = ep_var.sqrt();
                 let yj = y_star[j];
                 let mu = self.mean[j];
                 let lo = (mu - 9.0 * ep_sd).min(yj - 30.0 * s_al);
                 let hi = (mu + 9.0 * ep_sd).max(yj + 30.0 * s_al);
-                let mut knots = Vec::with_capacity(24);
+                let mut knots = Vec::with_capacity(32);
                 knots.push(lo);
                 knots.push(hi);
-                for &g_mult in &[-4.0_f64, 0.0, 4.0] {
+                for &g_mult in &[-9.0_f64, -4.0, -1.0, 0.0, 1.0, 4.0, 9.0] {
                     let k = mu + g_mult * ep_sd;
                     if k > lo && k < hi {
                         knots.push(k);
                     }
                 }
                 let mut step = s_al;
-                while step < 0.5 * (hi - lo) && knots.len() < 22 {
+                while step < 0.5 * (hi - lo) && knots.len() < 30 {
                     let km = yj - step;
                     let kp = yj + step;
                     if km > lo && km < hi {
@@ -493,7 +501,7 @@ impl SchurStudentTLaw {
                     let a = win[0];
                     let b = win[1];
                     let half = 0.5 * (b - a);
-                    if half <= 1e-14 {
+                    if half <= 0.0 || !half.is_finite() {
                         continue;
                     }
                     let mid = f64::midpoint(a, b);
@@ -1362,18 +1370,63 @@ impl RawPredictivePfn {
             let lin = dot(ri, ri) / (p as f64);
             diag[i] = hp[6] * hp[6] + hp[0] * hp[0] * lin + hp[1] * hp[1] + hp[3] * hp[3];
         }
+        // Precompute sorted-coordinate tie-break keys so equal VFE pivots break deterministically
+        // in a strictly row- AND column-permutation-invariant manner!
+        let row_keys: Vec<Vec<f64>> = (0..n)
+            .map(|i| {
+                let mut k = xc[i * p..(i + 1) * p].to_vec();
+                k.sort_by(f64::total_cmp);
+                k
+            })
+            .collect();
         let mut selected = Vec::with_capacity(m_ind);
         let mut used = vec![false; n];
         let mut l_rows: Vec<Vec<f64>> = Vec::with_capacity(m_ind);
         for _ in 0..m_ind {
-            let mut best_i = 0;
-            let mut best_d = -1.0;
+            let mut best_i = None;
+            let mut best_d = -1.0_f64;
             for i in 0..n {
-                if !used[i] && diag[i] > best_d {
+                if used[i] {
+                    continue;
+                }
+                let tol = 1e-12 * best_d.abs().max(diag[i].abs()).max(1.0);
+                let is_better = match best_i {
+                    None => true,
+                    Some(bi) => {
+                        if diag[i] > best_d + tol {
+                            true
+                        } else if (diag[i] - best_d).abs() <= tol {
+                            let ord = row_keys[i]
+                                .iter()
+                                .zip(&row_keys[bi])
+                                .find_map(|(a, b)| {
+                                    let c = a.total_cmp(b);
+                                    if c.is_eq() { None } else { Some(c) }
+                                })
+                                .unwrap_or_else(|| {
+                                    xc[i * p..(i + 1) * p]
+                                        .iter()
+                                        .zip(&xc[bi * p..(bi + 1) * p])
+                                        .find_map(|(a, b)| {
+                                            let c = a.total_cmp(b);
+                                            if c.is_eq() { None } else { Some(c) }
+                                        })
+                                        .unwrap_or(std::cmp::Ordering::Equal)
+                                });
+                            ord.is_gt()
+                        } else {
+                            false
+                        }
+                    }
+                };
+                if is_better {
                     best_d = diag[i];
-                    best_i = i;
+                    best_i = Some(i);
                 }
             }
+            let Some(best_i) = best_i else {
+                break;
+            };
             if best_d <= 1e-10 {
                 break;
             }

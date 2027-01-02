@@ -1021,3 +1021,150 @@ fn regression_round3_all_six_numerical_and_api_counterexamples() {
     assert!(mesa.solve(&xm, &ym, Some(&[true; 3]), None, 2).is_err());
     assert!(mesa.solve(&xm, &ym, None, Some(&[1.0; 3]), 2).is_err());
 }
+
+#[test]
+fn regression_round4_all_six_counterexamples() {
+    let mut rng = Substream::new(2027, PhaseDomain::Pilot, 0, 0);
+
+    // 1. P0 #1: Vanishing TT amplitude at site 0 must STILL accumulate Jacobian at site 1 when eps > 0!
+    // Cores [0,1] and [1,0], unit scales, zero locs, eps=0.1, y=(0, 2) -> exact -6.338885 (NOT -3.688879!)
+    let c0 = FttCore {
+        r_left: 1,
+        k_deg: 2,
+        r_right: 1,
+        data: vec![0.0, 1.0],
+    };
+    let c1 = FttCore {
+        r_left: 1,
+        k_deg: 2,
+        r_right: 1,
+        data: vec![1.0, 0.0],
+    };
+    let ftt_vanish =
+        BornRuleFtt::new(vec![c0, c1], vec![0.0, 0.0], vec![1.0, 1.0], 0.1).expect("ftt_v");
+    let jlp_v = ftt_vanish.joint_log_prob(&[0.0, 2.0]).expect("jlp_v");
+    let slp_v = ftt_vanish
+        .subset_marginal_log_prob(&[0, 1], &[0.0, 2.0])
+        .expect("slp_v");
+    assert!(
+        (jlp_v - (-6.338_885)).abs() < 1e-4,
+        "vanishing TT joint_log_prob dropped Jacobian: got {jlp_v:.6}, expected -6.338885"
+    );
+    assert!(
+        (slp_v - (-6.338_885)).abs() < 1e-4,
+        "vanishing TT subset_marginal_log_prob dropped Jacobian: got {slp_v:.6}, expected -6.338885"
+    );
+
+    // 2. P0 #2: Rank-2 cancellation cores (1,2,2)=[1,-1,0,0] and (2,2,1)=[1,0,1,1.1e-8], eps=0
+    // Householder QR TT canonicalization preserves exact integrated joint mass == 1.0 (NOT 0.544936!)
+    let g0 = FttCore {
+        r_left: 1,
+        k_deg: 2,
+        r_right: 2,
+        data: vec![1.0, -1.0, 0.0, 0.0],
+    };
+    let g1 = FttCore {
+        r_left: 2,
+        k_deg: 2,
+        r_right: 1,
+        data: vec![1.0, 0.0, 1.0, 1.1e-8],
+    };
+    let ftt_cancel =
+        BornRuleFtt::new(vec![g0, g1], vec![0.0, 0.0], vec![1.0, 1.0], 0.0).expect("ftt_c");
+    let (u_gl, w_gl) = gauss_legendre(12).expect("gl12");
+    let mut mass = 0.0;
+    for (&u0, &w0) in u_gl.iter().zip(&w_gl) {
+        let y0 = u0.atanh();
+        let dy0 = 1.0 / (1.0 - u0 * u0);
+        for (&u1, &w1) in u_gl.iter().zip(&w_gl) {
+            let y1 = u1.atanh();
+            let dy1 = 1.0 / (1.0 - u1 * u1);
+            let p = ftt_cancel.joint_log_prob(&[y0, y1]).expect("jlp_c").exp();
+            mass += p * dy0 * dy1 * w0 * w1;
+        }
+    }
+    assert!(
+        (mass - 1.0).abs() < 1e-8,
+        "QR-canonicalized cancellation FTT must integrate to 1.000, got {mass:.8}"
+    );
+
+    // 3. P1 #3: Reverse scale regimes:
+    // (a) ep_sd=1e-5, s_al=1, nu=2.2, y=mu=0 -> exact 0.357252327
+    let law_rev = SchurStudentTLaw::new(vec![0.0], vec![1e-10], vec![1.0], 2.2, 1.0, 128, 17)
+        .expect("law_rev");
+    let p_rev = law_rev.marginal_log_prob_all(&[0.0]).expect("m_rev")[0].exp();
+    assert!(
+        (p_rev - 0.357_252_327).abs() < 2e-6,
+        "reverse scale regime mismatch: got {p_rev:.9}, expected 0.357252327"
+    );
+    // (b) ep_sd=1e-15, s_al=1e-8, nu=2.2, y=mu=0 -> finite & equals t_{2.2}(0; 0, 1e-8)
+    let law_tiny_ep = SchurStudentTLaw::new(vec![0.0], vec![1e-30], vec![1e-8], 2.2, 1e-8, 128, 17)
+        .expect("law_tiny_ep");
+    let lp_te = law_tiny_ep.marginal_log_prob_all(&[0.0]).expect("m_te")[0];
+    let exact_t = super::linalg::student_t_logpdf(0.0, 2.2, 0.0, 1e-8);
+    assert!(
+        (lp_te - exact_t).abs() < 1e-6,
+        "tiny ep_sd=1e-15, s_al=1e-8 mismatch: got {lp_te:.6} vs {exact_t:.6}"
+    );
+
+    // 4. P1 #4: Scalar Q = 1.000004 must be rejected by strict 1e-12 validate()!
+    let layer_scaled = CouplingLayer {
+        mask: vec![1.0],
+        q_orth: vec![1.000_004],
+        fc0: rand_linear(3, 4, 0.1, &mut rng),
+        fc1: rand_linear(4, 4, 0.1, &mut rng),
+        fc2: rand_linear(4, 2, 0.1, &mut rng),
+    };
+    assert!(
+        layer_scaled.validate(1, 2).is_err(),
+        "Q = 1.000004 must be rejected by strict 1e-12 orthogonality check"
+    );
+
+    // 5. P1 #5: VFE pivot tie-breaking must be strictly row-permutation invariant!
+    let cfg_vfe = RawPfnConfig {
+        enable_bimodal_ftt_gate: false,
+        vfe_threshold: 1,
+        vfe_landmarks: 1,
+        ..RawPfnConfig::default()
+    };
+    let pfn_vfe = RawPredictivePfn::new(cfg_vfe);
+    let req1 = VisiblePredictiveRequest {
+        n_context: 2,
+        m_queries: 1,
+        p_dim: 1,
+        x_ctx: &[-1.0, 1.0],
+        y_ctx: &[-1.0, 1.0],
+        x_query: &[1.0],
+        binary: false,
+        x_ctx_mask: None,
+        x_query_mask: None,
+    };
+    let req2 = VisiblePredictiveRequest {
+        n_context: 2,
+        m_queries: 1,
+        p_dim: 1,
+        x_ctx: &[1.0, -1.0],
+        y_ctx: &[1.0, -1.0],
+        x_query: &[1.0],
+        binary: false,
+        x_ctx_mask: None,
+        x_query_mask: None,
+    };
+    let law1 = pfn_vfe.fit_law(&req1, 7).expect("vfe1");
+    let law2 = pfn_vfe.fit_law(&req2, 7).expect("vfe2");
+    let lp1 = law1.joint_log_prob(&[1.0]).expect("lp1");
+    let lp2 = law2.joint_log_prob(&[1.0]).expect("lp2");
+    assert!(
+        (lp1 - lp2).abs() < 1e-9,
+        "VFE tie-breaking broke row-permutation invariance: {lp1:.6} vs {lp2:.6}"
+    );
+
+    // 6. P1 #6: Undersized / empty FTT marginal requests must return Err(DimensionMismatch)!
+    let law_ftt = PredictiveLawV2::BornRuleFtt {
+        ftt: ftt_vanish,
+        sep_sigma: 2.0,
+    };
+    assert!(law_ftt.marginal_log_prob_all(&[]).is_err());
+    assert!(law_ftt.marginal_log_prob_all(&[0.0]).is_err());
+    assert!(law_ftt.marginal_log_prob_all(&[0.0, 1.0]).is_ok());
+}
