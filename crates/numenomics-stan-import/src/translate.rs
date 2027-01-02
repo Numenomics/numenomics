@@ -63,6 +63,27 @@ pub(crate) enum Name {
         loop_vars: Option<Vec<crate::expr::Plate>>,
         elems: Vec<Option<Expr>>,
     },
+    /// Active single-iteration elementwise SSA container being built or updated inside
+    /// one or more enclosing `for` loops.
+    LoopElement {
+        ty: Ty,
+        decl_depth: usize,
+        /// Loop plates in `target`'s leading dimension order (`vars[k].dim == ty.dims()[k]`).
+        vars: Vec<crate::expr::Plate>,
+        /// `None` while `vars[k]` is still an open enclosing loop variable, or
+        /// `Some(fresh_plate)` once that loop has exited and `vars[k]` was replaced inside `elem`.
+        closed: Vec<Option<crate::expr::Plate>>,
+        /// Current SSA element expression.
+        elem: Expr,
+        decl: Box<StanDecl>,
+        line: usize,
+        /// SSA version counter for naming hoisted loop locals.
+        version: usize,
+        /// True in `generated quantities` once an `elem` containing `*_rng` has been read once.
+        rng_consumed: bool,
+        /// Whether this version of `elem` has been read before any subsequent overwrite.
+        was_read: bool,
+    },
     /// `real lprior = 0;` followed only by `lprior += ...`.
     Accumulator,
     /// Its definition has no `.num` form; reading it reports why.
@@ -216,7 +237,10 @@ impl Translator {
                 Expr::map("select", args).map_err(at)
             }
             StanExpr::Index { base, indices } => {
-                if let StanExpr::Ident(name) = base.as_ref() {
+                if let StanExpr::Ident(name) = strip_parens_expr(base) {
+                    if matches!(self.names.get(name), Some(Name::LoopElement { .. })) {
+                        return self.translate_loop_element_index(name, indices, line);
+                    }
                     if let Some(rc) = self.recurrence_carry.clone()
                         && rc.var == *name
                     {
@@ -516,6 +540,108 @@ impl Translator {
         }
     }
 
+    fn translate_loop_element_index(
+        &mut self,
+        name: &str,
+        indices: &[StanIndex],
+        line: usize,
+    ) -> Res<Expr> {
+        let at = |r: Refusal| r.at(line);
+        let (ty, vars, closed, elem) = match self.names.get(name) {
+            Some(Name::LoopElement {
+                ty,
+                vars,
+                closed,
+                elem,
+                ..
+            }) => (ty.clone(), vars.clone(), closed.clone(), elem.clone()),
+            _ => unreachable!("called only for Name::LoopElement"),
+        };
+        for (k, (var, cl)) in vars.iter().zip(&closed).enumerate() {
+            if cl.is_none() {
+                let matched = matches!(
+                    indices.get(k),
+                    Some(StanIndex::At(e)) if is_ident_expr(e, &var.var)
+                );
+                if !matched {
+                    return refuse(
+                        format!("cross-iteration read of {name}"),
+                        format!(
+                            "inside a loop that updates elements of `{name}`, only reads at the exact same loop index are supported"
+                        ),
+                    )
+                    .map_err(at);
+                }
+            }
+        }
+        self.reads.insert(name.to_owned());
+        if let Some(Name::LoopElement {
+            rng_consumed,
+            was_read,
+            ..
+        }) = self.names.get_mut(name)
+        {
+            *was_read = true;
+            if self.in_generated_quantities && elem.has_rng() {
+                if *rng_consumed {
+                    return refuse(
+                        format!("reuse of random variable `{name}`"),
+                        "a container element holding a `*_rng` draw cannot be substituted more than once in `.num` `emit`, as each substitution would draw independently",
+                    )
+                    .map_err(at);
+                }
+                *rng_consumed = true;
+            }
+        }
+        let closed_plates: Vec<crate::expr::Plate> = closed.iter().flatten().cloned().collect();
+        let mut out = if closed_plates.is_empty() {
+            elem
+        } else {
+            let mut comp_ty = ty;
+            for (k, cl) in closed.iter().enumerate().rev() {
+                if cl.is_none() {
+                    comp_ty = comp_ty.remove_axis(k);
+                }
+            }
+            Expr::new(
+                Node::Comp {
+                    vars: closed_plates,
+                    body: Box::new(elem),
+                },
+                comp_ty,
+            )
+        };
+        let mut rem_indices: Vec<&StanIndex> = Vec::new();
+        for (k, cl) in closed.iter().enumerate() {
+            if cl.is_some()
+                && let Some(idx) = indices.get(k)
+            {
+                rem_indices.push(idx);
+            }
+        }
+        if indices.len() > vars.len() {
+            rem_indices.extend(&indices[vars.len()..]);
+        }
+        let mut axis = 0;
+        for index in rem_indices {
+            match index {
+                StanIndex::All => axis += 1,
+                StanIndex::Range { start, end } => {
+                    out = self.slice_axis(out, axis, start.as_ref(), end.as_ref(), line)?;
+                    axis += 1;
+                }
+                StanIndex::At(idx) => {
+                    let idx = self.expr(idx, line)?;
+                    self.check_bounds(&out, &idx).map_err(at)?;
+                    let keeps_axis = !idx.ty.is_scalar();
+                    out = out.at(axis, idx).map_err(at)?;
+                    axis += usize::from(keeps_axis);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     fn ident(&mut self, name: &str, line: usize) -> Res<Expr> {
         if let Some((req_plate, _)) = self.outer_plate_siblings.get(name) {
             return refuse(
@@ -571,6 +697,13 @@ impl Translator {
             ) => refuse(
                 format!("{name} used before it is assigned"),
                 "assign the whole variable once, or every element in one `for` loop",
+            )
+            .map_err(|r| r.at(line)),
+            Some(Name::LoopElement { .. }) => refuse(
+                format!("whole-container read of {name} inside its update loop"),
+                format!(
+                    "cannot read the whole container `{name}` inside a loop that updates its elements; read it after the loop finishes"
+                ),
             )
             .map_err(|r| r.at(line)),
             Some(Name::Accumulator) => refuse(

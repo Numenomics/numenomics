@@ -1,8 +1,8 @@
 use super::syntax::{
-    Writes, all_writes_are_mutable_local, expr_mentions_ident, extract_2d_static_init_slot,
-    extract_self_add, has_2d_recurrence_loop_for, has_recurrence_loop_for, has_unsupported_writes,
-    is_one, is_recurrence_in_rest, is_softmax, is_static_element_build, literal_int_index,
-    match_2d_whole_slice_init, redeclared,
+    Writes, all_writes_are_mutable_local, count_ident_reads_before_overwrite, expr_mentions_ident,
+    extract_2d_static_init_slot, extract_self_add, has_2d_recurrence_loop_for,
+    has_recurrence_loop_for, has_unsupported_writes, is_one, is_recurrence_in_rest, is_softmax,
+    is_static_element_build, literal_int_index, match_2d_whole_slice_init, redeclared,
 };
 use super::{
     Accumulator, Block, Emitter, Frame, Leaf, LeafKind, LocalMeta, Res, check_counted, check_name,
@@ -96,10 +96,12 @@ impl Emitter {
         } else {
             None
         };
-        let rank_one = decl.ty.array_dims.len() + decl.ty.type_dims.len() == 1;
-        let is_ssa_reassign = writes.total() >= 1
+        let rank = decl.ty.array_dims.len() + decl.ty.type_dims.len();
+        let is_ssa_reassign = !is_recurrence
+            && static_build_len.is_none()
+            && writes.total() >= 1
             && !has_unsupported_writes(name, rest)
-            && all_writes_are_mutable_local(name, rank_one, decl.init.is_some(), rest);
+            && all_writes_are_mutable_local(name, rank, decl.init.is_some(), rest);
         let is_index_accum = decl.init.is_some()
             && writes.assigned == 0
             && writes.accumulated == 0
@@ -531,7 +533,7 @@ impl Emitter {
                 let val = raw_val.promote_scalar(meta.ty.scalar).map_err(at)?;
                 let scattered =
                     Expr::new(Node::Call("scatter", vec![prev, idx, val]), meta.ty.clone());
-                let range = self.enforced_range(&meta.decl, &scattered)?;
+                let range = self.check_or_defer_constraint(&meta.decl, &scattered)?;
                 Ok((scattered, range))
             })();
             return match res {
@@ -558,7 +560,7 @@ impl Emitter {
                 .expr(value, line)
                 .and_then(|v| assign(&meta.ty, v).map_err(|r| r.at(line)))
                 .and_then(|v| {
-                    let range = self.enforced_range(&meta.decl, &v)?;
+                    let range = self.check_or_defer_constraint(&meta.decl, &v)?;
                     Ok((v, range))
                 });
             return match res {
@@ -581,11 +583,27 @@ impl Emitter {
                 Err(err) => self.refuse_name(target, err),
             };
         }
+        // Single-iteration indexed loop-body SSA assignment (`p[i] = ...; p[i] = inv_logit(p[i]);`,
+        // nested 2D `lambdaAB[i, j] = ...;`, or updating a pre-initialized container in a loop).
+        if !indices.is_empty() {
+            let is_loop_ssa = match self.scope.names.get(target) {
+                Some(Name::LoopElement { .. }) => true,
+                Some(Name::Declared { depth, .. }) => self.loops.len() > *depth,
+                Some(Name::Value(_)) => self
+                    .locals_meta
+                    .get(target)
+                    .is_some_and(|meta| self.loops.len() > meta.depth),
+                _ => false,
+            };
+            if is_loop_ssa {
+                return self.assign_loop_element(target, indices, value, line, rest);
+            }
+        }
         let result = match self.scope.names.get(target).cloned() {
             Some(Name::Declared { ty, depth, decl }) => self
                 .assigned_value(&ty, depth, indices, value, line)
                 .and_then(|value| {
-                    let range = self.enforced_range(&decl, &value)?;
+                    let range = self.check_or_defer_constraint(&decl, &value)?;
                     Ok((value, range))
                 }),
             Some(Name::Refused(_)) => return Ok(()),
@@ -608,8 +626,367 @@ impl Emitter {
         }
     }
 
-    /// Lowers `lps[k] += expr;` inside a full loop over an initialized container
-    /// (e.g. `vector[K] lps = log_w; for (k in 1:K) lps[k] += ...; target += log_sum_exp(lps);`).
+    fn resolve_loop_write_vars(
+        &mut self,
+        ty: &Ty,
+        decl_depth: usize,
+        indices: &[StanIndex],
+        line: usize,
+    ) -> Res<(Vec<Plate>, Ty)> {
+        let at = |r: Refusal| r.at(line);
+        let mut vars = Vec::with_capacity(indices.len());
+        for index in indices {
+            let plate = match index {
+                StanIndex::At(idx) => match self.scope.expr(idx, line)?.node {
+                    Node::Plate(p) => Some(p),
+                    _ => None,
+                },
+                StanIndex::All | StanIndex::Range { .. } => None,
+            };
+            vars.push(plate);
+        }
+        let vars: Option<Vec<Plate>> = vars.into_iter().collect();
+        let enclosing: BTreeSet<&Plate> =
+            self.loops[decl_depth..].iter().map(|f| &f.plate).collect();
+        let covers_loops = |vars: &Vec<Plate>| {
+            !vars.is_empty()
+                && vars.len() == enclosing.len()
+                && vars.iter().collect::<BTreeSet<_>>() == enclosing
+        };
+        let Some(vars) = vars.filter(covers_loops) else {
+            return refuse(
+                "partial or repeated assignment",
+                "assign the whole variable once, or every element once in a loop over its full size",
+            )
+            .map_err(at);
+        };
+        let dims = ty.dims();
+        if vars.len() > dims.len() || vars.iter().zip(&dims).any(|(v, d)| v.dim != *d) {
+            return refuse(
+                "loop over a different size",
+                "the loop must run over the size the variable is declared with",
+            )
+            .map_err(at);
+        }
+        let mut elem_ty = ty.clone();
+        for _ in &vars {
+            elem_ty = elem_ty.first_removed();
+        }
+        Ok((vars, elem_ty))
+    }
+
+    fn maybe_wrap_loop_local(
+        &mut self,
+        target: &str,
+        value: Expr,
+        version: usize,
+        rest: &[StanStmt],
+    ) -> Expr {
+        let structural = value.is_covariance() || matches!(value.node, Node::Cholesky(_));
+        let atomic = matches!(
+            value.node,
+            Node::Int(_)
+                | Node::Real(_)
+                | Node::Var { .. }
+                | Node::Plate(_)
+                | Node::DimSize(_)
+                | Node::Local { .. }
+        );
+        if self.block == Block::GeneratedQuantities
+            || structural
+            || atomic
+            || !value.is_defined(Need::EveryDraw)
+            || count_ident_reads_before_overwrite(target, rest) < 2
+        {
+            return value;
+        }
+        let ty = value.ty.clone();
+        let local_name = self.fresh_ssa_name(target, version);
+        Expr::new(
+            Node::Local {
+                name: local_name,
+                def: Box::new(value),
+            },
+            ty,
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn assign_loop_element(
+        &mut self,
+        target: &str,
+        indices: &[StanIndex],
+        value: &StanExpr,
+        line: usize,
+        rest: &[StanStmt],
+    ) -> Res<()> {
+        let at = |r: Refusal| r.at(line);
+        let res: Res<()> = (|| match self.scope.names.get(target).cloned() {
+            Some(Name::LoopElement {
+                ty,
+                decl_depth,
+                vars,
+                closed,
+                elem: prev_elem,
+                decl,
+                line: prev_line,
+                version,
+                ..
+            }) => {
+                let (write_vars, elem_ty) =
+                    self.resolve_loop_write_vars(&ty, decl_depth, indices, line)?;
+                let open_vars: Vec<&Plate> = vars
+                    .iter()
+                    .zip(&closed)
+                    .filter_map(|(v, c)| c.is_none().then_some(v))
+                    .collect();
+                let open_at_prefix = closed.iter().take(write_vars.len()).all(Option::is_none);
+                if !open_at_prefix
+                    || open_vars.len() != write_vars.len()
+                    || open_vars.iter().zip(&write_vars).any(|(a, b)| *a != b)
+                {
+                    return refuse(
+                        format!("mismatched loop index on {target}"),
+                        "sequential updates in a loop must target the exact same loop-index key",
+                    )
+                    .map_err(at);
+                }
+                let raw = self.scope.expr(value, line)?;
+                let new_elem = assign(&elem_ty, raw).map_err(at)?;
+                let was_read_now = matches!(
+                    self.scope.names.get(target),
+                    Some(Name::LoopElement { was_read: true, .. })
+                );
+                if self.block != Block::GeneratedQuantities
+                    && prev_elem.depends_on_param()
+                    && !prev_elem.is_defined(Need::EveryDraw)
+                    && !was_read_now
+                {
+                    return refuse(
+                            format!("unused variable {target} that may be undefined"),
+                            "its definition fails for some draws, and nothing reads it; remove it, or move it to `generated quantities`",
+                        )
+                        .map_err(|r| r.at(prev_line));
+                }
+                let next_ver = version + 1;
+                let new_elem = self.maybe_wrap_loop_local(target, new_elem, next_ver, rest);
+                let closed = vec![None; write_vars.len()];
+                self.scope.names.insert(
+                    target.to_owned(),
+                    Name::LoopElement {
+                        ty,
+                        decl_depth,
+                        vars: write_vars,
+                        closed,
+                        elem: new_elem,
+                        decl,
+                        line,
+                        version: next_ver,
+                        rng_consumed: false,
+                        was_read: false,
+                    },
+                );
+                Ok(())
+            }
+            Some(Name::Declared { ty, depth, decl }) => {
+                let (vars, elem_ty) = self.resolve_loop_write_vars(&ty, depth, indices, line)?;
+                let raw = self.scope.expr(value, line)?;
+                let elem = assign(&elem_ty, raw).map_err(at)?;
+                let elem = self.maybe_wrap_loop_local(target, elem, 0, rest);
+                let closed = vec![None; vars.len()];
+                self.scope.names.insert(
+                    target.to_owned(),
+                    Name::LoopElement {
+                        ty,
+                        decl_depth: depth,
+                        vars,
+                        closed,
+                        elem,
+                        decl,
+                        line,
+                        version: 0,
+                        rng_consumed: false,
+                        was_read: false,
+                    },
+                );
+                Ok(())
+            }
+            Some(Name::Value(_)) => {
+                let Some(meta) = self.locals_meta.get(target).cloned() else {
+                    return refuse(
+                        format!("reassignment of {target}"),
+                        "`.num` bindings are immutable; write the final value as one expression",
+                    )
+                    .map_err(at);
+                };
+                let (vars, elem_ty) =
+                    self.resolve_loop_write_vars(&meta.ty, meta.depth, indices, line)?;
+                let raw = self.scope.expr(value, line)?;
+                if let Some(pos) = self.partial.iter().rposition(|(n, _)| n == target) {
+                    let prev = self.partial.remove(pos);
+                    self.check_read(&prev)?;
+                }
+                let elem = assign(&elem_ty, raw).map_err(at)?;
+                let next_ver = meta.version + 1;
+                let elem = self.maybe_wrap_loop_local(target, elem, next_ver, rest);
+                let closed = vec![None; vars.len()];
+                self.scope.names.insert(
+                    target.to_owned(),
+                    Name::LoopElement {
+                        ty: meta.ty,
+                        decl_depth: meta.depth,
+                        vars,
+                        closed,
+                        elem,
+                        decl: meta.decl,
+                        line,
+                        version: next_ver,
+                        rng_consumed: false,
+                        was_read: false,
+                    },
+                );
+                Ok(())
+            }
+            _ => unreachable!("assign_loop_element called only for loop SSA states"),
+        })();
+        match res {
+            Ok(()) => Ok(()),
+            Err(err) => self.refuse_name(target, err),
+        }
+    }
+
+    /// Abstracts `closing_plate` out of any active `Name::LoopElement` entries as a `for` loop
+    /// exits, finalizing each container into `Name::Value(Node::Comp { ... })` once all of its
+    /// loop indices have closed back to its declaration depth.
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn finalize_loop_elements(&mut self, closing_plate: &Plate) -> Res<()> {
+        let targets: Vec<String> = self
+            .scope
+            .names
+            .iter()
+            .filter_map(|(name, entry)| match entry {
+                Name::LoopElement { vars, closed, .. }
+                    if vars
+                        .iter()
+                        .zip(closed)
+                        .any(|(v, c)| *v == *closing_plate && c.is_none()) =>
+                {
+                    Some(name.clone())
+                }
+                _ => None,
+            })
+            .collect();
+
+        for name in targets {
+            let Some(Name::LoopElement {
+                ty,
+                decl_depth,
+                vars,
+                mut closed,
+                elem,
+                decl,
+                line,
+                version,
+                rng_consumed,
+                was_read,
+            }) = self.scope.names.remove(&name)
+            else {
+                continue;
+            };
+            let at = |r: Refusal| r.at(line);
+            let axis = vars
+                .iter()
+                .zip(&closed)
+                .position(|(v, c)| *v == *closing_plate && c.is_none())
+                .expect("filtered for open closing_plate");
+            let mut fresh = self.new_frame(closing_plate.clone());
+            let _ = write!(fresh.plate.var, "#{}", fresh.id);
+            let elem = match elem
+                .replace_plates(&[(closing_plate.clone(), Expr::plate(&fresh.plate))])
+                .map_err(at)
+            {
+                Ok(e) => e,
+                Err(err) => {
+                    self.refuse_name(&name, err)?;
+                    continue;
+                }
+            };
+            closed[axis] = Some(fresh.plate);
+            if closed.iter().all(Option::is_some) {
+                let comp_vars: Vec<Plate> = closed.into_iter().flatten().collect();
+                let comp = Expr::new(
+                    Node::Comp {
+                        vars: comp_vars,
+                        body: Box::new(elem),
+                    },
+                    ty,
+                );
+                if self.block == Block::GeneratedQuantities
+                    && comp.has_rng()
+                    && rng_consumed
+                    && self.gq_names.contains(&name)
+                {
+                    let err = Refusal::new(
+                        format!("reuse of random generated quantity `{name}`"),
+                        "each `.num` `emit` draws independently; compute derived summaries of posterior predictive draws after sampling",
+                    )
+                    .at(line);
+                    self.refuse_name(&name, err)?;
+                    continue;
+                }
+                if self.loops.len() == decl_depth
+                    && let Err(err) = self.check_or_defer_constraint(&decl, &comp)
+                {
+                    self.refuse_name(&name, err)?;
+                    continue;
+                }
+                if self.block != Block::GeneratedQuantities
+                    && comp.depends_on_param()
+                    && !comp.is_defined(Need::EveryDraw)
+                {
+                    self.scope.reads.remove(&name);
+                    self.partial.push((name.clone(), line));
+                }
+                if self.block == Block::GeneratedQuantities && comp.has_rng() {
+                    if self.gq_names.contains(&name) {
+                        self.scope.rng_gq_vars.insert(name.clone());
+                    } else {
+                        self.scope.rng_local_vars.insert(name.clone());
+                        if rng_consumed {
+                            self.scope.rng_local_consumed.insert(name.clone());
+                        } else {
+                            self.scope.rng_local_consumed.remove(&name);
+                        }
+                    }
+                }
+                if let Some(m) = self.locals_meta.get_mut(&name) {
+                    m.version = version;
+                }
+                self.scope.names.insert(name, Name::Value(comp));
+            } else {
+                self.scope.names.insert(
+                    name,
+                    Name::LoopElement {
+                        ty,
+                        decl_depth,
+                        vars,
+                        closed,
+                        elem,
+                        decl,
+                        line,
+                        version,
+                        rng_consumed,
+                        was_read,
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Lowers `lps[k] += expr;` inside a full loop over an initialized or in-loop-assigned
+    /// container (e.g. `vector[K] lps = log_w; for (k in 1:K) lps[k] += ...;` or
+    /// `p[i] = a; p[i] += b * x[i];`).
     #[allow(clippy::too_many_lines)]
     pub(super) fn index_plus_eq(
         &mut self,
@@ -617,12 +994,13 @@ impl Emitter {
         indices: &[StanIndex],
         value: &StanExpr,
         line: usize,
+        rest: &[StanStmt],
     ) -> Res<()> {
         let at = |r: Refusal| r.at(line);
         if matches!(self.scope.names.get(target), Some(Name::Refused(_))) {
             return Ok(());
         }
-        let res: Res<(Expr, Range)> = (|| {
+        let res: Res<()> = (|| {
             if expr_mentions_ident(value, target) {
                 return refuse(
                     format!("self-referential indexed += on {target}"),
@@ -630,102 +1008,204 @@ impl Emitter {
                 )
                 .map_err(at);
             }
-            let Some(Name::Value(prev)) = self.scope.names.get(target).cloned() else {
-                return refuse(
+            match self.scope.names.get(target).cloned() {
+                Some(Name::LoopElement {
+                    ty,
+                    decl_depth,
+                    vars,
+                    closed,
+                    elem: prev_elem,
+                    decl,
+                    version,
+                    rng_consumed,
+                    ..
+                }) => {
+                    let (write_vars, elem_ty) =
+                        self.resolve_loop_write_vars(&ty, decl_depth, indices, line)?;
+                    let open_vars: Vec<&Plate> = vars
+                        .iter()
+                        .zip(&closed)
+                        .filter_map(|(v, c)| c.is_none().then_some(v))
+                        .collect();
+                    let open_at_prefix = closed.iter().take(write_vars.len()).all(Option::is_none);
+                    if !open_at_prefix
+                        || open_vars.len() != write_vars.len()
+                        || open_vars.iter().zip(&write_vars).any(|(a, b)| *a != b)
+                    {
+                        return refuse(
+                            format!("mismatched loop index on {target}"),
+                            "sequential updates in a loop must target the exact same loop-index key",
+                        )
+                        .map_err(at);
+                    }
+                    if self.block == Block::GeneratedQuantities
+                        && prev_elem.has_rng()
+                        && rng_consumed
+                    {
+                        return refuse(
+                            format!("reuse of random variable `{target}`"),
+                            "a container element holding a `*_rng` draw cannot be substituted more than once in `.num` `emit`, as each substitution would draw independently",
+                        )
+                        .map_err(at);
+                    }
+                    if let Some(Name::LoopElement {
+                        rng_consumed: rc,
+                        was_read,
+                        ..
+                    }) = self.scope.names.get_mut(target)
+                    {
+                        *was_read = true;
+                        if self.block == Block::GeneratedQuantities && prev_elem.has_rng() {
+                            *rc = true;
+                        }
+                    }
+                    self.scope.reads.insert(target.to_owned());
+                    let rhs = self.scope.expr(value, line)?;
+                    let sum = Expr::bin(BinOp::Add, prev_elem, rhs).map_err(at)?;
+                    let new_elem = assign(&elem_ty, sum).map_err(at)?;
+                    let next_ver = version + 1;
+                    let new_elem = self.maybe_wrap_loop_local(target, new_elem, next_ver, rest);
+                    let closed = vec![None; write_vars.len()];
+                    self.scope.names.insert(
+                        target.to_owned(),
+                        Name::LoopElement {
+                            ty,
+                            decl_depth,
+                            vars: write_vars,
+                            closed,
+                            elem: new_elem,
+                            decl,
+                            line,
+                            version: next_ver,
+                            rng_consumed: false,
+                            was_read: false,
+                        },
+                    );
+                    Ok(())
+                }
+                Some(Name::Value(prev)) => {
+                    let Some(meta) = self.locals_meta.get(target).cloned() else {
+                        return refuse(
+                            format!("indexed += on {target}"),
+                            "initialize the local container before updating its elements in a loop",
+                        )
+                        .map_err(at);
+                    };
+                    if self.loops.len() <= meta.depth {
+                        return refuse(
+                            format!("partial or unlooped indexed += on {target}"),
+                            "update every element once in a `for` loop over the container's full size",
+                        )
+                        .map_err(at);
+                    }
+                    let (vars, elem_ty) =
+                        self.resolve_loop_write_vars(&meta.ty, meta.depth, indices, line)?;
+                    if self.block == Block::GeneratedQuantities
+                        && self.scope.rng_gq_vars.contains(target)
+                    {
+                        return refuse(
+                            format!("reuse of random generated quantity `{target}`"),
+                            "each `.num` `emit` draws independently; compute derived summaries of posterior predictive draws after sampling",
+                        )
+                        .map_err(at);
+                    }
+                    let prev_base = match prev.node {
+                        Node::Local { def, .. } => *def,
+                        _ => prev,
+                    };
+                    let prev_elem = prev_base.at_plates(&vars).map_err(at)?;
+                    self.scope.reads.insert(target.to_owned());
+                    self.partial.retain(|(n, _)| n != target);
+                    let rhs = self.scope.expr(value, line)?;
+                    let sum = Expr::bin(BinOp::Add, prev_elem, rhs).map_err(at)?;
+                    let new_elem = assign(&elem_ty, sum).map_err(at)?;
+                    let next_ver = meta.version + 1;
+                    let new_elem = self.maybe_wrap_loop_local(target, new_elem, next_ver, rest);
+                    let closed = vec![None; vars.len()];
+                    self.scope.names.insert(
+                        target.to_owned(),
+                        Name::LoopElement {
+                            ty: meta.ty,
+                            decl_depth: meta.depth,
+                            vars,
+                            closed,
+                            elem: new_elem,
+                            decl: meta.decl,
+                            line,
+                            version: next_ver,
+                            rng_consumed: false,
+                            was_read: false,
+                        },
+                    );
+                    Ok(())
+                }
+                _ => refuse(
                     format!("indexed += on {target}"),
                     "initialize the container before updating every element once in a full loop",
                 )
-                .map_err(at);
-            };
-            let Some(meta) = self.locals_meta.get(target).cloned() else {
-                return refuse(
-                    format!("indexed += on {target}"),
-                    "initialize the local container before updating its elements in a loop",
-                )
-                .map_err(at);
-            };
-            let mut vars = Vec::with_capacity(indices.len());
-            for index in indices {
-                let plate = match index {
-                    StanIndex::At(idx) => match self.scope.expr(idx, line)?.node {
-                        Node::Plate(p) => Some(p),
-                        _ => None,
-                    },
-                    StanIndex::All | StanIndex::Range { .. } => None,
-                };
-                vars.push(plate);
+                .map_err(at),
             }
-            let vars: Option<Vec<Plate>> = vars.into_iter().collect();
-            let enclosing: BTreeSet<&Plate> =
-                self.loops[meta.depth..].iter().map(|f| &f.plate).collect();
-            let covers_loops = |vars: &Vec<Plate>| {
-                !vars.is_empty()
-                    && vars.len() == enclosing.len()
-                    && vars.iter().collect::<BTreeSet<_>>() == enclosing
-            };
-            let Some(vars) = vars.filter(covers_loops) else {
-                return refuse(
-                    format!("partial or unlooped indexed += on {target}"),
-                    "update every element once in a `for` loop over the container's full size",
-                )
-                .map_err(at);
-            };
-            let dims = meta.ty.dims();
-            if vars.len() > dims.len() || vars.iter().zip(&dims).any(|(v, d)| v.dim != *d) {
-                return refuse(
-                    "loop over a different size",
-                    "the loop must run over the size the variable is declared with",
-                )
-                .map_err(at);
-            }
-            let mut elem_ty = meta.ty.clone();
-            for _ in &vars {
-                elem_ty = elem_ty.first_removed();
-            }
-            let prev_base = match prev.node {
-                Node::Local { def, .. } => *def,
-                _ => prev,
-            };
-            let prev_elem = prev_base.at_plates(&vars).map_err(at)?;
-            let rhs = self.scope.expr(value, line)?;
-            let sum = Expr::bin(BinOp::Add, prev_elem, rhs).map_err(at)?;
-            let body = assign(&elem_ty, sum).map_err(at)?;
-            let mut unique = Vec::with_capacity(vars.len());
-            let mut renames = Vec::with_capacity(vars.len());
-            for plate in vars {
-                let mut fresh = self.new_frame(plate.clone());
-                let _ = write!(fresh.plate.var, "#{}", fresh.id);
-                renames.push((plate, Expr::plate(&fresh.plate)));
-                unique.push(fresh.plate);
-            }
-            let comp = Expr::new(
-                Node::Comp {
-                    vars: unique,
-                    body: Box::new(body.replace_plates(&renames).map_err(at)?),
-                },
-                meta.ty.clone(),
-            );
-            let range = self.enforced_range(&meta.decl, &comp)?;
-            Ok((comp, range))
         })();
         match res {
-            Ok((comp, range)) => {
-                // Previous value was consumed elementwise by the update.
-                self.partial.retain(|(n, _)| n != target);
-                if let Some(meta) = self.locals_meta.get(target).cloned() {
-                    let next_ver = meta.version + 1;
-                    if let Some(m) = self.locals_meta.get_mut(target) {
-                        m.version = next_ver;
-                    }
-                    let ssa_name = self.fresh_ssa_name(target, next_ver);
-                    self.bind_as(target, &ssa_name, comp, range, line);
-                } else {
-                    self.bind(target, comp, range, line);
-                }
-                Ok(())
-            }
+            Ok(()) => Ok(()),
             Err(err) => self.refuse_name(target, err),
         }
+    }
+
+    /// Records a constrained `transformed parameters` assignment for end-of-block validation
+    /// (matching Stan, which checks transformed-parameter constraints once at the end of the
+    /// `transformed parameters` block rather than on intermediate SSA values). For non-`transformed
+    /// parameters` blocks or loop-local constrained declarations, enforces the constraint immediately.
+    pub(super) fn check_or_defer_constraint(
+        &mut self,
+        decl: &StanDecl,
+        value: &Expr,
+    ) -> Res<Range> {
+        if self.block == Block::TransformedParameters {
+            if !decl.ty.is_constrained() {
+                return Ok(value.range());
+            }
+            if self.loops.is_empty() && self.if_guards.is_empty() {
+                self.tp_final_values
+                    .insert(decl.name.clone(), (decl.clone(), value.clone()));
+                return Ok(value.range());
+            }
+            if !self.if_guards.is_empty() {
+                // Inside a data-constant `if` branch; the merged value will be recorded after `if`.
+                return Ok(value.range());
+            }
+        }
+        self.enforced_range(decl, value)
+    }
+
+    /// Validates every constrained `transformed parameter` against its actual settled final value
+    /// at the end of the `transformed parameters` block.
+    pub(super) fn enforce_transformed_parameter_constraints(&mut self) -> Res<()> {
+        let finals = std::mem::take(&mut self.tp_final_values);
+        for (name, (decl, raw_val)) in finals {
+            let range = self.enforced_range(&decl, &raw_val)?;
+            if let Some(Name::Value(Expr {
+                node: Node::Var {
+                    range: var_range, ..
+                },
+                ..
+            })) = self.scope.names.get_mut(&name)
+            {
+                *var_range = range;
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates any deferred constrained `transformed parameters` entries belonging to
+    /// `branch_locals` before those locals leave scope (e.g. at the end of a const-folded `if (1)`).
+    pub(super) fn enforce_tp_constraints_for(&mut self, locals: &BTreeSet<String>) -> Res<()> {
+        for name in locals {
+            if let Some((decl, raw_val)) = self.tp_final_values.remove(name) {
+                self.enforced_range(&decl, &raw_val)?;
+            }
+        }
+        Ok(())
     }
 
     /// Stan rejects a draw whose transformed parameter violates its declared

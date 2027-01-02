@@ -321,10 +321,18 @@ underlying parameter declared via `~ flat()` if it has no whole prior.
 `for (n in 1:N) p[n] = f(n);` becomes the binding `p = f(...)` when `f` can be
 written over whole vectors, `scan_all` for general scalar loop bodies, or is
 inlined where `p[n]` is used. Loop-local variables become bindings inside the
-plate. Straight-line whole-variable local reassignment (`u = A * z + b; u = Q * u + c;`)
-is lowered via SSA versioning (while still refusing overwritten unread partial
-definitions), and self-additive updates (`lp = lp + ...`) are lowered as
-accumulators. Static-sized last-axis element builds (`xi[i, 1] = ...; xi[i, 2] = ...;`)
+plate. Straight-line whole-variable local reassignment (`u = A * z + b; u = Q * u + c;`,
+including compound updates `+=`, `-=`, `*=`, `/=`, `.*=`, `./=`) and
+single-iteration indexed loop-body reassignments (`for (i in 1:N) { p[i] = e1; p[i] = e2; }`,
+nested multi-index loops `lambdaAB[i, j] = ...; lambdaAB[i, j] = ...;`, and
+interdependent multi-variable chains) are lowered via local SSA versioning
+while preserving intervening read-after-write semantics, hoisting plate locals
+on multi-read intermediates, refusing overwritten unread partial definitions,
+refusing cross-iteration or mismatched-index reads/writes inside the updating
+loop, refusing duplicate `*_rng` substitutions in `generated quantities`, and
+enforcing `transformed parameters` constraints on the final assigned value.
+Self-additive updates (`lp = lp + ...`) are lowered as accumulators. Static-sized
+last-axis element builds (`xi[i, 1] = ...; xi[i, 2] = ...;`)
 lower to `vec_like`.
 
 Straight-line pure functions in `functions {}` (no control flow, no `target +=`,

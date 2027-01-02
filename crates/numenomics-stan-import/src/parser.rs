@@ -1048,11 +1048,54 @@ impl Parser {
                     }),
                 }
             }
-            TokenKind::CompoundAssign(op) => Err(StanImportError::Unsupported {
-                line,
-                construct: op.into(),
-                hint: "`.num` bindings are immutable; write the result as one new variable".into(),
-            }),
+            TokenKind::CompoundAssign(op) => {
+                self.advance();
+                let rhs = self.parse_expr(0)?;
+                self.expect(&TokenKind::Semi, "`;`")?;
+                let bin_op = match op {
+                    "-=" => StanBinOp::Sub,
+                    "*=" => StanBinOp::Mul,
+                    "/=" => StanBinOp::Div,
+                    ".*=" => StanBinOp::ElMul,
+                    "./=" => StanBinOp::ElDiv,
+                    _ => unreachable!(),
+                };
+                let (target, indices) = match &lhs {
+                    StanExpr::Ident(name) if name != "target" => (name.clone(), Vec::new()),
+                    StanExpr::Index { base, indices } => {
+                        if let StanExpr::Ident(name) = base.as_ref()
+                            && name != "target"
+                        {
+                            (name.clone(), indices.clone())
+                        } else {
+                            return Err(StanImportError::Unsupported {
+                                line,
+                                construct: op.into(),
+                                hint: "compound assignment target must be a variable or indexed variable".into(),
+                            });
+                        }
+                    }
+                    _ => {
+                        return Err(StanImportError::Unsupported {
+                            line,
+                            construct: op.into(),
+                            hint:
+                                "compound assignment target must be a variable or indexed variable"
+                                    .into(),
+                        });
+                    }
+                };
+                Ok(StanStmt::Assign {
+                    target,
+                    indices,
+                    value: StanExpr::Binary {
+                        op: bin_op,
+                        lhs: Box::new(lhs),
+                        rhs: Box::new(rhs),
+                    },
+                    line,
+                })
+            }
             _ => {
                 let tok = self.peek();
                 Err(StanImportError::Parse {
