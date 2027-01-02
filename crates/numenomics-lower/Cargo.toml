@@ -30,7 +30,6 @@ numenomics-ref = { version = "0.10.0", path = "../numenomics-ref" }
 numenomics-syntax = { version = "0.10.0", path = "../numenomics-syntax" }
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
 
 [lints]
 workspace = true

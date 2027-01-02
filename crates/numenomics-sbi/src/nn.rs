@@ -510,6 +510,7 @@ impl ResMlpGrads {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn append_to(&self, dst: &mut Vec<f64>) {
         dst.extend_from_slice(&self.gw0);
         dst.extend_from_slice(&self.gb0);

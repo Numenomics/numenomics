@@ -294,7 +294,7 @@ impl Target for RotatedHierarchyTarget {
     }
 }
 
-/// Non-Gaussian correlated Sinh-Arcsinh AR(1) target (matching `v06_profile_bench`).
+/// Non-Gaussian correlated Sinh-Arcsinh AR(1) target.
 struct SasAr1Target {
     dim: usize,
     eps: f64,

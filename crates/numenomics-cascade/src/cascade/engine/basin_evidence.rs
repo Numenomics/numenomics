@@ -301,7 +301,7 @@ pub(crate) fn log_mass(
 /// Parallel variant of [`log_mass`] for `Sync` target closures: evaluates both reference draws
 /// and `log_density` inside `crate::par::par_map` with per-draw counter-based substreams,
 /// producing bit-identical results to [`log_mass`].
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn log_mass_par(
     chains: &[Chain<'_>],
     n_basins: usize,
@@ -370,7 +370,7 @@ fn single_chain_uncertified_log_mass(
 }
 
 /// Parallel variant of [`single_chain_uncertified_log_mass`], bit-identical to serial execution.
-#[allow(dead_code)]
+#[cfg(test)]
 fn single_chain_uncertified_log_mass_par(
     chain: &Chain<'_>,
     n_basins: usize,

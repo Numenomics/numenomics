@@ -576,7 +576,7 @@ impl BrokerConn {
 
 #[cfg(unix)]
 struct BrokerOracle {
-    #[allow(dead_code)]
+    #[cfg(test)]
     scalar_gradients: bool,
     dim: usize,
     conn: Mutex<BrokerConn>,
@@ -584,9 +584,10 @@ struct BrokerOracle {
 
 #[cfg(unix)]
 impl BrokerOracle {
-    fn new(dim: usize, scalar_gradients: bool, socket: UnixStream) -> Self {
+    fn new(dim: usize, socket: UnixStream) -> Self {
         Self {
-            scalar_gradients,
+            #[cfg(test)]
+            scalar_gradients: false,
             dim,
             conn: Mutex::new(BrokerConn::new(socket)),
         }
@@ -620,7 +621,7 @@ impl BrokerOracle {
 
     /// Evaluate a flat row-major `[n_rows, dim]` batch of gradients in a single `TAG_OP_GRAD_BATCH`
     /// roundtrip (falling back to scalar `query` only when `scalar_gradients` is enabled).
-    #[allow(dead_code)]
+    #[cfg(test)]
     fn eval_grad_batch(
         &self,
         xs_flat: &[f64],
@@ -663,7 +664,7 @@ impl BrokerOracle {
 
     /// Evaluate a flat row-major `[n_rows, dim]` batch of log-densities in a single
     /// `TAG_OP_DENSITY_BATCH` roundtrip.
-    #[allow(dead_code)]
+    #[cfg(test)]
     fn eval_density_batch(&self, xs_flat: &[f64], n_rows: usize, out_lps: &mut [f64]) {
         debug_assert_eq!(xs_flat.len(), n_rows * self.dim);
         debug_assert_eq!(out_lps.len(), n_rows);
@@ -833,7 +834,7 @@ mod broker_framing_tests {
     #[test]
     fn broker_oracle_eval_grad_batch_and_empty_batch() {
         let (worker_sock, mut mock_sock) = UnixStream::pair().unwrap();
-        let oracle = BrokerOracle::new(2, false, worker_sock);
+        let oracle = BrokerOracle::new(2, worker_sock);
 
         // Empty batch must return immediately without touching socket
         oracle.eval_grad_batch(&[], 0, &mut [], &mut []);
@@ -1398,7 +1399,7 @@ fn run_broker_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     send_frame(&mut socket, TAG_HANDSHAKE_READY, ready_payload)?;
 
     let (tag, cmd) = recv_frame(&mut socket)?;
-    let oracle = Arc::new(BrokerOracle::new(dim, scalar_gradients, socket));
+    let oracle = Arc::new(BrokerOracle::new(dim, socket));
 
     match tag {
         TAG_CMD_APPROXIMATE => {

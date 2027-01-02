@@ -283,19 +283,6 @@ pub(crate) fn fd_jet4_affine_with_f0<E: DensityEvaluator>(
     Ok(EvalOutcome::Finite([f0, d1, d2 * 0.5, d3 / 6.0, d4 / 24.0]))
 }
 
-/// 5-point central finite-difference 4th-order directional Taylor jet fallback
-/// returning factorial coefficients `c[k] = (1/k!) d^k/dt^k f(theta + t*dir)|_{t=0}`.
-#[allow(dead_code)]
-pub(crate) fn fd_jet4_affine<E: DensityEvaluator>(
-    eval: &mut E,
-    theta: &[f64],
-    dir: &[f64],
-    h: f64,
-    scratch: &mut [f64],
-) -> Result<EvalOutcome<Jet4>, OracleError> {
-    fd_jet4_affine_with_f0(eval, theta, dir, h, None, scratch)
-}
-
 /// Estimate local negative Hessian precision at `center` via central finite differences
 /// and factorize its inverse covariance with `faer` Cholesky.
 fn estimate_chart_chol<E: DensityEvaluator>(

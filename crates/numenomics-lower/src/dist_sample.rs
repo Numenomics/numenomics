@@ -90,7 +90,7 @@ const fn has_strictly_positive_support(family: DistFamily) -> bool {
 /// Returns an error string on missing or non-scalar arguments, arguments outside the parameter
 /// space of `family` (they are never clamped), a draw that overflows or underflows outside
 /// strictly positive support, or a family without a generative sampler.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn sample_dist(
     family: DistFamily,
     args: &[Tensor],
@@ -122,8 +122,8 @@ pub(crate) fn sample_dist_with_redraw(
     Err(SampleError::Numerical(last_err.unwrap_or_default()))
 }
 
-/// Like [`sample_dist`], preserving whether a failure came from invalid parameters or from
-/// numerical overflow/underflow of an unconditional draw.
+/// Draws one event from `family(args...)`, preserving whether a failure came from invalid
+/// parameters or from numerical overflow/underflow of an unconditional draw.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn sample_dist_checked(
     family: DistFamily,
