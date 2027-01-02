@@ -154,6 +154,25 @@ mod avx2_kernels {
 
     use crate::array_map::{ConstMatrix, packed};
 
+    #[inline]
+    fn checked_mul2(a: usize, b: usize, ctx: &str) -> usize {
+        a.checked_mul(b)
+            .unwrap_or_else(|| panic!("{ctx}: size overflow ({a} * {b})"))
+    }
+
+    #[inline]
+    fn checked_packed_tri(n: usize, ctx: &str) -> usize {
+        let n1 = n
+            .checked_add(1)
+            .unwrap_or_else(|| panic!("{ctx}: packed triangle overflow (n={n})"));
+        let tri = checked_mul2(n, n1, ctx) / 2;
+        assert!(
+            tri.checked_mul(4).is_some(),
+            "{ctx}: 4-wide stride overflow (tri={tri})"
+        );
+        tri
+    }
+
     /// 4-row register-blocked AVX2+FMA `out (r x 4) = X (r x k) @ B (k x 4)` using `m.xt`.
     ///
     /// # Safety
@@ -166,9 +185,11 @@ mod avx2_kernels {
     ) {
         let r = m.rows;
         let k = m.cols;
+        let rk = checked_mul2(r, k, "const_matmul_4wide_forward_avx2");
+        assert!(r.checked_mul(4).is_some() && k.checked_mul(4).is_some());
         assert!(b.len() >= k);
         assert!(out.len() >= r);
-        assert!(m.xt_data().len() >= r * k);
+        assert!(m.xt_data().len() >= rk);
         if r == 0 {
             return;
         }
@@ -234,9 +255,11 @@ mod avx2_kernels {
     ) {
         let r = m.rows;
         let k = m.cols;
+        let rk = checked_mul2(r, k, "const_matmul_4wide_vjp_avx2");
+        assert!(r.checked_mul(4).is_some() && k.checked_mul(4).is_some());
         assert!(g_out.len() >= r);
         assert!(g_in.len() >= k);
-        assert!(m.data().len() >= r * k);
+        assert!(m.data().len() >= rk);
         if r == 0 || k == 0 {
             return;
         }
@@ -345,7 +368,8 @@ mod avx2_kernels {
         l: &mut [[f64; 4]],
         inv_diag: &mut Vec<[f64; 4]>,
     ) {
-        let tri = packed(n, 0);
+        let tri = checked_packed_tri(n, "cholesky_4wide_forward_avx2");
+        assert!(n.checked_mul(4).is_some());
         assert!(a.len() >= tri);
         assert!(l.len() >= tri);
         let mut lane_ok = [true; 4];
@@ -469,7 +493,7 @@ mod avx2_kernels {
         g_l: &mut [[f64; 4]],
         g_a: &mut [[f64; 4]],
     ) {
-        let tri = packed(n, 0);
+        let tri = checked_packed_tri(n, "cholesky_4wide_vjp_avx2");
         assert!(l.len() >= tri);
         assert!(g_l.len() >= tri);
         assert!(g_a.len() >= tri);
@@ -577,10 +601,16 @@ mod avx2_kernels {
         b: &[[f64; 4]],
         out: &mut [[f64; 4]],
     ) {
-        assert!(a.len() >= r * k);
-        assert!(b.len() >= k * c);
-        assert!(out.len() >= r * c);
-        out[..r * c].fill([0.0; 4]);
+        let rk = checked_mul2(r, k, "matmul_4wide_forward_avx2");
+        let kc = checked_mul2(k, c, "matmul_4wide_forward_avx2");
+        let rc = checked_mul2(r, c, "matmul_4wide_forward_avx2");
+        assert!(rk.checked_mul(4).is_some());
+        assert!(kc.checked_mul(4).is_some());
+        assert!(rc.checked_mul(4).is_some());
+        assert!(a.len() >= rk);
+        assert!(b.len() >= kc);
+        assert!(out.len() >= rc);
+        out[..rc].fill([0.0; 4]);
         let ap = a.as_ptr().cast::<f64>();
         let bp = b.as_ptr().cast::<f64>();
         let op = out.as_mut_ptr().cast::<f64>();
@@ -619,14 +649,20 @@ mod avx2_kernels {
         g_a: &mut [[f64; 4]],
         g_b: &mut [[f64; 4]],
     ) {
-        assert!(a.len() >= r * k);
-        assert!(b.len() >= k * c);
-        assert!(g_out.len() >= r * c);
+        let rk = checked_mul2(r, k, "matmul_4wide_vjp_avx2");
+        let kc = checked_mul2(k, c, "matmul_4wide_vjp_avx2");
+        let rc = checked_mul2(r, c, "matmul_4wide_vjp_avx2");
+        assert!(rk.checked_mul(4).is_some());
+        assert!(kc.checked_mul(4).is_some());
+        assert!(rc.checked_mul(4).is_some());
+        assert!(a.len() >= rk);
+        assert!(b.len() >= kc);
+        assert!(g_out.len() >= rc);
         if active[0] {
-            assert!(g_a.len() >= r * k);
+            assert!(g_a.len() >= rk);
         }
         if active[1] {
-            assert!(g_b.len() >= k * c);
+            assert!(g_b.len() >= kc);
         }
         let ap = a.as_ptr().cast::<f64>();
         let bp = b.as_ptr().cast::<f64>();
@@ -702,7 +738,9 @@ mod avx2_kernels {
         b: &[[f64; 4]],
         out: &mut [[f64; 4]],
     ) {
-        assert!(l.len() >= packed(n, 0));
+        let tri = checked_packed_tri(n, "solve_lower_4wide_forward_avx2");
+        assert!(n.checked_mul(4).is_some());
+        assert!(l.len() >= tri);
         assert!(b.len() >= n);
         assert!(out.len() >= n);
         let lp = l.as_ptr().cast::<f64>();
@@ -756,7 +794,8 @@ mod avx2_kernels {
         g_l: &mut [[f64; 4]],
         g_b: &mut [[f64; 4]],
     ) {
-        let tri = packed(n, 0);
+        let tri = checked_packed_tri(n, "solve_lower_4wide_vjp_avx2");
+        assert!(n.checked_mul(4).is_some());
         assert!(l.len() >= tri);
         assert!(g_l.len() >= tri);
         assert!(out.len() >= n);
@@ -2690,6 +2729,14 @@ impl CompiledDensity {
         parts.join(" | ")
     }
 
+    /// Returns `true` iff this compiled density runs on the native 4-wide SIMD path
+    /// (rather than failing closed to exact per-lane scalar evaluation for conditional
+    /// branches or masked selects).
+    #[must_use]
+    pub fn supports_native_4wide(&self) -> bool {
+        self.program.supports_native_4wide()
+    }
+
     /// 4-wide lockstep log-density evaluation over 4 chains stored in `AoSoA` `[dim][4]` layout.
     ///
     /// Fails closed cleanly to exact per-lane scalar evaluation for any program containing
@@ -3722,6 +3769,117 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn parity_matmul_remainder_shapes_and_hypot_batch() {
+        let mut rng = Substream::new(202_709, PhaseDomain::Pilot, 0, 0);
+
+        // 1. `MatMul` across non-multiple-of-4 remainder shapes and all active-flag combinations.
+        for (r, k, c, active) in [
+            (5_usize, 3_usize, 3_usize, [true, true]),
+            (7_usize, 5_usize, 2_usize, [true, true]),
+            (3_usize, 7_usize, 1_usize, [true, false]),
+            (5_usize, 5_usize, 3_usize, [false, true]),
+        ] {
+            let dim = r * k + k * c;
+            let mut b = NativeDensityBuilder::over_reals(dim);
+            let a_exprs: Vec<Expr> = (0..r * k)
+                .map(|i| {
+                    if active[0] {
+                        Expr::slot(i)
+                    } else {
+                        Expr::c(((i as f64) * 0.37).sin())
+                    }
+                })
+                .collect();
+            let b_exprs: Vec<Expr> = (0..k * c)
+                .map(|i| {
+                    if active[1] {
+                        Expr::slot(r * k + i)
+                    } else {
+                        Expr::c(((i as f64) * 0.61).cos())
+                    }
+                })
+                .collect();
+            let prod = b.mat_mul(r, k, c, active, &a_exprs, &b_exprs).unwrap();
+            for (idx, p) in prod.iter().enumerate() {
+                let target = ((idx as f64) * 0.29).sin();
+                b.add_factor(
+                    &FactorKind::Normal,
+                    &[Expr::c(target), p.clone(), Expr::c(0.9)],
+                )
+                .unwrap();
+            }
+            // Add tiny priors on all slots so inactive-operand slots stay active in the graph.
+            for j in 0..dim {
+                b.add_factor(&FactorKind::StdNormal, &[Expr::slot(j)])
+                    .unwrap();
+            }
+            let cd = b.finish().expect("compile matmul remainder");
+            assert!(
+                cd.supports_native_4wide(),
+                "MatMul({r}x{k}x{c}) must stay on native 4-wide path"
+            );
+            assert!(
+                cd.structure_summary().contains("MatMul"),
+                "expected MatMul op in summary: {}",
+                cd.structure_summary()
+            );
+            let mut theta4 = vec![[0.0; 4]; dim];
+            for row in &mut theta4 {
+                for v in row.iter_mut() {
+                    *v = 0.4 * rng.normal_f64();
+                }
+            }
+            assert_4wide_matches_scalar(
+                &format!("matmul_{r}x{k}x{c}_{active:?}"),
+                &cd,
+                &theta4,
+                1e-12,
+            );
+        }
+
+        // 2. `HypotBatch` across non-multiple-of-4 lengths (n = 5 and n = 13), including
+        //    mixed signs, zero-zero, and extreme overflow/underflow-safe magnitudes.
+        for n in [5_usize, 13_usize] {
+            let dim = 2 * n;
+            let mut b = NativeDensityBuilder::over_reals(dim);
+            for i in 0..n {
+                let h = b.hypot(Expr::slot(i), Expr::slot(n + i)).unwrap();
+                b.add_factor(
+                    &FactorKind::Normal,
+                    &[Expr::c(1.0 + 0.1 * (i as f64)), h, Expr::c(1.2)],
+                )
+                .unwrap();
+            }
+            let cd = b.finish().expect("compile hypot batch");
+            assert!(
+                cd.supports_native_4wide(),
+                "HypotBatch(n={n}) must stay on native 4-wide path"
+            );
+            assert!(
+                cd.structure_summary().contains("HypotBatch"),
+                "expected HypotBatch fusion in summary: {}",
+                cd.structure_summary()
+            );
+            let mut theta4 = vec![[0.0; 4]; dim];
+            for row in &mut theta4 {
+                for v in row.iter_mut() {
+                    *v = 0.8 * rng.normal_f64();
+                }
+            }
+            // Exercise edge pairs across lanes: (0, 0), negative/positive, tiny, and large.
+            theta4[0][0] = 0.0;
+            theta4[n][0] = 0.0;
+            theta4[1][1] = -3.0;
+            theta4[n + 1][1] = 4.0;
+            theta4[2][2] = 1e-150;
+            theta4[n + 2][2] = -2e-150;
+            theta4[3][3] = 1e150;
+            theta4[n + 3][3] = -2e150;
+            assert_4wide_matches_scalar(&format!("hypot_batch_n{n}"), &cd, &theta4, 1e-12);
         }
     }
 }

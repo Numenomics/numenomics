@@ -24,6 +24,7 @@ use numenomics_algo::mams::{MamsChainOutput, MamsConfig, run_mams_chain};
 use numenomics_algo::mams_lockstep4::{Batch4GradEvaluator, run_mams_lockstep4};
 use numenomics_core::oracle::{DensityEvaluator, EvalOutcome, GradEvaluator, OracleError};
 use numenomics_core::rng::{PhaseDomain, Substream};
+use numenomics_core::stats::median;
 use numenomics_core::vmath;
 use numenomics_diag::ess::bulk_tail_ess;
 use numenomics_diag::rhat::rank_split_rhat;
@@ -560,19 +561,6 @@ fn check_parity(name: &str, density: &CompiledDensity) -> (f64, f64, f64) {
     (max_lp_err, max_grad_err, max_grad_inf_err)
 }
 
-fn median_f64(vals: &mut [f64]) -> f64 {
-    vals.sort_by(f64::total_cmp);
-    let n = vals.len();
-    if n == 0 {
-        return f64::NAN;
-    }
-    if n % 2 == 1 {
-        vals[n / 2]
-    } else {
-        f64::midpoint(vals[n / 2 - 1], vals[n / 2])
-    }
-}
-
 fn microbench_eval_vg(density: &CompiledDensity) -> (f64, f64) {
     let dim = density.dim();
     let mut rng = Substream::new(7777, PhaseDomain::Pilot, 0, 0);
@@ -632,8 +620,8 @@ fn microbench_eval_vg(density: &CompiledDensity) -> (f64, f64) {
     }
 
     (
-        median_f64(&mut ns_scalar_trials),
-        median_f64(&mut ns_4wide_trials),
+        median(&mut ns_scalar_trials).unwrap_or(f64::NAN),
+        median(&mut ns_4wide_trials).unwrap_or(f64::NAN),
     )
 }
 
@@ -944,24 +932,24 @@ fn summarize_regime(
         .collect();
 
     let pooled_z = pooled_max_z_mean(lock_runs, scalar_runs);
-    let med_s_wall = median_f64(&mut s_wall);
-    let med_l_wall = median_f64(&mut l_wall);
-    let med_s_evps = median_f64(&mut s_evps);
-    let med_l_evps = median_f64(&mut l_evps);
-    let med_s_eb = median_f64(&mut s_eb);
-    let med_l_eb = median_f64(&mut l_eb);
-    let med_s_et = median_f64(&mut s_et);
-    let med_l_et = median_f64(&mut l_et);
-    let med_s_ebps = median_f64(&mut s_ebps);
-    let med_l_ebps = median_f64(&mut l_ebps);
-    let med_s_etps = median_f64(&mut s_etps);
-    let med_l_etps = median_f64(&mut l_etps);
-    let med_s_rhat = median_f64(&mut s_rhat);
-    let med_l_rhat = median_f64(&mut l_rhat);
-    let med_bulk_sp = median_f64(&mut paired_bulk_speedup);
-    let med_tail_sp = median_f64(&mut paired_tail_speedup);
-    let med_wall_sp = median_f64(&mut paired_wall_speedup);
-    let med_z = median_f64(&mut per_seed_z);
+    let med_s_wall = median(&mut s_wall).unwrap_or(f64::NAN);
+    let med_l_wall = median(&mut l_wall).unwrap_or(f64::NAN);
+    let med_s_evps = median(&mut s_evps).unwrap_or(f64::NAN);
+    let med_l_evps = median(&mut l_evps).unwrap_or(f64::NAN);
+    let med_s_eb = median(&mut s_eb).unwrap_or(f64::NAN);
+    let med_l_eb = median(&mut l_eb).unwrap_or(f64::NAN);
+    let med_s_et = median(&mut s_et).unwrap_or(f64::NAN);
+    let med_l_et = median(&mut l_et).unwrap_or(f64::NAN);
+    let med_s_ebps = median(&mut s_ebps).unwrap_or(f64::NAN);
+    let med_l_ebps = median(&mut l_ebps).unwrap_or(f64::NAN);
+    let med_s_etps = median(&mut s_etps).unwrap_or(f64::NAN);
+    let med_l_etps = median(&mut l_etps).unwrap_or(f64::NAN);
+    let med_s_rhat = median(&mut s_rhat).unwrap_or(f64::NAN);
+    let med_l_rhat = median(&mut l_rhat).unwrap_or(f64::NAN);
+    let med_bulk_sp = median(&mut paired_bulk_speedup).unwrap_or(f64::NAN);
+    let med_tail_sp = median(&mut paired_tail_speedup).unwrap_or(f64::NAN);
+    let med_wall_sp = median(&mut paired_wall_speedup).unwrap_or(f64::NAN);
+    let med_z = median(&mut per_seed_z).unwrap_or(f64::NAN);
 
     println!(
         "| {model:<16} | {regime:<12} | Scalar   | {med_s_wall:7.4} | {med_s_evps:9.0} | {med_s_eb:7.0} | {med_s_et:7.0} | {med_s_ebps:9.0} | {med_s_etps:9.0} | {med_s_rhat:6.4} | {s_divs:4} |    -   |    -   |"

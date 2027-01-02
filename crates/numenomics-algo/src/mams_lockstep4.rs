@@ -62,8 +62,27 @@ pub trait Batch4GradEvaluator: GradEvaluator {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LaneStatus {
     Active,
+    Finished,
     OutsideSupport,
     Divergent,
+}
+
+/// Validate that all 4 lockstep lanes use distinct `chain_ids` so their `Philox4x32`
+/// substreams are strictly independent (`K^{\otimes 4}` product invariance).
+fn validate_distinct_chain_ids(chain_ids: [u32; 4]) -> Result<(), OracleError> {
+    for i in 0..4 {
+        for j in (i + 1)..4 {
+            if chain_ids[i] == chain_ids[j] {
+                return Err(OracleError::DomainError {
+                    message: format!(
+                        "Lockstep W=4 MAMS requires 4 distinct chain_ids, got duplicate {} at lanes {i} and {j}",
+                        chain_ids[i]
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 struct MamsWorkspace4 {
@@ -75,6 +94,9 @@ struct MamsWorkspace4 {
     x_prop: Vec<[f64; 4]>,
     u_prop: Vec<[f64; 4]>,
     theta_prop: Vec<[f64; 4]>,
+    /// Masked evaluation buffer used when a subset of lanes are finished/inactive so
+    /// finished lanes' `theta_prop` are never overwritten.
+    theta_eval: Vec<[f64; 4]>,
     grad_prop: Vec<[f64; 4]>,
     force_x: Vec<[f64; 4]>,
     /// Cached diagonal whitening scales `diag_scales[j][w]` when all 4 lanes are diagonal.
@@ -100,6 +122,7 @@ impl MamsWorkspace4 {
             x_prop: vec![[0.0; 4]; dim],
             u_prop: vec![[0.0; 4]; dim],
             theta_prop: vec![[0.0; 4]; dim],
+            theta_eval: vec![[0.0; 4]; dim],
             grad_prop: vec![[0.0; 4]; dim],
             force_x: vec![[0.0; 4]; dim],
             diag_scales: vec![[1.0; 4]; dim],
@@ -274,7 +297,8 @@ fn init_drift_and_whiten_4wide(
     }
 }
 
-/// Fused `x_prop += drift * u_prop`, `theta_prop = S x_prop`, and per-lane finiteness.
+/// Fused `x_prop += drift * u_prop`, `theta_prop = S x_prop`, and per-lane finiteness
+/// across `Active` lanes only (never modifying `Finished`, `OutsideSupport`, or `Divergent` lanes).
 #[inline]
 fn drift_and_whiten_4wide(
     metrics: &[LowRankDiagMetric; 4],
@@ -286,22 +310,44 @@ fn drift_and_whiten_4wide(
     let dim = ws.dim;
     if all_diag {
         let mut ok = [true; 4];
-        for j in 0..dim {
-            let mut xp = ws.x_prop[j];
-            let up = ws.u_prop[j];
-            let sc = ws.diag_scales[j];
-            let mut tp = [0.0_f64; 4];
-            for w in 0..4 {
-                let x = xp[w] + drift[w] * up[w];
-                let t = sc[w] * x;
-                xp[w] = x;
-                tp[w] = t;
-                if !t.is_finite() {
-                    ok[w] = false;
+        if *status == [LaneStatus::Active; 4] {
+            for j in 0..dim {
+                let mut xp = ws.x_prop[j];
+                let up = ws.u_prop[j];
+                let sc = ws.diag_scales[j];
+                let mut tp = [0.0_f64; 4];
+                for w in 0..4 {
+                    let x = xp[w] + drift[w] * up[w];
+                    let t = sc[w] * x;
+                    xp[w] = x;
+                    tp[w] = t;
+                    if !t.is_finite() {
+                        ok[w] = false;
+                    }
                 }
+                ws.x_prop[j] = xp;
+                ws.theta_prop[j] = tp;
             }
-            ws.x_prop[j] = xp;
-            ws.theta_prop[j] = tp;
+        } else {
+            for j in 0..dim {
+                let mut xp = ws.x_prop[j];
+                let up = ws.u_prop[j];
+                let sc = ws.diag_scales[j];
+                let mut tp = ws.theta_prop[j];
+                for w in 0..4 {
+                    if status[w] == LaneStatus::Active {
+                        let x = xp[w] + drift[w] * up[w];
+                        let t = sc[w] * x;
+                        xp[w] = x;
+                        tp[w] = t;
+                        if !t.is_finite() {
+                            ok[w] = false;
+                        }
+                    }
+                }
+                ws.x_prop[j] = xp;
+                ws.theta_prop[j] = tp;
+            }
         }
         for w in 0..4 {
             if status[w] == LaneStatus::Active && !ok[w] {
@@ -328,9 +374,10 @@ fn drift_and_whiten_4wide(
     }
 }
 
-/// Evaluate 4-wide gradient at `ws.theta_prop` (masking inactive lanes to `ws.theta_cur`),
-/// pull back whitened force `force_x = S^T grad_prop`, and apply exact spherical isokinetic
-/// kicks on `S^{d-1}` across all active lanes with strict per-lane isolation.
+/// Evaluate 4-wide gradient at `ws.theta_prop` (masking non-`Active` lanes to `ws.theta_cur`
+/// in `ws.theta_eval` without mutating `Finished` lanes' `ws.theta_prop`), pull back whitened
+/// force `force_x = S^T grad_prop`, and apply exact spherical isokinetic kicks on `S^{d-1}`
+/// across all `Active` lanes with strict per-lane isolation.
 #[inline]
 #[allow(
     clippy::cast_precision_loss,
@@ -348,19 +395,21 @@ fn eval_and_kick_4wide<E: Batch4GradEvaluator>(
     eval_counts: &mut [u64; 4],
 ) {
     let dim = ws.dim;
-    // Mask inactive lanes to `theta_cur` (guaranteed finite & in-support) so they never poison
-    // vectorized intermediates or trigger slow subnormal traps.
-    if status.iter().any(|&s| s != LaneStatus::Active) {
+    let lps = if *status == [LaneStatus::Active; 4] {
+        eval.log_density_grad_4wide(&ws.theta_prop, &mut ws.grad_prop)
+    } else {
+        // Mask non-Active lanes to `theta_cur` in `theta_eval` so `Finished` lanes retain
+        // their exact frozen `theta_prop` while inactive lanes never trigger slow traps.
+        ws.theta_eval.copy_from_slice(&ws.theta_prop);
         for w in 0..4 {
             if status[w] != LaneStatus::Active {
                 for j in 0..dim {
-                    ws.theta_prop[j][w] = ws.theta_cur[j][w];
+                    ws.theta_eval[j][w] = ws.theta_cur[j][w];
                 }
             }
         }
-    }
-
-    let lps = eval.log_density_grad_4wide(&ws.theta_prop, &mut ws.grad_prop);
+        eval.log_density_grad_4wide(&ws.theta_eval, &mut ws.grad_prop)
+    };
     for w in 0..4 {
         if status[w] == LaneStatus::Active {
             eval_counts[w] += 1;
@@ -588,20 +637,25 @@ fn eval_and_kick_4wide<E: Batch4GradEvaluator>(
     }
 }
 
-/// Integrate `m = ceil(max(n_leapfrog, 2) / 2)` palindromic `MN2` (`D-K-D-K-D`) macro-steps
-/// across 4 chains in lockstep (`dim >= 2`).
-#[allow(clippy::too_many_arguments)]
+/// Integrate per-lane `macro_steps[w] = ceil(max(l_steps[w], 2) / 2)` palindromic `MN2`
+/// (`D-K-D-K-D`) macro-steps across 4 chains in lockstep (`dim >= 2`).
+///
+/// Each lane freezes its exact proposed `(x_prop, u_prop, theta_prop, log_jac)` upon
+/// completing `macro_steps[w]` so staggered per-lane step counts preserve exact
+/// product invariance `(E_L[K_L])^{otimes 4}` and bit-for-bit lane isolation.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn integrate_isokinetic_4wide<E: Batch4GradEvaluator>(
     eval: &mut E,
     metrics: &[LowRankDiagMetric; 4],
     all_diag: bool,
     eps: [f64; 4],
-    n_leapfrog: usize,
+    l_steps: [usize; 4],
     need_end_grad: bool,
     ws: &mut MamsWorkspace4,
     eval_counts: &mut [u64; 4],
 ) -> ([LaneStatus; 4], [f64; 4], [f64; 4]) {
-    let m = mn2_macro_steps(n_leapfrog);
+    let macro_steps: [usize; 4] = core::array::from_fn(|w| mn2_macro_steps(l_steps[w]));
+    let max_macro = macro_steps.iter().copied().max().unwrap_or(0);
     let mut drift_edge = [0.0_f64; 4];
     let mut drift_mid = [0.0_f64; 4];
     let mut drift_merge = [0.0_f64; 4];
@@ -618,7 +672,7 @@ fn integrate_isokinetic_4wide<E: Batch4GradEvaluator>(
 
     init_drift_and_whiten_4wide(metrics, all_diag, drift_edge, ws, &mut status);
 
-    for step in 0..m {
+    for step in 0..max_macro {
         if !status.contains(&LaneStatus::Active) {
             break;
         }
@@ -655,32 +709,48 @@ fn integrate_isokinetic_4wide<E: Batch4GradEvaluator>(
             break;
         }
 
-        let drift = if step + 1 < m {
-            drift_merge
-        } else {
-            drift_edge
-        };
-        drift_and_whiten_4wide(metrics, all_diag, drift, ws, &mut status);
+        let mut drift_step = [0.0_f64; 4];
+        for w in 0..4 {
+            drift_step[w] = if step + 1 < macro_steps[w] {
+                drift_merge[w]
+            } else {
+                drift_edge[w]
+            };
+        }
+        drift_and_whiten_4wide(metrics, all_diag, drift_step, ws, &mut status);
+
+        for w in 0..4 {
+            if status[w] == LaneStatus::Active && step + 1 == macro_steps[w] {
+                status[w] = LaneStatus::Finished;
+            }
+        }
     }
 
     let mut lp_prop = [f64::NEG_INFINITY; 4];
-    if status.contains(&LaneStatus::Active) {
-        if status.iter().any(|&s| s != LaneStatus::Active) {
+    if status.contains(&LaneStatus::Finished) {
+        let end_lps = if status == [LaneStatus::Finished; 4] {
+            if need_end_grad {
+                eval.log_density_grad_4wide(&ws.theta_prop, &mut ws.grad_prop)
+            } else {
+                eval.log_density_4wide(&ws.theta_prop)
+            }
+        } else {
+            ws.theta_eval.copy_from_slice(&ws.theta_prop);
             for w in 0..4 {
-                if status[w] != LaneStatus::Active {
+                if status[w] != LaneStatus::Finished {
                     for j in 0..ws.dim {
-                        ws.theta_prop[j][w] = ws.theta_cur[j][w];
+                        ws.theta_eval[j][w] = ws.theta_cur[j][w];
                     }
                 }
             }
-        }
-        let end_lps = if need_end_grad {
-            eval.log_density_grad_4wide(&ws.theta_prop, &mut ws.grad_prop)
-        } else {
-            eval.log_density_4wide(&ws.theta_prop)
+            if need_end_grad {
+                eval.log_density_grad_4wide(&ws.theta_eval, &mut ws.grad_prop)
+            } else {
+                eval.log_density_4wide(&ws.theta_eval)
+            }
         };
         for w in 0..4 {
-            if status[w] == LaneStatus::Active {
+            if status[w] == LaneStatus::Finished {
                 eval_counts[w] += 1;
                 if end_lps[w] == f64::NEG_INFINITY {
                     status[w] = LaneStatus::OutsideSupport;
@@ -697,8 +767,8 @@ fn integrate_isokinetic_4wide<E: Batch4GradEvaluator>(
 }
 
 /// Execute one lockstep `W = 4` MAMS transition across 4 chains with strictly per-lane
-/// independent MH accept/reject, symmetric divergence guard (`|delta_e| <= MAX_DELTA_E`),
-/// and independent per-lane partial spherical velocity refreshes.
+/// independent step counts `l_steps`, MH accept/reject, symmetric divergence guard
+/// (`|delta_e| <= MAX_DELTA_E`), and independent per-lane partial spherical velocity refreshes.
 #[allow(clippy::too_many_arguments, clippy::cast_precision_loss)]
 fn mams_transition_4wide<E: Batch4GradEvaluator>(
     eval: &mut E,
@@ -708,12 +778,12 @@ fn mams_transition_4wide<E: Batch4GradEvaluator>(
     eps: [f64; 4],
     refresh_rate: [f64; 4],
     need_end_grad: bool,
-    l_step: usize,
+    l_steps: [usize; 4],
     step_rngs: &mut [Substream; 4],
     ws: &mut MamsWorkspace4,
     eval_counts: &mut [u64; 4],
 ) -> ([f64; 4], [bool; 4], [bool; 4]) {
-    let actual_steps = 2 * mn2_macro_steps(l_step);
+    let actual_steps: [usize; 4] = core::array::from_fn(|w| 2 * mn2_macro_steps(l_steps[w]));
 
     let (status, lp_prop, log_jac) = integrate_isokinetic_4wide(
         eval,
@@ -732,7 +802,7 @@ fn mams_transition_4wide<E: Batch4GradEvaluator>(
 
     for w in 0..4 {
         match status[w] {
-            LaneStatus::Active => {
+            LaneStatus::Finished => {
                 let log_alpha = (lp_prop[w] - lp_cur[w]) + log_jac[w];
                 let delta_e = -log_alpha;
                 // Symmetric divergence guard `|Delta H| <= MAX_DELTA_E` (`V010MamsGuard`):
@@ -753,7 +823,7 @@ fn mams_transition_4wide<E: Batch4GradEvaluator>(
                 }
             }
             LaneStatus::OutsideSupport => {}
-            LaneStatus::Divergent => {
+            LaneStatus::Active | LaneStatus::Divergent => {
                 divergent[w] = true;
             }
         }
@@ -784,9 +854,9 @@ fn mams_transition_4wide<E: Batch4GradEvaluator>(
     }
 
     // Exact per-chain persistent partial spherical velocity refresh (keep u on accept,
-    // flip u <- -u on reject).
+    // flip u <- -u on reject), using each lane's own trajectory length `eps[w] * actual_steps[w]`.
     for w in 0..4 {
-        let traj_len = eps[w] * (actual_steps as f64);
+        let traj_len = eps[w] * (actual_steps[w] as f64);
         let (cos_gamma, sin_gamma) = refresh_trig(traj_len, refresh_rate[w]);
         let signed_cos = if cos_gamma <= 0.0 {
             0.0
@@ -809,8 +879,9 @@ fn mams_transition_4wide<E: Batch4GradEvaluator>(
     (accept_probs, accepted, divergent)
 }
 
-/// Shared frozen-parameter production loop executing `n_draws` lockstep `K^{\otimes 4}`
-/// transitions with strictly per-lane independent `Philox4x32` substreams.
+/// Shared frozen-parameter production loop executing `n_draws` lockstep
+/// `(E_L[K_L])^{otimes 4}` transitions with strictly per-lane independent
+/// `Philox4x32` jitter and MH/refresh substreams.
 #[allow(
     clippy::too_many_arguments,
     clippy::cast_precision_loss,
@@ -822,7 +893,7 @@ fn run_frozen_production_4wide<E: Batch4GradEvaluator>(
     metrics: [LowRankDiagMetric; 4],
     all_diag: bool,
     eps: [f64; 4],
-    shared_n_leapfrog: usize,
+    n_leapfrog: [usize; 4],
     refresh_rate: [f64; 4],
     n_draws: usize,
     seed: u64,
@@ -832,14 +903,16 @@ fn run_frozen_production_4wide<E: Batch4GradEvaluator>(
 ) -> [MamsChainOutput; 4] {
     let dim = ws4.dim;
     let prod_key = Philox4x32::derive_phase_key(seed, PhaseDomain::Production);
-    let mut jitter_rng = Substream::from_phase_key(prod_key, chain_ids[0], u64::MAX - 7);
+    let mut jitter_rngs: [Substream; 4] =
+        core::array::from_fn(|w| Substream::from_phase_key(prod_key, chain_ids[w], u64::MAX - 7));
     let mut draws: [Vec<f64>; 4] = core::array::from_fn(|_| vec![0.0_f64; n_draws * dim]);
     let mut log_densities: [Vec<f64>; 4] = core::array::from_fn(|_| vec![0.0_f64; n_draws]);
     let mut n_accepted = [0_u64; 4];
     let mut n_divergent = [0_u64; 4];
 
     for draw_idx in 0..n_draws {
-        let l_step = jitter_even_steps(shared_n_leapfrog, &mut jitter_rng);
+        let l_steps: [usize; 4] =
+            core::array::from_fn(|w| jitter_even_steps(n_leapfrog[w], &mut jitter_rngs[w]));
         let mut step_rngs: [Substream; 4] = core::array::from_fn(|w| {
             Substream::from_phase_key(prod_key, chain_ids[w], draw_idx as u64)
         });
@@ -851,7 +924,7 @@ fn run_frozen_production_4wide<E: Batch4GradEvaluator>(
             eps,
             refresh_rate,
             false,
-            l_step,
+            l_steps,
             &mut step_rngs,
             ws4,
             eval_counts,
@@ -890,7 +963,7 @@ fn run_frozen_production_4wide<E: Batch4GradEvaluator>(
             step_size: eps[w],
             scales: m.diag_scales().to_vec(),
             eval_count: eval_counts[w],
-            n_leapfrog: shared_n_leapfrog,
+            n_leapfrog: n_leapfrog[w],
         }
     })
 }
@@ -954,6 +1027,7 @@ pub fn run_mams_lockstep4_with_mode<E: Batch4GradEvaluator>(
             });
         }
     }
+    validate_distinct_chain_ids(chain_ids)?;
     config.validate()?;
 
     let nom_n_leapfrog = config.effective_n_leapfrog(dim);
@@ -1053,7 +1127,7 @@ pub fn run_mams_lockstep4_with_mode<E: Batch4GradEvaluator>(
                         eps,
                         refresh_rate,
                         in_slow_window,
-                        nom_n_leapfrog,
+                        [nom_n_leapfrog; 4],
                         &mut step_rngs,
                         &mut ws4,
                         &mut eval_counts,
@@ -1194,7 +1268,7 @@ pub fn run_mams_lockstep4_with_mode<E: Batch4GradEvaluator>(
                         eps,
                         refresh_rate,
                         in_slow_window,
-                        nom_n_leapfrog,
+                        [nom_n_leapfrog; 4],
                         &mut step_rngs,
                         &mut ws4,
                         &mut eval_counts,
@@ -1313,7 +1387,8 @@ pub fn run_mams_lockstep4_with_mode<E: Batch4GradEvaluator>(
         }
     }
 
-    // Freeze adapted `(n_leapfrog, refresh_rate)` before production.
+    // Freeze adapted `(n_leapfrog, refresh_rate)` per lane before production (identical across
+    // all 4 lanes in `SharedSuperchain`; independent per lane in `Independent`).
     let mut adapted_ls = [nom_n_leapfrog; 4];
     for w in 0..4 {
         if config.n_leapfrog_steps > 0 {
@@ -1327,18 +1402,15 @@ pub fn run_mams_lockstep4_with_mode<E: Batch4GradEvaluator>(
             refresh_rate[w] = adapt_refresh_rate(r_eff[w], dim);
         }
     }
-    let mut sorted_ls = adapted_ls;
-    sorted_ls.sort_unstable();
-    let shared_n_leapfrog = sorted_ls[2]; // upper median (identical across lanes in SharedSuperchain)
 
-    // 3. Frozen lockstep production phase (exact K^{\otimes 4} product invariance).
+    // 3. Frozen lockstep production phase (exact (\mathbb{E}_L K_L)^{\otimes 4} product invariance).
     Ok(run_frozen_production_4wide(
         eval,
         &mut lp_cur,
         metrics,
         all_diag,
         eps,
-        shared_n_leapfrog,
+        adapted_ls,
         refresh_rate,
         config.n_draws,
         seed,
@@ -1376,6 +1448,7 @@ pub fn run_mams_lockstep4_frozen<E: Batch4GradEvaluator>(
             message: "Lockstep W=4 MAMS requires dim >= 2".to_owned(),
         });
     }
+    validate_distinct_chain_ids(chain_ids)?;
     if metric.dim() != dim {
         return Err(OracleError::DimensionMismatch {
             expected: dim,
@@ -1434,7 +1507,7 @@ pub fn run_mams_lockstep4_frozen<E: Batch4GradEvaluator>(
         metrics,
         all_diag,
         [step_size; 4],
-        shared_n_leapfrog,
+        [shared_n_leapfrog; 4],
         [refresh_rate; 4],
         n_draws,
         seed,
@@ -1980,7 +2053,7 @@ mod tests {
             [0.1; 4],
             [0.1; 4],
             false,
-            2,
+            [2; 4],
             &mut rngs,
             &mut ws,
             &mut eval_counts,
@@ -2230,6 +2303,290 @@ mod tests {
             assert!(
                 sd_rel < 0.18,
                 "hierarchical param {j}: lockstep sd={l_sd:.4} vs scalar sd={s_sd:.4} (rel={sd_rel:.3})"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines, clippy::similar_names)]
+    fn per_lane_independent_jitter_matches_independent_chain_bit_for_bit() {
+        // Verify exact (\mathbb{E}_L K_L)^{\otimes 4} product invariance:
+        // lane 0 with `n_leapfrog = 4` and `chain_id = 0` must produce BIT-FOR-BIT identical
+        // draws, log_densities, accept_rate, n_divergent, and eval_count regardless of whether
+        // lanes 1..3 have different `n_leapfrog` (`[14, 2, 10]` vs `[4, 4, 4]`), different
+        // starting points, or different `chain_ids` (`[101, 202, 303]` vs `[1, 2, 3]`).
+        let dim = 8;
+        let stds = vec![0.6, 0.9, 1.1, 0.8, 1.3, 0.7, 1.2, 1.0];
+        let means = vec![0.4, -0.5, 0.9, -0.2, 0.7, -0.8, 0.3, -0.1];
+        let metric = LowRankDiagMetric::diagonal(&stds);
+        let seed = 20_270_427;
+        let n_draws = 80;
+
+        let init0 = vec![0.15; dim];
+        let run_case = |inits: [&[f64]; 4],
+                        n_leapfrogs: [usize; 4],
+                        chain_ids: [u32; 4]|
+         -> [MamsChainOutput; 4] {
+            let mut eval = CorrelatedGaussianEval::ar1(dim, 0.6, &stds, &means);
+            let pilot_key = Philox4x32::derive_phase_key(seed, PhaseDomain::Pilot);
+            let mut ws4 = MamsWorkspace4::new(dim);
+            let mut scalar_ws = MamsWorkspace::new(dim);
+            let mut eval_counts = [0_u64; 4];
+            let mut lp_cur = [0.0_f64; 4];
+            let metrics: [LowRankDiagMetric; 4] = core::array::from_fn(|_| metric.clone());
+            for w in 0..4 {
+                let mut init_rng = Substream::from_phase_key(pilot_key, chain_ids[w], 0);
+                lp_cur[w] = initialize_state(
+                    &mut eval,
+                    inits[w],
+                    &mut init_rng,
+                    &mut scalar_ws,
+                    &mut eval_counts[w],
+                )
+                .expect("init");
+                metrics[w].apply_sqrt_mass_transpose(&scalar_ws.theta_cur, &mut scalar_ws.x_cur);
+                draw_unit_sphere(&mut scalar_ws.u_cur, &mut init_rng);
+                MamsWorkspace4::pack_lane(&mut ws4.theta_cur, w, &scalar_ws.theta_cur);
+                MamsWorkspace4::pack_lane(&mut ws4.grad_cur, w, &scalar_ws.grad_cur);
+                MamsWorkspace4::pack_lane(&mut ws4.x_cur, w, &scalar_ws.x_cur);
+                MamsWorkspace4::pack_lane(&mut ws4.u_cur, w, &scalar_ws.u_cur);
+            }
+            let all_diag = ws4.sync_diag_scales(&metrics);
+            run_frozen_production_4wide(
+                &mut eval,
+                &mut lp_cur,
+                metrics,
+                all_diag,
+                [0.3; 4],
+                n_leapfrogs,
+                [0.2; 4],
+                n_draws,
+                seed,
+                chain_ids,
+                &mut ws4,
+                &mut eval_counts,
+            )
+        };
+
+        let init_a1 = vec![-0.2; dim];
+        let init_a2 = vec![0.4; dim];
+        let init_a3 = vec![-0.3; dim];
+        let out_uniform = run_case(
+            [&init0, &init_a1, &init_a2, &init_a3],
+            [4, 4, 4, 4],
+            [0, 1, 2, 3],
+        );
+
+        let init_b1 = vec![2.5; dim];
+        let init_b2 = vec![-3.1; dim];
+        let init_b3 = vec![1.7; dim];
+        let out_staggered = run_case(
+            [&init0, &init_b1, &init_b2, &init_b3],
+            [4, 14, 2, 10],
+            [0, 101, 202, 303],
+        );
+
+        // Lane 0 MUST be bit-for-bit identical across both runs!
+        assert_eq!(out_uniform[0].n_leapfrog, out_staggered[0].n_leapfrog);
+        assert_eq!(out_uniform[0].eval_count, out_staggered[0].eval_count);
+        assert_eq!(out_uniform[0].n_divergent, out_staggered[0].n_divergent);
+        assert_eq!(
+            out_uniform[0].accept_rate.to_bits(),
+            out_staggered[0].accept_rate.to_bits()
+        );
+        for (i, (&a, &b)) in out_uniform[0]
+            .draws
+            .iter()
+            .zip(&out_staggered[0].draws)
+            .enumerate()
+        {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "lane 0 draw[{i}] differed when sibling lanes had staggered n_leapfrog: {a} vs {b}"
+            );
+        }
+        for (i, (&a, &b)) in out_uniform[0]
+            .log_densities
+            .iter()
+            .zip(&out_staggered[0].log_densities)
+            .enumerate()
+        {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "lane 0 log_density[{i}] differed when sibling lanes had staggered n_leapfrog"
+            );
+        }
+
+        // Also confirm the 4 lanes in `out_uniform` drew independent jittered step counts
+        // (not all identical eval_counts across 80 draws with n_leapfrog = 4 -> {2, 4, 6}).
+        assert!(
+            out_uniform
+                .iter()
+                .any(|c| c.eval_count != out_uniform[0].eval_count),
+            "expected independent per-lane jitter to produce distinct eval_counts across lanes: {:?}",
+            out_uniform.iter().map(|c| c.eval_count).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    #[allow(clippy::similar_names)]
+    fn time_reversal_and_log_jac_antisymmetry_mixed_fast_and_exact_kicks() {
+        let dim = 6;
+        let stds = vec![0.7, 1.1, 0.9, 1.3, 0.8, 1.2];
+        let means = vec![0.3, -0.4, 0.6, -0.2, 0.5, -0.1];
+        let mut eval = CorrelatedGaussianEval::ar1(dim, 0.55, &stds, &means);
+        let metrics: [LowRankDiagMetric; 4] =
+            core::array::from_fn(|_| LowRankDiagMetric::diagonal(&stds));
+        let mut ws = MamsWorkspace4::new(dim);
+        let all_diag = ws.sync_diag_scales(&metrics);
+
+        // Staggered per-lane step counts AND mixed small-delta fast kicks (lanes 0, 2) with
+        // large-delta exact hyperbolic kicks (lanes 1, 3, where `delta > 1.0`).
+        let l_steps = [2_usize, 4, 6, 8];
+        let eps = [0.15_f64, 1.8, 0.20, 2.2];
+
+        let key = Philox4x32::derive_phase_key(20_270_555, PhaseDomain::Pilot);
+        let mut x0 = vec![[0.0_f64; 4]; dim];
+        let mut u0 = vec![[0.0_f64; 4]; dim];
+        for (w, metric_w) in metrics.iter().enumerate() {
+            let mut rng = Substream::from_phase_key(key, u32::try_from(w).expect("lane"), 0);
+            let mut xw = vec![0.0_f64; dim];
+            rng.fill_normal_f64(&mut xw);
+            for v in &mut xw {
+                *v *= 1.5;
+            }
+            let mut uw = vec![0.0_f64; dim];
+            draw_unit_sphere(&mut uw, &mut rng);
+            let mut thw = vec![0.0_f64; dim];
+            metric_w.apply_whiten_forward(&xw, &mut thw);
+            MamsWorkspace4::pack_lane(&mut x0, w, &xw);
+            MamsWorkspace4::pack_lane(&mut u0, w, &uw);
+            MamsWorkspace4::pack_lane(&mut ws.x_cur, w, &xw);
+            MamsWorkspace4::pack_lane(&mut ws.u_cur, w, &uw);
+            MamsWorkspace4::pack_lane(&mut ws.theta_cur, w, &thw);
+        }
+
+        // Forward integration: `(x0, u0) -> (x1, u1, log_jac_fwd)`.
+        let mut eval_counts = [0_u64; 4];
+        let (st_fwd, _lp_fwd, lj_fwd) = integrate_isokinetic_4wide(
+            &mut eval,
+            &metrics,
+            all_diag,
+            eps,
+            l_steps,
+            false,
+            &mut ws,
+            &mut eval_counts,
+        );
+        assert_eq!(st_fwd, [LaneStatus::Finished; 4]);
+        for w in 0..4 {
+            assert_eq!(
+                eval_counts[w],
+                (l_steps[w] + 1) as u64,
+                "lane {w} eval_count mismatch"
+            );
+        }
+
+        // Reverse integration from `(x1, -u1)` back to `(x_back, u_back, log_jac_bwd)`.
+        ws.x_cur.copy_from_slice(&ws.x_prop);
+        ws.theta_cur.copy_from_slice(&ws.theta_prop);
+        for j in 0..dim {
+            for w in 0..4 {
+                ws.u_cur[j][w] = -ws.u_prop[j][w];
+            }
+        }
+        let mut eval_counts_bwd = [0_u64; 4];
+        let (st_bwd, _lp_bwd, lj_bwd) = integrate_isokinetic_4wide(
+            &mut eval,
+            &metrics,
+            all_diag,
+            eps,
+            l_steps,
+            false,
+            &mut ws,
+            &mut eval_counts_bwd,
+        );
+        assert_eq!(st_bwd, [LaneStatus::Finished; 4]);
+
+        for w in 0..4 {
+            let mut max_x_err = 0.0_f64;
+            let mut max_u_err = 0.0_f64;
+            for j in 0..dim {
+                max_x_err = max_x_err.max((ws.x_prop[j][w] - x0[j][w]).abs());
+                max_u_err = max_u_err.max((-ws.u_prop[j][w] - u0[j][w]).abs());
+            }
+            let lj_sum = (lj_fwd[w] + lj_bwd[w]).abs();
+            let lj_tol = 1e-11 * lj_fwd[w].abs().max(1.0);
+            assert!(
+                max_x_err < 1e-11,
+                "lane {w} (L={}, eps={}) position time-reversal error={max_x_err:.3e}",
+                l_steps[w],
+                eps[w]
+            );
+            assert!(
+                max_u_err < 1e-11,
+                "lane {w} (L={}, eps={}) velocity time-reversal error={max_u_err:.3e}",
+                l_steps[w],
+                eps[w]
+            );
+            assert!(
+                lj_sum < lj_tol,
+                "lane {w} (L={}, eps={}) log_jac antisymmetry error={lj_sum:.3e} >= {lj_tol:.3e} (fwd={}, bwd={})",
+                l_steps[w],
+                eps[w],
+                lj_fwd[w],
+                lj_bwd[w]
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_chain_ids_rejected_at_all_public_entry_points() {
+        let dim = 4;
+        let stds = vec![1.0; dim];
+        let means = vec![0.0; dim];
+        let mut eval = CorrelatedGaussianEval::ar1(dim, 0.3, &stds, &means);
+        let metric = LowRankDiagMetric::diagonal(&stds);
+        let init = vec![0.0; dim];
+        let refs: [&[f64]; 4] = [&init, &init, &init, &init];
+        let config = MamsConfig {
+            n_warmup: 4,
+            n_draws: 4,
+            ..MamsConfig::default()
+        };
+
+        for dup_ids in [[0, 1, 1, 3], [7, 7, 7, 7], [5, 2, 3, 5]] {
+            assert!(
+                matches!(
+                    run_mams_lockstep4(&mut eval, refs, &config, 42, dup_ids),
+                    Err(OracleError::DomainError { .. })
+                ),
+                "run_mams_lockstep4 must reject duplicate chain_ids={dup_ids:?}"
+            );
+            assert!(
+                matches!(
+                    run_mams_lockstep4_with_mode(
+                        &mut eval,
+                        refs,
+                        &config,
+                        42,
+                        dup_ids,
+                        LockstepWarmupMode::SharedSuperchain
+                    ),
+                    Err(OracleError::DomainError { .. })
+                ),
+                "run_mams_lockstep4_with_mode must reject duplicate chain_ids={dup_ids:?}"
+            );
+            assert!(
+                matches!(
+                    run_mams_lockstep4_frozen(
+                        &mut eval, refs, &metric, 0.2, 4, 0.2, 4, 42, dup_ids
+                    ),
+                    Err(OracleError::DomainError { .. })
+                ),
+                "run_mams_lockstep4_frozen must reject duplicate chain_ids={dup_ids:?}"
             );
         }
     }

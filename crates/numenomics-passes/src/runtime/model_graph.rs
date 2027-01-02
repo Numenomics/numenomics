@@ -10265,6 +10265,10 @@ model nonlinear_scan_4wide[seq T](y: real[T]) {
         let nl_post = crate::ReducedPosterior::bind(nl_plan, &nl_bound).expect("bind nl");
         let nl_mg = nl_post.build_model_graph(&nl_bound, "num").expect("mg nl");
         let nl_cd = nl_mg.compile_density().expect("compile_density nl");
+        assert!(
+            nl_cd.supports_native_4wide(),
+            "scan_all L2 model should execute on the native 4-wide path"
+        );
 
         let dim = nl_cd.dim();
         let mut theta4 = vec![[0.0_f64; 4]; dim];
