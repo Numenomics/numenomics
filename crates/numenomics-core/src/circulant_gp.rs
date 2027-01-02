@@ -963,28 +963,39 @@ impl StationaryKernel {
     #[must_use]
     pub fn eval(self, r: f64, alpha: f64, rho: f64) -> f64 {
         let a2 = alpha * alpha;
-        match self {
+        let phi = match self {
             Self::Rbf => {
                 let u = r / rho;
-                a2 * (-0.5 * u * u).exp()
+                (-0.5 * u * u).exp()
             }
             Self::Matern32 => {
                 const SQRT_3: f64 = 1.732_050_807_568_877_2;
                 let s = SQRT_3 * r / rho;
-                a2 * (1.0 + s) * (-s).exp()
+                let exp_neg_s = (-s).exp();
+                if exp_neg_s == 0.0 {
+                    0.0
+                } else {
+                    (1.0 + s) * exp_neg_s
+                }
             }
             Self::Matern52 => {
                 const SQRT_5: f64 = 2.236_067_977_499_79;
                 let s = SQRT_5 * r / rho;
-                a2 * (1.0 + s + (s * s) / 3.0) * (-s).exp()
+                let exp_neg_s = (-s).exp();
+                if exp_neg_s == 0.0 {
+                    0.0
+                } else {
+                    (1.0 + s + (s * s) / 3.0) * exp_neg_s
+                }
             }
-            Self::OrnsteinUhlenbeck => a2 * (-r / rho).exp(),
+            Self::OrnsteinUhlenbeck => (-r / rho).exp(),
             Self::Periodic { period } => {
                 let s = (PI * r / period).sin();
                 let arg = 2.0 * (s * s) / (rho * rho);
-                a2 * (-arg).exp()
+                (-arg).exp()
             }
-        }
+        };
+        if phi == 0.0 { 0.0 } else { a2 * phi }
     }
 
     /// Evaluate `(k(r), dk/d(alpha), dk/d(rho))` at Euclidean lag `r >= 0`.
@@ -998,41 +1009,73 @@ impl StationaryKernel {
                 let u = r / rho;
                 let u2 = u * u;
                 let phi = (-0.5 * u2).exp();
-                (phi, (u2 / rho) * phi)
+                if phi == 0.0 {
+                    (0.0, 0.0)
+                } else {
+                    (phi, (u2 * phi) / rho)
+                }
             }
             Self::Matern32 => {
                 const SQRT_3: f64 = 1.732_050_807_568_877_2;
                 let s = SQRT_3 * r / rho;
                 let exp_neg_s = (-s).exp();
-                let phi = (1.0 + s) * exp_neg_s;
-                let d_phi = ((s * s) / rho) * exp_neg_s;
-                (phi, d_phi)
+                if exp_neg_s == 0.0 {
+                    (0.0, 0.0)
+                } else {
+                    let phi = (1.0 + s) * exp_neg_s;
+                    let d_phi = if phi == 0.0 {
+                        0.0
+                    } else {
+                        ((s * s) * exp_neg_s) / rho
+                    };
+                    (phi, d_phi)
+                }
             }
             Self::Matern52 => {
                 const SQRT_5: f64 = 2.236_067_977_499_79;
                 let s = SQRT_5 * r / rho;
                 let exp_neg_s = (-s).exp();
-                let s2 = s * s;
-                let phi = (1.0 + s + s2 / 3.0) * exp_neg_s;
-                let d_phi = (s2 * (1.0 + s) / (3.0 * rho)) * exp_neg_s;
-                (phi, d_phi)
+                if exp_neg_s == 0.0 {
+                    (0.0, 0.0)
+                } else {
+                    let s2 = s * s;
+                    let phi = (1.0 + s + s2 / 3.0) * exp_neg_s;
+                    let d_phi = if phi == 0.0 {
+                        0.0
+                    } else {
+                        ((s2 * (1.0 + s) / 3.0) * exp_neg_s) / rho
+                    };
+                    (phi, d_phi)
+                }
             }
             Self::OrnsteinUhlenbeck => {
                 let u = r / rho;
                 let phi = (-u).exp();
-                (phi, (u / rho) * phi)
+                if phi == 0.0 {
+                    (0.0, 0.0)
+                } else {
+                    (phi, (u * phi) / rho)
+                }
             }
             Self::Periodic { period } => {
                 let s = (PI * r / period).sin();
                 let arg = 2.0 * (s * s) / (rho * rho);
                 let phi = (-arg).exp();
-                (phi, (2.0 * arg / rho) * phi)
+                if phi == 0.0 {
+                    (0.0, 0.0)
+                } else {
+                    (phi, (2.0 * arg * phi) / rho)
+                }
             }
         };
         KernelEval {
-            value: a2 * phi,
-            d_alpha: two_a * phi,
-            d_rho: a2 * d_phi_d_rho,
+            value: if phi == 0.0 { 0.0 } else { a2 * phi },
+            d_alpha: if phi == 0.0 { 0.0 } else { two_a * phi },
+            d_rho: if d_phi_d_rho == 0.0 {
+                0.0
+            } else {
+                a2 * d_phi_d_rho
+            },
         }
     }
 }
@@ -5137,5 +5180,68 @@ mod tests {
         }
         emb.update_hyperparams(alpha, rho, nugget, &mut scratch)
             .expect("restore");
+    }
+
+    #[test]
+    fn stationary_kernel_eval_and_derivs_zero_underflow_never_produces_nan() {
+        // P1-4 regression: all 5 StationaryKernel arms must short-circuit zero exponential
+        // underflow (`phi == 0.0` / `exp(-s) == 0.0`) so `(+inf) * 0.0 = NaN` cannot occur in
+        // `value`, `d_alpha`, or `d_rho` at large `r / rho` or tiny `rho`.
+        let kernels = [
+            StationaryKernel::Rbf,
+            StationaryKernel::Matern32,
+            StationaryKernel::Matern52,
+            StationaryKernel::OrnsteinUhlenbeck,
+            StationaryKernel::Periodic { period: 2.0 },
+        ];
+        // Include lags that are non-multiples of `period = 2.0` so `sin(pi * r / period) != 0`,
+        // plus extreme `r / rho` ratios that overflow `u^2`, `s^2`, `u / rho`, and `1 / rho^2`.
+        let extreme_cases = [
+            (0.5_f64, 1.5_f64, 1e-200_f64),
+            (1e10_f64, 1.5_f64, 1e-160_f64),
+            (1e200_f64, 1.5_f64, 1e-200_f64),
+            (1e160_f64, 1.5_f64, 1.0_f64),
+            (0.5_f64, 1e200_f64, 1e-200_f64),
+        ];
+        for kernel in kernels {
+            for &(r, alpha, rho) in &extreme_cases {
+                let v = kernel.eval(r, alpha, rho);
+                let ke = kernel.eval_with_derivs(r, alpha, rho);
+                assert!(
+                    !v.is_nan(),
+                    "{kernel:?} eval({r:e}, {alpha:e}, {rho:e}) returned NaN"
+                );
+                assert!(
+                    !ke.value.is_nan() && !ke.d_alpha.is_nan() && !ke.d_rho.is_nan(),
+                    "{kernel:?} eval_with_derivs({r:e}, {alpha:e}, {rho:e}) returned NaN: {ke:?}"
+                );
+                // When `r = 0.5, rho = 1e-200` (all 5 kernels underflow exp to 0.0), exact 0.0.
+                if (r - 0.5).abs() < 1e-12 && rho <= 1e-200 {
+                    assert_eq!(v, 0.0, "{kernel:?} expected exact 0.0 value");
+                    assert_eq!(ke.value, 0.0, "{kernel:?} expected exact 0.0 ke.value");
+                    assert_eq!(ke.d_alpha, 0.0, "{kernel:?} expected exact 0.0 ke.d_alpha");
+                    assert_eq!(ke.d_rho, 0.0, "{kernel:?} expected exact 0.0 ke.d_rho");
+                }
+            }
+            // Normal finite regime must still agree with central finite differences.
+            let (r, alpha, rho) = (0.7_f64, 1.3_f64, 0.8_f64);
+            let ke = kernel.eval_with_derivs(r, alpha, rho);
+            assert!((ke.value - kernel.eval(r, alpha, rho)).abs() < 1e-15);
+            let eps = 1e-6;
+            let fd_alpha =
+                (kernel.eval(r, alpha + eps, rho) - kernel.eval(r, alpha - eps, rho)) / (2.0 * eps);
+            let fd_rho =
+                (kernel.eval(r, alpha, rho + eps) - kernel.eval(r, alpha, rho - eps)) / (2.0 * eps);
+            assert!(
+                (ke.d_alpha - fd_alpha).abs() < 1e-7,
+                "{kernel:?} d_alpha mismatch: {} vs {fd_alpha}",
+                ke.d_alpha
+            );
+            assert!(
+                (ke.d_rho - fd_rho).abs() < 1e-7,
+                "{kernel:?} d_rho mismatch: {} vs {fd_rho}",
+                ke.d_rho
+            );
+        }
     }
 }
