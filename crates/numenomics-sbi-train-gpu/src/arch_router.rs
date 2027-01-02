@@ -53,6 +53,9 @@ pub enum GpuSbiEncoderPlan {
     /// Ridge-Cholesky residual transport.
     IsotropicRmsAndStage0 {
         use_stage0_ridge: bool,
+        /// Fixed-point fallback threshold stored in hundredths of the max-to-median std ratio
+        /// (e.g. `10_000` represents a `100.0x` ratio; divide by `100.0` before passing to
+        /// [`crate::batched_ensemble::IsotropicRmsScaler::fit_train_only`]).
         outlier_ratio_threshold_x100: u32,
     },
     /// 2-layer Pre-RMSNorm Full-SAB `SetTransformerEncoder` (`QK-RMSNorm`, SwiGLU 4x, gated
@@ -356,6 +359,41 @@ mod tests {
     }
 
     #[test]
+    fn dimension_budget_and_vram_boundaries_route_deterministically() {
+        // D = 1 and D = 6 stay on BatchedRqsSpline; D = 7 switches to BatchedDualCoupling
+        for d in [1_usize, 6] {
+            let p = select_gpu_sbi_architecture(GpuSbiRoutingRequest::new(
+                d,
+                2_000,
+                GpuSbiObsModality::Dense,
+            ));
+            assert_eq!(p.batch_size, 32);
+            assert!(matches!(p.flow, GpuSbiFlowPlan::BatchedRqsSpline { .. }));
+        }
+        let p7 = select_gpu_sbi_architecture(GpuSbiRoutingRequest::new(
+            7,
+            2_001,
+            GpuSbiObsModality::Dense,
+        ));
+        assert_eq!(p7.batch_size, 64);
+        assert!(matches!(
+            p7.flow,
+            GpuSbiFlowPlan::BatchedDualCoupling {
+                low_rank_dim: 2,
+                ..
+            }
+        ));
+
+        // VRAM thresholds: 256 & 1023 -> 2 members, 1024 -> 4 members
+        for (vram, expected_m) in [(256_usize, 2_usize), (1023, 2), (1024, 4)] {
+            let mut req = GpuSbiRoutingRequest::new(8, 5_000, GpuSbiObsModality::Dense);
+            req.max_vram_mib = vram;
+            let p = select_gpu_sbi_architecture(req);
+            assert_eq!(p.ensemble_members, expected_m);
+        }
+    }
+
+    #[test]
     #[should_panic(expected = "theta_dim must be >= 1")]
     fn rejects_zero_theta_dim() {
         let _ = select_gpu_sbi_architecture(GpuSbiRoutingRequest::new(
@@ -363,5 +401,20 @@ mod tests {
             1000,
             GpuSbiObsModality::Dense,
         ));
+    }
+
+    #[test]
+    #[should_panic(expected = "n_sim must be >= 1")]
+    fn rejects_zero_n_sim() {
+        let _ =
+            select_gpu_sbi_architecture(GpuSbiRoutingRequest::new(4, 0, GpuSbiObsModality::Dense));
+    }
+
+    #[test]
+    #[should_panic(expected = "max_vram_mib must be >= 256")]
+    fn rejects_sub_256_vram_budget() {
+        let mut req = GpuSbiRoutingRequest::new(4, 1000, GpuSbiObsModality::Dense);
+        req.max_vram_mib = 255;
+        let _ = select_gpu_sbi_architecture(req);
     }
 }
