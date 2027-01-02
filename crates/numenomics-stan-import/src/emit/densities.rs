@@ -29,6 +29,7 @@ impl Emitter {
         let is_density = |e: &StanExpr| {
             matches!(e, StanExpr::Ident(n) if matches!(self.scope.names.get(n), Some(Name::Accumulator)))
                 || split_weight(e).is_some()
+                || parse_trunc_normalizer(e).is_some()
         };
         if !terms.iter().any(|(_, term)| is_density(term)) {
             // Splitting would change how a vector sum broadcasts its scalars.
@@ -36,155 +37,221 @@ impl Emitter {
             return Ok(self.potential(value, line)?.into_iter().collect());
         }
 
-        // Recognize `brms` truncated positive-support prior normalizers:
-        // `d_lpdf(x | [nu,] loc, s) - k * d_lccdf(0 | [nu,] loc, s)` for `student_t`, `normal`, `cauchy`.
+        // Recognize bounded/truncated prior normalizers:
+        // `- k * d_lccdf(lb | ...)`, `- k * d_lcdf(ub | ...)`, and
+        // `- k * log_diff_exp(d_lcdf(ub | ...), d_lcdf(lb | ...))` (or `d_lccdf` form).
         let mut consumed = vec![false; terms.len()];
-        let mut trunc_zero_for = vec![false; terms.len()];
+        let mut trunc_for: Vec<Option<(Option<Expr>, Option<Expr>)>> = vec![None; terms.len()];
         let mut extra_potentials: Vec<Leaf> = Vec::new();
 
-        for (lccdf_idx, (neg, term)) in terms.iter().enumerate() {
-            if !*neg {
-                continue;
-            }
-            let Some((k_weights, lccdf_name, lccdf_val, lccdf_args_stan)) = split_weight(term)
-            else {
+        for (norm_idx, (neg, term)) in terms.iter().enumerate() {
+            let Some(norm) = parse_trunc_normalizer(term) else {
                 continue;
             };
-            let Some((dist, "lccdf")) = density_name(lccdf_name) else {
-                continue;
-            };
-            if self.scope.is_user_defined_density(lccdf_name) {
-                continue;
-            }
-            if !matches!(dist, "student_t" | "normal" | "cauchy") {
+            // Positive single `*_lcdf`/`*_lccdf` terms are handled by `density_term`
+            // (censoring when parameter-dependent, constant-drop when parameter-free).
+            if !*neg && !norm.is_log_diff_exp {
                 continue;
             }
-            let Ok(val_expr) = self.scope.expr(lccdf_val, line) else {
-                continue;
-            };
-            if !val_expr.is_literal(0.0) {
-                continue;
-            }
-            let Ok(lccdf_args) = self.scope.exprs(lccdf_args_stan, line) else {
-                continue;
-            };
-            let (nu_opt, loc, scale) = match (dist, lccdf_args.as_slice()) {
-                ("normal" | "cauchy", [loc, scale]) => (None, loc, scale),
-                ("student_t", [nu, loc, scale]) => (Some(nu), loc, scale),
-                _ => continue,
-            };
-            // Restrict strictly to scalar hyperparameters so vectorized `d_lccdf(0 | vec, ...)`
-            // (which sums over the vector and is then multiplied by `k`) is never mis-rewritten.
-            if !loc.ty.is_scalar()
-                || !scale.ty.is_scalar()
-                || nu_opt.is_some_and(|nu| !nu.ty.is_scalar())
-            {
+            if norm.call_names.iter().any(|n| {
+                self.scope.is_user_defined_density(n)
+                    || self.scope.check_not_user_defined(n, line).is_err()
+            }) {
                 continue;
             }
-            if !scale.is_valid_scale(self.scope.need)
-                || nu_opt.is_some_and(|nu| !nu.is_valid_scale(self.scope.need))
-            {
-                continue;
-            }
-            let Ok(k_opt) = self.weight(&k_weights, line) else {
+            let Ok(k_opt) = self.weight(&norm.weights, line) else {
                 continue;
             };
             let k_expr = k_opt.unwrap_or_else(|| Expr::int(1));
+            let Ok(norm_args_raw) = self.scope.exprs(norm.args1, line) else {
+                continue;
+            };
+            if let Some(args2_stan) = norm.args2 {
+                let Ok(second_args_raw) = self.scope.exprs(args2_stan, line) else {
+                    continue;
+                };
+                if norm_args_raw != second_args_raw {
+                    continue;
+                }
+            }
+            let (lo_opt, hi_opt) = match norm.bounds {
+                RawTruncBounds::Lower(lb) => {
+                    let Ok(lo) = self.scope.expr(lb, line) else {
+                        continue;
+                    };
+                    (Some(lo), None)
+                }
+                RawTruncBounds::Upper(ub) => {
+                    let Ok(hi) = self.scope.expr(ub, line) else {
+                        continue;
+                    };
+                    (None, Some(hi))
+                }
+                RawTruncBounds::Interval(lb, ub) => {
+                    let (Ok(lo), Ok(hi)) = (self.scope.expr(lb, line), self.scope.expr(ub, line))
+                    else {
+                        continue;
+                    };
+                    (Some(lo), Some(hi))
+                }
+            };
+            let all_scalar = lo_opt.as_ref().is_none_or(|e| e.ty.is_scalar())
+                && hi_opt.as_ref().is_none_or(|e| e.ty.is_scalar())
+                && norm_args_raw.iter().all(|a| a.ty.is_scalar());
+            let any_param = k_expr.depends_on_param()
+                || lo_opt.as_ref().is_some_and(Expr::depends_on_param)
+                || hi_opt.as_ref().is_some_and(Expr::depends_on_param)
+                || norm_args_raw.iter().any(Expr::depends_on_param);
 
-            // Search for a matching positive-support `d_lpdf`/`d_lupdf(x | ...)` in the same sum.
-            let mut matched_pair: Option<(usize, Param, Expr)> = None;
-            for (p_idx, (p_neg, p_term)) in terms.iter().enumerate() {
-                if *p_neg || consumed[p_idx] || p_idx == lccdf_idx {
-                    continue;
-                }
-                let Some((p_weights, p_name, p_val, p_args_stan)) = split_weight(p_term) else {
-                    continue;
+            let (canon_dist, canon_args) = canonicalize_norm_dist(norm.dist, norm_args_raw.clone());
+
+            // Case A: Zero-centered symmetric lower-0 normalizer (`student_t`, `normal`, `cauchy`).
+            // `d_lccdf(0 | [nu,] 0, s) == -ln(2)` identically for all valid `nu, s > 0`
+            // (even when `nu` or `s` is a parameter).
+            if *neg
+                && all_scalar
+                && matches!(canon_dist, "student_t" | "normal" | "cauchy")
+                && hi_opt.is_none()
+                && lo_opt.as_ref().is_some_and(|lo| lo.is_literal(0.0))
+            {
+                let (nu_opt, loc, scale) = match (canon_dist, canon_args.as_slice()) {
+                    ("normal" | "cauchy", [loc, scale]) => (None, loc, scale),
+                    ("student_t", [nu, loc, scale]) => (Some(nu), loc, scale),
+                    _ => (None, &k_expr, &k_expr),
                 };
-                if !p_weights.is_empty() {
-                    continue;
-                }
-                let Some((p_dist, p_suf)) = density_name(p_name) else {
-                    continue;
-                };
-                if self.scope.is_user_defined_density(p_name) {
-                    continue;
-                }
-                if p_dist != dist || !matches!(p_suf, "lpdf" | "lupdf") {
-                    continue;
-                }
-                let Ok(p_target) = self.scope.expr(p_val, line) else {
-                    continue;
-                };
-                let Some(param) = self.target_param(&p_target) else {
-                    continue;
-                };
-                if !matches!(param.support, Support::Positive) {
-                    continue;
-                }
-                let Ok(p_args) = self.scope.exprs(p_args_stan, line) else {
-                    continue;
-                };
-                if p_args == lccdf_args {
-                    matched_pair = Some((p_idx, param, p_target));
-                    break;
+                let valid_zero_sym = loc.is_literal(0.0)
+                    && matches!(canon_args.len(), 2 | 3)
+                    && scale.is_valid_scale(self.scope.need)
+                    && nu_opt.is_none_or(|nu| nu.is_valid_scale(self.scope.need));
+                if valid_zero_sym {
+                    let paired = self.find_paired_prior_for_trunc(
+                        &terms,
+                        &consumed,
+                        &trunc_for,
+                        norm_idx,
+                        canon_dist,
+                        &canon_args,
+                        lo_opt.as_ref(),
+                        hi_opt.as_ref(),
+                        line,
+                    );
+                    if let Some((_p_idx, param, p_target)) = paired
+                        && matches!(param.support, Support::Positive)
+                    {
+                        let target_dims = p_target.ty.dims();
+                        let k_matches_count =
+                            k_matches_elem_count(&k_expr, &target_dims, &self.scope.dims);
+                        // `fold_half` folds `d_lpdf(x | [nu,] 0, s)` into `half_d`, adding `+ N_x * ln(2)`.
+                        // Emit exact `(k - N_x) * ln(2)` only when `k` does not statically equal `N_x`.
+                        consumed[norm_idx] = true;
+                        if !k_matches_count {
+                            let count_expr = elem_count_expr(&target_dims).map_err(at)?;
+                            let diff = Expr::bin(BinOp::Sub, k_expr, count_expr).map_err(at)?;
+                            let offset =
+                                Expr::bin(BinOp::Mul, diff, Expr::real(std::f64::consts::LN_2))
+                                    .map_err(at)?;
+                            extra_potentials.push(self.constant_potential(offset, line)?);
+                        }
+                        continue;
+                    } else if !k_expr.depends_on_param() {
+                        // Standalone or paired with an indexed element (not folded by `fold_half`):
+                        // `-k * d_lccdf(0 | [nu,] 0, s) == +k * ln(2)` identically.
+                        consumed[norm_idx] = true;
+                        let offset =
+                            Expr::bin(BinOp::Mul, k_expr, Expr::real(std::f64::consts::LN_2))
+                                .map_err(at)?;
+                        extra_potentials.push(self.constant_potential(offset, line)?);
+                        continue;
+                    }
                 }
             }
 
-            if let Some((p_idx, _param, p_target)) = matched_pair {
-                let target_dims = p_target.ty.dims();
-                let k_matches_count = k_matches_elem_count(&k_expr, &target_dims, &self.scope.dims);
-                if loc.is_literal(0.0) {
-                    // `d_lccdf(0 | [nu,] 0, s) == -ln(2)` identically for all valid `nu, s > 0`.
-                    // `fold_half` folds `d_lpdf(x | [nu,] 0, s)` into `half_d`, adding `+ N_x * ln(2)`.
-                    // Emit exact `(k - N_x) * ln(2)` only when `k` does not statically equal `N_x`.
-                    consumed[lccdf_idx] = true;
-                    if !k_matches_count {
-                        let count_expr = elem_count_expr(&target_dims).map_err(at)?;
-                        let diff = Expr::bin(BinOp::Sub, k_expr, count_expr).map_err(at)?;
-                        let offset =
-                            Expr::bin(BinOp::Mul, diff, Expr::real(std::f64::consts::LN_2))
-                                .map_err(at)?;
-                        extra_potentials.push(self.constant_potential(offset, line)?);
-                    }
-                } else if matches!(dist, "normal" | "cauchy") && k_matches_count {
-                    // Exact `| trunc(0, _)` handles both constant and parameter-dependent `loc, s`.
-                    consumed[lccdf_idx] = true;
-                    trunc_zero_for[p_idx] = true;
-                } else {
-                    // Non-zero location with constant hyperparameters: compute exact `-k * lccdf(0 | ...)`.
-                    let lccdf_const = match dist {
-                        "normal" => eval_const_real(loc)
-                            .zip(eval_const_real(scale))
-                            .filter(|&(_, s)| s > 0.0)
-                            .map(|(m, s)| numenomics_core::special::normal_lccdf(-m / s)),
-                        "cauchy" => eval_const_real(loc)
-                            .zip(eval_const_real(scale))
-                            .filter(|&(_, s)| s > 0.0)
-                            .map(|(m, s)| (s.atan2(-m) / std::f64::consts::PI).ln()),
-                        "student_t" => nu_opt
-                            .and_then(eval_const_real)
-                            .zip(eval_const_real(loc))
-                            .zip(eval_const_real(scale))
-                            .filter(|&((nu, _), s)| nu > 0.0 && s > 0.0)
-                            .map(|((nu, m), s)| {
-                                numenomics_core::special::student_t_lccdf(0.0, nu, m, s)
-                            }),
-                        _ => None,
-                    };
-                    if let Some(lccdf_val) = lccdf_const.filter(|v| v.is_finite()) {
-                        consumed[lccdf_idx] = true;
-                        let offset =
-                            Expr::bin(BinOp::Mul, k_expr, Expr::real(-lccdf_val)).map_err(at)?;
-                        extra_potentials.push(self.constant_potential(offset, line)?);
-                    }
+            // Case B: Paired prior `d_lpdf(x | ...)` on a whole/plated parameter whose declared
+            // bounds cover `(lo, hi)` and whose `.num` family supports exact `| trunc(lo, hi)`.
+            // Handles both constant and parameter-dependent hyperparameters when `k == N_x`.
+            if *neg
+                && all_scalar
+                && let Some(family) = dists::family(canon_dist)
+                && dists::has_cdf(family)
+            {
+                let bounds_nonneg_ok = !dists::has_nonnegative_cdf(family)
+                    || lo_opt.iter().chain(hi_opt.iter()).all(|b| {
+                        b.is_valid_nonnegative(Need::EveryDraw)
+                            && eval_const_real(b).is_none_or(|v| v >= 0.0)
+                    });
+                let bounds_order_ok = lo_opt
+                    .as_ref()
+                    .and_then(eval_const_real)
+                    .zip(hi_opt.as_ref().and_then(eval_const_real))
+                    .is_none_or(|(l, h)| h > l);
+                if bounds_nonneg_ok
+                    && bounds_order_ok
+                    && let Some((p_idx, _param, p_target)) = self.find_paired_prior_for_trunc(
+                        &terms,
+                        &consumed,
+                        &trunc_for,
+                        norm_idx,
+                        canon_dist,
+                        &canon_args,
+                        lo_opt.as_ref(),
+                        hi_opt.as_ref(),
+                        line,
+                    )
+                    && k_matches_elem_count(&k_expr, &p_target.ty.dims(), &self.scope.dims)
+                {
+                    consumed[norm_idx] = true;
+                    trunc_for[p_idx] = Some((lo_opt, hi_opt));
+                    continue;
                 }
-            } else if loc.is_literal(0.0) && !k_expr.depends_on_param() {
-                // Standalone `- k * d_lccdf(0 | [nu,] 0, s)` with zero location equals constant `+k * ln(2)`
-                // independent of `nu` and `s` (even if `nu` or `s` is a parameter).
-                consumed[lccdf_idx] = true;
-                self.warnings.push(format!(
-                    "Line {line}: `{lccdf_name}(0 | ...)` with zero location is constant `-ln(2)` and does not depend on parameters."
-                ));
+            }
+
+            // Case C: Strictly parameter-free normalizer (zero dependency on any parameter or
+            // transformed parameter). NEVER enter this branch when `any_param` is true!
+            if any_param {
+                continue;
+            }
+            if all_scalar {
+                match eval_const_trunc_norm(
+                    norm.dist,
+                    lo_opt.as_ref(),
+                    hi_opt.as_ref(),
+                    &norm_args_raw,
+                ) {
+                    ConstNormEval::Exact(val) => {
+                        consumed[norm_idx] = true;
+                        if val != 0.0 {
+                            let signed_val = if *neg { -val } else { val };
+                            let offset = Expr::bin(BinOp::Mul, k_expr, Expr::real(signed_val))
+                                .map_err(at)?;
+                            extra_potentials.push(self.constant_potential(offset, line)?);
+                        }
+                        continue;
+                    }
+                    ConstNormEval::DomainInvalid(reason) => {
+                        return refuse(
+                            format!("invalid constant normalizer {}", norm.label),
+                            reason,
+                        )
+                        .map_err(at);
+                    }
+                    ConstNormEval::NotConstant => {}
+                }
+            }
+            // Data-dependent (still strictly parameter-free!) normalizer for a known Stan
+            // distribution family: adds only a parameter-independent constant.
+            if is_known_cdf_dist(norm.dist) {
+                consumed[norm_idx] = true;
+                let sym_zero_uniform = norm.dist == "uniform"
+                    && matches!(
+                        (&lo_opt, &hi_opt, norm_args_raw.as_slice()),
+                        (Some(lo), Some(hi), [a, b]) if lo == a && hi == b
+                    );
+                if !sym_zero_uniform {
+                    self.warnings.push(format!(
+                        "Line {line}: `{}` does not depend on parameters; the constant is dropped from `target`.",
+                        norm.label
+                    ));
+                }
             }
         }
 
@@ -202,7 +269,7 @@ impl Emitter {
                 leaves.extend(self.density_term(
                     negative,
                     weight,
-                    trunc_zero_for[idx],
+                    trunc_for[idx].take(),
                     name,
                     value,
                     args,
@@ -225,6 +292,107 @@ impl Emitter {
         }
         leaves.extend(extra_potentials);
         Ok(leaves)
+    }
+
+    /// Finds a matching unweighted prior `d_lpdf`/`d_lupdf(x | ...)` in `terms` that will lower
+    /// declaratively via `self.latent()` and whose parameter's declared support covers `(lo, hi)`.
+    #[allow(clippy::too_many_arguments)]
+    fn find_paired_prior_for_trunc(
+        &mut self,
+        terms: &[(bool, &StanExpr)],
+        consumed: &[bool],
+        trunc_for: &[Option<(Option<Expr>, Option<Expr>)>],
+        norm_idx: usize,
+        canon_dist: &str,
+        canon_args: &[Expr],
+        lo_opt: Option<&Expr>,
+        hi_opt: Option<&Expr>,
+        line: usize,
+    ) -> Option<(usize, Param, Expr)> {
+        for (p_idx, (p_neg, p_term)) in terms.iter().enumerate() {
+            if *p_neg || consumed[p_idx] || trunc_for[p_idx].is_some() || p_idx == norm_idx {
+                continue;
+            }
+            let Some((p_weights, p_name, p_val, p_args_stan)) = split_weight(p_term) else {
+                continue;
+            };
+            if !p_weights.is_empty() {
+                continue;
+            }
+            let Some((p_dist, p_suf)) = density_name(p_name) else {
+                continue;
+            };
+            if !matches!(p_suf, "lpdf" | "lupdf") {
+                continue;
+            }
+            let Ok(p_args_raw) = self.scope.exprs(p_args_stan, line) else {
+                continue;
+            };
+            let (p_canon_dist, p_canon_args) = canonicalize_norm_dist(p_dist, p_args_raw);
+            if p_canon_dist != canon_dist || p_canon_args != canon_args {
+                continue;
+            }
+            let Ok(p_target) = self.scope.expr(p_val, line) else {
+                continue;
+            };
+            let Some(param) = self.target_param(&p_target) else {
+                continue;
+            };
+            if !self.can_lower_as_latent(&param, &p_target) {
+                continue;
+            }
+            if !support_enforces_trunc(&param.support, lo_opt, hi_opt) {
+                continue;
+            }
+            return Some((p_idx, param, p_target));
+        }
+        None
+    }
+
+    /// Whether a prior on `target` will lower through `self.latent()` (supporting `fold_half` and
+    /// `| trunc(...)`) rather than as a per-element `potential(...) += ...`.
+    fn can_lower_as_latent(&self, param: &Param, target: &Expr) -> bool {
+        if !self.if_guards.is_empty() || self.declared.contains(&param.name) {
+            return false;
+        }
+        if target.any(&|n| matches!(n, Node::Slice { .. })) {
+            return false;
+        }
+        if matches!(target.node, Node::Transpose(_)) {
+            return false;
+        }
+        let inner = match &target.node {
+            Node::Flat(inner) => &inner.node,
+            node => node,
+        };
+        match inner {
+            Node::Var {
+                kind: VarKind::Param,
+                ..
+            } => true,
+            Node::Index { base, subs }
+                if matches!(
+                    base.node,
+                    Node::Var {
+                        kind: VarKind::Param,
+                        ..
+                    }
+                ) =>
+            {
+                let mut indexed_vars = BTreeSet::new();
+                let leading = subs.iter().take_while(|s| s.is_some()).count();
+                let plain = subs[..leading].iter().flatten().all(|s| match &s.node {
+                    Node::Plate(p) => indexed_vars.insert(p.var.clone()),
+                    _ => false,
+                }) && !subs[leading..].iter().any(Option::is_some);
+                let loops_used = self
+                    .loops
+                    .iter()
+                    .all(|f| indexed_vars.contains(&f.plate.var));
+                plain && loops_used
+            }
+            _ => false,
+        }
     }
 
     /// Emits a scalar constant/data potential offset (e.g. exact truncated-prior normalizer),
@@ -482,7 +650,7 @@ impl Emitter {
         &mut self,
         negative: bool,
         weight: Option<Expr>,
-        trunc_zero: bool,
+        trunc: Option<(Option<Expr>, Option<Expr>)>,
         name: &str,
         value: &StanExpr,
         args: &[StanExpr],
@@ -493,7 +661,15 @@ impl Emitter {
             let val_expr = self.scope.expr(value, line)?;
             let arg_exprs = self.scope.exprs(args, line)?;
             return self.user_density_leaves(
-                user_fn, name, val_expr, arg_exprs, negative, weight, trunc_zero, false, line,
+                user_fn,
+                name,
+                val_expr,
+                arg_exprs,
+                negative,
+                weight,
+                trunc.is_some(),
+                false,
+                line,
             );
         }
         self.scope.check_not_user_defined_density(name, line)?;
@@ -544,7 +720,7 @@ impl Emitter {
         let role = match suffix {
             "lcdf" => Role::AtMost,
             "lccdf" => Role::AtLeast,
-            _ => Role::Target(weight, trunc_zero),
+            _ => Role::Target(weight, trunc.map(Box::new)),
         };
         self.factor(Factor {
             target: value,
@@ -1238,8 +1414,15 @@ impl Emitter {
                         })
                         .collect::<Result<Vec<_>, _>>()
                         .map_err(at)?;
-                    let lp = crate::functions::lpdf(dist, elem, elem_args, self.scope.need, false)
-                        .map_err(at)?;
+                    let allow_support_guard = self.target_param(&elem).is_some();
+                    let lp = crate::functions::lpdf(
+                        dist,
+                        elem,
+                        elem_args,
+                        self.scope.need,
+                        allow_support_guard,
+                    )
+                    .map_err(at)?;
                     total = Some(match total {
                         Some(acc) => Expr::bin(BinOp::Add, acc, lp).map_err(at)?,
                         None => lp,
@@ -1412,9 +1595,15 @@ impl Emitter {
 
         let is_target_role = matches!(role, Role::Target(..));
         let modifier = match role {
-            Role::Target(_, true) => Modifier::Trunc(Some(Expr::int(0)), None),
-            Role::Target(Some(weight), false) => Modifier::Weight(weight),
-            Role::Target(None, false) | Role::Sample(None) => Modifier::None,
+            Role::Target(None, Some(bounds)) => {
+                let (lo, hi) = *bounds;
+                Modifier::Trunc(lo, hi)
+            }
+            Role::Target(Some(weight), None) => Modifier::Weight(weight),
+            Role::Target(None, None) | Role::Sample(None) => Modifier::None,
+            Role::Target(Some(_), Some(_)) => {
+                unreachable!("paired truncation normalizer only matches unweighted priors")
+            }
             Role::Sample(Some(trunc)) => {
                 let mut bound = |bound: &Option<StanExpr>| -> Res<Option<Expr>> {
                     let Some(expr) = bound else {
@@ -1458,7 +1647,7 @@ impl Emitter {
             modifier,
         };
 
-        if let Some(param) = param.clone()
+        if let Some(ref param) = param
             && slice_cond.is_none()
             && !matches!(density.modifier, Modifier::Cens(..))
             && (self.if_guards.is_empty()
@@ -1484,7 +1673,7 @@ impl Emitter {
                     let skip = guard.simplify_not();
                     density.mi = Some(combine_mi(density.mi, skip).map_err(at)?);
                 }
-                let mut leaf = self.latent(&param, target, density, line)?;
+                let mut leaf = self.latent(param, target, density, line)?;
                 leaf.frames.extend(new);
                 return Ok(vec![leaf]);
             }
@@ -1517,13 +1706,14 @@ impl Emitter {
             } else {
                 None
             };
+            let allow_support_guard = param.is_some();
             if matches!(density.modifier, Modifier::None | Modifier::Weight(_))
                 && let Ok(mut lp_expr) = crate::functions::lpdf(
                     dist,
                     target.clone(),
                     density.args.clone(),
                     self.scope.need,
-                    false,
+                    allow_support_guard,
                 )
             {
                 if !is_target_role {
@@ -1579,26 +1769,22 @@ impl Emitter {
         self.observe(target, density, new, line).map(|l| vec![l])
     }
 
-    /// The parameter a sampling statement declares, if its target is one.
+    /// The parameter a sampling statement declares, if its target is one (including indexed
+    /// elements like `b[1]` or nested `lscale[1][1]`).
     fn target_param(&self, target: &Expr) -> Option<Param> {
-        let base = match &target.node {
-            Node::Flat(inner) => &inner.node,
-            node => node,
-        };
-        let base = match base {
-            Node::Index { base, .. } => &base.node,
-            Node::Transpose(inner) => &inner.node,
-            node => node,
-        };
-        let Node::Var {
-            name,
-            kind: VarKind::Param,
-            ..
-        } = base
-        else {
-            return None;
-        };
-        self.params.iter().find(|p| p.name == *name).cloned()
+        let mut node = &target.node;
+        loop {
+            match node {
+                Node::Flat(inner) | Node::Transpose(inner) => node = &inner.node,
+                Node::Index { base, .. } => node = &base.node,
+                Node::Var {
+                    name,
+                    kind: VarKind::Param,
+                    ..
+                } => return self.params.iter().find(|p| p.name == *name).cloned(),
+                _ => return None,
+            }
+        }
     }
 
     pub(super) fn latent(
@@ -2555,5 +2741,482 @@ fn expr_axis0_indices_within(expr: &StanExpr, name: &str, max_k: i64) -> bool {
                     .iter()
                     .all(|i| index_axis0_indices_within(i, name, max_k))
         }
+    }
+}
+
+/// Reads `w₁ * w₂ * fn_name(args...)` as multiplicative weights and one call.
+fn split_weighted_call<'a>(
+    expr: &'a StanExpr,
+    fn_name: &str,
+) -> Option<(Vec<&'a StanExpr>, &'a [StanExpr])> {
+    match strip_parens(expr) {
+        StanExpr::Call { name, args } if name == fn_name => Some((Vec::new(), args)),
+        StanExpr::Binary {
+            op: StanBinOp::Mul | StanBinOp::ElMul,
+            lhs,
+            rhs,
+        } => {
+            let (mut found, weight) = match (
+                split_weighted_call(lhs, fn_name),
+                split_weighted_call(rhs, fn_name),
+            ) {
+                (Some(found), None) => (found, rhs),
+                (None, Some(found)) => (found, lhs),
+                _ => return None,
+            };
+            found.0.push(weight);
+            Some(found)
+        }
+        _ => None,
+    }
+}
+
+enum RawTruncBounds<'a> {
+    Lower(&'a StanExpr),
+    Upper(&'a StanExpr),
+    Interval(&'a StanExpr, &'a StanExpr),
+}
+
+struct ParsedNormalizer<'a> {
+    weights: Vec<&'a StanExpr>,
+    dist: &'a str,
+    bounds: RawTruncBounds<'a>,
+    args1: &'a [StanExpr],
+    args2: Option<&'a [StanExpr]>,
+    is_log_diff_exp: bool,
+    call_names: Vec<&'a str>,
+    label: String,
+}
+
+/// Recognizes single-sided (`w * d_lccdf(lb | ...)`, `w * d_lcdf(ub | ...)`) and two-sided
+/// (`w * log_diff_exp(d_lcdf(ub | ...), d_lcdf(lb | ...))` or `d_lccdf` form) truncation normalizers.
+fn parse_trunc_normalizer(expr: &StanExpr) -> Option<ParsedNormalizer<'_>> {
+    if let Some((weights, name, val, args)) = split_weight(expr)
+        && let Some((dist, suf @ ("lcdf" | "lccdf"))) = density_name(name)
+    {
+        let bounds = if suf == "lccdf" {
+            RawTruncBounds::Lower(val)
+        } else {
+            RawTruncBounds::Upper(val)
+        };
+        return Some(ParsedNormalizer {
+            weights,
+            dist,
+            bounds,
+            args1: args,
+            args2: None,
+            is_log_diff_exp: false,
+            call_names: vec![name],
+            label: format!("{name}(...)"),
+        });
+    }
+    if let Some((weights, [a, b])) = split_weighted_call(expr, "log_diff_exp")
+        && let (
+            StanExpr::DistCall {
+                name: n1,
+                value: v1,
+                args: a1,
+            },
+            StanExpr::DistCall {
+                name: n2,
+                value: v2,
+                args: a2,
+            },
+        ) = (strip_parens(a), strip_parens(b))
+        && let (Some((d1, s1)), Some((d2, s2))) = (density_name(n1), density_name(n2))
+        && d1 == d2
+    {
+        let bounds = match (s1, s2) {
+            ("lcdf", "lcdf") => RawTruncBounds::Interval(v2, v1),
+            ("lccdf", "lccdf") => RawTruncBounds::Interval(v1, v2),
+            _ => return None,
+        };
+        return Some(ParsedNormalizer {
+            weights,
+            dist: d1,
+            bounds,
+            args1: a1,
+            args2: Some(a2),
+            is_log_diff_exp: true,
+            call_names: vec!["log_diff_exp", n1, n2],
+            label: format!("log_diff_exp({n1}(...), {n2}(...))"),
+        });
+    }
+    None
+}
+
+fn canonicalize_norm_dist(dist: &str, args: Vec<Expr>) -> (&str, Vec<Expr>) {
+    match (dist, args.as_slice()) {
+        ("std_normal", []) => ("normal", vec![Expr::int(0), Expr::int(1)]),
+        _ => (dist, args),
+    }
+}
+
+fn is_known_cdf_dist(dist: &str) -> bool {
+    dists::family(dist).is_some()
+        || matches!(
+            dist,
+            "std_normal"
+                | "chi_square"
+                | "inv_chi_square"
+                | "rayleigh"
+                | "exp_mod_normal"
+                | "neg_binomial"
+        )
+}
+
+/// Checks whether a parameter's declared support enforces `x >= lo` and/or `x <= hi`, so attaching
+/// `| trunc(lo, hi)` does not shrink the parameter's valid domain relative to Stan.
+fn support_enforces_trunc(support: &Support, lo: Option<&Expr>, hi: Option<&Expr>) -> bool {
+    let lo_ok = match lo {
+        None => true,
+        Some(lb) => match support {
+            Support::Positive | Support::Unit => {
+                lb.is_literal(0.0) || eval_const_real(lb).is_some_and(|v| v <= 0.0)
+            }
+            Support::Lower(s_lo) | Support::Interval(s_lo, _) => {
+                s_lo == lb
+                    || eval_const_real(s_lo)
+                        .zip(eval_const_real(lb))
+                        .is_some_and(|(s, b)| s >= b)
+            }
+            _ => false,
+        },
+    };
+    let hi_ok = match hi {
+        None => true,
+        Some(ub) => match support {
+            Support::Unit => ub.is_literal(1.0) || eval_const_real(ub).is_some_and(|v| v >= 1.0),
+            Support::Upper(s_hi) | Support::Interval(_, s_hi) => {
+                s_hi == ub
+                    || eval_const_real(s_hi)
+                        .zip(eval_const_real(ub))
+                        .is_some_and(|(s, b)| s <= b)
+            }
+            _ => false,
+        },
+    };
+    lo_ok && hi_ok
+}
+
+enum ConstNormEval {
+    Exact(f64),
+    DomainInvalid(&'static str),
+    NotConstant,
+}
+
+/// Evaluates compile-time constant `(lcdf(x), lccdf(x))` for supported Stan families.
+/// Returns `None` if the family is unsupported or arity does not match; returns `Some(Err(..))`
+/// when all inputs are compile-time constants that violate Stan's domain.
+#[allow(clippy::too_many_lines)]
+fn eval_const_lcdf_lccdf(
+    dist: &str,
+    x: f64,
+    args: &[f64],
+) -> Option<Result<(f64, f64), &'static str>> {
+    use numenomics_core::special::{
+        log_diff_exp, log_gamma_p, log_gamma_q, log_inc_beta, log_inc_beta_comp, normal_lccdf,
+        normal_lcdf, softplus, student_t_lccdf, student_t_lcdf,
+    };
+    use std::f64::consts::{LN_2, PI, SQRT_2};
+
+    let bad_param = || {
+        Some(Err(
+            "normalizer hyperparameters are outside Stan's valid domain",
+        ))
+    };
+    let bad_bound = || {
+        Some(Err(
+            "normalizer truncation bound is outside Stan's valid domain",
+        ))
+    };
+
+    match (dist, args) {
+        ("std_normal", []) => Some(Ok((normal_lcdf(x), normal_lccdf(x)))),
+        ("normal", [mu, sigma]) => {
+            if *sigma <= 0.0 {
+                return bad_param();
+            }
+            let z = (x - mu) / sigma;
+            Some(Ok((normal_lcdf(z), normal_lccdf(z))))
+        }
+        ("student_t", [nu, mu, sigma]) => {
+            if *nu <= 0.0 || *sigma <= 0.0 {
+                return bad_param();
+            }
+            Some(Ok((
+                student_t_lcdf(x, *nu, *mu, *sigma),
+                student_t_lccdf(x, *nu, *mu, *sigma),
+            )))
+        }
+        ("cauchy", [loc, scale]) => {
+            if *scale <= 0.0 {
+                return bad_param();
+            }
+            let (lower_lp, upper_lp) = if x >= *loc {
+                let tail = scale.atan2(x - loc) / PI;
+                ((-tail).ln_1p(), tail.ln())
+            } else {
+                let head = scale.atan2(loc - x) / PI;
+                (head.ln(), (-head).ln_1p())
+            };
+            Some(Ok((lower_lp, upper_lp)))
+        }
+        ("uniform", [a, b]) => {
+            if *b <= *a {
+                return bad_param();
+            }
+            if x <= *a {
+                Some(Ok((f64::NEG_INFINITY, 0.0)))
+            } else if x >= *b {
+                Some(Ok((0.0, f64::NEG_INFINITY)))
+            } else {
+                let span = b - a;
+                Some(Ok((((x - a) / span).ln(), ((b - x) / span).ln())))
+            }
+        }
+        ("exponential", [rate]) => {
+            if *rate <= 0.0 {
+                return bad_param();
+            }
+            if x < 0.0 {
+                return bad_bound();
+            }
+            if x <= 0.0 {
+                Some(Ok((f64::NEG_INFINITY, 0.0)))
+            } else {
+                let u = rate * x;
+                Some(Ok((log_diff_exp(0.0, -u), -u)))
+            }
+        }
+        ("gamma", [alpha, beta]) => {
+            if *alpha <= 0.0 || *beta <= 0.0 {
+                return bad_param();
+            }
+            if x < 0.0 {
+                return bad_bound();
+            }
+            if x <= 0.0 {
+                Some(Ok((f64::NEG_INFINITY, 0.0)))
+            } else {
+                let bx = beta * x;
+                Some(Ok((log_gamma_p(*alpha, bx), log_gamma_q(*alpha, bx))))
+            }
+        }
+        ("inv_gamma", [alpha, beta]) => {
+            if *alpha <= 0.0 || *beta <= 0.0 {
+                return bad_param();
+            }
+            if x < 0.0 {
+                return bad_bound();
+            }
+            if x <= 0.0 {
+                Some(Ok((f64::NEG_INFINITY, 0.0)))
+            } else {
+                let b_over_x = beta / x;
+                Some(Ok((
+                    log_gamma_q(*alpha, b_over_x),
+                    log_gamma_p(*alpha, b_over_x),
+                )))
+            }
+        }
+        ("chi_square", [nu]) => {
+            if *nu <= 0.0 {
+                return bad_param();
+            }
+            eval_const_lcdf_lccdf("gamma", x, &[0.5 * nu, 0.5])
+        }
+        ("inv_chi_square", [nu]) => {
+            if *nu <= 0.0 {
+                return bad_param();
+            }
+            eval_const_lcdf_lccdf("inv_gamma", x, &[0.5 * nu, 0.5])
+        }
+        ("lognormal", [mu, sigma]) => {
+            if *sigma <= 0.0 {
+                return bad_param();
+            }
+            if x < 0.0 {
+                return bad_bound();
+            }
+            if x <= 0.0 {
+                Some(Ok((f64::NEG_INFINITY, 0.0)))
+            } else {
+                let z = (x.ln() - mu) / sigma;
+                Some(Ok((normal_lcdf(z), normal_lccdf(z))))
+            }
+        }
+        ("beta", [alpha, beta]) => {
+            if *alpha <= 0.0 || *beta <= 0.0 {
+                return bad_param();
+            }
+            if !(0.0..=1.0).contains(&x) {
+                return bad_bound();
+            }
+            if x <= 0.0 {
+                Some(Ok((f64::NEG_INFINITY, 0.0)))
+            } else if x >= 1.0 {
+                Some(Ok((0.0, f64::NEG_INFINITY)))
+            } else {
+                Some(Ok((
+                    log_inc_beta(*alpha, *beta, x),
+                    log_inc_beta_comp(*alpha, *beta, x),
+                )))
+            }
+        }
+        ("beta_proportion", [mu, kappa]) => {
+            if *mu <= 0.0 || *mu >= 1.0 || *kappa <= 0.0 {
+                return bad_param();
+            }
+            eval_const_lcdf_lccdf("beta", x, &[mu * kappa, (1.0 - mu) * kappa])
+        }
+        ("weibull", [alpha, sigma]) => {
+            if *alpha <= 0.0 || *sigma <= 0.0 {
+                return bad_param();
+            }
+            if x < 0.0 {
+                return bad_bound();
+            }
+            if x <= 0.0 {
+                Some(Ok((f64::NEG_INFINITY, 0.0)))
+            } else {
+                let u = (x / sigma).powf(*alpha);
+                Some(Ok((log_diff_exp(0.0, -u), -u)))
+            }
+        }
+        ("rayleigh", [sigma]) => {
+            if *sigma <= 0.0 {
+                return bad_param();
+            }
+            eval_const_lcdf_lccdf("weibull", x, &[2.0, SQRT_2 * sigma])
+        }
+        ("frechet", [alpha, sigma]) => {
+            if *alpha <= 0.0 || *sigma <= 0.0 {
+                return bad_param();
+            }
+            if x < 0.0 {
+                return bad_bound();
+            }
+            if x <= 0.0 {
+                Some(Ok((f64::NEG_INFINITY, 0.0)))
+            } else {
+                let u = (x / sigma).powf(-alpha);
+                Some(Ok((-u, log_diff_exp(0.0, -u))))
+            }
+        }
+        ("double_exponential", [mu, sigma]) => {
+            if *sigma <= 0.0 {
+                return bad_param();
+            }
+            let z = (x - mu) / sigma;
+            let (lower_lp, upper_lp) = if z <= 0.0 {
+                let l = -LN_2 + z;
+                (l, log_diff_exp(0.0, l))
+            } else {
+                let u = -LN_2 - z;
+                (log_diff_exp(0.0, u), u)
+            };
+            Some(Ok((lower_lp, upper_lp)))
+        }
+        ("logistic", [mu, s]) => {
+            if *s <= 0.0 {
+                return bad_param();
+            }
+            let z = (x - mu) / s;
+            Some(Ok((-softplus(-z), -softplus(z))))
+        }
+        ("gumbel", [mu, beta]) => {
+            if *beta <= 0.0 {
+                return bad_param();
+            }
+            let z = (x - mu) / beta;
+            let lower_lp = -(-z).exp();
+            let upper_lp = if z >= 37.0 {
+                -z
+            } else {
+                log_diff_exp(0.0, lower_lp)
+            };
+            Some(Ok((lower_lp, upper_lp)))
+        }
+        ("pareto", [m, alpha]) => {
+            if *m <= 0.0 || *alpha <= 0.0 {
+                return bad_param();
+            }
+            if x < 0.0 {
+                return bad_bound();
+            }
+            if x <= *m {
+                Some(Ok((f64::NEG_INFINITY, 0.0)))
+            } else {
+                let upper_lp = -alpha * (x / m).ln();
+                Some(Ok((log_diff_exp(0.0, upper_lp), upper_lp)))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn eval_const_trunc_norm(
+    dist: &str,
+    lo_opt: Option<&Expr>,
+    hi_opt: Option<&Expr>,
+    args: &[Expr],
+) -> ConstNormEval {
+    let Some(arg_vals) = args.iter().map(eval_const_real).collect::<Option<Vec<_>>>() else {
+        return ConstNormEval::NotConstant;
+    };
+    let lo_val = match lo_opt {
+        Some(e) => match eval_const_real(e) {
+            Some(v) => Some(v),
+            None => return ConstNormEval::NotConstant,
+        },
+        None => None,
+    };
+    let hi_val = match hi_opt {
+        Some(e) => match eval_const_real(e) {
+            Some(v) => Some(v),
+            None => return ConstNormEval::NotConstant,
+        },
+        None => None,
+    };
+    let val = match (lo_val, hi_val) {
+        (Some(lo), None) => match eval_const_lcdf_lccdf(dist, lo, &arg_vals) {
+            Some(Ok((_, upper_lp))) => upper_lp,
+            Some(Err(msg)) => return ConstNormEval::DomainInvalid(msg),
+            None => return ConstNormEval::NotConstant,
+        },
+        (None, Some(hi)) => match eval_const_lcdf_lccdf(dist, hi, &arg_vals) {
+            Some(Ok((lower_lp, _))) => lower_lp,
+            Some(Err(msg)) => return ConstNormEval::DomainInvalid(msg),
+            None => return ConstNormEval::NotConstant,
+        },
+        (Some(lo), Some(hi)) => {
+            if hi <= lo {
+                return ConstNormEval::DomainInvalid(
+                    "two-sided truncation normalizer requires upper bound > lower bound",
+                );
+            }
+            let (lo_left, lo_right) = match eval_const_lcdf_lccdf(dist, lo, &arg_vals) {
+                Some(Ok(pair)) => pair,
+                Some(Err(msg)) => return ConstNormEval::DomainInvalid(msg),
+                None => return ConstNormEval::NotConstant,
+            };
+            let (hi_left, hi_right) = match eval_const_lcdf_lccdf(dist, hi, &arg_vals) {
+                Some(Ok(pair)) => pair,
+                Some(Err(msg)) => return ConstNormEval::DomainInvalid(msg),
+                None => return ConstNormEval::NotConstant,
+            };
+            if lo_left > -std::f64::consts::LN_2 && hi_left > -std::f64::consts::LN_2 {
+                numenomics_core::special::log_diff_exp(lo_right, hi_right)
+            } else {
+                numenomics_core::special::log_diff_exp(hi_left, lo_left)
+            }
+        }
+        (None, None) => return ConstNormEval::NotConstant,
+    };
+    if val.is_finite() {
+        ConstNormEval::Exact(val)
+    } else {
+        ConstNormEval::DomainInvalid("truncation normalizer has zero probability mass")
     }
 }

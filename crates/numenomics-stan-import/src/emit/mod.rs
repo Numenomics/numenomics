@@ -337,9 +337,10 @@ pub(super) struct Factor<'a> {
 
 pub(super) enum Role<'a> {
     Sample(Option<&'a StanTrunc>),
-    /// `target += weight * d_lpdf(...)`; `trunc_zero` attaches `| trunc(0, _)` when paired
-    /// with `- k * d_lccdf(0 | ...)` on a positive-support parameter.
-    Target(Option<Expr>, bool),
+    /// `target += weight * d_lpdf(...)`; optional `trunc` attaches `| trunc(lo, hi)` when paired
+    /// with a matching truncation normalizer (`- k * d_lccdf`, `- k * d_lcdf`, or
+    /// `- k * log_diff_exp(d_lcdf, d_lcdf)`) on a parameter whose declared bounds cover `(lo, hi)`.
+    Target(Option<Expr>, Option<Box<(Option<Expr>, Option<Expr>)>>),
     /// `d_lcdf`: the value is known to be at most `y`.
     AtMost,
     /// `d_lccdf`: the value is known to be at least `y`.

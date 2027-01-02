@@ -960,8 +960,21 @@ const fn rng_kernel_name(family: numenomics_model::DistFamily) -> &'static str {
 /// lowered to exact `.num` expressions or built-in `.num` density kernels (`mv_normal_lpdf`,
 /// `mv_normal_chol_lpdf`, `mv_student_t_lpdf`) with normalizing constants
 /// preserved and Stan's argument domain constraints proven by `range.rs`.
+///
+/// When `guard_outcome_support` is `true` (in `generated quantities` and direct per-element
+/// parameter priors lowered as `potential` terms), outcomes whose support is not statically
+/// proven by `range.rs` are wrapped in an exact short-circuiting runtime support guard
+/// (`select(in_support, density, log_diff_exp(0, 0))`); hyperparameter domains remain strictly
+/// verified at import time.
 #[allow(clippy::too_many_lines)]
-pub(crate) fn lpdf(dist: &str, mut x: Expr, args: Vec<Expr>, need: Need, in_gq: bool) -> Res<Expr> {
+pub(crate) fn lpdf(
+    dist: &str,
+    mut x: Expr,
+    args: Vec<Expr>,
+    need: Need,
+    guard_outcome_support: bool,
+) -> Res<Expr> {
+    let in_gq = guard_outcome_support;
     x.ty.scalar = Scalar::Real;
     let name = format!("{dist}_lpdf");
     if dist == "normal_id_glm" {
