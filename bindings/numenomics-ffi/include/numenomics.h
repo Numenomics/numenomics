@@ -563,8 +563,9 @@ int numenomics_opt_minimize(
 #define NUMENOMICS_SUPPORT_UPPER_BOUNDED 3
 
 /* Ragged observation schema discriminants for numenomics_prism_fit_sets */
-#define NUMENOMICS_PRISM_SCHEMA_SET      1
-#define NUMENOMICS_PRISM_SCHEMA_SEQUENCE 2
+#define NUMENOMICS_PRISM_SCHEMA_SET        1
+#define NUMENOMICS_PRISM_SCHEMA_SEQUENCE   2
+#define NUMENOMICS_PRISM_SCHEMA_NESTED_SET 3
 
 int numenomics_prism_fit_dense(
     const double *train_y,
@@ -655,6 +656,88 @@ int numenomics_prism_to_json(
 int numenomics_prism_from_json(
     const char *json,
     NumenomicsPrismModel **out_model,
+    NumenomicsError **out_err
+);
+
+/*
+ * Zero-retrain HZ-PSIS prior-shift importance resampling from pre-drawn
+ * candidates [n_candidates, d_theta] and log importance ratios [n_candidates].
+ */
+int numenomics_prism_prior_shift_resample(
+    const double *candidates,
+    const double *log_ratios,
+    size_t n_candidates,
+    size_t d_theta,
+    size_t n_out,
+    uint64_t seed,
+    double *out_draws,            /* [n_out, d_theta] */
+    double *out_ess,              /* non-null scalar output */
+    double *out_psis_k_hat,       /* non-null scalar output (NaN if unavailable) */
+    NumenomicsError **out_err
+);
+
+/*
+ * Verify a canonical `.numsbi/v1` JSON artifact offline against the contract
+ * verifier (`NumsbiArtifactV1::verify_contract`).
+ *
+ * Always writes a structured JSON receipt (`{"status":"ACCEPTED"|"REJECTED",...}`)
+ * to `*out_receipt_json` on both acceptance (`NUMENOMICS_OK`) and parse/contract
+ * rejection (`NUMENOMICS_ERR_INVALID_ARG`). Caller must free `*out_receipt_json`
+ * via `numenomics_string_free` whenever non-null.
+ */
+int numenomics_sbi_verify_json(
+    const char *artifact_json,
+    char **out_receipt_json,
+    NumenomicsError **out_err
+);
+
+/*
+ * Export a frozen `NumenomicsPrismModel` handle as a contract-verified
+ * `.numsbi/v1` JSON envelope. `artifact_id`, `model_id`, and `simulator_version`
+ * are nullable (preserving existing provenance or using defaults); if non-null,
+ * each must be non-empty after whitespace trimming.
+ */
+int numenomics_prism_to_numsbi_json(
+    const NumenomicsPrismModel *model,
+    const char *artifact_id,      /* nullable */
+    const char *model_id,         /* nullable */
+    const char *simulator_version,/* nullable */
+    char **out_json,
+    NumenomicsError **out_err
+);
+
+/*
+ * Load and contract-verify a `.numsbi/v1` `Prism` artifact into an opaque
+ * `NumenomicsPrismModel` handle. Rejects invalid contracts and non-`Prism`
+ * payloads (`GraphIr`) fail-closed, and preserves `PosteriorSampler` capability
+ * guards across `numenomics_prism_log_prob_*` and `numenomics_prism_sample_*`.
+ */
+int numenomics_prism_from_numsbi_json(
+    const char *artifact_json,
+    NumenomicsPrismModel **out_model,
+    NumenomicsError **out_err
+);
+
+/*
+ * Emit calibration, stacking, provenance, and optional dense-observation OOD
+ * diagnostics as JSON (`obs_y` may be NULL only when `obs_len == 0`).
+ */
+int numenomics_prism_diagnose_json(
+    const NumenomicsPrismModel *model,
+    const double *obs_y,          /* nullable iff obs_len == 0 */
+    size_t obs_len,
+    char **out_json,
+    NumenomicsError **out_err
+);
+
+/*
+ * Fit and evaluate calibrated multi-model `PrismModelComparison` with conformal
+ * all-OOD abstention (`bf_suppressed: true` and `log_bayes_factors: null` when
+ * `OodAbstain`). Rejects non-`NormalizedPosterior` or malformed capabilities.
+ */
+int numenomics_sbi_compare_json(
+    const char *request_json,
+    char **out_json,
     NumenomicsError **out_err
 );
 

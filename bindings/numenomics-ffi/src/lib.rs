@@ -50,8 +50,8 @@ use numenomics_engine::cascade::{
     OutputContract, run_cascade as run_prod_cascade,
 };
 use numenomics_engine::prism::{
-    ObservationSchema, ParamSupport, Prism, PrismArtifact, PrismConfig,
-    prior_shift_resample_from_log_ratios,
+    ArtifactCapability, NumsbiProvenanceV1, ObservationSchema, ParamSupport, Prism, PrismArtifact,
+    PrismConfig, prior_shift_resample_from_log_ratios,
 };
 use numenomics_engine::sbi::SbiError;
 pub use numenomics_engine::stan::{StanDomainAdapter, StanDomainEvaluator};
@@ -70,6 +70,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 pub mod ppl;
+pub mod sbi_v1;
 
 // ============================================================================
 // ABI Version & Status Constants
@@ -5270,7 +5271,9 @@ pub unsafe extern "C" fn numenomics_opt_minimize(
 /// via [`numenomics_prism_free`].
 #[derive(Debug)]
 pub struct NumenomicsPrismModel {
-    artifact: PrismArtifact,
+    pub(crate) artifact: PrismArtifact,
+    pub(crate) capability: ArtifactCapability,
+    pub(crate) provenance: Option<NumsbiProvenanceV1>,
 }
 
 const fn sbi_error_code(err: &SbiError) -> c_int {
@@ -5511,7 +5514,11 @@ pub unsafe extern "C" fn numenomics_prism_fit_dense(
             }
         }
 
-        let handle = Box::new(NumenomicsPrismModel { artifact });
+        let handle = Box::new(NumenomicsPrismModel {
+            artifact,
+            capability: ArtifactCapability::NormalizedPosterior,
+            provenance: None,
+        });
         // SAFETY: `out_model` is non-null and writable.
         unsafe {
             *out_model = Box::into_raw(handle);
@@ -5671,7 +5678,11 @@ pub unsafe extern "C" fn numenomics_prism_fit_sets(
             }
         }
 
-        let handle = Box::new(NumenomicsPrismModel { artifact });
+        let handle = Box::new(NumenomicsPrismModel {
+            artifact,
+            capability: ArtifactCapability::NormalizedPosterior,
+            provenance: None,
+        });
         // SAFETY: `out_model` is non-null and writable.
         unsafe {
             *out_model = Box::into_raw(handle);
@@ -5727,6 +5738,13 @@ pub unsafe extern "C" fn numenomics_prism_sample_dense(
         }
         // SAFETY: `model` is non-null and points to a live `NumenomicsPrismModel`.
         let handle = unsafe { &*model };
+        if !out_log_q.is_null() && handle.capability != ArtifactCapability::NormalizedPosterior {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "NUMSBI_CAPABILITY_VIOLATION: out_log_q requires NormalizedPosterior; pass NULL for PosteriorSampler",
+            );
+        }
         let ObservationSchema::DenseVector { dim: d_y } = *handle.artifact.schema() else {
             return write_error(
                 out_err,
@@ -5808,7 +5826,7 @@ pub unsafe extern "C" fn numenomics_prism_sample_dense(
 /// - `out_samples`, `out_log_q`, and `out_ood_score` follow the same contracts as
 ///   [`numenomics_prism_sample_dense`].
 #[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub unsafe extern "C" fn numenomics_prism_sample_sets(
     model: *const NumenomicsPrismModel,
     items_flat: *const f64,
@@ -5838,6 +5856,13 @@ pub unsafe extern "C" fn numenomics_prism_sample_sets(
         }
         // SAFETY: `model` is non-null and points to a live `NumenomicsPrismModel`.
         let handle = unsafe { &*model };
+        if !out_log_q.is_null() && handle.capability != ArtifactCapability::NormalizedPosterior {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "NUMSBI_CAPABILITY_VIOLATION: out_log_q requires NormalizedPosterior; pass NULL for PosteriorSampler",
+            );
+        }
         if matches!(
             handle.artifact.schema(),
             ObservationSchema::DenseVector { .. }
@@ -5966,6 +5991,13 @@ pub unsafe extern "C" fn numenomics_prism_log_prob_dense(
         }
         // SAFETY: `model` is non-null and points to a live `NumenomicsPrismModel`.
         let handle = unsafe { &*model };
+        if handle.capability != ArtifactCapability::NormalizedPosterior {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "NUMSBI_CAPABILITY_VIOLATION: artifact capability is PosteriorSampler; normalized log_prob requires NormalizedPosterior",
+            );
+        }
         let ObservationSchema::DenseVector { dim: d_y } = *handle.artifact.schema() else {
             return write_error(
                 out_err,
@@ -5990,36 +6022,49 @@ pub unsafe extern "C" fn numenomics_prism_log_prob_dense(
                 "eval_theta length overflow",
             );
         };
-        // SAFETY: Caller guarantees `eval_y` and `eval_theta` are valid readable slices.
-        let Some(eval_y_slice) = (unsafe { checked_slice(eval_y, eval_y_len) }) else {
-            return write_error(
-                out_err,
-                NUMENOMICS_ERR_INVALID_ARG,
-                "invalid or misaligned eval_y slice",
-            );
-        };
-        // SAFETY: Caller guarantees `eval_theta` points to `eval_th_len` readable `f64`s.
-        let Some(eval_th_slice) = (unsafe { checked_slice(eval_theta, eval_th_len) }) else {
-            return write_error(
-                out_err,
-                NUMENOMICS_ERR_INVALID_ARG,
-                "invalid or misaligned eval_theta slice",
-            );
-        };
+        let log_q = {
+            // SAFETY: Caller guarantees `eval_y` and `eval_theta` are valid readable slices.
+            let Some(eval_y_slice) = (unsafe { checked_slice(eval_y, eval_y_len) }) else {
+                return write_error(
+                    out_err,
+                    NUMENOMICS_ERR_INVALID_ARG,
+                    "invalid or misaligned eval_y slice",
+                );
+            };
+            // SAFETY: Caller guarantees `eval_theta` points to `eval_th_len` readable `f64`s.
+            let Some(eval_th_slice) = (unsafe { checked_slice(eval_theta, eval_th_len) }) else {
+                return write_error(
+                    out_err,
+                    NUMENOMICS_ERR_INVALID_ARG,
+                    "invalid or misaligned eval_theta slice",
+                );
+            };
+            if let Err(msg) =
+                sbi_v1::check_no_support_saturation(&handle.artifact, eval_th_slice, total_pts)
+            {
+                return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, msg);
+            }
 
-        let log_q = match handle.artifact.log_prob_dense_batch(
-            eval_y_slice,
-            n_eval,
-            eval_th_slice,
-            n_points_per_eval,
-        ) {
-            Ok(v) => v,
-            Err(e) => return write_error(out_err, sbi_error_code(&e), e.to_string()),
+            match handle.artifact.log_prob_dense_batch(
+                eval_y_slice,
+                n_eval,
+                eval_th_slice,
+                n_points_per_eval,
+            ) {
+                Ok(v) => v,
+                Err(e) => return write_error(out_err, sbi_error_code(&e), e.to_string()),
+            }
         };
+        // Immutable input slices are dropped before constructing the mutable output slice.
         // SAFETY: `out_log_q` is non-null with capacity `total_pts`.
-        unsafe {
-            ptr::copy_nonoverlapping(log_q.as_ptr(), out_log_q, total_pts);
-        }
+        let Some(out_slice) = (unsafe { checked_slice_mut(out_log_q, total_pts) }) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "invalid or misaligned out_log_q slice",
+            );
+        };
+        out_slice.copy_from_slice(&log_q);
         NUMENOMICS_OK
     }));
     res.unwrap_or_else(|_| {
@@ -6041,7 +6086,7 @@ pub unsafe extern "C" fn numenomics_prism_log_prob_dense(
 /// - `eval_theta` must point to `n_eval * n_points_per_eval * d_theta` readable `double`s.
 /// - `out_log_q` must point to `n_eval * n_points_per_eval` writable `double`s.
 #[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub unsafe extern "C" fn numenomics_prism_log_prob_sets(
     model: *const NumenomicsPrismModel,
     items_flat: *const f64,
@@ -6071,6 +6116,13 @@ pub unsafe extern "C" fn numenomics_prism_log_prob_sets(
         }
         // SAFETY: `model` is non-null and points to a live `NumenomicsPrismModel`.
         let handle = unsafe { &*model };
+        if handle.capability != ArtifactCapability::NormalizedPosterior {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "NUMSBI_CAPABILITY_VIOLATION: artifact capability is PosteriorSampler; normalized log_prob requires NormalizedPosterior",
+            );
+        }
         if matches!(
             handle.artifact.schema(),
             ObservationSchema::DenseVector { .. }
@@ -6084,21 +6136,6 @@ pub unsafe extern "C" fn numenomics_prism_log_prob_sets(
         let elem_dim = handle.artifact.schema().elem_dim();
         let Some(offsets_len) = n_eval.checked_add(1) else {
             return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, "n_eval + 1 overflow");
-        };
-        // SAFETY: Caller guarantees `set_offsets` points to `n_eval + 1` readable `usize`s.
-        let Some(offsets_slice) = (unsafe { checked_slice(set_offsets, offsets_len) }) else {
-            return write_error(
-                out_err,
-                NUMENOMICS_ERR_INVALID_ARG,
-                "invalid or misaligned set_offsets slice",
-            );
-        };
-        let Some(flat_len) = offsets_slice[n_eval].checked_mul(elem_dim) else {
-            return write_error(
-                out_err,
-                NUMENOMICS_ERR_INVALID_ARG,
-                "total_items * elem_dim overflow",
-            );
         };
         let Some(total_pts) = n_eval.checked_mul(n_points_per_eval) else {
             return write_error(
@@ -6114,37 +6151,65 @@ pub unsafe extern "C" fn numenomics_prism_log_prob_sets(
                 "eval_theta length overflow",
             );
         };
-        // SAFETY: Caller guarantees `items_flat` points to `flat_len` readable `f64`s.
-        let Some(flat_slice) = (unsafe { checked_slice(items_flat, flat_len) }) else {
-            return write_error(
-                out_err,
-                NUMENOMICS_ERR_INVALID_ARG,
-                "invalid or misaligned items_flat slice",
-            );
-        };
-        // SAFETY: Caller guarantees `eval_theta` points to `eval_th_len` readable `f64`s.
-        let Some(eval_th_slice) = (unsafe { checked_slice(eval_theta, eval_th_len) }) else {
-            return write_error(
-                out_err,
-                NUMENOMICS_ERR_INVALID_ARG,
-                "invalid or misaligned eval_theta slice",
-            );
-        };
+        let log_q = {
+            // SAFETY: Caller guarantees `set_offsets` points to `n_eval + 1` readable `usize`s.
+            let Some(offsets_slice) = (unsafe { checked_slice(set_offsets, offsets_len) }) else {
+                return write_error(
+                    out_err,
+                    NUMENOMICS_ERR_INVALID_ARG,
+                    "invalid or misaligned set_offsets slice",
+                );
+            };
+            let Some(flat_len) = offsets_slice[n_eval].checked_mul(elem_dim) else {
+                return write_error(
+                    out_err,
+                    NUMENOMICS_ERR_INVALID_ARG,
+                    "total_items * elem_dim overflow",
+                );
+            };
+            // SAFETY: Caller guarantees `items_flat` points to `flat_len` readable `f64`s.
+            let Some(flat_slice) = (unsafe { checked_slice(items_flat, flat_len) }) else {
+                return write_error(
+                    out_err,
+                    NUMENOMICS_ERR_INVALID_ARG,
+                    "invalid or misaligned items_flat slice",
+                );
+            };
+            // SAFETY: Caller guarantees `eval_theta` points to `eval_th_len` readable `f64`s.
+            let Some(eval_th_slice) = (unsafe { checked_slice(eval_theta, eval_th_len) }) else {
+                return write_error(
+                    out_err,
+                    NUMENOMICS_ERR_INVALID_ARG,
+                    "invalid or misaligned eval_theta slice",
+                );
+            };
+            if let Err(msg) =
+                sbi_v1::check_no_support_saturation(&handle.artifact, eval_th_slice, total_pts)
+            {
+                return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, msg);
+            }
 
-        let log_q = match handle.artifact.log_prob_ragged_batch(
-            flat_slice,
-            offsets_slice,
-            n_eval,
-            eval_th_slice,
-            n_points_per_eval,
-        ) {
-            Ok(v) => v,
-            Err(e) => return write_error(out_err, sbi_error_code(&e), e.to_string()),
+            match handle.artifact.log_prob_ragged_batch(
+                flat_slice,
+                offsets_slice,
+                n_eval,
+                eval_th_slice,
+                n_points_per_eval,
+            ) {
+                Ok(v) => v,
+                Err(e) => return write_error(out_err, sbi_error_code(&e), e.to_string()),
+            }
         };
+        // Immutable input slices are dropped before constructing the mutable output slice.
         // SAFETY: `out_log_q` is non-null with capacity `total_pts`.
-        unsafe {
-            ptr::copy_nonoverlapping(log_q.as_ptr(), out_log_q, total_pts);
-        }
+        let Some(out_slice) = (unsafe { checked_slice_mut(out_log_q, total_pts) }) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "invalid or misaligned out_log_q slice",
+            );
+        };
+        out_slice.copy_from_slice(&log_q);
         NUMENOMICS_OK
     }));
     res.unwrap_or_else(|_| {
@@ -6236,7 +6301,11 @@ pub unsafe extern "C" fn numenomics_prism_from_json(
         if let Err(e) = artifact.validate_weights_consistency() {
             return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string());
         }
-        let handle = Box::new(NumenomicsPrismModel { artifact });
+        let handle = Box::new(NumenomicsPrismModel {
+            artifact,
+            capability: ArtifactCapability::NormalizedPosterior,
+            provenance: None,
+        });
         // SAFETY: `out_model` is non-null and writable.
         unsafe {
             *out_model = Box::into_raw(handle);
