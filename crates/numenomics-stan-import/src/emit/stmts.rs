@@ -31,7 +31,10 @@ impl Emitter {
             StanStmt::VarPlusEq { name, expr, line } => {
                 match self.scope.names.get(name).cloned() {
                     Some(Name::Accumulator) => {
-                        let terms = self.target_terms(expr, *line)?;
+                        let prev_acc = self.active_accumulator.replace(name.clone());
+                        let res = self.target_terms(expr, *line);
+                        self.active_accumulator = prev_acc;
+                        let terms = res?;
                         let accumulator = self.accumulated.entry(name.clone()).or_default();
                         accumulator.terms.extend(terms);
                         accumulator.line = *line;
@@ -110,7 +113,7 @@ impl Emitter {
                     indicator
                 };
                 let pot = Expr::map1("log", checked);
-                self.facts.check(&pot).map_err(at)?;
+                self.facts.check(&pot, &self.scope.dims).map_err(at)?;
                 let leaf = self.leaf(Vec::new(), LeafKind::Potential(pot), *line);
                 self.leaves.push(leaf);
                 self.warnings.push(format!("Line {line}: lowered additive reduce_sum over contiguous normal GLM rows to a single observation plate."));
@@ -174,7 +177,7 @@ impl Emitter {
             )
             .map_err(at);
         }
-        self.facts.check(&cond_expr).map_err(at)?;
+        self.facts.check(&cond_expr, &self.scope.dims).map_err(at)?;
 
         // Compile-time constant `if (1)` / `if (0)`: execute only the taken branch.
         if let Some(const_val) = cond_expr.const_bool() {

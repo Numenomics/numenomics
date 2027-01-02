@@ -1,7 +1,7 @@
 use super::syntax::{literal_int_index, strip_parens};
 use super::{
-    CDF_FAMILIES, Density, Emitter, Factor, Frame, Leaf, LeafKind, Modifier, Param, Res, Role,
-    Support, check_counted, plates, repeated,
+    CDF_FAMILIES, Density, Emitter, Factor, Frame, HalfFoldCredit, Leaf, LeafKind, Modifier, Param,
+    Res, Role, StandaloneZeroSymNorm, Support, TargetMod, check_counted, plates, repeated,
 };
 use crate::ast::{
     StanBaseType, StanBinOp, StanExpr, StanFnParam, StanIndex, StanProgram, StanStmt, StanUnOp,
@@ -42,17 +42,15 @@ impl Emitter {
         // `- k * log_diff_exp(d_lcdf(ub | ...), d_lcdf(lb | ...))` (or `d_lccdf` form).
         let mut consumed = vec![false; terms.len()];
         let mut trunc_for: Vec<Option<(Option<Expr>, Option<Expr>)>> = vec![None; terms.len()];
+        let mut half_fold_consumed = vec![false; terms.len()];
+        let mut paired_half_for = vec![false; terms.len()];
         let mut extra_potentials: Vec<Leaf> = Vec::new();
+        let active_guard = self.active_guard().map_err(at)?;
 
         for (norm_idx, (neg, term)) in terms.iter().enumerate() {
             let Some(norm) = parse_trunc_normalizer(term) else {
                 continue;
             };
-            // Positive single `*_lcdf`/`*_lccdf` terms are handled by `density_term`
-            // (censoring when parameter-dependent, constant-drop when parameter-free).
-            if !*neg && !norm.is_log_diff_exp {
-                continue;
-            }
             if norm.call_names.iter().any(|n| {
                 self.scope.is_user_defined_density(n)
                     || self.scope.check_not_user_defined(n, line).is_err()
@@ -62,7 +60,24 @@ impl Emitter {
             let Ok(k_opt) = self.weight(&norm.weights, line) else {
                 continue;
             };
-            let k_expr = k_opt.unwrap_or_else(|| Expr::int(1));
+            let raw_k = k_opt.unwrap_or_else(|| Expr::int(1));
+            // Normalize standalone `-k * d_lccdf(...)` (which parses as `(-k) * d_lccdf(...)`)
+            // into `(effective_neg = true, k)`.
+            let (effective_neg, k_expr) = if *neg {
+                (true, raw_k)
+            } else {
+                match raw_k.node {
+                    Node::Neg(inner) => (true, *inner),
+                    Node::Int(n) if n < 0 => (true, Expr::int(n.saturating_neg())),
+                    Node::Real(v) if v < 0.0 => (true, Expr::real(-v)),
+                    _ => (false, raw_k),
+                }
+            };
+            // Positive single `*_lcdf`/`*_lccdf` terms are handled by `density_term`
+            // (censoring when parameter-dependent, constant-drop when parameter-free).
+            if !effective_neg && !norm.is_log_diff_exp {
+                continue;
+            }
             let Ok(norm_args_raw) = self.scope.exprs(norm.args1, line) else {
                 continue;
             };
@@ -70,7 +85,7 @@ impl Emitter {
                 let Ok(second_args_raw) = self.scope.exprs(args2_stan, line) else {
                     continue;
                 };
-                if norm_args_raw != second_args_raw {
+                if !exprs_semantically_eq(&norm_args_raw, &second_args_raw) {
                     continue;
                 }
             }
@@ -108,13 +123,18 @@ impl Emitter {
             // Case A: Zero-centered symmetric lower-0 normalizer (`student_t`, `normal`, `cauchy`).
             // `d_lccdf(0 | [nu,] 0, s) == -ln(2)` identically for all valid `nu, s > 0`
             // (even when `nu` or `s` is a parameter).
-            if *neg
+            if effective_neg
                 && all_scalar
-                && matches!(canon_dist, "student_t" | "normal" | "cauchy")
+                && let Some(sym_dist) = match canon_dist {
+                    "student_t" => Some("student_t"),
+                    "normal" => Some("normal"),
+                    "cauchy" => Some("cauchy"),
+                    _ => None,
+                }
                 && hi_opt.is_none()
                 && lo_opt.as_ref().is_some_and(|lo| lo.is_literal(0.0))
             {
-                let (nu_opt, loc, scale) = match (canon_dist, canon_args.as_slice()) {
+                let (nu_opt, loc, scale) = match (sym_dist, canon_args.as_slice()) {
                     ("normal" | "cauchy", [loc, scale]) => (None, loc, scale),
                     ("student_t", [nu, loc, scale]) => (Some(nu), loc, scale),
                     _ => (None, &k_expr, &k_expr),
@@ -122,31 +142,40 @@ impl Emitter {
                 let valid_zero_sym = loc.is_literal(0.0)
                     && matches!(canon_args.len(), 2 | 3)
                     && scale.is_valid_scale(self.scope.need)
-                    && nu_opt.is_none_or(|nu| nu.is_valid_scale(self.scope.need));
+                    && eval_const_real(scale).is_none_or(|s| s > 0.0)
+                    && nu_opt.is_none_or(|nu| {
+                        nu.is_valid_scale(self.scope.need)
+                            && eval_const_real(nu).is_none_or(|v| v > 0.0)
+                    });
                 if valid_zero_sym {
-                    let paired = self.find_paired_prior_for_trunc(
+                    let paired = self.find_paired_prior_for_half(
                         &terms,
                         &consumed,
                         &trunc_for,
+                        &half_fold_consumed,
                         norm_idx,
-                        canon_dist,
+                        sym_dist,
                         &canon_args,
-                        lo_opt.as_ref(),
-                        hi_opt.as_ref(),
                         line,
                     );
-                    if let Some((_p_idx, param, p_target)) = paired
-                        && matches!(param.support, Support::Positive)
-                    {
+                    if let Some((p_idx, p_target, p_weight_opt)) = paired {
                         let target_dims = p_target.ty.dims();
-                        let k_matches_count =
-                            k_matches_elem_count(&k_expr, &target_dims, &self.scope.dims);
-                        // `fold_half` folds `d_lpdf(x | [nu,] 0, s)` into `half_d`, adding `+ N_x * ln(2)`.
-                        // Emit exact `(k - N_x) * ln(2)` only when `k` does not statically equal `N_x`.
+                        let base_count = elem_count_expr(&target_dims).map_err(at)?;
+                        let is_unweighted = p_weight_opt.is_none();
+                        let eff_count = match p_weight_opt {
+                            Some(w) => Expr::bin(BinOp::Mul, w, base_count).map_err(at)?,
+                            None => base_count,
+                        };
+                        let k_matches = (is_unweighted
+                            && k_matches_elem_count(&k_expr, &target_dims, &self.scope.dims))
+                            || expr_semantically_eq(&k_expr, &eff_count);
+                        // `fold_half` folds `[w *] d_lpdf(x | [nu,] 0, s)` into `half_d`, adding
+                        // `+ w * N_x * ln(2)`. Emit exact `(k - w * N_x) * ln(2)` when needed.
                         consumed[norm_idx] = true;
-                        if !k_matches_count {
-                            let count_expr = elem_count_expr(&target_dims).map_err(at)?;
-                            let diff = Expr::bin(BinOp::Sub, k_expr, count_expr).map_err(at)?;
+                        half_fold_consumed[p_idx] = true;
+                        paired_half_for[p_idx] = true;
+                        if !k_matches {
+                            let diff = Expr::bin(BinOp::Sub, k_expr, eff_count).map_err(at)?;
                             let offset =
                                 Expr::bin(BinOp::Mul, diff, Expr::real(std::f64::consts::LN_2))
                                     .map_err(at)?;
@@ -154,6 +183,28 @@ impl Emitter {
                         }
                         continue;
                     } else if !k_expr.depends_on_param() {
+                        // First check for an unconsumed split-statement `fold_half` credit
+                        // from an earlier `normal(0, s)` / `cauchy(0, s)` / `student_t(nu, 0, s)`.
+                        if self.loops.is_empty()
+                            && let Some(pos) = self.unconsumed_half_folds.iter().position(|c| {
+                                c.dist == sym_dist
+                                    && exprs_semantically_eq(&c.args, &canon_args)
+                                    && c.accumulator == self.active_accumulator
+                                    && c.guard == active_guard
+                            })
+                        {
+                            let credit = self.unconsumed_half_folds.remove(pos);
+                            consumed[norm_idx] = true;
+                            if !expr_semantically_eq(&k_expr, &credit.weight_times_count) {
+                                let diff = Expr::bin(BinOp::Sub, k_expr, credit.weight_times_count)
+                                    .map_err(at)?;
+                                let offset =
+                                    Expr::bin(BinOp::Mul, diff, Expr::real(std::f64::consts::LN_2))
+                                        .map_err(at)?;
+                                extra_potentials.push(self.constant_potential(offset, line)?);
+                            }
+                            continue;
+                        }
                         // Standalone or paired with an indexed element (not folded by `fold_half`):
                         // `-k * d_lccdf(0 | [nu,] 0, s) == +k * ln(2)` identically.
                         consumed[norm_idx] = true;
@@ -161,6 +212,14 @@ impl Emitter {
                             Expr::bin(BinOp::Mul, k_expr, Expr::real(std::f64::consts::LN_2))
                                 .map_err(at)?;
                         extra_potentials.push(self.constant_potential(offset, line)?);
+                        if self.loops.is_empty() {
+                            self.standalone_zero_sym_norms.push(StandaloneZeroSymNorm {
+                                dist: sym_dist,
+                                args: canon_args,
+                                accumulator: self.active_accumulator.clone(),
+                                guard: active_guard.clone(),
+                            });
+                        }
                         continue;
                     }
                 }
@@ -169,7 +228,7 @@ impl Emitter {
             // Case B: Paired prior `d_lpdf(x | ...)` on a whole/plated parameter whose declared
             // bounds cover `(lo, hi)` and whose `.num` family supports exact `| trunc(lo, hi)`.
             // Handles both constant and parameter-dependent hyperparameters when `k == N_x`.
-            if *neg
+            if effective_neg
                 && all_scalar
                 && let Some(family) = dists::family(canon_dist)
                 && dists::has_cdf(family)
@@ -184,12 +243,24 @@ impl Emitter {
                     .and_then(eval_const_real)
                     .zip(hi_opt.as_ref().and_then(eval_const_real))
                     .is_none_or(|(l, h)| h > l);
+                let const_domain_ok = any_param
+                    || !matches!(
+                        eval_const_trunc_norm(
+                            norm.dist,
+                            lo_opt.as_ref(),
+                            hi_opt.as_ref(),
+                            &norm_args_raw,
+                        ),
+                        ConstNormEval::DomainInvalid(_)
+                    );
                 if bounds_nonneg_ok
                     && bounds_order_ok
+                    && const_domain_ok
                     && let Some((p_idx, _param, p_target)) = self.find_paired_prior_for_trunc(
                         &terms,
                         &consumed,
                         &trunc_for,
+                        &half_fold_consumed,
                         norm_idx,
                         canon_dist,
                         &canon_args,
@@ -220,7 +291,7 @@ impl Emitter {
                     ConstNormEval::Exact(val) => {
                         consumed[norm_idx] = true;
                         if val != 0.0 {
-                            let signed_val = if *neg { -val } else { val };
+                            let signed_val = if effective_neg { -val } else { val };
                             let offset = Expr::bin(BinOp::Mul, k_expr, Expr::real(signed_val))
                                 .map_err(at)?;
                             extra_potentials.push(self.constant_potential(offset, line)?);
@@ -244,7 +315,8 @@ impl Emitter {
                 let sym_zero_uniform = norm.dist == "uniform"
                     && matches!(
                         (&lo_opt, &hi_opt, norm_args_raw.as_slice()),
-                        (Some(lo), Some(hi), [a, b]) if lo == a && hi == b
+                        (Some(lo), Some(hi), [a, b])
+                            if expr_semantically_eq(lo, a) && expr_semantically_eq(hi, b)
                     );
                 if !sym_zero_uniform {
                     self.warnings.push(format!(
@@ -270,6 +342,7 @@ impl Emitter {
                     negative,
                     weight,
                     trunc_for[idx].take(),
+                    paired_half_for[idx],
                     name,
                     value,
                     args,
@@ -294,6 +367,71 @@ impl Emitter {
         Ok(leaves)
     }
 
+    /// Finds a matching positive-support prior `[w *] d_lpdf`/`d_lupdf(x | ...)` in `terms`
+    /// that will fold via `fold_half` (`!w.depends_on_param()` and nonnegative when weighted)
+    /// and whose `half_*` fold budget has not yet been consumed by an earlier normalizer.
+    #[allow(clippy::too_many_arguments)]
+    fn find_paired_prior_for_half(
+        &mut self,
+        terms: &[(bool, &StanExpr)],
+        consumed: &[bool],
+        trunc_for: &[Option<(Option<Expr>, Option<Expr>)>],
+        half_fold_consumed: &[bool],
+        norm_idx: usize,
+        canon_dist: &str,
+        canon_args: &[Expr],
+        line: usize,
+    ) -> Option<(usize, Expr, Option<Expr>)> {
+        for (p_idx, (p_neg, p_term)) in terms.iter().enumerate() {
+            if *p_neg
+                || consumed[p_idx]
+                || trunc_for[p_idx].is_some()
+                || half_fold_consumed[p_idx]
+                || p_idx == norm_idx
+            {
+                continue;
+            }
+            let Some((p_weights, p_name, p_val, p_args_stan)) = split_weight(p_term) else {
+                continue;
+            };
+            let Ok(p_weight_opt) = self.weight(&p_weights, line) else {
+                continue;
+            };
+            // `fold_half` only fires when unweighted or weighted by a parameter-free nonnegative weight.
+            if let Some(ref w) = p_weight_opt
+                && (w.depends_on_param() || !w.range().is_nonnegative())
+            {
+                continue;
+            }
+            let Some((p_dist, p_suf)) = density_name(p_name) else {
+                continue;
+            };
+            if !matches!(p_suf, "lpdf" | "lupdf") {
+                continue;
+            }
+            let Ok(p_args_raw) = self.scope.exprs(p_args_stan, line) else {
+                continue;
+            };
+            let (p_canon_dist, p_canon_args) = canonicalize_norm_dist(p_dist, p_args_raw);
+            if p_canon_dist != canon_dist || !exprs_semantically_eq(&p_canon_args, canon_args) {
+                continue;
+            }
+            let Ok(p_target) = self.scope.expr(p_val, line) else {
+                continue;
+            };
+            let Some(param) = self.target_param(&p_target) else {
+                continue;
+            };
+            if !matches!(param.support, Support::Positive)
+                || !self.can_lower_as_latent(&param, &p_target)
+            {
+                continue;
+            }
+            return Some((p_idx, p_target, p_weight_opt));
+        }
+        None
+    }
+
     /// Finds a matching unweighted prior `d_lpdf`/`d_lupdf(x | ...)` in `terms` that will lower
     /// declaratively via `self.latent()` and whose parameter's declared support covers `(lo, hi)`.
     #[allow(clippy::too_many_arguments)]
@@ -302,6 +440,7 @@ impl Emitter {
         terms: &[(bool, &StanExpr)],
         consumed: &[bool],
         trunc_for: &[Option<(Option<Expr>, Option<Expr>)>],
+        half_fold_consumed: &[bool],
         norm_idx: usize,
         canon_dist: &str,
         canon_args: &[Expr],
@@ -310,7 +449,12 @@ impl Emitter {
         line: usize,
     ) -> Option<(usize, Param, Expr)> {
         for (p_idx, (p_neg, p_term)) in terms.iter().enumerate() {
-            if *p_neg || consumed[p_idx] || trunc_for[p_idx].is_some() || p_idx == norm_idx {
+            if *p_neg
+                || consumed[p_idx]
+                || trunc_for[p_idx].is_some()
+                || half_fold_consumed[p_idx]
+                || p_idx == norm_idx
+            {
                 continue;
             }
             let Some((p_weights, p_name, p_val, p_args_stan)) = split_weight(p_term) else {
@@ -329,7 +473,7 @@ impl Emitter {
                 continue;
             };
             let (p_canon_dist, p_canon_args) = canonicalize_norm_dist(p_dist, p_args_raw);
-            if p_canon_dist != canon_dist || p_canon_args != canon_args {
+            if p_canon_dist != canon_dist || !exprs_semantically_eq(&p_canon_args, canon_args) {
                 continue;
             }
             let Ok(p_target) = self.scope.expr(p_val, line) else {
@@ -403,7 +547,7 @@ impl Emitter {
             Some(guard) => Expr::map("select", vec![guard, value, Expr::real(0.0)]).map_err(at)?,
             None => value,
         };
-        self.facts.check(&value).map_err(at)?;
+        self.facts.check(&value, &self.scope.dims).map_err(at)?;
         Ok(self.leaf(Vec::new(), LeafKind::Potential(value), line))
     }
 
@@ -434,8 +578,24 @@ impl Emitter {
             accumulator.terms.clone()
         };
         let Some(guard) = guard else {
+            // Unconditional consumption promotes unconsumed accumulator half-fold credits
+            // and standalone normalizers into the enclosing `target` scope.
+            for credit in &mut self.unconsumed_half_folds {
+                if credit.accumulator.as_deref() == Some(name) && credit.guard.is_none() {
+                    credit.accumulator.clone_from(&self.active_accumulator);
+                }
+            }
+            for norm in &mut self.standalone_zero_sym_norms {
+                if norm.accumulator.as_deref() == Some(name) && norm.guard.is_none() {
+                    norm.accumulator.clone_from(&self.active_accumulator);
+                }
+            }
             return Ok(terms);
         };
+        self.unconsumed_half_folds
+            .retain(|c| c.accumulator.as_deref() != Some(name));
+        self.standalone_zero_sym_norms
+            .retain(|n| n.accumulator.as_deref() != Some(name));
         let mut out = Vec::with_capacity(terms.len());
         for leaf in terms {
             out.extend(self.gate_accumulated_leaf(leaf, &guard, line)?);
@@ -456,7 +616,7 @@ impl Emitter {
                 let skip = guard.clone().simplify_not();
                 density.mi = Some(combine_mi(density.mi, skip).map_err(at)?);
                 if let Some(mi) = &density.mi {
-                    self.facts.check(mi).map_err(at)?;
+                    self.facts.check(mi, &self.scope.dims).map_err(at)?;
                 }
                 Ok(vec![Leaf {
                     kind: LeafKind::Observe {
@@ -471,7 +631,7 @@ impl Emitter {
             LeafKind::Potential(value) => {
                 let gated =
                     Expr::map("select", vec![guard.clone(), value, Expr::real(0.0)]).map_err(at)?;
-                self.facts.check(&gated).map_err(at)?;
+                self.facts.check(&gated, &self.scope.dims).map_err(at)?;
                 Ok(vec![Leaf {
                     kind: LeafKind::Potential(gated),
                     slice_prior: None,
@@ -487,7 +647,7 @@ impl Emitter {
                 let lp_expr = self.density_to_lpdf_expr(target, &density).map_err(at)?;
                 let gated = Expr::map("select", vec![guard.clone(), lp_expr, Expr::real(0.0)])
                     .map_err(at)?;
-                self.facts.check(&gated).map_err(at)?;
+                self.facts.check(&gated, &self.scope.dims).map_err(at)?;
 
                 // Declare the parameter unconditionally with `flat()` (0.0 log-density when
                 // the consumption guard is false), and attach the guarded prior as a potential.
@@ -519,7 +679,9 @@ impl Emitter {
                 } else {
                     (flat_target, Vec::new())
                 };
-                self.facts.check(&flat_target).map_err(at)?;
+                self.facts
+                    .check(&flat_target, &self.scope.dims)
+                    .map_err(at)?;
                 self.facts.dims.extend(param.ty.dims());
                 let flat_leaf = Leaf {
                     line: param.line,
@@ -651,6 +813,7 @@ impl Emitter {
         negative: bool,
         weight: Option<Expr>,
         trunc: Option<(Option<Expr>, Option<Expr>)>,
+        paired_half_norm: bool,
         name: &str,
         value: &StanExpr,
         args: &[StanExpr],
@@ -720,7 +883,20 @@ impl Emitter {
         let role = match suffix {
             "lcdf" => Role::AtMost,
             "lccdf" => Role::AtLeast,
-            _ => Role::Target(weight, trunc.map(Box::new)),
+            _ => {
+                let modifier = match (weight, trunc) {
+                    (None, Some(bounds)) => TargetMod::Trunc(Box::new(bounds)),
+                    (Some(w), None) => TargetMod::Weight(w),
+                    (None, None) => TargetMod::None,
+                    (Some(_), Some(_)) => {
+                        unreachable!("paired truncation normalizer only matches unweighted priors")
+                    }
+                };
+                Role::Target {
+                    modifier,
+                    paired_half_norm,
+                }
+            }
         };
         self.factor(Factor {
             target: value,
@@ -757,7 +933,7 @@ impl Emitter {
                 }
                 None => sum,
             };
-            self.facts.check(&sum).map_err(at)?;
+            self.facts.check(&sum, &self.scope.dims).map_err(at)?;
             return Ok(Some(self.leaf(Vec::new(), LeafKind::Potential(sum), line)));
         }
         let (value, slices) = value.unwrap_slices();
@@ -781,7 +957,7 @@ impl Emitter {
             Some(guard) => Expr::map("select", vec![guard, value, Expr::real(0.0)]).map_err(at)?,
             None => value,
         };
-        self.facts.check(&value).map_err(at)?;
+        self.facts.check(&value, &self.scope.dims).map_err(at)?;
         Ok(Some(self.leaf(new, LeafKind::Potential(value), line)))
     }
 
@@ -1392,11 +1568,14 @@ impl Emitter {
         if let Node::VecLit(elems) = &target.node
             && family.event_rank() == 0
             && elems.iter().all(|e| e.ty.is_scalar())
-            && matches!(role, Role::Sample(None) | Role::Target(..))
+            && matches!(role, Role::Sample(None) | Role::Target { .. })
         {
             let elems = elems.clone();
             let weight = match &role {
-                Role::Target(w, _) => w.clone(),
+                Role::Target {
+                    modifier: TargetMod::Weight(w),
+                    ..
+                } => Some(w.clone()),
                 _ => None,
             };
             if target.depends_on_param() {
@@ -1439,7 +1618,7 @@ impl Emitter {
                     }
                     None => lp_expr,
                 };
-                self.facts.check(&lp_expr).map_err(at)?;
+                self.facts.check(&lp_expr, &self.scope.dims).map_err(at)?;
                 return Ok(vec![self.leaf(
                     Vec::new(),
                     LeafKind::Potential(lp_expr),
@@ -1593,17 +1772,29 @@ impl Emitter {
             drawn.push(arg);
         }
 
-        let is_target_role = matches!(role, Role::Target(..));
+        let (is_target_role, paired_half_norm) = match &role {
+            Role::Target {
+                paired_half_norm, ..
+            } => (true, *paired_half_norm),
+            _ => (false, false),
+        };
         let modifier = match role {
-            Role::Target(None, Some(bounds)) => {
+            Role::Target {
+                modifier: TargetMod::Trunc(bounds),
+                ..
+            } => {
                 let (lo, hi) = *bounds;
                 Modifier::Trunc(lo, hi)
             }
-            Role::Target(Some(weight), None) => Modifier::Weight(weight),
-            Role::Target(None, None) | Role::Sample(None) => Modifier::None,
-            Role::Target(Some(_), Some(_)) => {
-                unreachable!("paired truncation normalizer only matches unweighted priors")
+            Role::Target {
+                modifier: TargetMod::Weight(weight),
+                ..
+            } => Modifier::Weight(weight),
+            Role::Target {
+                modifier: TargetMod::None,
+                ..
             }
+            | Role::Sample(None) => Modifier::None,
             Role::Sample(Some(trunc)) => {
                 let mut bound = |bound: &Option<StanExpr>| -> Res<Option<Expr>> {
                     let Some(expr) = bound else {
@@ -1673,7 +1864,7 @@ impl Emitter {
                     let skip = guard.simplify_not();
                     density.mi = Some(combine_mi(density.mi, skip).map_err(at)?);
                 }
-                let mut leaf = self.latent(param, target, density, line)?;
+                let mut leaf = self.latent(param, target, density, paired_half_norm, line)?;
                 leaf.frames.extend(new);
                 return Ok(vec![leaf]);
             }
@@ -1732,7 +1923,7 @@ impl Emitter {
                     lp_expr =
                         Expr::map("select", vec![guard, lp_expr, Expr::real(0.0)]).map_err(at)?;
                 }
-                self.facts.check(&lp_expr).map_err(at)?;
+                self.facts.check(&lp_expr, &self.scope.dims).map_err(at)?;
                 let mut leaf = self.leaf(new, LeafKind::Potential(lp_expr), line);
                 leaf.slice_prior = slice_prior;
                 return Ok(vec![leaf]);
@@ -1792,6 +1983,7 @@ impl Emitter {
         param: &Param,
         target: Expr,
         mut density: Density,
+        paired_half_norm: bool,
         line: usize,
     ) -> Res<Leaf> {
         let at = |r: Refusal| r.at(line);
@@ -1874,11 +2066,11 @@ impl Emitter {
             })
             .collect();
         let support = param.support.at_plates(&target_plates).map_err(at)?;
-        self.fold_half(param, &mut density, line);
+        self.fold_half(param, &mut density, paired_half_norm, line)?;
         Self::check_truncation(&density).map_err(at)?;
-        self.facts.check(&target).map_err(at)?;
+        self.facts.check(&target, &self.scope.dims).map_err(at)?;
         for expr in density.exprs() {
-            self.facts.check(expr).map_err(at)?;
+            self.facts.check(expr, &self.scope.dims).map_err(at)?;
         }
         self.facts.dims.extend(param.ty.dims());
         let kind = LeafKind::Latent {
@@ -1917,28 +2109,48 @@ impl Emitter {
 
     /// A zero-centered symmetric prior on a positive parameter is the
     /// normalized half distribution, with or without an explicit `T[0, ]`.
-    fn fold_half(&mut self, param: &Param, density: &mut Density, line: usize) {
+    fn fold_half(
+        &mut self,
+        param: &Param,
+        density: &mut Density,
+        paired_half_norm: bool,
+        line: usize,
+    ) -> Res<()> {
+        let at = |r: Refusal| r.at(line);
         if density.mi.is_some() {
-            return;
+            return Ok(());
         }
-        let foldable = match &density.modifier {
-            Modifier::None => true,
+        let from_explicit_trunc = matches!(density.modifier, Modifier::Trunc(..));
+        let weight_expr = match &density.modifier {
+            Modifier::None => None,
             // The half density adds `w * log(2)`, a constant only for a fixed `w`.
-            Modifier::Weight(w) => !w.depends_on_param(),
-            Modifier::Trunc(Some(lo), None) => lo.is_literal(0.0),
-            _ => false,
+            Modifier::Weight(w) if !w.depends_on_param() => Some(w.clone()),
+            Modifier::Trunc(Some(lo), None) if lo.is_literal(0.0) => None,
+            _ => return Ok(()),
         };
-        let (location, family) = match density.family {
-            DistFamily::Normal => (0, DistFamily::HalfNormal),
-            DistFamily::Cauchy => (0, DistFamily::HalfCauchy),
-            DistFamily::StudentT => (1, DistFamily::HalfStudentT),
-            _ => return,
+        let (location, canon_dist, family) = match density.family {
+            DistFamily::Normal => (0, "normal", DistFamily::HalfNormal),
+            DistFamily::Cauchy => (0, "cauchy", DistFamily::HalfCauchy),
+            DistFamily::StudentT => (1, "student_t", DistFamily::HalfStudentT),
+            _ => return Ok(()),
         };
-        if !foldable
-            || !matches!(param.support, Support::Positive)
-            || !density.args[location].is_literal(0.0)
-        {
-            return;
+        if !matches!(param.support, Support::Positive) || !density.args[location].is_literal(0.0) {
+            return Ok(());
+        }
+        let orig_args = density.args.clone();
+        let active_guard = self.active_guard().map_err(at)?;
+        if !paired_half_norm && !from_explicit_trunc && self.loops.is_empty() {
+            // If an earlier standalone `- k * d_lccdf(0 | [nu,] 0, s)` already emitted `+k * ln(2)`,
+            // skip folding into `half_*` so `ln(2)` is never double-counted.
+            if let Some(pos) = self.standalone_zero_sym_norms.iter().position(|n| {
+                n.dist == canon_dist
+                    && exprs_semantically_eq(&n.args, &orig_args)
+                    && n.accumulator == self.active_accumulator
+                    && n.guard == active_guard
+            }) {
+                self.standalone_zero_sym_norms.remove(pos);
+                return Ok(());
+            }
         }
         let (before, after) = match family {
             DistFamily::HalfNormal => ("normal(0, ...)", "half_normal(...)"),
@@ -1954,6 +2166,21 @@ impl Emitter {
         if matches!(density.modifier, Modifier::Trunc(..)) {
             density.modifier = Modifier::None;
         }
+        if !paired_half_norm && !from_explicit_trunc && self.loops.is_empty() {
+            let base_count = elem_count_expr(&param.ty.dims()).map_err(at)?;
+            let weight_times_count = match weight_expr {
+                Some(w) => Expr::bin(BinOp::Mul, w, base_count).map_err(at)?,
+                None => base_count,
+            };
+            self.unconsumed_half_folds.push(HalfFoldCredit {
+                dist: canon_dist,
+                args: orig_args,
+                weight_times_count,
+                accumulator: self.active_accumulator.clone(),
+                guard: active_guard,
+            });
+        }
+        Ok(())
     }
 
     fn observe(
@@ -1978,7 +2205,7 @@ impl Emitter {
         }
         Self::check_truncation(&density).map_err(at)?;
         for expr in density.exprs() {
-            self.facts.check(expr).map_err(at)?;
+            self.facts.check(expr, &self.scope.dims).map_err(at)?;
         }
         let category = match dists::category(density.family) {
             None => None,
@@ -1992,8 +2219,11 @@ impl Emitter {
             }
         };
         match &category {
-            Some(dim) => self.facts.check_category(&value, dim).map_err(at)?,
-            None => self.facts.check(&value).map_err(at)?,
+            Some(dim) => self
+                .facts
+                .check_category(&value, dim, &self.scope.dims)
+                .map_err(at)?,
+            None => self.facts.check(&value, &self.scope.dims).map_err(at)?,
         }
         let kind = LeafKind::Observe {
             value,
@@ -2086,7 +2316,7 @@ impl Emitter {
                 mi: None,
                 modifier: Modifier::None,
             };
-            let latent_leaf = self.latent(&param, target, density, first_line)?;
+            let latent_leaf = self.latent(&param, target, density, false, first_line)?;
             let insert_pos = first_param_leaf.min(self.leaves.len());
             self.leaves.insert(insert_pos, latent_leaf);
         }
@@ -2865,6 +3095,19 @@ fn is_known_cdf_dist(dist: &str) -> bool {
         )
 }
 
+fn expr_semantically_eq(a: &Expr, b: &Expr) -> bool {
+    if let (Some(va), Some(vb)) = (eval_const_real(a), eval_const_real(b)) {
+        let na = if va == 0.0 { 0.0 } else { va };
+        let nb = if vb == 0.0 { 0.0 } else { vb };
+        return na.to_bits() == nb.to_bits();
+    }
+    a == b
+}
+
+fn exprs_semantically_eq(a: &[Expr], b: &[Expr]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| expr_semantically_eq(x, y))
+}
+
 /// Checks whether a parameter's declared support enforces `x >= lo` and/or `x <= hi`, so attaching
 /// `| trunc(lo, hi)` does not shrink the parameter's valid domain relative to Stan.
 fn support_enforces_trunc(support: &Support, lo: Option<&Expr>, hi: Option<&Expr>) -> bool {
@@ -2875,7 +3118,7 @@ fn support_enforces_trunc(support: &Support, lo: Option<&Expr>, hi: Option<&Expr
                 lb.is_literal(0.0) || eval_const_real(lb).is_some_and(|v| v <= 0.0)
             }
             Support::Lower(s_lo) | Support::Interval(s_lo, _) => {
-                s_lo == lb
+                expr_semantically_eq(s_lo, lb)
                     || eval_const_real(s_lo)
                         .zip(eval_const_real(lb))
                         .is_some_and(|(s, b)| s >= b)
@@ -2888,7 +3131,7 @@ fn support_enforces_trunc(support: &Support, lo: Option<&Expr>, hi: Option<&Expr
         Some(ub) => match support {
             Support::Unit => ub.is_literal(1.0) || eval_const_real(ub).is_some_and(|v| v >= 1.0),
             Support::Upper(s_hi) | Support::Interval(_, s_hi) => {
-                s_hi == ub
+                expr_semantically_eq(s_hi, ub)
                     || eval_const_real(s_hi)
                         .zip(eval_const_real(ub))
                         .is_some_and(|(s, b)| s <= b)

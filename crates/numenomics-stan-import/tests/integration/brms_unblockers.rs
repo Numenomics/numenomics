@@ -5217,3 +5217,176 @@ model {
         "unexpected refusal: {ctp2}"
     );
 }
+
+/// Issue #419 R1 Finding 1 [P1]: Zero-symmetric `ln(2)` reconciliation with `fold_half` MUST
+/// match exact Stan log-density (`<= 1e-12`, zero double-counting or dropped `ln(2)`) across:
+/// (a) split statements (forward, reverse, and across `lprior` + `model`),
+/// (b) weighted priors (same statement and split),
+/// (c) mixed integer/real literals (`1.0` vs `1`),
+/// (d) duplicate normalizers on the same prior.
+#[test]
+fn brms_419_r1_zero_sym_ln2_reconciliation_exact_parity() {
+    let stan = r"
+parameters {
+  real<lower=0> s_split_fwd;
+  real<lower=0> s_split_rev;
+  real<lower=0> s_split_lprior;
+  real<lower=0> s_weighted;
+  real<lower=0> s_weighted_split;
+  real<lower=0> s_mixed_lit;
+  real<lower=0> s_dup;
+}
+transformed parameters {
+  real lprior = 0;
+  lprior += student_t_lpdf(s_split_lprior | 3, 0, 2.5);
+}
+model {
+  // (a1) Split forward: prior then normalizer
+  target += normal_lpdf(s_split_fwd | 0, 1);
+  target += - 1 * normal_lccdf(0 | 0, 1);
+
+  // (a2) Split reverse: normalizer then prior
+  target += - 1 * cauchy_lccdf(0 | 0, 2);
+  target += cauchy_lpdf(s_split_rev | 0, 2);
+
+  // (a3) Split across lprior and model
+  target += lprior;
+  target += - 1 * student_t_lccdf(0 | 3, 0, 2.5);
+
+  // (b1) Weighted prior in same statement
+  target += 2.5 * normal_lpdf(s_weighted | 0, 1.5) - 1 * normal_lccdf(0 | 0, 1.5);
+
+  // (b2) Weighted prior split across statements
+  target += 2.5 * cauchy_lpdf(s_weighted_split | 0, 1.5);
+  target += - 1 * cauchy_lccdf(0 | 0, 1.5);
+
+  // (c) Mixed integer/real literal (`1.0` vs `1`)
+  target += normal_lpdf(s_mixed_lit | 0, 1.0) - 1 * normal_lccdf(0 | 0, 1);
+
+  // (d) Duplicate normalizers on the same prior (`+2 * ln(2)`)
+  target += normal_lpdf(s_dup | 0, 3) - 1 * normal_lccdf(0 | 0, 3) - 1 * normal_lccdf(0 | 0, 3);
+}
+";
+    let imported = import(stan);
+    let bound = BoundData::new();
+    let plan = compile_plan(&imported.model, CompileOptions::default()).unwrap();
+    let post = ReducedPosterior::bind(plan, &bound).unwrap();
+    let mut imap = std::collections::BTreeMap::new();
+    for v in &post.layout().vars {
+        imap.insert(v.name.as_str(), v.offset);
+    }
+    let mut q = vec![0.0; post.layout().total_dim];
+    q[imap["s_split_fwd"]] = 0.7_f64.ln();
+    q[imap["s_split_rev"]] = 1.3_f64.ln();
+    q[imap["s_split_lprior"]] = 1.8_f64.ln();
+    q[imap["s_weighted"]] = 0.9_f64.ln();
+    q[imap["s_weighted_split"]] = 1.1_f64.ln();
+    q[imap["s_mixed_lit"]] = 0.6_f64.ln();
+    q[imap["s_dup"]] = 1.4_f64.ln();
+
+    verify_compiled_exact_and_fd(
+        &imported,
+        &bound,
+        &q,
+        |qv| {
+            let u_fwd = qv[imap["s_split_fwd"]];
+            let u_rev = qv[imap["s_split_rev"]];
+            let u_lp = qv[imap["s_split_lprior"]];
+            let u_w = qv[imap["s_weighted"]];
+            let u_ws = qv[imap["s_weighted_split"]];
+            let u_ml = qv[imap["s_mixed_lit"]];
+            let u_dup = qv[imap["s_dup"]];
+
+            let mut lp = 0.0;
+            lp += normal_lpdf(u_fwd.exp(), 0.0, 1.0) + LN_2 + u_fwd;
+            lp += cauchy_lpdf(u_rev.exp(), 0.0, 2.0) + LN_2 + u_rev;
+            lp += student_t_lpdf(u_lp.exp(), 3.0, 0.0, 2.5) + LN_2 + u_lp;
+            lp += 2.5 * normal_lpdf(u_w.exp(), 0.0, 1.5) + LN_2 + u_w;
+            lp += 2.5 * cauchy_lpdf(u_ws.exp(), 0.0, 1.5) + LN_2 + u_ws;
+            lp += normal_lpdf(u_ml.exp(), 0.0, 1.0) + LN_2 + u_ml;
+            lp += normal_lpdf(u_dup.exp(), 0.0, 3.0) + 2.0 * LN_2 + u_dup;
+            lp
+        },
+        1e-12,
+    );
+}
+
+/// Issue #419 R1 Findings 2, 3, 4 [P2]:
+/// - Case A invalid constant hyperparameters (`scale <= 0`, `nu <= 0`) fail closed.
+/// - Static OOB inside `Need::Always` parameter-dependent conditionals fails closed.
+/// - Per-element `beta` / `beta_proportion` priors emit nested direct-comparison `select`s
+///   (ModelGraph-compatible, no `&&` inside `select`) with exact logp, AD-vs-FD, and `-inf` OOS.
+#[test]
+fn brms_419_r1_p2_const_domain_oob_always_and_nested_beta_select() {
+    // 1. Finding 2: Case A invalid constant hyperparameters MUST fail closed.
+    for bad in [
+        "parameters { real<lower=0> x; } model { target += normal_lpdf(x | 0, 1) - 1 * normal_lccdf(0 | 0, 0); }",
+        "parameters { real<lower=0> x; } model { target += normal_lpdf(x | 0, 1) - 1 * normal_lccdf(0 | 0, -2); }",
+        "parameters { real<lower=0> x; } model { target += cauchy_lpdf(x | 0, 1) - 1 * cauchy_lccdf(0 | 0, -1); }",
+        "parameters { real<lower=0> x; } model { target += student_t_lpdf(x | 3, 0, 2) - 1 * student_t_lccdf(0 | -1, 0, 2); }",
+        "parameters { real<lower=0> s; } model { s ~ exponential(1); target += - 1 * student_t_lccdf(0 | -1, 0, s); }",
+    ] {
+        refused(bad);
+    }
+
+    // 2. Finding 3: Static OOB inside `Need::Always` parameter-dependent ternary MUST fail closed.
+    for bad_oob in [
+        "parameters { real x; vector[2] b; } model { x ~ std_normal(); b ~ std_normal(); target += (x > 0 ? b[3] : 0); }",
+        "parameters { real x; vector[2] b; } model { x ~ std_normal(); b ~ std_normal(); target += (x > 0 ? b[0] : 0); }",
+    ] {
+        let (c, _, _) = refused(bad_oob);
+        assert!(c.contains("out-of-bounds"), "unexpected refusal: {c}");
+    }
+
+    // 3. Finding 4: Per-element `beta` and `beta_proportion` priors on unconstrained `vector[2] b`
+    //    must emit nested direct-comparison `select`s (no `&&`) and achieve exact logp & AD-vs-FD.
+    let beta_stan = r"
+parameters {
+  vector[2] b;
+}
+transformed parameters {
+  real lprior = 0;
+  lprior += beta_lpdf(b[1] | 2, 3);
+  lprior += beta_proportion_lpdf(b[2] | 0.4, 5);
+}
+model {
+  target += lprior;
+}
+";
+    let imp_beta = import(beta_stan);
+    assert!(
+        !imp_beta.num_source.contains("&&"),
+        "expected nested direct-comparison selects without `&&`:\n{}",
+        imp_beta.num_source
+    );
+    let bound = BoundData::new();
+    let plan = compile_plan(&imp_beta.model, CompileOptions::default()).unwrap();
+    let post = ReducedPosterior::bind(plan, &bound).unwrap();
+    let q = vec![0.35, 0.62];
+    verify_compiled_exact_and_fd(
+        &imp_beta,
+        &bound,
+        &q,
+        |qv| {
+            let x0 = qv[0];
+            let x1 = qv[1];
+            let lp_beta = lgamma(5.0) - lgamma(2.0) - lgamma(3.0) + x0.ln() + 2.0 * (1.0 - x0).ln();
+            let a = 0.4 * 5.0; // 2.0
+            let b = 0.6 * 5.0; // 3.0
+            let lp_bp = lgamma(5.0) - lgamma(a) - lgamma(b)
+                + (a - 1.0) * x1.ln()
+                + (b - 1.0) * (1.0 - x1).ln();
+            lp_beta + lp_bp
+        },
+        1e-12,
+    );
+    let mut scratch = ReducedScratch::default();
+    for bad_q in [[-0.1, 0.5], [1.0, 0.5], [0.5, 0.0], [0.5, 1.2]] {
+        let out = post.eval_value(&bad_q, &mut scratch);
+        assert!(
+            matches!(out, Outcome::OutsideSupport),
+            "expected OutsideSupport for {bad_q:?}, got {out:?}\n{}",
+            imp_beta.num_source
+        );
+    }
+}
