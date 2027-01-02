@@ -167,6 +167,12 @@ pub(crate) fn build_native_model_graph(
     {
         return None;
     }
+    // This optional lift expands each scalar into a separate symbolic
+    // value before it builds any factors. Keep using the exact compiled
+    // posterior when even that first copy would exceed the lift budget.
+    if !fits_symbolic_input_budget(density, &dim_sizes) {
+        return None;
+    }
     let data_vars = load_data_tensors(density, &dim_sizes, data).ok()?;
     let bijector_map: BTreeMap<VarId, &BijectorKind> = plan
         .bijectors
@@ -340,6 +346,29 @@ pub(crate) fn build_native_model_graph(
     } else {
         None
     }
+}
+
+fn fits_symbolic_input_budget(
+    density: &Density<numenomics_model::Constrained>,
+    sizes: &BTreeMap<DimId, usize>,
+) -> bool {
+    const MAX_INPUT_BYTES: usize = 512 * 1024 * 1024;
+    let mut remaining = MAX_INPUT_BYTES / size_of::<FgVal>();
+    for var in &density.data_vars {
+        let Some(count) = var
+            .ty
+            .dims
+            .iter()
+            .try_fold(1_usize, |n, d| n.checked_mul(*sizes.get(d)?))
+        else {
+            return false;
+        };
+        let Some(left) = remaining.checked_sub(count) else {
+            return false;
+        };
+        remaining = left;
+    }
+    true
 }
 
 /// Detect Pass 0 leading affine reparameterization `u = A @ z + b` on `density`.
@@ -8458,6 +8487,23 @@ fn lit_to_f64(lit: &Literal) -> f64 {
 mod tests {
     use super::*;
     use numenomics_model::{DimKind, Size, SourceSpan};
+
+    #[test]
+    fn large_design_declines_optional_symbolic_copy_before_allocation() {
+        let model = numenomics_syntax::compile_source(
+            "model demo[N,P](X: real[N,P]) { a ~ normal(0,1) }",
+            &numenomics_syntax::ModuleRegistry::new(),
+            None,
+        )
+        .unwrap();
+        let d = model.to_constrained_density();
+        let dims = &d.data_vars[0].ty.dims;
+        let fits =
+            |n, p| fits_symbolic_input_budget(&d, &BTreeMap::from([(dims[0], n), (dims[1], p)]));
+        assert!(fits(8_000, 90));
+        assert!(!fits(400_000, 90));
+        assert!(!fits(usize::MAX, 2));
+    }
 
     fn assert_fg_val_eq(a: &FgVal, b: &FgVal) {
         match (a, b) {

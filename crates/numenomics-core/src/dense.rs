@@ -296,15 +296,21 @@ fn col_two_norm(a: &[f64], nrows: usize, ncols: usize, j: usize) -> f64 {
 /// Applies a Householder reflection `I - beta * v * v'` to columns `k..ncols` of a row-major
 /// `nrows x ncols` matrix starting at row `k`.
 fn apply_householder_cols(mat: &mut [f64], ncols: usize, k: usize, v: &[f64], beta: f64) {
-    let len = v.len();
-    for j in k..ncols {
-        let mut d = 0.0_f64;
-        for i in 0..len {
-            d += v[i] * mat[(k + i) * ncols + j];
+    // Stream each row once per phase. Keeping the same accumulation
+    // order within columns preserves the scalar Householder result.
+    let rows = &mut mat[k * ncols..];
+    let mut scales = vec![0.0; ncols - k];
+    for (&vi, row) in v.iter().zip(rows.chunks_exact(ncols)) {
+        for (d, &x) in scales.iter_mut().zip(&row[k..]) {
+            *d += vi * x;
         }
-        let scale = beta * d;
-        for i in 0..len {
-            mat[(k + i) * ncols + j] -= scale * v[i];
+    }
+    for d in &mut scales {
+        *d *= beta;
+    }
+    for (&vi, row) in v.iter().zip(rows.chunks_exact_mut(ncols)) {
+        for (x, &scale) in row[k..].iter_mut().zip(&scales) {
+            *x -= scale * vi;
         }
     }
 }

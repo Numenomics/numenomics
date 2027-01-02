@@ -24,6 +24,16 @@ pub(crate) struct StanFnDef {
     pub(crate) line: usize,
 }
 
+/// A loop-bearing helper retained only for structural reduction checks.
+/// These functions are never eligible for general inlining.
+#[derive(Debug)]
+pub(crate) struct LoopHelper {
+    pub(crate) params: Vec<(String, StanFnParam)>,
+    pub(crate) ret_ty: StanFnParam,
+    pub(crate) body: Vec<StanStmt>,
+    pub(crate) result: StanExpr,
+}
+
 /// Parsed Stan program organized into standard blocks.
 #[derive(Debug, Default)]
 pub(crate) struct StanProgram {
@@ -33,6 +43,7 @@ pub(crate) struct StanProgram {
     pub(crate) overloaded_functions: BTreeSet<String>,
     /// Pure straight-line functions eligible for ODE RHS or inline expansion.
     pub(crate) pure_functions: BTreeMap<String, StanFnDef>,
+    pub(crate) loop_helpers: BTreeMap<String, LoopHelper>,
     pub(crate) data: Vec<StanDecl>,
     pub(crate) transformed_data: Vec<StanStmt>,
     pub(crate) parameters: Vec<StanDecl>,
@@ -144,6 +155,11 @@ pub(crate) enum StanStmt {
         dist: String,
         args: Vec<StanExpr>,
         trunc: Option<StanTrunc>,
+        line: usize,
+    },
+    /// Data validity check retained when serializing a threaded likelihood.
+    CheckGrainsize {
+        expr: StanExpr,
         line: usize,
     },
     TargetPlusEq {

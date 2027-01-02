@@ -2930,6 +2930,9 @@ pub(crate) struct Row {
 struct Call {
     map: Arc<ArrayMap>,
     args: Vec<u32>,
+    // All outputs of an unconditional map share the same domain checks.
+    // The builder only appends nodes, so this set cannot change.
+    witnesses: std::sync::OnceLock<Vec<u32>>,
     first: usize,
 }
 
@@ -3047,6 +3050,7 @@ impl ProgramBuilder {
             let idx = self.calls.len();
             self.calls.push(Call {
                 map: Arc::new(map),
+                witnesses: std::sync::OnceLock::new(),
                 args,
                 first,
             });
@@ -3487,11 +3491,13 @@ impl ProgramBuilder {
     /// a zero-multiplied or cancelled subtree (`0.0 * L`, `L - L`) so domain witnesses survive.
     fn collect_assert_pos_finite(
         &self,
-        root: u32,
+        roots: &[u32],
         seen: &mut std::collections::BTreeSet<u32>,
         out: &mut std::collections::BTreeSet<u32>,
+        populate_cache: bool,
     ) {
-        let mut stack = vec![root];
+        let mut stack = roots.to_vec();
+        let mut expanded = std::collections::BTreeSet::new();
         while let Some(id) = stack.pop() {
             if !seen.insert(id) {
                 continue;
@@ -3519,6 +3525,32 @@ impl ProgramBuilder {
                                 if out_idx < *n_lanes && *n_lanes + out_idx < args.len() {
                                     stack.push(args[out_idx]);
                                     stack.push(args[*n_lanes + out_idx]);
+                                }
+                            }
+                            _ if args.len() >= 64 && map.n_out() > 1 => {
+                                // A zero weight in a sparse design can reach an entire
+                                // matrix product. Traverse that call once, not once per
+                                // observation. Never recurse through nested cache misses.
+                                if !expanded.insert(ci) {
+                                    continue;
+                                }
+                                let cache = &self.calls[ci].witnesses;
+                                if populate_cache {
+                                    let ids = cache.get_or_init(|| {
+                                        let mut found = std::collections::BTreeSet::new();
+                                        self.collect_assert_pos_finite(
+                                            args,
+                                            &mut std::collections::BTreeSet::new(),
+                                            &mut found,
+                                            false,
+                                        );
+                                        found.into_iter().collect()
+                                    });
+                                    out.extend(ids.iter().copied());
+                                } else if let Some(ids) = cache.get() {
+                                    out.extend(ids.iter().copied());
+                                } else {
+                                    stack.extend_from_slice(args);
                                 }
                             }
                             _ => stack.extend_from_slice(args),
@@ -3555,7 +3587,12 @@ impl ProgramBuilder {
             if k == 0.0 {
                 // Subtree was zero-multiplied (`0.0 * L`) or cancelled (`L - L`): harvest any
                 // nested `AssertPosFinite` witnesses before dropping it.
-                self.collect_assert_pos_finite(id, &mut harvested_seen, &mut harvested_witnesses);
+                self.collect_assert_pos_finite(
+                    &[id],
+                    &mut harvested_seen,
+                    &mut harvested_witnesses,
+                    true,
+                );
                 continue;
             }
             // Keep `2 * sigmoid(2 * x) - 1` intact so `lay_out` fuses it into exact `Op::Tanh`
@@ -3683,6 +3720,42 @@ impl ProgramBuilder {
         (program, id_map.iter().map(old_position).collect())
     }
 
+    /// Trace dependencies, expanding each array call at most once even
+    /// when many output slots are live. A stopped output does not mark
+    /// its siblings or prevent a later live sibling from expanding.
+    fn reachable(&self, from: impl Iterator<Item = u32>, stop: impl Fn(u32) -> bool) -> Vec<bool> {
+        let n = self.tape.nodes.len();
+        let mut reachable = vec![false; n];
+        for r in from {
+            reachable[r as usize] = true;
+        }
+        let mut expanded = vec![false; self.calls.len()];
+        for i in (0..n).rev() {
+            if !reachable[i] || stop(node_id(i)) {
+                continue;
+            }
+            match self.tape.nodes[i] {
+                TNode::Un(_, a) => reachable[a as usize] = true,
+                TNode::Bin(_, a, b) => {
+                    reachable[a as usize] = true;
+                    reachable[b as usize] = true;
+                }
+                TNode::Slot(s) => {
+                    if let Some(c) = self.call_index(s)
+                        && !expanded[c]
+                    {
+                        expanded[c] = true;
+                        for &a in &self.calls[c].args {
+                            reachable[a as usize] = true;
+                        }
+                    }
+                }
+                TNode::Const(_) | TNode::Hole => {}
+            }
+        }
+        reachable
+    }
+
     /// Hoist compile-time constant reciprocals (`a / c -> a * (1 / c)`) when `|c| >= 1.0` and
     /// both `c` and `1.0 / c` are normal finite floats:
     /// - Because `c` is constant, zero adjoint or HVP flows into `1 / c` (completely immune to
@@ -3702,30 +3775,7 @@ impl ProgramBuilder {
         {
             return HashMap::new();
         }
-        let mut reachable = vec![false; n];
-        for &r in roots {
-            reachable[r as usize] = true;
-        }
-        for i in (0..n).rev() {
-            if !reachable[i] {
-                continue;
-            }
-            match self.tape.nodes[i] {
-                TNode::Un(_, a) => reachable[a as usize] = true,
-                TNode::Bin(_, a, b) => {
-                    reachable[a as usize] = true;
-                    reachable[b as usize] = true;
-                }
-                TNode::Slot(s) => {
-                    if let Some(c) = self.call_index(s) {
-                        for &a in &self.calls[c].args {
-                            reachable[a as usize] = true;
-                        }
-                    }
-                }
-                TNode::Const(_) | TNode::Hole => {}
-            }
-        }
+        let reachable = self.reachable(roots.iter().copied(), |_| false);
         let mut by_denom: BTreeMap<u32, Vec<(u32, u32)>> = BTreeMap::new();
         for i in 0..n {
             if reachable[i]
@@ -3766,30 +3816,7 @@ impl ProgramBuilder {
             return HashMap::new();
         }
         let n = self.tape.nodes.len();
-        let mut reachable = vec![false; n];
-        for &r in roots {
-            reachable[r as usize] = true;
-        }
-        for i in (0..n).rev() {
-            if !reachable[i] {
-                continue;
-            }
-            match self.tape.nodes[i] {
-                TNode::Un(_, a) => reachable[a as usize] = true,
-                TNode::Bin(_, a, b) => {
-                    reachable[a as usize] = true;
-                    reachable[b as usize] = true;
-                }
-                TNode::Slot(s) => {
-                    if let Some(c) = self.call_index(s) {
-                        for &a in &self.calls[c].args {
-                            reachable[a as usize] = true;
-                        }
-                    }
-                }
-                TNode::Const(_) | TNode::Hole => {}
-            }
-        }
+        let reachable = self.reachable(roots.iter().copied(), |_| false);
         let mut use_count = vec![0_u32; n];
         let mut non_lse_user = vec![false; n];
         for &r in roots {
@@ -4128,7 +4155,9 @@ impl ProgramBuilder {
                     TNode::Slot(s) => match self.call_index(s) {
                         None => out.slot(s),
                         Some(c) => {
-                            let Call { map, args, first } = &self.calls[c];
+                            let Call {
+                                map, args, first, ..
+                            } = &self.calls[c];
                             if outputs[c].is_empty() {
                                 let args = args.iter().map(|&a| at(a)).collect();
                                 outputs[c] = out.call((**map).clone(), args);
@@ -4271,7 +4300,9 @@ impl ProgramBuilder {
         for (g, (_, kind, ids)) in groups.into_iter().enumerate() {
             match kind {
                 GroupKind::Call(c) => {
-                    let Call { map, args, first } = &self.calls[c];
+                    let Call {
+                        map, args, first, ..
+                    } = &self.calls[c];
                     let args: Vec<u32> = args.iter().map(|&a| position[a as usize]).collect();
                     match &**map {
                         ArrayMap::CondBranchBatch { branch, n_lanes } => {
@@ -5135,6 +5166,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn cancelled_matrix_outputs_retain_shared_scale_witnesses() {
+        let mut b = ProgramBuilder::new(1, Vec::new());
+        let x = b.slot(0);
+        let check = b.un(UnOp::AssertPosFinite, x);
+        let one = b.constant(1.0);
+        let mut args = vec![one; 128];
+        args[85] = check;
+        let outputs = b.call(
+            ArrayMap::MatMul {
+                r: 8,
+                k: 8,
+                c: 8,
+                active: [true, true],
+            },
+            args,
+        );
+        let live = b.reachable(outputs.iter().copied(), |id| id != outputs[0]);
+        assert!(live[check as usize] && !live[x as usize]);
+        for id in [outputs[10], outputs[0], outputs[63]] {
+            let row = b.linearize(&[(id, 1.0), (id, -1.0)]);
+            assert_eq!(row.terms, vec![(check, 1.0)]);
+        }
+        assert_eq!(b.calls[0].witnesses.get(), Some(&vec![check]));
     }
 
     #[test]

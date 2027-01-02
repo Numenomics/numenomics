@@ -197,6 +197,16 @@ generated quantities {
 ";
     let imported = import(stan);
 
+    // Exercise the same analytic reference with both brms centering
+    // conventions and the threaded form of this correlated-slopes model.
+    let threaded = threaded_varying_slopes(stan);
+    let derived_width = import(&threaded);
+    let supplied_width = import(
+        &threaded
+            .replace("int Kc = K - 1;", "")
+            .replace("int grain;", "int grain; int<lower=1> Kc;"),
+    );
+
     // Dataset: N=6, K=3 (intercept + 2 predictors -> Kc=2), N_1=3 groups, M_1=2.
     let y = vec![1.2, -0.4, 2.1, 0.7, -1.3, 1.8];
     let x = vec![
@@ -363,7 +373,63 @@ generated quantities {
             ) + jac
         };
         verify_compiled_exact_and_fd(&imported, &bound_data, &q, eval_exact_unconstrained, 1e-12);
+        let threaded_data = bound_data.with_ints("grain", vec![4]);
+        for model in [&derived_width, &supplied_width] {
+            verify_compiled_exact_and_fd(
+                model,
+                &threaded_data,
+                &q,
+                eval_exact_unconstrained,
+                1e-12,
+            );
+        }
     }
+}
+
+fn threaded_varying_slopes(serial: &str) -> String {
+    let (begin, likelihood) = serial
+        .split_once("// likelihood including constants")
+        .unwrap();
+    let (_, end) = likelihood
+        .split_once("// priors including constants")
+        .unwrap();
+    let helpers = r"
+functions {
+  array[] int sequence(int start, int end) {
+    array[end-start+1] int seq;
+    for (n in 1:num_elements(seq)) seq[n] = n+start-1;
+    return seq;
+  }
+  real partial_log_lik_lpmf(array[] int seq, int start, int end, data vector Y,
+          data matrix Xc, vector b, real alpha, real sigma, data array[] int J,
+          data vector z1, data vector z2, vector r1, vector r2) {
+    real ptarget = 0;
+    int N = end-start+1;
+    vector[N] mu = rep_vector(0.0,N);
+    mu += alpha;
+    for (n in 1:N) {
+      int nn = n+start-1;
+      mu[n] += r1[J[nn]] * z1[nn] + r2[J[nn]] * z2[nn];
+    }
+    ptarget += normal_id_glm_lpdf(Y[start:end] | Xc[start:end], mu, b, sigma);
+    return ptarget;
+  }
+";
+    let header = begin
+        .replace("functions {", helpers)
+        .replace("int prior_only;", "int prior_only; int grain;")
+        .replace(
+            "transformed data {",
+            "transformed data { array[N] int seq = sequence(1,N);",
+        );
+    format!(
+        "{header}
+    if (!prior_only) {{
+      target += reduce_sum(partial_log_lik_lpmf, seq, grain, Y, Xc, b, Intercept,
+                           sigma, J_1, Z_1_1, Z_1_2, r_1_1, r_1_2);
+    }}
+    {end}"
+    )
 }
 
 /// Fixture 2: Realistic `brms::make_stancode(y ~ x1 + x2, decomp = "QR")` with `qr_thin_Q`,
@@ -1507,4 +1573,220 @@ model {
         + normal_lpdf(-0.5, -0.3e-14, 1.0);
     assert!((ref_lp - expected_lp).abs() < 1e-12);
     assert!((comp_lp - ref_lp).abs() < 1e-12);
+}
+
+#[test]
+fn brms_data_supplied_centered_width() {
+    let imported = import(
+        r"
+data {
+  int<lower=1> N;
+  int<lower=1> K;
+  int<lower=1> Kc;
+  matrix[N,K] X;
+  vector[N] Y;
+}
+transformed data {
+  vector[Kc] means_X;
+  matrix[N,Kc] Xc;
+  for (i in 2:K) {
+    means_X[i-1] = mean(X[,i]);
+    Xc[,i-1] = X[,i] - means_X[i-1];
+  }
+}
+parameters { vector[Kc] b; }
+model { target += normal_id_glm_lpdf(Y | Xc, 0.5, b, 1.0); }
+",
+    );
+    let data = |k| {
+        BoundData::new()
+            .with_dim("N", 4)
+            .with_dim("K", 3)
+            .with_dim("Kc", k)
+            .with_reals("X", vec![1., 1., -2., 1., 2., 3., 1., -1., 4., 1., 2., 3.])
+            .with_reals("Y", vec![1., 2., 3., 4.])
+    };
+    verify_compiled_exact_and_fd(
+        &imported,
+        &data(2),
+        &[0.2, 0.3],
+        |q| {
+            [(0., -4.), (1., 1.), (-2., 2.), (1., 1.)]
+                .into_iter()
+                .zip([1., 2., 3., 4.])
+                .map(|((x, z), y)| normal_lpdf(y, 0.5 + x * q[0] + z * q[1], 1.))
+                .sum()
+        },
+        1e-11,
+    );
+    // Exceed the vector lowering threshold for both the column shift
+    // and the row product, with non-square input and unequal column means.
+    let rows: Vec<_> = (0..71).map(|i| (f64::from(i), f64::from(i % 5))).collect();
+    let mean_z = rows.iter().map(|(_, z)| z).sum::<f64>() / 71.;
+    let large = BoundData::new()
+        .with_dim("N", rows.len())
+        .with_dim("K", 3)
+        .with_dim("Kc", 2)
+        .with_reals("X", rows.iter().flat_map(|&(x, z)| [1., x, z]).collect())
+        .with_reals("Y", vec![0.4; rows.len()]);
+    verify_compiled_exact_and_fd(
+        &imported,
+        &large,
+        &[0.2, -0.3],
+        |q| {
+            rows.iter()
+                .map(|&(x, z)| normal_lpdf(0.4, 0.5 + (x - 35.) * q[0] + (z - mean_z) * q[1], 1.))
+                .sum()
+        },
+        1e-11,
+    );
+    for width in [1, 3] {
+        let plan = compile_plan(&imported.model, CompileOptions::default()).unwrap();
+        if let Ok(post) = ReducedPosterior::bind(plan, &data(width)) {
+            assert!(
+                !matches!(post.eval_value(&vec![0.;width],&mut ReducedScratch::default()), Outcome::Finite(v) if v.is_finite())
+            );
+        }
+    }
+}
+
+// Different formal and actual names test binding by position. The local
+// predictor must also be fresh with respect to the caller's brms_offset.
+const THREADED_GLM: &str = r"
+functions {
+  array[] int indices(int lo, int hi) {
+    array[hi - lo + 1] int ids;
+    for (i in 1:num_elements(ids)) ids[i] = i + lo - 1;
+    return ids;
+  }
+  real rows_lpmf(array[] int chunk, int lo, int hi, data vector y,
+                 data matrix x, vector coef, real a, real s,
+                 data array[] int group, data vector z, vector r) {
+    real lp = 0;
+    int count = hi - lo + 1;
+    vector[count] eta = rep_vector(0.0, count);
+    eta += a;
+    for (j in 1:count) {
+      int row = j + lo - 1;
+      eta[j] += r[group[row]] * z[row];
+    }
+    lp += normal_id_glm_lpdf(y[lo:hi] | x[lo:hi], eta, coef, s);
+    return lp;
+  }
+}
+data {
+  int<lower=1> N;
+  int<lower=1> K;
+  int<lower=1> G;
+  int grain;
+  int prior_only;
+  array[N] int<lower=1,upper=G> J;
+  matrix[N,K] X;
+  vector[N] Y;
+  vector[N] Z;
+  vector[G] effects;
+  real brms_offset;
+  real<lower=0> sigma;
+}
+transformed data { array[N] int seq = indices(1,N); }
+parameters { vector[K] b; }
+model {
+  b ~ normal(0,1);
+  if (!prior_only) {
+    target += reduce_sum(rows_lpmf, seq, grain, Y, X, b, brms_offset, sigma, J, Z, effects);
+  }
+}
+";
+
+#[test]
+fn threaded_glm_reuses_row_likelihood_and_respects_prior_only() {
+    let m = import(THREADED_GLM);
+    let bind = |grain, prior| {
+        BoundData::new()
+            .with_dim("N", 3)
+            .with_dim("K", 2)
+            .with_dim("G", 2)
+            .with_ints("grain", vec![grain])
+            .with_ints("prior_only", vec![prior])
+            .with_indices("J", &[1, 0, 1])
+            .with_reals("X", vec![1., 0., 1., 2., 1., -1.])
+            .with_reals("Y", vec![0.4, -1.2, 0.8])
+            .with_reals("Z", vec![-1., 2., 0.5])
+            .with_reals("effects", vec![0.2, -0.5])
+            .with_reals("brms_offset", vec![0.7])
+            .with_reals("sigma", vec![1.3])
+    };
+    let bounded = import(&THREADED_GLM.replace("int grain;", "int<lower=1, upper=N> grain;"));
+    assert!(
+        bounded.num_source.contains("grain: int"),
+        "{}",
+        bounded.num_source
+    );
+    for (model, grain, prior) in [
+        (&bounded, 1, 0),
+        (&m, 1, 0),
+        (&m, 2, 0),
+        (&m, 100, 0),
+        (&m, 0, 1),
+    ] {
+        verify_compiled_exact_and_fd(
+            model,
+            &bind(grain, prior),
+            &[0.2, -0.1],
+            |q| {
+                let lp = normal_lpdf(q[0], 0., 1.) + normal_lpdf(q[1], 0., 1.);
+                if prior == 1 {
+                    return lp;
+                }
+                lp + normal_lpdf(0.4, 0.7 + 0.5 + q[0], 1.3)
+                    + normal_lpdf(-1.2, 0.7 + 0.4 + q[0] + 2. * q[1], 1.3)
+                    + normal_lpdf(0.8, 0.7 - 0.25 + q[0] - q[1], 1.3)
+            },
+            1e-10,
+        );
+    }
+    let plan = compile_plan(&m.model, CompileOptions::default()).unwrap();
+    if let Ok(post) = ReducedPosterior::bind(plan, &bind(0, 0)) {
+        assert!(
+            !matches!(post.eval_value(&[0.,0.],&mut ReducedScratch::default()), Outcome::Finite(x) if x.is_finite())
+        );
+    }
+}
+
+#[test]
+fn threaded_glm_rejects_nonlocal_or_effectful_callbacks() {
+    for (from, to) in [
+        ("j + lo - 1", "j + lo"),
+        ("group[row]", "group[j]"),
+        ("z[row]", "z[chunk[j]]"),
+        ("y[lo:hi]", "y[1:hi]"),
+        ("x[lo:hi]", "x[lo:count]"),
+        ("real lp = 0", "real lp = 1"),
+        ("return lp;", "lp += a; return lp;"),
+        ("return lp;", "print(a); return lp;"),
+        ("return ids;", "reject(lo); return ids;"),
+        ("indices(1,N)", "indices(2,N)"),
+        ("i + lo - 1", "i + lo"),
+        ("coef, s);", "coef, hi);"),
+        ("grain, Y", "grain, Y + Z"),
+        (
+            "if (!prior_only) {",
+            "if (!prior_only) { array[K] int seq = indices(1,K);",
+        ),
+        ("data matrix x", "data row_vector x"),
+        ("data vector y", "data matrix y"),
+        ("vector coef", "row_vector coef"),
+        (
+            "return lp;\n  }",
+            "return lp;\n  }\n  real rows_lpmf(int n, real p) { return p; }",
+        ),
+    ] {
+        let changed = THREADED_GLM.replace(from, to);
+        assert_ne!(changed, THREADED_GLM);
+        let (construct, _, _) = refused(&changed);
+        assert!(
+            construct.contains("reduce_sum"),
+            "{from} -> {to}: {construct}"
+        );
+    }
 }
