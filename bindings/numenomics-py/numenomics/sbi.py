@@ -97,7 +97,12 @@ def _looks_like_file_path(text: str) -> bool:
         return False
     if "\n" in text or "\r" in text or len(text) > 4096:
         return False
-    return "/" in text or "\\" in text or stripped.endswith(".json")
+    if "/" in text or "\\" in text or stripped.endswith((".json", ".numsbi")):
+        return True
+    try:
+        return Path(text).is_file()
+    except OSError:
+        return False
 
 
 def _load_artifact_text(artifact: str | Path | Mapping[str, Any]) -> tuple[str | None, dict[str, Any] | None]:
