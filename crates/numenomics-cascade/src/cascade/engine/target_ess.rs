@@ -2379,24 +2379,47 @@ mod tests {
         // LockstepW4Mams: strict `<= lock_cap` with ZERO overshoot slack, verifying round 0
         // ACTUALLY runs in `LockstepW4Mams`, is retained when extension round 1 stops on budget
         // (`target_reached == false`, P1-2b/c/d), and `total_evals <= lock_cap`.
+        // Size `lock_cap` from an unbudgeted `max_extensions = 0` probe on the exact same
+        // target/seed/CPU so round 0 always fits with comfortable headroom across opt-levels and
+        // FMA rounding while extension round 1 deterministically hits the shared budget cap.
         let gt = build_gaussian_4wide_graph(4);
-        let lock_cap = 15_000_usize;
+        let lock_te_base = TargetEssConfig {
+            target_ess: 400,
+            topology: TargetEssTopologyPreference::LockstepW4Mams,
+            extension_mode: TargetEssExtensionMode::DiscardAndDouble,
+            n_min: 50,
+            n_max: 2000,
+            max_extensions: 0,
+            safety_x1000: 1000,
+            rhat_threshold_x1000: 1001,
+            n_superchains: Some(2),
+            pilot_draws_per_chain: 32,
+            force_avx2_eligible: true,
+        };
+        let probe_cfg = CascadeConfig {
+            n_chains: 8,
+            seed: 31,
+            warmup_steps: Some(120),
+            max_evals: 0,
+            target_ess: Some(lock_te_base.clone()),
+            ..CascadeConfig::default()
+        };
+        let probe_out = run_cascade(&gt, &probe_cfg);
+        let probe_w = probe_out.diagnostics.warmup_evals;
+        let probe_s = probe_out.diagnostics.sampling_evals;
+        // Budget gives `2.5 * probe_s + 1_000` above warmup+pilot (fitting round-0 upper bound
+        // even under heterogeneous per-superchain `L`, while leaving `1.5 * probe_s + 1_000`
+        // after round 0 — below round 1's `2x` upper bound).
+        let lock_cap = usize::try_from((probe_w + (probe_s * 5) / 2 + 1_000).max(16_000))
+            .expect("lock_cap fits in usize");
         let cfg_lock = CascadeConfig {
             n_chains: 8,
             seed: 31,
+            warmup_steps: Some(120),
             max_evals: lock_cap,
             target_ess: Some(TargetEssConfig {
-                target_ess: 150,
-                topology: TargetEssTopologyPreference::LockstepW4Mams,
-                extension_mode: TargetEssExtensionMode::DiscardAndDouble,
-                n_min: 50,
-                n_max: 400,
                 max_extensions: 4,
-                safety_x1000: 1000,
-                rhat_threshold_x1000: 1001,
-                n_superchains: Some(2),
-                force_avx2_eligible: true,
-                ..TargetEssConfig::default()
+                ..lock_te_base
             }),
             ..CascadeConfig::default()
         };
