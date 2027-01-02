@@ -374,6 +374,9 @@ pub(super) struct Emitter {
     pub(super) partial: Vec<(String, usize)>,
     /// Straight-line reassignable locals tracked for SSA versioning.
     pub(super) locals_meta: BTreeMap<String, LocalMeta>,
+    /// Final raw assigned expressions for constrained `transformed parameters`,
+    /// validated once at the end of `transformed parameters` (matching Stan semantics).
+    pub(super) tp_final_values: BTreeMap<String, (StanDecl, Expr)>,
     /// Active data-constant, plate-free `if (cond)` guards enclosing the current statements.
     pub(super) if_guards: Vec<Expr>,
     /// Scalar real variables declared in `transformed parameters` that accumulate in `model`.
@@ -515,6 +518,7 @@ pub(crate) fn emit_num(
         accumulated: BTreeMap::new(),
         partial: Vec::new(),
         locals_meta: BTreeMap::new(),
+        tp_final_values: BTreeMap::new(),
         if_guards: Vec::new(),
         model_accumulators,
         leaves: Vec::new(),
@@ -535,6 +539,7 @@ pub(crate) fn emit_num(
     }
     emitter.block = Block::TransformedParameters;
     emitter.statements(&program.transformed_parameters)?;
+    emitter.enforce_transformed_parameter_constraints()?;
     let pre_model_names: BTreeSet<String> = emitter.scope.names.keys().cloned().collect();
     emitter.block = Block::Model;
     emitter.statements(&program.model)?;

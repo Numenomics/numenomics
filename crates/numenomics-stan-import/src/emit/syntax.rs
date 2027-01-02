@@ -548,9 +548,11 @@ fn count_ident_in_indices(indices: &[StanIndex], name: &str) -> usize {
 }
 
 /// Counts syntactic reads of `target` in `stmts` prior to the next statement that overwrites
-/// `target`. Used to hoist a loop-local `Node::Local` when an intermediate SSA element value is
-/// read two or more times, preventing exponential expression blowup without cluttering single-use
-/// link chains (`p[i] = a + b * x[i]; p[i] = inv_logit(p[i]);`).
+/// `target`. Used to hoist a plate-local `Node::Local` when an intermediate SSA element value is
+/// read two or more times inside plated uses (e.g. `plate i in N { ... }` and vectorized
+/// likelihoods) without cluttering single-use link chains (`p[i] = a + b * x[i]; p[i] = inv_logit(p[i]);`).
+/// Note that whole-container vector lifting (`lift_comps`) unwraps `Node::Local` definitions when
+/// materializing a vectorized expression outside a plate.
 pub(super) fn count_ident_reads_before_overwrite(target: &str, stmts: &[StanStmt]) -> usize {
     fn walk(target: &str, stmts: &[StanStmt]) -> (usize, bool) {
         let mut total = 0usize;

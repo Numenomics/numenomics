@@ -533,7 +533,7 @@ impl Emitter {
                 let val = raw_val.promote_scalar(meta.ty.scalar).map_err(at)?;
                 let scattered =
                     Expr::new(Node::Call("scatter", vec![prev, idx, val]), meta.ty.clone());
-                let range = self.maybe_enforced_range(&meta.decl, &scattered, rest)?;
+                let range = self.check_or_defer_constraint(&meta.decl, &scattered)?;
                 Ok((scattered, range))
             })();
             return match res {
@@ -560,7 +560,7 @@ impl Emitter {
                 .expr(value, line)
                 .and_then(|v| assign(&meta.ty, v).map_err(|r| r.at(line)))
                 .and_then(|v| {
-                    let range = self.maybe_enforced_range(&meta.decl, &v, rest)?;
+                    let range = self.check_or_defer_constraint(&meta.decl, &v)?;
                     Ok((v, range))
                 });
             return match res {
@@ -603,7 +603,7 @@ impl Emitter {
             Some(Name::Declared { ty, depth, decl }) => self
                 .assigned_value(&ty, depth, indices, value, line)
                 .and_then(|value| {
-                    let range = self.maybe_enforced_range(&decl, &value, rest)?;
+                    let range = self.check_or_defer_constraint(&decl, &value)?;
                     Ok((value, range))
                 }),
             Some(Name::Refused(_)) => return Ok(()),
@@ -859,11 +859,7 @@ impl Emitter {
     /// exits, finalizing each container into `Name::Value(Node::Comp { ... })` once all of its
     /// loop indices have closed back to its declaration depth.
     #[allow(clippy::too_many_lines)]
-    pub(super) fn finalize_loop_elements(
-        &mut self,
-        closing_plate: &Plate,
-        rest: &[StanStmt],
-    ) -> Res<()> {
+    pub(super) fn finalize_loop_elements(&mut self, closing_plate: &Plate) -> Res<()> {
         let targets: Vec<String> = self
             .scope
             .names
@@ -939,7 +935,7 @@ impl Emitter {
                     continue;
                 }
                 if self.loops.len() == decl_depth
-                    && let Err(err) = self.maybe_enforced_range(&decl, &comp, rest)
+                    && let Err(err) = self.check_or_defer_constraint(&decl, &comp)
                 {
                     self.refuse_name(&name, err)?;
                     continue;
@@ -1156,21 +1152,60 @@ impl Emitter {
         }
     }
 
-    /// Enforces `transformed parameters` constraints only on the final write to `decl.name`
-    /// outside `if` branches (Stan validates transformed-parameter constraints at the end of
-    /// the `transformed parameters` block, not on intermediate SSA values).
-    pub(super) fn maybe_enforced_range(
+    /// Records a constrained `transformed parameters` assignment for end-of-block validation
+    /// (matching Stan, which checks transformed-parameter constraints once at the end of the
+    /// `transformed parameters` block rather than on intermediate SSA values). For non-`transformed
+    /// parameters` blocks or loop-local constrained declarations, enforces the constraint immediately.
+    pub(super) fn check_or_defer_constraint(
         &mut self,
         decl: &StanDecl,
         value: &Expr,
-        rest: &[StanStmt],
     ) -> Res<Range> {
-        if self.block == Block::TransformedParameters
-            && (!self.if_guards.is_empty() || Writes::of(&decl.name, rest).total() > 0)
-        {
-            return Ok(value.range());
+        if self.block == Block::TransformedParameters {
+            if !decl.ty.is_constrained() {
+                return Ok(value.range());
+            }
+            if self.loops.is_empty() && self.if_guards.is_empty() {
+                self.tp_final_values
+                    .insert(decl.name.clone(), (decl.clone(), value.clone()));
+                return Ok(value.range());
+            }
+            if !self.if_guards.is_empty() {
+                // Inside a data-constant `if` branch; the merged value will be recorded after `if`.
+                return Ok(value.range());
+            }
         }
         self.enforced_range(decl, value)
+    }
+
+    /// Validates every constrained `transformed parameter` against its actual settled final value
+    /// at the end of the `transformed parameters` block.
+    pub(super) fn enforce_transformed_parameter_constraints(&mut self) -> Res<()> {
+        let finals = std::mem::take(&mut self.tp_final_values);
+        for (name, (decl, raw_val)) in finals {
+            let range = self.enforced_range(&decl, &raw_val)?;
+            if let Some(Name::Value(Expr {
+                node: Node::Var {
+                    range: var_range, ..
+                },
+                ..
+            })) = self.scope.names.get_mut(&name)
+            {
+                *var_range = range;
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates any deferred constrained `transformed parameters` entries belonging to
+    /// `branch_locals` before those locals leave scope (e.g. at the end of a const-folded `if (1)`).
+    pub(super) fn enforce_tp_constraints_for(&mut self, locals: &BTreeSet<String>) -> Res<()> {
+        for name in locals {
+            if let Some((decl, raw_val)) = self.tp_final_values.remove(name) {
+                self.enforced_range(&decl, &raw_val)?;
+            }
+        }
+        Ok(())
     }
 
     /// Stan rejects a draw whose transformed parameter violates its declared

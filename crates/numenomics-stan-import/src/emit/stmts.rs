@@ -50,7 +50,7 @@ impl Emitter {
                             .and_then(|rhs| Expr::bin(BinOp::Add, prev, rhs).map_err(|r| r.at(*line)))
                             .and_then(|v| assign(&meta.ty, v).map_err(|r| r.at(*line)))
                             .and_then(|v| {
-                                let range = self.maybe_enforced_range(&meta.decl, &v, rest)?;
+                                let range = self.check_or_defer_constraint(&meta.decl, &v)?;
                                 Ok((v, range))
                             });
                         match res {
@@ -135,7 +135,7 @@ impl Emitter {
                 then_body,
                 else_body,
                 line,
-            } => self.if_stmt(cond, then_body, else_body, *line, rest),
+            } => self.if_stmt(cond, then_body, else_body, *line),
             StanStmt::Return { line, .. } => {
                 refuse("return", "`return` is only valid inside `functions {}`")
                     .map_err(|r| r.at(*line))
@@ -165,7 +165,6 @@ impl Emitter {
         then_body: &[StanStmt],
         else_body: &[StanStmt],
         line: usize,
-        rest: &[StanStmt],
     ) -> Res<()> {
         let at = |r: Refusal| r.at(line);
         let cond_expr = self.scope.condition(cond, line)?;
@@ -188,6 +187,11 @@ impl Emitter {
                 }
             }
             let res = self.statements(taken);
+            let branch_tp_res = if res.is_ok() {
+                self.enforce_tp_constraints_for(&branch_locals)
+            } else {
+                Ok(())
+            };
             for local in &branch_locals {
                 self.scope.names.remove(local);
                 self.locals_meta.remove(local);
@@ -197,6 +201,7 @@ impl Emitter {
                 .partition(|(name, _)| branch_locals.contains(name));
             self.partial = kept;
             res?;
+            branch_tp_res?;
             left.iter().try_for_each(|p| self.check_read(p))?;
             return Ok(());
         }
@@ -207,7 +212,7 @@ impl Emitter {
         let run_branch = |this: &mut Self,
                           guard: Expr,
                           body: &[StanStmt]|
-         -> Res<BTreeMap<String, Expr>> {
+         -> Res<(BTreeMap<String, Expr>, BTreeSet<String>)> {
             let mut branch_locals = BTreeSet::new();
             for stmt in body {
                 if let StanStmt::Decl(d) = stmt {
@@ -218,13 +223,43 @@ impl Emitter {
             let res = this.statements(body);
             this.if_guards.pop();
             let mut updates = BTreeMap::new();
+            let mut rng_consumed_in_branch = BTreeSet::new();
             if res.is_ok() {
                 for (name, before) in &names_before {
                     if branch_locals.contains(name) {
                         continue;
                     }
                     match (before, this.scope.names.get(name)) {
-                        (_, Some(Name::LoopElement { .. })) => {
+                        (
+                            Name::LoopElement {
+                                vars: v0,
+                                closed: c0,
+                                elem: e0,
+                                version: ver0,
+                                ..
+                            },
+                            Some(Name::LoopElement {
+                                vars: v1,
+                                closed: c1,
+                                elem: e1,
+                                version: ver1,
+                                rng_consumed,
+                                ..
+                            }),
+                        ) => {
+                            if ver1 != ver0 || e1 != e0 || v1 != v0 || c1 != c0 {
+                                return refuse(
+                                        format!("conditional indexed assignment to {name}"),
+                                        "assign every element unconditionally in the loop, or use `cond ? a : b`",
+                                    )
+                                    .map_err(at);
+                            }
+                            if *rng_consumed {
+                                rng_consumed_in_branch.insert(name.clone());
+                            }
+                        }
+                        (_, Some(Name::LoopElement { .. }))
+                        | (Name::LoopElement { .. }, Some(Name::Value(_))) => {
                             return refuse(
                                     format!("conditional indexed assignment to {name}"),
                                     "assign every element unconditionally in the loop, or use `cond ? a : b`",
@@ -251,15 +286,15 @@ impl Emitter {
             this.partial = kept;
             res?;
             left.iter().try_for_each(|p| this.check_read(p))?;
-            Ok(updates)
+            Ok((updates, rng_consumed_in_branch))
         };
 
-        let then_updates = run_branch(self, cond_expr.clone(), then_body)?;
+        let (then_updates, then_rng_consumed) = run_branch(self, cond_expr.clone(), then_body)?;
         self.scope.names = names_before.clone();
         self.locals_meta = meta_before.clone();
 
-        let else_updates = if else_body.is_empty() {
-            BTreeMap::new()
+        let (else_updates, else_rng_consumed) = if else_body.is_empty() {
+            (BTreeMap::new(), BTreeSet::new())
         } else {
             let neg_cond = cond_expr.clone().simplify_not();
             let u = run_branch(self, neg_cond, else_body)?;
@@ -267,6 +302,12 @@ impl Emitter {
             self.locals_meta = meta_before;
             u
         };
+
+        for name in then_rng_consumed.into_iter().chain(else_rng_consumed) {
+            if let Some(Name::LoopElement { rng_consumed, .. }) = self.scope.names.get_mut(&name) {
+                *rng_consumed = true;
+            }
+        }
 
         let updated_names: BTreeSet<String> = then_updates
             .keys()
@@ -314,7 +355,7 @@ impl Emitter {
                 continue;
             };
             let merged = assign(&ty, merged).map_err(at)?;
-            let range = self.maybe_enforced_range(&decl, &merged, rest)?;
+            let range = self.check_or_defer_constraint(&decl, &merged)?;
             if let Some(ver) = next_ver {
                 let ssa_name = self.fresh_ssa_name(&name, ver);
                 self.bind_as(&name, &ssa_name, merged, range, line);
@@ -431,7 +472,7 @@ impl Emitter {
                 let left: Vec<(String, usize)> = left;
                 left.iter().try_for_each(|p| self.check_read(p))
             })
-            .and_then(|()| self.finalize_loop_elements(&plate, rest));
+            .and_then(|()| self.finalize_loop_elements(&plate));
         match shadowed {
             Some(previous) => self.scope.names.insert(var.to_owned(), previous),
             None => self.scope.names.remove(var),

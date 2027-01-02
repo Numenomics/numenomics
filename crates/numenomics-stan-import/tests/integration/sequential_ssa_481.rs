@@ -832,3 +832,190 @@ generated quantities {
         "single-use in-loop `_rng` transform should still emit cleanly:\n{num}"
     );
 }
+
+/// R1 regression tests:
+/// - Dead `if (0)` after a constrained `transformed parameters` assignment must still enforce the
+///   declared constraint on the actual settled final value (never bypassed by syntactic lookahead).
+/// - Const-true `if (1)` intermediate assignment before a final valid `exp(x)` must NOT be
+///   prematurely rejected.
+/// - Unrelated data-dependent `if (flag == 1) { ... }` inside a loop updating `p[i]` (both empty
+///   and with a conditional observation reading `p[i]`) must succeed with exact parity, while a
+///   genuine conditional indexed write `if (flag == 1) { p[i] = ...; }` still fails closed.
+#[test]
+fn issue_481_r1_tp_end_of_block_constraints_and_unrelated_in_loop_if() {
+    // 1. Dead `if (0)` MUST NOT suppress `<lower=0>` / `<lower=0, upper=1>` enforcement.
+    for bad_dead_if in [
+        "parameters { real a; }
+         transformed parameters {
+             real<lower=0> x;
+             x = a;
+             if (0) {
+                 x = a + 1;
+             }
+         }
+         model { a ~ std_normal(); target += x; }",
+        "parameters { real a; }
+         transformed parameters {
+             real<lower=0> x;
+             x = a;
+             if (0) {
+                 x = exp(a);
+             }
+         }
+         model { a ~ std_normal(); target += x; }",
+        "data { int<lower=1> N; vector[N] z; }
+         parameters { real a; }
+         transformed parameters {
+             vector<lower=0, upper=1>[N] p;
+             for (i in 1:N) {
+                 p[i] = a + z[i];
+                 p[i] = 2 * inv_logit(p[i]);
+             }
+             if (0) {
+                 p = rep_vector(0.5, N);
+             }
+         }
+         model { a ~ std_normal(); target += sum(p); }",
+    ] {
+        let (construct, ..) = refused(bad_dead_if);
+        assert!(
+            construct.contains("constraint on transformed parameter"),
+            "expected transformed-parameter constraint refusal, got `{construct}`:\n{bad_dead_if}"
+        );
+    }
+
+    // 2. Const-true `if (1)` intermediate unconstrained assignment followed by `x = exp(x);`
+    //    must compile and match Stan's exact density (`exp(a + 1)`).
+    let const_true_if_stan = r"
+data {
+    real y;
+}
+parameters {
+    real a;
+}
+transformed parameters {
+    real<lower=0> x;
+    x = a;
+    if (1) {
+        x = a + 1;
+    }
+    x = exp(x);
+}
+model {
+    a ~ normal(0, 2);
+    y ~ normal(x, 1);
+}
+";
+    let imp_true_if = import(const_true_if_stan);
+    let y_obs = 1.4_f64;
+    let ref_true_if = DataEnv::new().with_real("y", y_obs);
+    let bound_true_if = BoundData::new().with_reals("y", vec![y_obs]);
+    let expected_true_if = |q: &[f64]| -> f64 {
+        let alpha = q[0];
+        normal_lpdf(alpha, 0.0, 2.0) + normal_lpdf(y_obs, (alpha + 1.0).exp(), 1.0)
+    };
+    let pts_true_if: Vec<_> = [vec![-0.6], vec![0.3], vec![1.1]]
+        .into_iter()
+        .map(|q| {
+            let params = ParamEnv::new().with_real("a", q[0]);
+            let lp = expected_true_if(&q);
+            (q, params, lp)
+        })
+        .collect();
+    assert_full_parity(
+        &imp_true_if,
+        &ref_true_if,
+        &bound_true_if,
+        &pts_true_if,
+        expected_true_if,
+    );
+
+    // 3. Unrelated data-dependent `if (flag == 1)` inside a loop updating `p[i]` — both empty and
+    //    with a conditional observation reading `p[i]` — must compile with exact parity for both
+    //    `flag = 1` and `flag = 0`.
+    let unrelated_if_stan = r"
+data {
+    int<lower=1> N;
+    int flag;
+    vector[N] x;
+    vector[N] y_pre;
+    array[N] int<lower=0, upper=1> y_bin;
+}
+parameters {
+    real a;
+    real b;
+}
+model {
+    a ~ normal(0, 2);
+    b ~ normal(0, 2);
+    vector[N] p;
+    for (i in 1:N) {
+        p[i] = a + b * x[i];
+        if (flag == 1) {
+        }
+        if (flag == 1) {
+            y_pre[i] ~ normal(p[i], 1);
+        }
+        p[i] = inv_logit(p[i]);
+    }
+    y_bin ~ bernoulli(p);
+}
+";
+    let imp_unrel = import(unrelated_if_stan);
+    let x_vec = vec![-0.7, 0.1, 0.9, 1.3];
+    let y_pre = vec![-0.3, 0.4, 0.8, 1.2];
+    let y_bin = vec![0_i64, 1, 1, 0];
+    for flag_val in [0_i64, 1_i64] {
+        let ref_data = DataEnv::new()
+            .with_dim("N", 4)
+            .with_ints("flag", vec![flag_val])
+            .with_reals("x", x_vec.clone())
+            .with_reals("y_pre", y_pre.clone())
+            .with_ints("y_bin", y_bin.clone());
+        let bound_data = BoundData::new()
+            .with_dim("N", 4)
+            .with_ints("flag", vec![flag_val])
+            .with_reals("x", x_vec.clone())
+            .with_reals("y_pre", y_pre.clone())
+            .with_ints("y_bin", y_bin.clone());
+        let expected_unrel = |q: &[f64]| -> f64 {
+            let (alpha, beta) = (q[0], q[1]);
+            let mut lp = normal_lpdf(alpha, 0.0, 2.0) + normal_lpdf(beta, 0.0, 2.0);
+            for i in 0..4 {
+                let eta = alpha + beta * x_vec[i];
+                if flag_val == 1 {
+                    lp += normal_lpdf(y_pre[i], eta, 1.0);
+                }
+                lp += bernoulli_lpmf(y_bin[i], inv_logit(eta));
+            }
+            lp
+        };
+        let pts_unrel: Vec<_> = [vec![0.3, -0.5], vec![-0.4, 0.8], vec![0.7, 0.2]]
+            .into_iter()
+            .map(|q| {
+                let params = ParamEnv::new().with_real("a", q[0]).with_real("b", q[1]);
+                let lp = expected_unrel(&q);
+                (q, params, lp)
+            })
+            .collect();
+        assert_full_parity(
+            &imp_unrel,
+            &ref_data,
+            &bound_data,
+            &pts_unrel,
+            expected_unrel,
+        );
+    }
+
+    // Genuine conditional indexed write inside a loop MUST still fail closed.
+    refused(
+        "data { int<lower=1> N; int flag; vector[N] x; array[N] int<lower=0, upper=1> y; }
+         parameters { real a; }
+         model { a ~ std_normal(); vector[N] p;
+           for (i in 1:N) {
+             p[i] = a + x[i];
+             if (flag == 1) { p[i] = inv_logit(p[i]); }
+           }
+           y ~ bernoulli(p); }",
+    );
+}
