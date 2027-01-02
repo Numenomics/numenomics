@@ -15,11 +15,12 @@ use std::time::Instant;
 
 use numenomics_lower::{
     InferenceMode, LooResult, NumFit, PosteriorSbcConfig, PplLaplaceOptions, PplOptimizeOptions,
-    PplPathfinderOptions, PredictData, PredictKind, SampleConfig, SbcConfig, SbcMode, attach_emits,
+    PplPathfinderOptions, PredictData, PredictKind, SampleConfig, SampleOptions, SbcConfig,
+    SbcMode, TargetEssConfig, TargetEssExtensionMode, TargetEssTopologyPreference, attach_emits,
     audit_plan, compute_loo, laplace_posterior, loo_compare, normalize_explain_dim_header,
     optimize_posterior, parse_bound_data_str, parse_named_loos_str, pathfinder_posterior,
     power_scale_sensitivity, predict_with_kind, replay_plan_certificates, run_posterior_sbc,
-    run_sbc, sample_reduced_posterior, stacking_weights, try_count_reduced_coords,
+    run_sbc, sample_reduced_posterior_with_options, stacking_weights, try_count_reduced_coords,
     try_count_state_coords,
 };
 use numenomics_model::{DecisionStatus, Model, Outcome, Support, VarKind};
@@ -29,6 +30,7 @@ use numenomics_passes::{
 use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
 use numenomics_stan_import::import_stan;
 use numenomics_syntax::{CompileError, ModuleRegistry, compile_source, format_source};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
@@ -657,6 +659,71 @@ pub unsafe extern "C" fn numenomics_ppl_sample(
     }
 }
 
+/// Strict JSON options payload accepted in `mode` by [`numenomics_ppl_sample_with_mode`].
+/// Unknown or misspelled fields are rejected fail-closed (`deny_unknown_fields`).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PplSampleJsonOptions {
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    target_ess: Option<u64>,
+    #[serde(default)]
+    target_ess_mode: Option<String>,
+    #[serde(default)]
+    topology: Option<String>,
+}
+
+fn parse_ppl_sample_mode_and_options(
+    mode_str: &str,
+    draws: usize,
+) -> Result<(InferenceMode, Option<u64>, Option<TargetEssConfig>), String> {
+    let (inf_mode, target_ess, target_ess_config) = if mode_str.trim_start().starts_with('{') {
+        let opts: PplSampleJsonOptions = serde_json::from_str(mode_str)
+            .map_err(|e| format!("invalid JSON options in `mode`: {e}"))?;
+        let parsed_mode = InferenceMode::parse(opts.mode.as_deref().unwrap_or("cascade"))?;
+        let te_mode = opts
+            .target_ess_mode
+            .as_deref()
+            .map(TargetEssExtensionMode::parse_flexible)
+            .transpose()?;
+        let te_topo = opts
+            .topology
+            .as_deref()
+            .map(TargetEssTopologyPreference::parse_flexible)
+            .transpose()?;
+        let te_cfg = if opts.target_ess.is_some() || te_mode.is_some() || te_topo.is_some() {
+            let mut cfg = TargetEssConfig::with_target_ess(opts.target_ess.unwrap_or(400));
+            if let Some(m) = te_mode {
+                cfg.extension_mode = m;
+            }
+            if let Some(t) = te_topo {
+                cfg.topology = t;
+            }
+            cfg.validate()?;
+            Some(cfg)
+        } else {
+            None
+        };
+        (parsed_mode, opts.target_ess, te_cfg)
+    } else {
+        let parsed_mode = InferenceMode::parse(mode_str)?;
+        (parsed_mode, None, None)
+    };
+
+    if target_ess_config.is_some() && inf_mode != InferenceMode::Cascade {
+        return Err(format!(
+            "`target_ess` is only supported with `cascade` mode (got `{}`)",
+            inf_mode.as_str()
+        ));
+    }
+    if target_ess_config.is_none() && draws == 0 {
+        return Err("`draws` must be >= 1 in numenomics_ppl_sample".to_owned());
+    }
+
+    Ok((inf_mode, target_ess, target_ess_config))
+}
+
 /// Compile, certify, and run inference on a `.num` model under an explicit mode
 /// (`"cascade"` [default], `"nuts"`, `"pathfinder"`, `"laplace"`, or `"optimize"`),
 /// returning a serialized `numfit/v1` JSON artifact.
@@ -697,13 +764,6 @@ pub unsafe extern "C" fn numenomics_ppl_sample_with_mode(
                 "`chains` must be >= 1 in numenomics_ppl_sample",
             );
         }
-        if draws == 0 {
-            return write_error(
-                out_err,
-                NUMENOMICS_ERR_INVALID_ARG,
-                "`draws` must be >= 1 in numenomics_ppl_sample",
-            );
-        }
         // SAFETY: Caller passes valid NUL-terminated C strings per header contract.
         let src = match unsafe { read_required_str(source, "source") } {
             Ok(s) => s,
@@ -724,10 +784,11 @@ pub unsafe extern "C" fn numenomics_ppl_sample_with_mode(
             Ok(m) => m.unwrap_or("cascade"),
             Err((code, msg)) => return write_error(out_err, code, msg),
         };
-        let inf_mode = match InferenceMode::parse(mode_str) {
-            Ok(m) => m,
-            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e),
-        };
+        let (inf_mode, target_ess, target_ess_config) =
+            match parse_ppl_sample_mode_and_options(mode_str, draws) {
+                Ok(parsed) => parsed,
+                Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e),
+            };
 
         let canonical = match format_source(src) {
             Ok(c) => c,
@@ -756,27 +817,26 @@ pub unsafe extern "C" fn numenomics_ppl_sample_with_mode(
             Ok(p) => p,
             Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e),
         };
-        let cfg = SampleConfig {
+        let sample_opts = SampleOptions {
             n_chains: chains,
             n_warmup: warmup,
             n_draws: draws,
             seed,
+            mode: inf_mode,
+            target_ess,
+            target_ess_config,
         };
-        let (mut output, meta) =
-            match sample_reduced_posterior(&posterior, Some(&bound), &cfg, &m.name, inf_mode) {
-                Ok(pair) => pair,
-                Err(e) => return write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e),
-            };
-        let effective_cfg = if inf_mode == InferenceMode::Optimize {
-            SampleConfig {
-                n_chains: 1,
-                n_warmup: 0,
-                n_draws: 1,
-                seed,
-            }
-        } else {
-            cfg
+        let (mut output, meta) = match sample_reduced_posterior_with_options(
+            &posterior,
+            Some(&bound),
+            &sample_opts,
+            &m.name,
+        ) {
+            Ok(pair) => pair,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e),
         };
+        let base_cfg = sample_opts.to_sample_config();
+        let effective_cfg = meta.effective_sample_config(&base_cfg);
         if let Err(e) = attach_emits(&m, &bound, &effective_cfg, &mut output) {
             return write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e);
         }
@@ -1989,5 +2049,44 @@ model efron_morris[N](at_bats: int[N], hits: int[N]) {
             .as_str()
             .expect("v0.10.0 conjugate decision must emit non-null certificate_digest");
         assert_eq!(digest.len(), 64, "expected 64-hex digest, got {digest}");
+    }
+
+    #[test]
+    fn ffi_sample_json_options_fail_closed_and_allow_zero_draws_with_target_ess() {
+        // Valid JSON options with draws == 0 are accepted when target_ess is set.
+        let (mode, te, cfg) = parse_ppl_sample_mode_and_options(
+            r#"{"mode":"cascade","target_ess":400,"target_ess_mode":"discard-and-double","topology":"auto"}"#,
+            0,
+        )
+        .expect("valid target_ess JSON options with draws=0 must succeed");
+        assert_eq!(mode, InferenceMode::Cascade);
+        assert_eq!(te, Some(400));
+        let cfg = cfg.expect("TargetEssConfig present");
+        assert_eq!(cfg.target_ess, 400);
+        assert_eq!(cfg.extension_mode, TargetEssExtensionMode::DiscardAndDouble);
+        assert_eq!(cfg.topology, TargetEssTopologyPreference::Auto);
+
+        // Plain mode with draws == 0 must still be rejected.
+        assert!(parse_ppl_sample_mode_and_options("cascade", 0).is_err());
+        assert!(parse_ppl_sample_mode_and_options(r#"{"mode":"cascade"}"#, 0).is_err());
+
+        // Misspelled / unknown keys fail closed via deny_unknown_fields.
+        let err_typo = parse_ppl_sample_mode_and_options(r#"{"target_es":400}"#, 200)
+            .expect_err("misspelled key target_es must fail closed");
+        assert!(err_typo.contains("unknown field"));
+
+        // Wrong types fail closed (negative int, string for u64, int for mode string).
+        assert!(parse_ppl_sample_mode_and_options(r#"{"target_ess":-1}"#, 200).is_err());
+        assert!(parse_ppl_sample_mode_and_options(r#"{"target_ess":"400"}"#, 200).is_err());
+        assert!(parse_ppl_sample_mode_and_options(r#"{"target_ess_mode":123}"#, 200).is_err());
+
+        // Incompatible mode + target_ess rejected as invalid argument (before sampling).
+        let err_mode =
+            parse_ppl_sample_mode_and_options(r#"{"mode":"nuts","target_ess":400}"#, 200)
+                .expect_err("nuts + target_ess must fail closed");
+        assert!(err_mode.contains("cascade"));
+
+        // Out-of-gate target_ess (< 100) rejected cleanly.
+        assert!(parse_ppl_sample_mode_and_options(r#"{"target_ess":50}"#, 200).is_err());
     }
 }

@@ -280,6 +280,7 @@ fn run(cli: &CliArgs) -> Result<(), String> {
         parallel_chains: None,
         with_evidence: cli.with_evidence,
         force_kernel: cli.force_kernel,
+        ..NativeRunConfig::default()
     };
     let result = session.run(&cfg)?;
     let json =

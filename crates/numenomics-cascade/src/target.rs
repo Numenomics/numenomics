@@ -66,6 +66,10 @@ pub trait Target: Send + Sync {
     fn param_names(&self) -> Vec<String> {
         (0..self.dim()).map(|i| format!("x[{}]", i + 1)).collect()
     }
+    /// Optional compiled density handle when the target is backed by a [`CompiledDensity`].
+    fn compiled_density(&self) -> Option<&CompiledDensity> {
+        None
+    }
 }
 
 /// Blanket extension trait adding zero-cost normalization typestate boundary helpers to every
@@ -725,6 +729,9 @@ impl Target for GraphTarget {
     }
     fn param_names(&self) -> Vec<String> {
         self.graph.coord_names()
+    }
+    fn compiled_density(&self) -> Option<&CompiledDensity> {
+        self.compiled.as_deref()
     }
 }
 

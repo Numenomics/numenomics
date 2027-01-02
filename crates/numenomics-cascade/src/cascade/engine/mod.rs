@@ -52,6 +52,7 @@ pub mod scout;
 pub mod squeeze_rejection;
 pub mod subspace_funnel;
 pub mod sv_transport;
+pub mod target_ess;
 pub mod trace;
 mod warmup_split;
 pub mod whitebox;
@@ -127,6 +128,12 @@ pub use squeeze_rejection::{
 };
 pub use subspace_funnel::{FunnelBlock, SubspaceFunnel};
 pub use sv_transport::SvTridiagPulledTarget;
+pub use target_ess::{
+    SamplerGateDiffCase, TargetEssConfig, TargetEssExtensionMode, TargetEssGateInput,
+    TargetEssReceipt, TargetEssReceiptTag, TargetEssTopology, TargetEssTopologyPreference,
+    check_target_ess_gate, classify_target_ess_receipt_tag, compute_pilot_sized_horizon,
+    host_supports_avx2_fma, run_cascade_target_ess,
+};
 pub use trace::{Trace, TraceSink};
 pub use whitebox::StructuralPulledTarget;
 
@@ -172,6 +179,9 @@ pub enum CascadeKernel {
     /// interweaving with warmup-only Vihola RAM on `φ` and warmup-only `mean_f_lik_evals <= 7.5`
     /// sharpness gate (`NumenomicsPPL.V010EllipticalAsis`, `V010OmelyanSymplectic`).
     EssAsis,
+    /// `v0.11.0` `W = 4` AVX2 lockstep MAMS superchains selected by the warmup-frozen
+    /// `target_ess` auto-topology engine (`#392`, `NumenomicsPPL.V011TargetEssStopping`).
+    LockstepW4Mams,
 }
 
 /// Inputs of [`run_cascade`] and [`run_cascade_with_model`].
@@ -262,6 +272,10 @@ pub struct CascadeConfig {
     pub enable_symmetry: bool,
     /// Report scouting, routing and warmup internals to a sink (see [`trace`]).
     pub trace: Option<Trace>,
+    /// Optional `v0.11.0` `target_ess` zero-bias adaptive-horizon & auto-topology configuration
+    /// (`#392` Part 2). When `Some`, [`run_cascade_with_model`] executes the two-phase
+    /// warmup-frozen engine instead of a fixed `draws_per_chain` run.
+    pub target_ess: Option<TargetEssConfig>,
 }
 
 impl Default for CascadeConfig {
@@ -297,6 +311,7 @@ impl Default for CascadeConfig {
             require_certified_lift: false,
             enable_symmetry: true,
             trace: None,
+            target_ess: None,
         }
     }
 }
@@ -630,8 +645,12 @@ pub struct CascadeDiagnostics {
     pub n_chains: usize,
     /// Draws per chain returned.
     pub draws_per_chain: usize,
-    /// Draws per chain requested.
+    /// Requested draws per chain.
     pub requested_draws_per_chain: usize,
+    /// Optional `v0.11.0` `target_ess` adaptive-horizon soundness & convergence receipt
+    /// (populated when `CascadeConfig::target_ess` was enabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_ess_receipt: Option<TargetEssReceipt>,
     /// Free-form diagnostic notes.
     pub notes: Vec<String>,
 }
@@ -1698,7 +1717,8 @@ fn run_cascade_core_mut_impl<T: Target + Sync>(
         Some(
             CascadeKernel::FrozenStudentImh
             | CascadeKernel::SqueezeRejection1D
-            | CascadeKernel::EssAsis,
+            | CascadeKernel::EssAsis
+            | CascadeKernel::LockstepW4Mams,
         ) => {
             if clean_equal_mass_multimodal {
                 CascadeKernel::MultiChartBridge
@@ -1816,7 +1836,8 @@ fn run_cascade_core_mut_impl<T: Target + Sync>(
                 CascadeKernel::AdaptiveWalnuts
                 | CascadeKernel::FrozenStudentImh
                 | CascadeKernel::SqueezeRejection1D
-                | CascadeKernel::EssAsis => {
+                | CascadeKernel::EssAsis
+                | CascadeKernel::LockstepW4Mams => {
                     unreachable!()
                 }
             }),
@@ -4364,6 +4385,9 @@ pub fn run_cascade_with_model<T: Target + Sync>(
     model_graph: Option<&ModelGraph>,
     cfg: &CascadeConfig,
 ) -> CascadeOutput {
+    if let Some(te_cfg) = cfg.target_ess.as_ref() {
+        return target_ess::run_cascade_target_ess(target, model_graph, cfg, te_cfg);
+    }
     let clock = Stopwatch::start();
     let target: &dyn Target = target;
     let cap = if cfg.max_evals == 0 {

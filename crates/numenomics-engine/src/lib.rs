@@ -20,7 +20,10 @@ pub use native_cascade::{
 };
 pub use numenomics_cascade::{
     InferenceMode, LaplaceConfig, LaplaceTargetOutput, OptimizeConfig, OptimizeTargetOutput,
-    PathfinderModeConfig, PathfinderModeOutput, run_laplace, run_optimize, run_pathfinder,
+    PathfinderModeConfig, PathfinderModeOutput, TargetEssConfig, TargetEssExtensionMode,
+    TargetEssGateInput, TargetEssReceipt, TargetEssReceiptTag, TargetEssTopology,
+    TargetEssTopologyPreference, check_target_ess_gate, classify_target_ess_receipt_tag,
+    compute_pilot_sized_horizon, run_cascade_target_ess, run_laplace, run_optimize, run_pathfinder,
 };
 
 pub use numenomics_algo as algo;
@@ -107,6 +110,9 @@ pub use numenomics_core::result::{
     RunProvenance,
 };
 pub use numenomics_diag::ess::{EssResult, bulk_tail_ess};
+pub use numenomics_diag::nested_rhat::{
+    NestedRhatResult, nested_rhat, nested_rhat_from_chains, nested_rhat_untransformed,
+};
 pub use numenomics_diag::psis::{
     HzPsisConfig, HzPsisMode, HzPsisResult, TiedWeightsPolicy, compute_hz_psis,
     compute_hz_psis_with_config, hurwitz_zero_offset, hurwitz_zero_offset_fast, hurwitz_zeta,

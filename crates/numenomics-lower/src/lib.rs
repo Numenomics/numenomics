@@ -26,8 +26,9 @@ pub use audit::{
 pub use cascade::{
     EngineMeta, OptimizeResult, ParamSummary, PosteriorEvalAdapter, PosteriorOracle,
     PplLaplaceOptions, PplOptimizeOptions, PplPathfinderOptions, RNG_ABI_VERSION,
-    SAMPLER_ABI_VERSION, SampleConfig, SampleOutput, laplace_posterior, optimize_posterior,
-    pathfinder_posterior, sample_posterior, sample_posterior_with_mode, sample_reduced_posterior,
+    SAMPLER_ABI_VERSION, SampleConfig, SampleOptions, SampleOutput, laplace_posterior,
+    optimize_posterior, pathfinder_posterior, sample_posterior, sample_posterior_with_mode,
+    sample_posterior_with_options, sample_reduced_posterior, sample_reduced_posterior_with_options,
 };
 pub use effects::{
     Condition, PointwiseLogLik, PointwiseLogLikResult, PriorPredictive, PriorPredictiveSample,
@@ -48,8 +49,11 @@ pub use loo::{
 pub use numenomics_cascade::{
     BasinExplorationSchedule, CascadeConfig, ESS_ASIS_SHARPNESS_THRESHOLD,
     ESS_ASIS_SHARPNESS_THRESHOLD_X1000, InferenceMode, LaplaceConfig, OptimizeConfig,
-    OutputContract, PathfinderModeConfig, StaticWhiteboxTransport,
-    check_ess_asis_sharpness_gate_x1000, ess_asis_sharpness_gate_admits,
+    OutputContract, PathfinderModeConfig, StaticWhiteboxTransport, TargetEssConfig,
+    TargetEssExtensionMode, TargetEssGateInput, TargetEssReceipt, TargetEssReceiptTag,
+    TargetEssTopology, TargetEssTopologyPreference, check_ess_asis_sharpness_gate_x1000,
+    check_target_ess_gate, classify_target_ess_receipt_tag, compute_pilot_sized_horizon,
+    ess_asis_sharpness_gate_admits,
 };
 pub use sbc::{
     BayesFactorSbcConfig, BayesFactorSbcReport, BayesFactorSimDraw, JOINT_LOG_LIK_NAME,

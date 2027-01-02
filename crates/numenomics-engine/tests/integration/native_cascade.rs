@@ -214,6 +214,52 @@ fn zero_dim_exact_elimination_returns_analytic_log_z_and_draws() {
 }
 
 #[test]
+fn zero_dim_exact_elimination_honors_target_ess_in_run_and_run_flat() {
+    let data = json!({
+        "J": 3,
+        "y": [1.0, -2.0, 0.5],
+        "sigma": [1.0, 1.5, 0.5]
+    });
+    let sess = NativeCascadeSession::open_num_source(
+        EXACT_ZERO_DIM_NUM,
+        None,
+        &data,
+        CascadeRegime::FullNative,
+    )
+    .expect("open 0d");
+    let cfg = NativeRunConfig {
+        seed: 42,
+        n_chains: 4,
+        draws_per_chain: 10,
+        target_ess: Some(400),
+        ..NativeRunConfig::default()
+    };
+
+    // `run`: ceil(400 * 1250 / (1000 * 4 * 1.0)) = 125 draws per chain.
+    let res = sess.run(&cfg).expect("run 0d target_ess");
+    assert!(res.bench.completed);
+    assert_eq!(res.bench.n_chains, 4);
+    assert_eq!(res.bench.n_draws, 125);
+    assert_eq!(res.bench.draws_constrained.len(), 500);
+    let r = &res.worker_diagnostics["target_ess_receipt"];
+    assert_eq!(r["target_ess"], json!(400));
+    assert_eq!(r["committed_horizon"], json!(125));
+    assert_eq!(r["target_reached"], json!(true));
+    assert_eq!(r["gate_passed"], json!(true));
+
+    // `run_flat`: identical 0-D sizing and receipt.
+    let flat = sess.run_flat(&cfg).expect("run_flat 0d target_ess");
+    assert!(!flat.abstained);
+    assert_eq!(flat.n_chains, 4);
+    assert_eq!(flat.draws_per_chain, 125);
+    let rf = &flat.worker_diagnostics["target_ess_receipt"];
+    assert_eq!(rf["target_ess"], json!(400));
+    assert_eq!(rf["committed_horizon"], json!(125));
+    assert_eq!(rf["target_reached"], json!(true));
+    assert_eq!(rf["gate_passed"], json!(true));
+}
+
+#[test]
 fn improper_flat_prior_model_marks_provenance_unknown() {
     let data = json!({
         "T": 4,

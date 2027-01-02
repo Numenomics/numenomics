@@ -249,6 +249,10 @@ pub struct NativeRunConfig {
     pub with_evidence: bool,
     /// Optional forced Cascade kernel (for matched-sampler ablations).
     pub force_kernel: Option<numenomics_cascade::cascade::engine::CascadeKernel>,
+    /// Optional target effective sample size (`>= 100`, e.g. `Some(400)`).
+    pub target_ess: Option<u64>,
+    /// Optional full `target_ess` adaptive-horizon & auto-topology configuration.
+    pub target_ess_config: Option<numenomics_cascade::TargetEssConfig>,
 }
 
 impl Default for NativeRunConfig {
@@ -264,6 +268,26 @@ impl Default for NativeRunConfig {
             parallel_chains: None,
             with_evidence: false,
             force_kernel: None,
+            target_ess: None,
+            target_ess_config: None,
+        }
+    }
+}
+
+impl NativeRunConfig {
+    /// Resolve the effective [`numenomics_cascade::TargetEssConfig`] when `target_ess` or
+    /// `target_ess_config` is set.
+    #[must_use]
+    pub fn effective_target_ess_config(&self) -> Option<numenomics_cascade::TargetEssConfig> {
+        match (&self.target_ess_config, self.target_ess) {
+            (Some(cfg), Some(ess)) => {
+                let mut merged = cfg.clone();
+                merged.target_ess = ess;
+                Some(merged)
+            }
+            (Some(cfg), None) => Some(cfg.clone()),
+            (None, Some(ess)) => Some(numenomics_cascade::TargetEssConfig::with_target_ess(ess)),
+            (None, None) => None,
         }
     }
 }
@@ -1301,12 +1325,18 @@ impl NativeCascadeSession {
         }
         .to_owned();
 
+        let effective_target_ess = cfg.effective_target_ess_config();
+        if let Some(te) = effective_target_ess.as_ref() {
+            te.validate()?;
+        }
+
         // Special case: 0-D exact elimination (all latents analytically marginalized).
         if reduced_dim == 0 {
             return self.run_exact_zero_dim(
                 cfg,
                 n_chains,
                 draws_per_chain,
+                effective_target_ess.as_ref(),
                 &engine_name,
                 &model_hash,
             );
@@ -1317,7 +1347,10 @@ impl NativeCascadeSession {
         // 1D Gaussian-conjugate global location `mu`).
         let mut squeeze_fallback_note: Option<String> = None;
         let mut squeeze_spent_evals: u64 = 0;
-        if let Some((spec, hierarchy, probe_evals)) = self.prepare_verified_collapsed_core_1d(cfg) {
+        if effective_target_ess.is_none()
+            && let Some((spec, hierarchy, probe_evals)) =
+                self.prepare_verified_collapsed_core_1d(cfg)
+        {
             match self.run_exact_collapsed_core_1d(
                 &spec,
                 &hierarchy,
@@ -1371,6 +1404,7 @@ impl NativeCascadeSession {
             output_contract,
             force_kernel: cfg.force_kernel,
             require_certified_lift: model_graph.is_some(),
+            target_ess: effective_target_ess,
             ..CascadeConfig::default()
         };
 
@@ -1628,13 +1662,27 @@ impl NativeCascadeSession {
         let plan = self.posterior.plan();
         let model_hash = plan.model_hash.to_hex()[..16].to_owned();
 
+        let effective_target_ess = cfg.effective_target_ess_config();
+        if let Some(te) = effective_target_ess.as_ref() {
+            te.validate()?;
+        }
+
         if reduced_dim == 0 {
-            return self.run_exact_zero_dim_flat(cfg, n_chains, draws_per_chain, &model_hash);
+            return self.run_exact_zero_dim_flat(
+                cfg,
+                n_chains,
+                draws_per_chain,
+                effective_target_ess.as_ref(),
+                &model_hash,
+            );
         }
 
         let mut squeeze_fallback_note: Option<String> = None;
         let mut squeeze_spent_evals: u64 = 0;
-        if let Some((spec, hierarchy, probe_evals)) = self.prepare_verified_collapsed_core_1d(cfg) {
+        if effective_target_ess.is_none()
+            && let Some((spec, hierarchy, probe_evals)) =
+                self.prepare_verified_collapsed_core_1d(cfg)
+        {
             match self.run_exact_collapsed_core_1d_flat(
                 &spec,
                 &hierarchy,
@@ -1687,6 +1735,7 @@ impl NativeCascadeSession {
             output_contract,
             force_kernel: cfg.force_kernel,
             require_certified_lift: model_graph.is_some(),
+            target_ess: effective_target_ess,
             ..CascadeConfig::default()
         };
 
@@ -1954,14 +2003,74 @@ impl NativeCascadeSession {
     }
 
     #[allow(clippy::too_many_lines)]
+    #[allow(clippy::cast_precision_loss)]
+    fn build_zero_dim_target_ess_receipt(
+        te: &numenomics_cascade::TargetEssConfig,
+        n_chains: usize,
+        draws_per_chain: usize,
+        abstained: bool,
+    ) -> numenomics_cascade::TargetEssReceipt {
+        let gate_input = te.gate_input(
+            numenomics_cascade::TargetEssTopology::SingleChainPerCore,
+            n_chains as u64,
+            1,
+        );
+        let achieved_ess = if abstained {
+            0.0
+        } else {
+            (n_chains * draws_per_chain) as f64
+        };
+        let rhat_threshold = te.rhat_threshold_x1000 as f64 / 1000.0;
+        numenomics_cascade::TargetEssReceipt {
+            target_ess: te.target_ess,
+            chosen_topology: numenomics_cascade::TargetEssTopology::SingleChainPerCore,
+            extension_mode: te.extension_mode,
+            receipt_tag: numenomics_cascade::classify_target_ess_receipt_tag(te.extension_mode),
+            n_superchains: n_chains as u64,
+            lanes_per_superchain: 1,
+            n_chains,
+            pilot_ess_per_draw: 1.0,
+            initial_horizon: draws_per_chain as u64,
+            committed_horizon: draws_per_chain as u64,
+            n_extensions: 0,
+            discarded_production_draws: 0,
+            achieved_min_bulk_ess: achieved_ess,
+            achieved_min_tail_ess: achieved_ess,
+            achieved_min_ess: achieved_ess,
+            achieved_max_rhat: 1.0,
+            used_nested_rhat: false,
+            rhat_threshold,
+            target_reached: !abstained && achieved_ess >= te.target_ess as f64,
+            gate_passed: numenomics_cascade::check_target_ess_gate(&gate_input),
+            gate_input,
+            topology_reason: "Exact 0-D analytical elimination (i.i.d. conditional draws)"
+                .to_owned(),
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn run_exact_zero_dim(
         &self,
         cfg: &NativeRunConfig,
         n_chains: usize,
-        draws_per_chain: usize,
+        requested_draws_per_chain: usize,
+        target_ess_cfg: Option<&numenomics_cascade::TargetEssConfig>,
         engine_name: &str,
         model_hash: &str,
     ) -> Result<NativeRunResult, String> {
+        let draws_per_chain = if let Some(te) = target_ess_cfg {
+            let h = numenomics_cascade::compute_pilot_sized_horizon(
+                te.target_ess,
+                te.safety_x1000,
+                n_chains,
+                1.0,
+                te.n_min,
+                te.n_max,
+            );
+            usize::try_from(h).unwrap_or(usize::MAX)
+        } else {
+            requested_draws_per_chain
+        };
         let plan = self.posterior.plan();
         let t_infer = Instant::now();
         let mut scratch = ReducedScratch::default();
@@ -2005,6 +2114,9 @@ impl NativeCascadeSession {
             }
             _ => (None, None, None),
         };
+        let target_ess_receipt = target_ess_cfg.map(|te| {
+            Self::build_zero_dim_target_ess_receipt(te, n_chains, draws_per_chain, abstained)
+        });
         let evals_source = "exact_0d_analytic".to_owned();
         let diag = CascadeDiagnostics {
             cascade_version: "native-0d-exact".to_owned(),
@@ -2018,6 +2130,7 @@ impl NativeCascadeSession {
             n_chains: chains_constrained.len(),
             draws_per_chain: chains_constrained.first().map_or(0, Vec::len),
             requested_draws_per_chain: draws_per_chain,
+            target_ess_receipt,
             notes: vec!["0-D exact analytic elimination + conditional reconstruction".to_owned()],
             ..CascadeDiagnostics::default()
         };
@@ -2095,9 +2208,23 @@ impl NativeCascadeSession {
         &self,
         cfg: &NativeRunConfig,
         n_chains: usize,
-        draws_per_chain: usize,
+        requested_draws_per_chain: usize,
+        target_ess_cfg: Option<&numenomics_cascade::TargetEssConfig>,
         model_hash: &str,
     ) -> Result<NativeFlatRunResult, String> {
+        let draws_per_chain = if let Some(te) = target_ess_cfg {
+            let h = numenomics_cascade::compute_pilot_sized_horizon(
+                te.target_ess,
+                te.safety_x1000,
+                n_chains,
+                1.0,
+                te.n_min,
+                te.n_max,
+            );
+            usize::try_from(h).unwrap_or(usize::MAX)
+        } else {
+            requested_draws_per_chain
+        };
         let plan = self.posterior.plan();
         let t_infer = Instant::now();
         let mut scratch = ReducedScratch::default();
@@ -2143,6 +2270,9 @@ impl NativeCascadeSession {
         };
         let ret_chains = if abstained { 0 } else { n_chains };
         let ret_draws = if abstained { 0 } else { draws_per_chain };
+        let target_ess_receipt = target_ess_cfg.map(|te| {
+            Self::build_zero_dim_target_ess_receipt(te, n_chains, draws_per_chain, abstained)
+        });
         let evals_source = "exact_0d_analytic";
         let diag = CascadeDiagnostics {
             cascade_version: "native-0d-exact".to_owned(),
@@ -2156,6 +2286,7 @@ impl NativeCascadeSession {
             n_chains: ret_chains,
             draws_per_chain: ret_draws,
             requested_draws_per_chain: draws_per_chain,
+            target_ess_receipt,
             notes: vec!["0-D exact analytic elimination + conditional reconstruction".to_owned()],
             ..CascadeDiagnostics::default()
         };

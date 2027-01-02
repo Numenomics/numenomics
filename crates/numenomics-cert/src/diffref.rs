@@ -696,6 +696,241 @@ pub mod spec_conformance {
     }
 }
 
+/// Execution topology audited by the `v0.11.0` `target_ess` production gate
+/// (`NumenomicsPlan.DiffRef.TargetEssTopology`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TargetEssTopology {
+    /// One independent Cascade / NUTS / MAMS chain per CPU core (`lanes_per_superchain == 1`).
+    SingleChainPerCore,
+    /// `W = 4` AVX2 lockstep MAMS superchains (`n_superchains >= 2`, `lanes_per_superchain == 4`).
+    LockstepW4Mams,
+    /// GPU many-chain execution topology (`lanes_per_superchain >= 1`).
+    GpuManyChain,
+}
+
+impl TargetEssTopology {
+    /// Canonical wire string matching `NumenomicsPlan.DiffRef.TargetEssTopology.toWire`.
+    #[must_use]
+    pub const fn to_wire(self) -> &'static str {
+        match self {
+            Self::SingleChainPerCore => "SingleChainPerCore",
+            Self::LockstepW4Mams => "LockstepW4Mams",
+            Self::GpuManyChain => "GpuManyChain",
+        }
+    }
+
+    /// Parse from canonical wire string matching `NumenomicsPlan.DiffRef.TargetEssTopology.ofWire?`.
+    #[must_use]
+    pub fn from_wire(s: &str) -> Option<Self> {
+        match s {
+            "SingleChainPerCore" => Some(Self::SingleChainPerCore),
+            "LockstepW4Mams" => Some(Self::LockstepW4Mams),
+            "GpuManyChain" => Some(Self::GpuManyChain),
+            _ => None,
+        }
+    }
+
+    /// Minimum required superchain count (`>= 2` for `LockstepW4Mams`, `>= 1` otherwise).
+    #[must_use]
+    pub const fn min_superchains(self) -> u64 {
+        match self {
+            Self::LockstepW4Mams => 2,
+            Self::SingleChainPerCore | Self::GpuManyChain => 1,
+        }
+    }
+
+    /// Validate `lanes_per_superchain` against the topology contract.
+    #[must_use]
+    pub const fn lanes_valid(self, lanes: u64) -> bool {
+        match self {
+            Self::LockstepW4Mams => lanes == 4,
+            Self::SingleChainPerCore => lanes == 1,
+            Self::GpuManyChain => lanes >= 1,
+        }
+    }
+}
+
+/// Adaptive-horizon extension mode audited by `check_target_ess_gate`
+/// (`NumenomicsPlan.DiffRef.TargetEssExtensionMode`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TargetEssExtensionMode {
+    /// Default zero-bias mode: discard any under-mixed production chunk completely and run
+    /// a fresh pre-committed doubled horizon from the terminal state with frozen hyperparameters.
+    #[default]
+    DiscardAndDouble,
+    /// Zero-bias mode: discard any under-mixed production chunk completely and run a fresh
+    /// pre-committed doubled horizon from independent dispersed starts with frozen hyperparameters.
+    IndependentPilot,
+    /// Opt-in bounded chunk retention mode: retain prior chunks across a pre-committed geometric
+    /// schedule (`N_k = min(N_0 * 2^k, N_max)`, `k <= max_extensions <= 6`), explicitly tagged
+    /// [`TargetEssReceiptTag::BoundedChunkExtension`].
+    BoundedGeometric,
+}
+
+impl TargetEssExtensionMode {
+    /// Canonical wire string matching `NumenomicsPlan.DiffRef.TargetEssExtensionMode.toWire`.
+    #[must_use]
+    pub const fn to_wire(self) -> &'static str {
+        match self {
+            Self::DiscardAndDouble => "DiscardAndDouble",
+            Self::IndependentPilot => "IndependentPilot",
+            Self::BoundedGeometric => "BoundedGeometric",
+        }
+    }
+
+    /// Parse from canonical wire string matching `NumenomicsPlan.DiffRef.TargetEssExtensionMode.ofWire?`.
+    #[must_use]
+    pub fn from_wire(s: &str) -> Option<Self> {
+        match s {
+            "DiscardAndDouble" => Some(Self::DiscardAndDouble),
+            "IndependentPilot" => Some(Self::IndependentPilot),
+            "BoundedGeometric" => Some(Self::BoundedGeometric),
+            _ => None,
+        }
+    }
+
+    /// Parse user-facing CLI / Python / JSON spellings (both kebab-case and `PascalCase`).
+    ///
+    /// # Errors
+    /// Returns an error message on unknown mode strings.
+    pub fn parse_flexible(s: &str) -> Result<Self, String> {
+        match s.trim() {
+            "DiscardAndDouble" | "discard-and-double" | "discard_and_double" => {
+                Ok(Self::DiscardAndDouble)
+            }
+            "IndependentPilot" | "independent-pilot" | "independent_pilot" => {
+                Ok(Self::IndependentPilot)
+            }
+            "BoundedGeometric" | "bounded-geometric" | "bounded_geometric" => {
+                Ok(Self::BoundedGeometric)
+            }
+            other => Err(format!(
+                "unknown target_ess extension mode `{other}` (expected `discard-and-double`, `independent-pilot`, or `bounded-geometric`)"
+            )),
+        }
+    }
+}
+
+/// Soundness receipt classification tag emitted by `check_target_ess_gate`
+/// (`NumenomicsPlan.DiffRef.TargetEssReceiptTag`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TargetEssReceiptTag {
+    /// Zero optional-stopping bias (for `DiscardAndDouble` and `IndependentPilot`).
+    ZeroBiasPrecommitted,
+    /// Opt-in bounded geometric chunk retention (for `BoundedGeometric`).
+    BoundedChunkExtension,
+}
+
+impl TargetEssReceiptTag {
+    /// Canonical wire string matching `NumenomicsPlan.DiffRef.TargetEssReceiptTag.toWire`.
+    #[must_use]
+    pub const fn to_wire(self) -> &'static str {
+        match self {
+            Self::ZeroBiasPrecommitted => "ZeroBiasPrecommitted",
+            Self::BoundedChunkExtension => "BoundedChunkExtension",
+        }
+    }
+
+    /// Parse from canonical wire string matching `NumenomicsPlan.DiffRef.TargetEssReceiptTag.ofWire?`.
+    #[must_use]
+    pub fn from_wire(s: &str) -> Option<Self> {
+        match s {
+            "ZeroBiasPrecommitted" => Some(Self::ZeroBiasPrecommitted),
+            "BoundedChunkExtension" => Some(Self::BoundedChunkExtension),
+            _ => None,
+        }
+    }
+}
+
+/// Classify the optional-stopping soundness receipt tag from `extension_mode`
+/// (1-for-1 with `NumenomicsPlan.DiffRef.classifyTargetEssReceiptTag`).
+#[must_use]
+pub const fn classify_target_ess_receipt_tag(mode: TargetEssExtensionMode) -> TargetEssReceiptTag {
+    match mode {
+        TargetEssExtensionMode::DiscardAndDouble | TargetEssExtensionMode::IndependentPilot => {
+            TargetEssReceiptTag::ZeroBiasPrecommitted
+        }
+        TargetEssExtensionMode::BoundedGeometric => TargetEssReceiptTag::BoundedChunkExtension,
+    }
+}
+
+/// Locked wire input specification for `check_target_ess_gate`
+/// (1-for-1 with `NumenomicsPlan.DiffRef.TargetEssGateInput`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetEssGateInput {
+    /// Production execution topology frozen during warmup.
+    pub topology: TargetEssTopology,
+    /// Adaptive-horizon extension mode.
+    pub extension_mode: TargetEssExtensionMode,
+    /// Requested minimum effective sample size (`>= 100`).
+    pub target_ess: u64,
+    /// Whether the execution topology was strictly frozen during warmup.
+    pub topology_frozen_in_warmup: bool,
+    /// Whether metric and step size were strictly frozen during warmup.
+    pub metric_frozen_in_warmup: bool,
+    /// Whether production chunks execute with zero mid-chunk peeking.
+    pub no_mid_chunk_peeking: bool,
+    /// Minimum committed production draws per chain (`>= 50`).
+    pub n_min: u64,
+    /// Maximum committed production draws per chain (`>= n_min`).
+    pub n_max: u64,
+    /// Maximum allowed extension rounds (`<= 6`).
+    pub max_extensions: u64,
+    /// Horizon safety multiplier in thousandths (`>= 1000`, e.g. `1250` = `1.25x`).
+    pub safety_x1000: u64,
+    /// Number of independent superchains (`>= 2` for `LockstepW4Mams`, `>= 1` otherwise).
+    pub n_superchains: u64,
+    /// Number of lanes per superchain (`4` for `LockstepW4Mams`, `1` for `SingleChainPerCore`, `>= 1` for `GpuManyChain`).
+    pub lanes_per_superchain: u64,
+    /// Convergence `R-hat` threshold in thousandths (`1000 < rhat_threshold_x1000 <= 1050`, e.g. `1010` = `1.01`).
+    pub rhat_threshold_x1000: u64,
+}
+
+impl TargetEssGateInput {
+    /// Emit a deterministic [`SamplerGateDiffCase::TargetEssGate`] wire record compatible with
+    /// `plan_validator check-sampler-gates`.
+    #[must_use]
+    pub fn to_diff_case(&self, name: impl Into<String>) -> SamplerGateDiffCase {
+        SamplerGateDiffCase::TargetEssGate {
+            name: name.into(),
+            topology: self.topology,
+            extension_mode: self.extension_mode,
+            target_ess: self.target_ess,
+            topology_frozen_in_warmup: self.topology_frozen_in_warmup,
+            metric_frozen_in_warmup: self.metric_frozen_in_warmup,
+            no_mid_chunk_peeking: self.no_mid_chunk_peeking,
+            n_min: self.n_min,
+            n_max: self.n_max,
+            max_extensions: self.max_extensions,
+            safety_x1000: self.safety_x1000,
+            n_superchains: self.n_superchains,
+            lanes_per_superchain: self.lanes_per_superchain,
+            rhat_threshold_x1000: self.rhat_threshold_x1000,
+            expected_admitted: check_target_ess_gate(self),
+            expected_receipt_tag: Some(classify_target_ess_receipt_tag(self.extension_mode)),
+        }
+    }
+}
+
+/// Executable `v0.11.0` `target_ess` + `W = 4` lockstep production gate checker
+/// (1-for-1 with `NumenomicsPlan.DiffRef.checkTargetEssGate`).
+#[must_use]
+pub const fn check_target_ess_gate(input: &TargetEssGateInput) -> bool {
+    input.target_ess >= 100
+        && input.topology_frozen_in_warmup
+        && input.metric_frozen_in_warmup
+        && input.no_mid_chunk_peeking
+        && input.n_min >= 50
+        && input.n_min <= input.n_max
+        && input.max_extensions <= 6
+        && input.safety_x1000 >= 1000
+        && input.n_superchains >= input.topology.min_superchains()
+        && input.topology.lanes_valid(input.lanes_per_superchain)
+        && input.rhat_threshold_x1000 > 1000
+        && input.rhat_threshold_x1000 <= 1050
+}
+
 /// One differential test case for `plan_validator check-sampler-gates`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -733,6 +968,42 @@ pub enum SamplerGateDiffCase {
         smooth_target: bool,
         /// Rust admission verdict.
         expected_admitted: bool,
+    },
+    /// `v0.11.0` `target_ess` adaptive-horizon & `W = 4` lockstep production gate case.
+    TargetEssGate {
+        /// Case label.
+        name: String,
+        /// Frozen execution topology.
+        topology: TargetEssTopology,
+        /// Adaptive-horizon extension mode.
+        extension_mode: TargetEssExtensionMode,
+        /// Requested minimum effective sample size (`>= 100`).
+        target_ess: u64,
+        /// Warmup-only topology freeze flag.
+        topology_frozen_in_warmup: bool,
+        /// Warmup-only metric/step-size freeze flag.
+        metric_frozen_in_warmup: bool,
+        /// Zero mid-chunk peeking flag.
+        no_mid_chunk_peeking: bool,
+        /// Minimum committed production draws per chain (`>= 50`).
+        n_min: u64,
+        /// Maximum committed production draws per chain (`>= n_min`).
+        n_max: u64,
+        /// Maximum allowed extension rounds (`<= 6`).
+        max_extensions: u64,
+        /// Horizon safety factor in thousandths (`>= 1000`).
+        safety_x1000: u64,
+        /// Number of independent superchains.
+        n_superchains: u64,
+        /// Number of lanes per superchain.
+        lanes_per_superchain: u64,
+        /// Convergence `R-hat` threshold in thousandths (`1000 < x <= 1050`).
+        rhat_threshold_x1000: u64,
+        /// Rust gate admission verdict.
+        expected_admitted: bool,
+        /// Optional expected soundness receipt classification tag.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_receipt_tag: Option<TargetEssReceiptTag>,
     },
 }
 
@@ -1028,6 +1299,22 @@ mod tests {
                 smooth_target: true,
                 expected_admitted: true,
             },
+            TargetEssGateInput {
+                topology: TargetEssTopology::LockstepW4Mams,
+                extension_mode: TargetEssExtensionMode::DiscardAndDouble,
+                target_ess: 400,
+                topology_frozen_in_warmup: true,
+                metric_frozen_in_warmup: true,
+                no_mid_chunk_peeking: true,
+                n_min: 50,
+                n_max: 2000,
+                max_extensions: 4,
+                safety_x1000: 1250,
+                n_superchains: 2,
+                lanes_per_superchain: 4,
+                rhat_threshold_x1000: 1010,
+            }
+            .to_diff_case("g2"),
         ];
         for (i, case) in sampler_cases.iter().enumerate() {
             assert_roundtrip_and_rejects_unknown_field(case, &format!("SamplerGateDiffCase[{i}]"));
@@ -1039,5 +1326,156 @@ mod tests {
             },
             "SamplerGateDiffBatch",
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn target_ess_gate_matches_diffref_lean_contract() {
+        let valid_w4 = TargetEssGateInput {
+            topology: TargetEssTopology::LockstepW4Mams,
+            extension_mode: TargetEssExtensionMode::DiscardAndDouble,
+            target_ess: 400,
+            topology_frozen_in_warmup: true,
+            metric_frozen_in_warmup: true,
+            no_mid_chunk_peeking: true,
+            n_min: 50,
+            n_max: 2000,
+            max_extensions: 4,
+            safety_x1000: 1250,
+            n_superchains: 2,
+            lanes_per_superchain: 4,
+            rhat_threshold_x1000: 1010,
+        };
+        assert!(check_target_ess_gate(&valid_w4));
+        assert_eq!(
+            classify_target_ess_receipt_tag(TargetEssExtensionMode::DiscardAndDouble),
+            TargetEssReceiptTag::ZeroBiasPrecommitted
+        );
+        assert_eq!(
+            classify_target_ess_receipt_tag(TargetEssExtensionMode::IndependentPilot),
+            TargetEssReceiptTag::ZeroBiasPrecommitted
+        );
+        assert_eq!(
+            classify_target_ess_receipt_tag(TargetEssExtensionMode::BoundedGeometric),
+            TargetEssReceiptTag::BoundedChunkExtension
+        );
+
+        // SingleChainPerCore admits n_superchains >= 1 and lanes == 1.
+        let valid_single = TargetEssGateInput {
+            topology: TargetEssTopology::SingleChainPerCore,
+            n_superchains: 1,
+            lanes_per_superchain: 1,
+            ..valid_w4
+        };
+        assert!(check_target_ess_gate(&valid_single));
+        assert!(!check_target_ess_gate(&TargetEssGateInput {
+            lanes_per_superchain: 2,
+            ..valid_single
+        }));
+
+        // GpuManyChain admits n_superchains >= 1 and lanes >= 1.
+        let valid_gpu = TargetEssGateInput {
+            topology: TargetEssTopology::GpuManyChain,
+            extension_mode: TargetEssExtensionMode::BoundedGeometric,
+            n_superchains: 1,
+            lanes_per_superchain: 64,
+            max_extensions: 6,
+            rhat_threshold_x1000: 1050,
+            safety_x1000: 1000,
+            target_ess: 100,
+            n_min: 50,
+            n_max: 50,
+            ..valid_w4
+        };
+        assert!(check_target_ess_gate(&valid_gpu));
+        assert!(!check_target_ess_gate(&TargetEssGateInput {
+            lanes_per_superchain: 0,
+            ..valid_gpu
+        }));
+
+        // Every DiffRef.lean rejection theorem:
+        assert!(!check_target_ess_gate(&TargetEssGateInput {
+            no_mid_chunk_peeking: false,
+            ..valid_w4
+        }));
+        assert!(!check_target_ess_gate(&TargetEssGateInput {
+            topology_frozen_in_warmup: false,
+            ..valid_w4
+        }));
+        assert!(!check_target_ess_gate(&TargetEssGateInput {
+            metric_frozen_in_warmup: false,
+            ..valid_w4
+        }));
+        assert!(!check_target_ess_gate(&TargetEssGateInput {
+            target_ess: 99,
+            ..valid_w4
+        }));
+        assert!(!check_target_ess_gate(&TargetEssGateInput {
+            n_min: 49,
+            ..valid_w4
+        }));
+        assert!(!check_target_ess_gate(&TargetEssGateInput {
+            n_min: 100,
+            n_max: 99,
+            ..valid_w4
+        }));
+        assert!(!check_target_ess_gate(&TargetEssGateInput {
+            max_extensions: 7,
+            ..valid_w4
+        }));
+        assert!(!check_target_ess_gate(&TargetEssGateInput {
+            safety_x1000: 999,
+            ..valid_w4
+        }));
+        assert!(!check_target_ess_gate(&TargetEssGateInput {
+            n_superchains: 1,
+            ..valid_w4
+        }));
+        assert!(!check_target_ess_gate(&TargetEssGateInput {
+            lanes_per_superchain: 2,
+            ..valid_w4
+        }));
+        assert!(!check_target_ess_gate(&TargetEssGateInput {
+            rhat_threshold_x1000: 1000,
+            ..valid_w4
+        }));
+        assert!(!check_target_ess_gate(&TargetEssGateInput {
+            rhat_threshold_x1000: 1051,
+            ..valid_w4
+        }));
+
+        // Wire strings match DiffRef.lean toWire / ofWire? roundtrip.
+        for topo in [
+            TargetEssTopology::SingleChainPerCore,
+            TargetEssTopology::LockstepW4Mams,
+            TargetEssTopology::GpuManyChain,
+        ] {
+            assert_eq!(TargetEssTopology::from_wire(topo.to_wire()), Some(topo));
+        }
+        for mode in [
+            TargetEssExtensionMode::DiscardAndDouble,
+            TargetEssExtensionMode::IndependentPilot,
+            TargetEssExtensionMode::BoundedGeometric,
+        ] {
+            assert_eq!(
+                TargetEssExtensionMode::from_wire(mode.to_wire()),
+                Some(mode)
+            );
+        }
+        for tag in [
+            TargetEssReceiptTag::ZeroBiasPrecommitted,
+            TargetEssReceiptTag::BoundedChunkExtension,
+        ] {
+            assert_eq!(TargetEssReceiptTag::from_wire(tag.to_wire()), Some(tag));
+        }
+
+        // Emitted JSON has `"op": "target_ess_gate"` and matches PlanValidator.lean keys.
+        let diff_case = valid_w4.to_diff_case("w4_default");
+        let v = serde_json::to_value(&diff_case).expect("serialize target_ess_gate");
+        assert_eq!(v["op"], "target_ess_gate");
+        assert_eq!(v["topology"], "LockstepW4Mams");
+        assert_eq!(v["extension_mode"], "DiscardAndDouble");
+        assert_eq!(v["expected_admitted"], true);
+        assert_eq!(v["expected_receipt_tag"], "ZeroBiasPrecommitted");
     }
 }

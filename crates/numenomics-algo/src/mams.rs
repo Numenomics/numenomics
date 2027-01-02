@@ -59,6 +59,26 @@ pub(crate) const MAX_DELTA_E: f64 = 1000.0;
 /// for exact time reversal.
 pub(crate) const MAX_KICK_RAPIDITY: f64 = 16.0;
 
+/// Tolerance on perpendicular norm `‖u_⊥‖` for ULP-rounded exact poles (e.g. `u = [0.6, 0.8]` on
+/// `force = [3.0, 4.0]`), well below `sech(MAX_KICK_RAPIDITY = 16) ≈ 2.25e-7`.
+pub(crate) const POLE_PERP_TOL: f64 = 1e-12;
+
+/// Tolerance on `a_half` / `b_half` for ULP-rounded exact poles, well below `exp(-32) ≈ 1.3e-14`.
+pub(crate) const POLE_HALF_TOL: f64 = 1e-24;
+
+/// Return `true` iff `u` matches `sign * unit_force` within 2 ULP of each non-zero coordinate.
+///
+/// Crucially, coordinates where `unit_force[i] == 0.0` require `u[i] == 0.0` exactly, so a
+/// near-collinear velocity such as `u = (-1, 5e-16, 0, ...)` on `force = (2, 0, 0, ...)` is
+/// NEVER snapped to the pole and is instead rejected by the symmetric rapidity guard.
+#[inline]
+pub(crate) fn is_ulp_pole(u: &[f64], unit_force: &[f64], sign: f64) -> bool {
+    u.iter().zip(unit_force.iter()).all(|(&ui, &ei)| {
+        let target = sign * ei;
+        (ui - target).abs() <= 2.0 * f64::EPSILON * target.abs()
+    })
+}
+
 /// Omelyan–Mryglod–Folk minimal-norm 2nd-order splitting constant (`lambda_c`).
 pub(crate) const LAMBDA_MN2: f64 = 0.193_183_327_503_783_6;
 
@@ -478,20 +498,12 @@ pub(crate) fn isokinetic_kick_from_stats(
             if !a_half.is_finite() || !b_half.is_finite() || !perp_norm.is_finite() {
                 return f64::NAN;
             }
-            if a_half <= 0.0 || b_half <= 0.0 || perp_norm <= 0.0 {
-                let is_pos_pole = u
-                    .iter()
-                    .zip(unit_force.iter())
-                    .all(|(&ui, &ei)| ui - ei == 0.0);
-                let is_neg_pole = !is_pos_pole
-                    && u.iter()
-                        .zip(unit_force.iter())
-                        .all(|(&ui, &ei)| ui + ei == 0.0);
-                if is_pos_pole {
+            if a_half <= POLE_HALF_TOL || b_half <= POLE_HALF_TOL || perp_norm <= POLE_PERP_TOL {
+                if cos_angle > 0.0 && is_ulp_pole(u, unit_force, 1.0) {
                     u.copy_from_slice(unit_force);
                     return -d_minus_1 * delta;
                 }
-                if is_neg_pole {
+                if cos_angle < 0.0 && is_ulp_pole(u, unit_force, -1.0) {
                     for (uj, &ej) in u.iter_mut().zip(unit_force.iter()) {
                         *uj = -ej;
                     }
@@ -640,20 +652,12 @@ pub(crate) fn isokinetic_kick_from_stats(
         if !a_half.is_finite() || !b_half.is_finite() || !perp_norm.is_finite() {
             return f64::NAN;
         }
-        if a_half <= 0.0 || b_half <= 0.0 || perp_norm <= 0.0 {
-            let is_pos_pole = u
-                .iter()
-                .zip(unit_force.iter())
-                .all(|(&ui, &ei)| ui - ei == 0.0);
-            let is_neg_pole = !is_pos_pole
-                && u.iter()
-                    .zip(unit_force.iter())
-                    .all(|(&ui, &ei)| ui + ei == 0.0);
-            if is_pos_pole {
+        if a_half <= POLE_HALF_TOL || b_half <= POLE_HALF_TOL || perp_norm <= POLE_PERP_TOL {
+            if cos_angle > 0.0 && is_ulp_pole(u, unit_force, 1.0) {
                 u.copy_from_slice(unit_force);
                 return -d_minus_1 * delta;
             }
-            if is_neg_pole {
+            if cos_angle < 0.0 && is_ulp_pole(u, unit_force, -1.0) {
                 for (uj, &ej) in u.iter_mut().zip(unit_force.iter()) {
                     *uj = -ej;
                 }
@@ -1289,6 +1293,23 @@ pub(crate) fn find_reasonable_step_size<E: GradEvaluator>(
     ws: &mut MamsWorkspace,
     eval_count: &mut u64,
 ) -> Result<f64, OracleError> {
+    find_reasonable_step_size_with_abort(
+        eval, lp_cur, metric, n_leapfrog, rng, ws, eval_count, None,
+    )
+}
+
+/// Step-size heuristic with an optional mid-probe abort predicate (`should_abort`).
+#[allow(clippy::too_many_arguments, clippy::cast_precision_loss)]
+pub(crate) fn find_reasonable_step_size_with_abort<E: GradEvaluator>(
+    eval: &mut E,
+    lp_cur: f64,
+    metric: &LowRankDiagMetric,
+    n_leapfrog: usize,
+    rng: &mut Substream,
+    ws: &mut MamsWorkspace,
+    eval_count: &mut u64,
+    should_abort: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Result<f64, OracleError> {
     let dim = metric.dim();
     let d_f = dim.max(1) as f64;
     let mut eps = 0.5 * d_f.powf(0.25);
@@ -1328,11 +1349,21 @@ pub(crate) fn find_reasonable_step_size<E: GradEvaluator>(
         }
     };
 
+    if should_abort.is_some_and(|f| f()) {
+        return Err(OracleError::DomainError {
+            message: "budget exceeded during MAMS step-size probe".to_owned(),
+        });
+    }
     let log_target = 0.5_f64.ln();
     let initial_la = probe_log_alpha(eps, eval, ws, eval_count)?;
     let dir: f64 = if initial_la > log_target { 1.0 } else { -1.0 };
 
     for _ in 0..32 {
+        if should_abort.is_some_and(|f| f()) {
+            return Err(OracleError::DomainError {
+                message: "budget exceeded during MAMS step-size probe".to_owned(),
+            });
+        }
         let next_eps = if dir > 0.0 { eps * 2.0 } else { eps * 0.5 };
         if !(1e-6..=50.0).contains(&next_eps) {
             break;

@@ -80,8 +80,11 @@ pub use cascade::engine::{
     PiecewiseSqueezeEnvelope, QuadCrossTerm, QuadLinearTerm, QuadraticShearConfig,
     QuadraticShearDiagnostics, QuadraticShearTransport, RawSqueezeBin, RelativeIntegralEstimate,
     ScalePrior1D, SqueezeError, SqueezeTelemetry, StaticWhiteboxTransport, TaggedIntegralEstimate,
-    TransportPipeline, WarmupDisagreementConfig, WarmupSharpnessProbe,
-    check_ess_asis_sharpness_gate_x1000, ess_asis_sharpness_gate_admits, run_cascade,
+    TargetEssConfig, TargetEssExtensionMode, TargetEssGateInput, TargetEssReceipt,
+    TargetEssReceiptTag, TargetEssTopology, TargetEssTopologyPreference, TransportPipeline,
+    WarmupDisagreementConfig, WarmupSharpnessProbe, check_ess_asis_sharpness_gate_x1000,
+    check_target_ess_gate, classify_target_ess_receipt_tag, compute_pilot_sized_horizon,
+    ess_asis_sharpness_gate_admits, host_supports_avx2_fma, run_cascade, run_cascade_target_ess,
     run_cascade_with_model, run_ess_asis, supports_output_request,
 };
 pub use cascade::fast_modes::{

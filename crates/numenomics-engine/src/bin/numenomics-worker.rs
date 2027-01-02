@@ -1858,6 +1858,7 @@ fn run_native_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         parallel_chains: cfg_file.parallel_chains,
         with_evidence: args.with_evidence,
         force_kernel: cfg_file.force_kernel,
+        ..NativeRunConfig::default()
     };
 
     let res = session.run_flat(&run_cfg).map_err(io::Error::other)?;

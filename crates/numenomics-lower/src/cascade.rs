@@ -18,7 +18,9 @@ use core::fmt;
 use numenomics_algo::nuts::{NutsConfig, run_nuts_parallel};
 use numenomics_cascade::{
     CascadeConfig, InferenceMode, LaplaceConfig, OptimizeConfig, PathfinderModeConfig, Target,
-    run_cascade, run_cascade_with_model, run_laplace, run_optimize, run_pathfinder,
+    TargetEssConfig, TargetEssReceipt, TargetEssTopology, check_target_ess_gate,
+    classify_target_ess_receipt_tag, compute_pilot_sized_horizon, run_cascade,
+    run_cascade_with_model, run_laplace, run_optimize, run_pathfinder,
 };
 use numenomics_core::oracle::{
     CapabilitySet, DensityEvaluator, DensityOracle, DensitySemantics, DerivativeSource,
@@ -81,6 +83,93 @@ impl Default for SampleConfig {
             n_warmup: 200,
             n_draws: 200,
             seed: 42,
+        }
+    }
+}
+
+/// Extended sampling options supporting optional `target_ess` zero-bias adaptive-horizon
+/// and auto-topology execution (`#392` Part 2), while keeping [`SampleConfig`] 100%
+/// backwards-compatible.
+#[derive(Debug, Clone)]
+pub struct SampleOptions {
+    /// Number of independent Markov chains (hint for `SingleChainPerCore`; superchain count
+    /// derives from `ceil(n_chains / 4).max(2)` under `LockstepW4Mams` when `n_superchains` is `None`).
+    pub n_chains: usize,
+    /// Target warmup / adaptation iterations per chain.
+    pub n_warmup: usize,
+    /// Number of post-warmup production draws per chain (ignored when `target_ess` is set).
+    pub n_draws: usize,
+    /// Root seed for deterministic `Philox-4x32-10` sampling and reconstruction.
+    pub seed: u64,
+    /// Inference engine / mode (`InferenceMode::Cascade` by default).
+    pub mode: InferenceMode,
+    /// Optional target effective sample size (`>= 100`, e.g., `Some(400)`).
+    pub target_ess: Option<u64>,
+    /// Optional full [`TargetEssConfig`] overriding extension mode, topology preference, bounds, etc.
+    pub target_ess_config: Option<TargetEssConfig>,
+}
+
+impl Default for SampleOptions {
+    fn default() -> Self {
+        let base = SampleConfig::default();
+        Self {
+            n_chains: base.n_chains,
+            n_warmup: base.n_warmup,
+            n_draws: base.n_draws,
+            seed: base.seed,
+            mode: InferenceMode::Cascade,
+            target_ess: None,
+            target_ess_config: None,
+        }
+    }
+}
+
+impl From<SampleConfig> for SampleOptions {
+    fn from(cfg: SampleConfig) -> Self {
+        Self {
+            n_chains: cfg.n_chains,
+            n_warmup: cfg.n_warmup,
+            n_draws: cfg.n_draws,
+            seed: cfg.seed,
+            ..Self::default()
+        }
+    }
+}
+
+impl SampleOptions {
+    /// Construct default [`SampleOptions`] configured for `target_ess`.
+    #[must_use]
+    pub fn with_target_ess(target_ess: u64) -> Self {
+        Self {
+            target_ess: Some(target_ess),
+            ..Self::default()
+        }
+    }
+
+    /// Resolve the effective [`TargetEssConfig`] if either `target_ess` or `target_ess_config`
+    /// is specified.
+    #[must_use]
+    pub fn effective_target_ess_config(&self) -> Option<TargetEssConfig> {
+        match (&self.target_ess_config, self.target_ess) {
+            (Some(cfg), Some(ess)) => {
+                let mut merged = cfg.clone();
+                merged.target_ess = ess;
+                Some(merged)
+            }
+            (Some(cfg), None) => Some(cfg.clone()),
+            (None, Some(ess)) => Some(TargetEssConfig::with_target_ess(ess)),
+            (None, None) => None,
+        }
+    }
+
+    /// Project the base fixed-horizon [`SampleConfig`].
+    #[must_use]
+    pub const fn to_sample_config(&self) -> SampleConfig {
+        SampleConfig {
+            n_chains: self.n_chains,
+            n_warmup: self.n_warmup,
+            n_draws: self.n_draws,
+            seed: self.seed,
         }
     }
 }
@@ -177,8 +266,37 @@ pub struct EngineMeta {
     /// Whether the Laplace Hessian needed spectral SPD regularization.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hessian_regularized: Option<bool>,
+    /// Soundness & convergence receipt when `target_ess` adaptive-horizon sampling ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_ess_receipt: Option<TargetEssReceipt>,
     /// Wall-clock inference time in milliseconds.
     pub wall_ms: u64,
+}
+
+impl EngineMeta {
+    /// Return the effective [`SampleConfig`] matching the actual chains and draws returned
+    /// (updating `n_chains` and `n_draws` when `target_ess` adaptive-horizon sampling ran or
+    /// `engine == "optimize"`).
+    #[must_use]
+    pub fn effective_sample_config(&self, requested: &SampleConfig) -> SampleConfig {
+        if self.engine == "optimize" {
+            return SampleConfig {
+                n_chains: 1,
+                n_warmup: 0,
+                n_draws: 1,
+                seed: requested.seed,
+            };
+        }
+        if let Some(receipt) = self.target_ess_receipt.as_ref() {
+            return SampleConfig {
+                n_chains: receipt.n_chains,
+                n_warmup: self.warmup_draws.unwrap_or(requested.n_warmup),
+                n_draws: usize::try_from(receipt.committed_horizon).unwrap_or(usize::MAX),
+                seed: requested.seed,
+            };
+        }
+        requested.clone()
+    }
 }
 
 /// Options for [`optimize_posterior`] (L-BFGS MAP / penalized-MLE point estimate).
@@ -667,7 +785,32 @@ pub fn sample_posterior_with_mode(
     mode: InferenceMode,
 ) -> Result<(SampleOutput, EngineMeta), String> {
     let target = PosteriorCascadeTarget::new(posterior);
-    run_mode_on_target(posterior, &target, None, config, model_name, mode)
+    run_mode_on_target(posterior, &target, None, config, None, model_name, mode)
+}
+
+/// Samples or approximates `posterior` using [`SampleOptions`] (including optional `target_ess`
+/// adaptive-horizon & auto-topology configuration).
+///
+/// # Errors
+/// Returns an error string if configuration is invalid, inference fails, or draw reconstruction
+/// fails.
+pub fn sample_posterior_with_options(
+    posterior: &dyn Posterior,
+    options: &SampleOptions,
+    model_name: &str,
+) -> Result<(SampleOutput, EngineMeta), String> {
+    let target = PosteriorCascadeTarget::new(posterior);
+    let base_cfg = options.to_sample_config();
+    let te_cfg = options.effective_target_ess_config();
+    run_mode_on_target(
+        posterior,
+        &target,
+        None,
+        &base_cfg,
+        te_cfg.as_ref(),
+        model_name,
+        options.mode,
+    )
 }
 
 /// Samples or approximates a [`ReducedPosterior`] under the requested [`InferenceMode`],
@@ -693,8 +836,38 @@ pub fn sample_reduced_posterior(
         &target,
         model_graph.as_ref(),
         config,
+        None,
         model_name,
         mode,
+    )
+}
+
+/// Samples or approximates a [`ReducedPosterior`] using [`SampleOptions`] (including optional
+/// `target_ess` zero-bias adaptive-horizon & auto-topology execution).
+///
+/// # Errors
+/// Returns an error string if configuration is invalid, inference fails, or draw reconstruction
+/// fails.
+pub fn sample_reduced_posterior_with_options(
+    posterior: &ReducedPosterior,
+    data: Option<&BoundData>,
+    options: &SampleOptions,
+    model_name: &str,
+) -> Result<(SampleOutput, EngineMeta), String> {
+    let target = ReducedCascadeTarget::new(posterior, true, data);
+    let model_graph = data
+        .and_then(|d| posterior.build_model_graph(d, "num"))
+        .filter(|mg| mg.dim == posterior.layout().total_dim);
+    let base_cfg = options.to_sample_config();
+    let te_cfg = options.effective_target_ess_config();
+    run_mode_on_target(
+        posterior,
+        &target,
+        model_graph.as_ref(),
+        &base_cfg,
+        te_cfg.as_ref(),
+        model_name,
+        options.mode,
     )
 }
 
@@ -704,15 +877,25 @@ fn run_mode_on_target<T: Target + Sync>(
     target: &T,
     model_graph: Option<&numenomics_passes::ModelGraph>,
     config: &SampleConfig,
+    target_ess_cfg: Option<&TargetEssConfig>,
     model_name: &str,
     mode: InferenceMode,
 ) -> Result<(SampleOutput, EngineMeta), String> {
-    if config.n_chains == 0 || config.n_draws == 0 {
+    if config.n_chains == 0 || (target_ess_cfg.is_none() && config.n_draws == 0) {
         return Err("SampleConfig requires n_chains >= 1 and n_draws >= 1".to_owned());
+    }
+    if let Some(te) = target_ess_cfg {
+        te.validate()?;
+        if mode != InferenceMode::Cascade {
+            return Err(format!(
+                "`target_ess` is only supported with `cascade` mode (got `{}`)",
+                mode.as_str()
+            ));
+        }
     }
     let reduced_dim = posterior.layout().total_dim;
     if reduced_dim == 0 {
-        return run_exact_zero_dim(posterior, target, config, mode);
+        return run_exact_zero_dim(posterior, target, config, target_ess_cfg, mode);
     }
 
     match mode {
@@ -726,6 +909,7 @@ fn run_mode_on_target<T: Target + Sync>(
                 seed: config.seed,
                 parallel_chains: cfg!(feature = "parallel") && config.n_chains > 1,
                 require_certified_lift: model_graph.is_some(),
+                target_ess: target_ess_cfg.cloned(),
                 ..CascadeConfig::default()
             };
             let compile_us = t_compile.elapsed().as_micros();
@@ -738,9 +922,17 @@ fn run_mode_on_target<T: Target + Sync>(
             };
             let sample_ms = t_sample.elapsed().as_millis();
 
+            let (actual_n_chains, actual_n_draws) = if target_ess_cfg.is_some() {
+                (out.chains.len(), out.chains.first().map_or(0, Vec::len))
+            } else {
+                (config.n_chains, config.n_draws)
+            };
+
             if out.abstained
-                || out.chains.len() != config.n_chains
-                || out.chains.iter().any(|ch| ch.len() < config.n_draws)
+                || actual_n_chains == 0
+                || actual_n_draws == 0
+                || out.chains.len() != actual_n_chains
+                || out.chains.iter().any(|ch| ch.len() < actual_n_draws)
             {
                 let reason = out
                     .abstain_reason
@@ -753,15 +945,15 @@ fn run_mode_on_target<T: Target + Sync>(
             let reconstructed_draws = reconstruct_chain_draws(
                 posterior,
                 &out.chains,
-                config.n_chains,
-                config.n_draws,
+                actual_n_chains,
+                actual_n_draws,
                 config.seed,
             )?;
             let output = assemble_sample_output(
                 posterior,
                 reconstructed_draws,
-                config.n_chains,
-                config.n_draws,
+                actual_n_chains,
+                actual_n_draws,
                 divergences,
                 compile_us,
                 sample_ms,
@@ -786,6 +978,7 @@ fn run_mode_on_target<T: Target + Sync>(
                 converged: None,
                 hessian_method: None,
                 hessian_regularized: None,
+                target_ess_receipt: out.diagnostics.target_ess_receipt,
                 wall_ms: u64::try_from(sample_ms).unwrap_or(u64::MAX),
             };
             Ok((output, meta))
@@ -836,6 +1029,7 @@ fn run_mode_on_target<T: Target + Sync>(
                 converged: Some(lap.converged),
                 hessian_method: Some(lap.hessian_method),
                 hessian_regularized: Some(lap.hessian_regularized),
+                target_ess_receipt: None,
                 wall_ms: u64::try_from(wall_ms_u128).unwrap_or(u64::MAX),
             };
             Ok((output, meta))
@@ -882,6 +1076,7 @@ fn run_mode_on_target<T: Target + Sync>(
                 converged: None,
                 hessian_method: None,
                 hessian_regularized: None,
+                target_ess_receipt: None,
                 wall_ms: u64::try_from(wall_ms_u128).unwrap_or(u64::MAX),
             };
             Ok((output, meta))
@@ -913,6 +1108,7 @@ fn run_mode_on_target<T: Target + Sync>(
                 converged: Some(opt.converged),
                 hessian_method: None,
                 hessian_regularized: None,
+                target_ess_receipt: None,
                 wall_ms: u64::try_from(wall_ms_u128).unwrap_or(u64::MAX),
             };
             Ok((output, meta))
@@ -920,10 +1116,12 @@ fn run_mode_on_target<T: Target + Sync>(
     }
 }
 
+#[allow(clippy::cast_precision_loss)]
 fn run_exact_zero_dim(
     posterior: &dyn Posterior,
     target: &dyn Target,
     config: &SampleConfig,
+    target_ess_cfg: Option<&TargetEssConfig>,
     mode: InferenceMode,
 ) -> Result<(SampleOutput, EngineMeta), String> {
     let t0 = Instant::now();
@@ -934,6 +1132,19 @@ fn run_exact_zero_dim(
     let exact_norm = target.normalization() == NormalizationProvenance::Exact;
     let (n_chains, n_draws) = if mode == InferenceMode::Optimize {
         (1, 1)
+    } else if let Some(te) = target_ess_cfg {
+        let horizon = compute_pilot_sized_horizon(
+            te.target_ess,
+            te.safety_x1000,
+            config.n_chains,
+            1.0,
+            te.n_min,
+            te.n_max,
+        );
+        (
+            config.n_chains,
+            usize::try_from(horizon).unwrap_or(usize::MAX),
+        )
     } else {
         (config.n_chains, config.n_draws)
     };
@@ -947,6 +1158,36 @@ fn run_exact_zero_dim(
     }
     let wall_ms_u128 = t0.elapsed().as_millis();
     let output = assemble_sample_output(posterior, draws, n_chains, n_draws, 0, 0, wall_ms_u128)?;
+    let target_ess_receipt = target_ess_cfg.map(|te| {
+        let gate_input = te.gate_input(TargetEssTopology::SingleChainPerCore, n_chains as u64, 1);
+        let achieved_ess = (n_chains * n_draws) as f64;
+        let rhat_threshold = te.rhat_threshold_x1000 as f64 / 1000.0;
+        TargetEssReceipt {
+            target_ess: te.target_ess,
+            chosen_topology: TargetEssTopology::SingleChainPerCore,
+            extension_mode: te.extension_mode,
+            receipt_tag: classify_target_ess_receipt_tag(te.extension_mode),
+            n_superchains: n_chains as u64,
+            lanes_per_superchain: 1,
+            n_chains,
+            pilot_ess_per_draw: 1.0,
+            initial_horizon: n_draws as u64,
+            committed_horizon: n_draws as u64,
+            n_extensions: 0,
+            discarded_production_draws: 0,
+            achieved_min_bulk_ess: achieved_ess,
+            achieved_min_tail_ess: achieved_ess,
+            achieved_min_ess: achieved_ess,
+            achieved_max_rhat: 1.0,
+            used_nested_rhat: false,
+            rhat_threshold,
+            target_reached: achieved_ess >= te.target_ess as f64,
+            gate_passed: check_target_ess_gate(&gate_input),
+            gate_input,
+            topology_reason: "Exact 0-D analytical elimination (i.i.d. conditional draws)"
+                .to_owned(),
+        }
+    });
     let meta = EngineMeta {
         engine: mode.as_str().to_owned(),
         route: Some("Exact0D".to_owned()),
@@ -966,6 +1207,7 @@ fn run_exact_zero_dim(
             .then_some(lp.is_finite()),
         hessian_method: (mode == InferenceMode::Laplace).then(|| "exact_0d".to_owned()),
         hessian_regularized: (mode == InferenceMode::Laplace).then_some(false),
+        target_ess_receipt,
         wall_ms: u64::try_from(wall_ms_u128).unwrap_or(u64::MAX),
     };
     Ok((output, meta))
@@ -1049,6 +1291,7 @@ fn run_nuts_mode(
         converged: None,
         hessian_method: None,
         hessian_regularized: None,
+        target_ess_receipt: None,
         wall_ms: u64::try_from(sample_ms).unwrap_or(u64::MAX),
     };
     Ok((output, meta))
@@ -1209,6 +1452,7 @@ pub fn laplace_posterior(
         converged: Some(lap.converged),
         hessian_method: Some(lap.hessian_method),
         hessian_regularized: Some(lap.hessian_regularized),
+        target_ess_receipt: None,
         wall_ms,
     };
     let fit = NumFit::from_sample_result(
@@ -1295,6 +1539,7 @@ pub fn pathfinder_posterior(
         converged: None,
         hessian_method: None,
         hessian_regularized: None,
+        target_ess_receipt: None,
         wall_ms,
     };
     let fit = NumFit::from_sample_result(

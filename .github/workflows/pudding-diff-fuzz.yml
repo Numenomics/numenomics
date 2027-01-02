@@ -49,7 +49,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   RUSTFLAGS: "-D warnings"
-  PUDDING_COMMIT: "8c71b251326b3822e9315233c6a683b9f505a550"
+  PUDDING_COMMIT: "94ba77b393bb810821c816291a5bcc0a0d4f026a"
 
 jobs:
   pudding-diff-fuzz:
@@ -61,11 +61,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Checkout pinned Numenomics/pudding@8c71b251
+      - name: Checkout pinned Numenomics/pudding@94ba77b3
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Numenomics/pudding
-          ref: 8c71b251326b3822e9315233c6a683b9f505a550
+          ref: 94ba77b393bb810821c816291a5bcc0a0d4f026a
           path: .pudding
           persist-credentials: false
 
@@ -88,7 +88,7 @@ jobs:
             ~/.elan
             .pudding/lean/.lake/packages
             .pudding/lean/.lake/build
-          key: pudding-plan-validator-${{ runner.os }}-${{ runner.arch }}-8c71b251326b3822e9315233c6a683b9f505a550
+          key: pudding-plan-validator-${{ runner.os }}-${{ runner.arch }}-94ba77b393bb810821c816291a5bcc0a0d4f026a
 
       - name: Install pinned elan v4.5.0 if not cached
         env:
