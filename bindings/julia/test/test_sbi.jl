@@ -234,12 +234,12 @@ end
                 ],
                 "required_inversion_depth" => 2,
                 "inversion_depth_executed" => 2,
-                "config_json" => JSON3.write(cfg),
+                "config_json" => Numenomics.JSON3.write(cfg),
                 "tensors" => [Dict("name" => "ensemble.stack_weights", "shape" => [1], "data" => [1.0])],
             ),
         ),
     )
-    art_json = JSON3.write(art)
+    art_json = Numenomics.JSON3.write(art)
     @test sbi_verify(art_json)["status"] == "ACCEPTED"
     m = sbi_load(art_json)
     try
