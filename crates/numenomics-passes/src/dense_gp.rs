@@ -1276,8 +1276,15 @@ fn expr_has_any_free_plate_index(d: &Density<Constrained>, expr: ExprId) -> bool
                 has
             }
             ExprKind::Atom { .. } => false,
-            ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
+            ExprKind::Map { args, .. } => args.iter().any(|&a| walk(d, a, bound, visited)),
+            ExprKind::Call { kernel, args } => {
                 args.iter().any(|&a| walk(d, a, bound, visited))
+                    || numenomics_model::parse_user_ode_kernel(&kernel.0)
+                        .and_then(|(_, ode_id)| d.user_ode(ode_id))
+                        .is_some_and(|ode| walk(d, ode.rhs, bound, visited))
+                    || numenomics_model::parse_user_algebra_kernel(&kernel.0)
+                        .and_then(|alg_id| d.user_algebra(alg_id))
+                        .is_some_and(|alg| walk(d, alg.residual, bound, visited))
             }
             ExprKind::Gather { source, index, .. } => {
                 walk(d, *source, bound, visited) || walk(d, *index, bound, visited)
@@ -2896,9 +2903,21 @@ fn expr_varies_over_dim_inner(
             false
         }
         ExprKind::Atom { .. } => false,
-        ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => args
+        ExprKind::Map { args, .. } => args
             .iter()
             .any(|&a| expr_varies_over_dim_inner(d, a, target_dim, visited)),
+        ExprKind::Call { kernel, args } => {
+            args.iter()
+                .any(|&a| expr_varies_over_dim_inner(d, a, target_dim, visited))
+                || numenomics_model::parse_user_ode_kernel(&kernel.0)
+                    .and_then(|(_, ode_id)| d.user_ode(ode_id))
+                    .is_some_and(|ode| expr_varies_over_dim_inner(d, ode.rhs, target_dim, visited))
+                || numenomics_model::parse_user_algebra_kernel(&kernel.0)
+                    .and_then(|alg_id| d.user_algebra(alg_id))
+                    .is_some_and(|alg| {
+                        expr_varies_over_dim_inner(d, alg.residual, target_dim, visited)
+                    })
+        }
         ExprKind::Gather { source, index, .. } => {
             expr_varies_over_dim_inner(d, *source, target_dim, visited)
                 || expr_varies_over_dim_inner(d, *index, target_dim, visited)

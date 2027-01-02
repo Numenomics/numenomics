@@ -307,15 +307,32 @@ pub(crate) enum Node {
         /// false for pure 1..N map comprehensions (`step` for every index).
         select_init: bool,
     },
-    /// User-defined RK45 ODE solution `ode_rk45(y0, t0, ts) with |t, y| { rhs }`.
-    UserOde {
-        y0: Box<Expr>,
-        t0: Box<Expr>,
-        ts: Box<Expr>,
-        time_var: String,
-        state_var: String,
-        rhs: Box<Expr>,
-    },
+    /// User-defined ODE solution `ode_{rk45,bdf}[_tol](y0, t0, ts[, ...]) with |t, y| { rhs }`.
+    UserOde(Box<UserOdeNode>),
+    /// User-defined algebraic root-finder `algebra_solver(y_guess[, ...]) with |y| { residual }`.
+    UserAlgebra(Box<UserAlgebraNode>),
+}
+
+/// Boxed payload for [`Node::UserOde`] to keep [`Node`] and [`Expr`] compact.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct UserOdeNode {
+    pub(crate) stiff: bool,
+    pub(crate) y0: Expr,
+    pub(crate) t0: Expr,
+    pub(crate) ts: Expr,
+    pub(crate) tols: Option<[Expr; 3]>,
+    pub(crate) time_var: String,
+    pub(crate) state_var: String,
+    pub(crate) rhs: Expr,
+}
+
+/// Boxed payload for [`Node::UserAlgebra`] to keep [`Node`] and [`Expr`] compact.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct UserAlgebraNode {
+    pub(crate) y_guess: Expr,
+    pub(crate) tols: Option<[Expr; 3]>,
+    pub(crate) state_var: String,
+    pub(crate) residual: Expr,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1107,7 +1124,8 @@ impl Expr {
             | Node::Call(..)
             | Node::Comp { .. }
             | Node::Scan { .. }
-            | Node::UserOde { .. }) => {
+            | Node::UserOde(_)
+            | Node::UserAlgebra(_)) => {
                 if axis == 1
                     && kept.is_none()
                     && self.ty.is_plain_matrix()
@@ -1248,6 +1266,7 @@ impl Expr {
     }
 
     /// Rebuilds the node with `f` applied to every direct child.
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn map_children(self, f: &mut dyn FnMut(Self) -> Res<Self>) -> Res<Self> {
         let mut one = |e: Box<Self>| f(*e).map(Box::new);
         let node = match self.node {
@@ -1317,21 +1336,48 @@ impl Expr {
                 step: one(step)?,
                 select_init,
             },
-            Node::UserOde {
-                y0,
-                t0,
-                ts,
-                time_var,
-                state_var,
-                rhs,
-            } => Node::UserOde {
-                y0: one(y0)?,
-                t0: one(t0)?,
-                ts: one(ts)?,
-                time_var,
-                state_var,
-                rhs: one(rhs)?,
-            },
+            Node::UserOde(ode) => {
+                let UserOdeNode {
+                    stiff,
+                    y0,
+                    t0,
+                    ts,
+                    tols,
+                    time_var,
+                    state_var,
+                    rhs,
+                } = *ode;
+                Node::UserOde(Box::new(UserOdeNode {
+                    stiff,
+                    y0: f(y0)?,
+                    t0: f(t0)?,
+                    ts: f(ts)?,
+                    tols: match tols {
+                        Some([a, b, c]) => Some([f(a)?, f(b)?, f(c)?]),
+                        None => None,
+                    },
+                    time_var,
+                    state_var,
+                    rhs: f(rhs)?,
+                }))
+            }
+            Node::UserAlgebra(alg) => {
+                let UserAlgebraNode {
+                    y_guess,
+                    tols,
+                    state_var,
+                    residual,
+                } = *alg;
+                Node::UserAlgebra(Box::new(UserAlgebraNode {
+                    y_guess: f(y_guess)?,
+                    tols: match tols {
+                        Some([a, b, c]) => Some([f(a)?, f(b)?, f(c)?]),
+                        None => None,
+                    },
+                    state_var,
+                    residual: f(residual)?,
+                }))
+            }
             leaf @ (Node::Int(_)
             | Node::Real(_)
             | Node::Var { .. }
@@ -1367,13 +1413,25 @@ impl Expr {
                 f(a);
                 f(b);
             }
-            Node::UserOde {
-                y0, t0, ts, rhs, ..
-            } => {
-                f(y0);
-                f(t0);
-                f(ts);
-                f(rhs);
+            Node::UserOde(ode) => {
+                f(&ode.y0);
+                f(&ode.t0);
+                f(&ode.ts);
+                if let Some(t) = &ode.tols {
+                    for e in t {
+                        f(e);
+                    }
+                }
+                f(&ode.rhs);
+            }
+            Node::UserAlgebra(alg) => {
+                f(&alg.y_guess);
+                if let Some(t) = &alg.tols {
+                    for e in t {
+                        f(e);
+                    }
+                }
+                f(&alg.residual);
             }
             Node::Map(_, args)
             | Node::Call(_, args)

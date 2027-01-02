@@ -6,7 +6,7 @@ use crate::ast::{
     StanType, StanUnOp,
 };
 use crate::dims::DimTable;
-use crate::expr::{BinOp, Dim, Expr, Node, Scalar, Shape, Tri, Ty};
+use crate::expr::{BinOp, Dim, Expr, Node, Scalar, Shape, Tri, Ty, UserAlgebraNode, UserOdeNode};
 use crate::functions::{self, SKIPS_NAN};
 use crate::range::Need;
 use crate::refusal::{Refusal, refuse};
@@ -818,9 +818,28 @@ impl Translator {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn call(&mut self, name: &str, args: &[StanExpr], line: usize) -> Res<Expr> {
         if name == "integrate_ode_rk45" {
-            return self.integrate_ode_rk45(args, line);
+            return self.integrate_ode_legacy(name, false, args, line);
+        }
+        if name == "integrate_ode_bdf" {
+            return self.integrate_ode_legacy(name, true, args, line);
+        }
+        if matches!(
+            name,
+            "ode_bdf" | "ode_bdf_tol" | "ode_rk45" | "ode_rk45_tol"
+        ) {
+            return self.ode_modern(
+                name,
+                name.starts_with("ode_bdf"),
+                name.ends_with("_tol"),
+                args,
+                line,
+            );
+        }
+        if matches!(name, "algebra_solver" | "algebra_solver_newton") {
+            return self.algebra_solver_stan(name, args, line);
         }
         if self.overloaded_functions.contains(name) {
             return refuse(
@@ -975,18 +994,24 @@ impl Translator {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn integrate_ode_rk45(&mut self, args: &[StanExpr], line: usize) -> Res<Expr> {
+    fn integrate_ode_legacy(
+        &mut self,
+        call_name: &str,
+        stiff: bool,
+        args: &[StanExpr],
+        line: usize,
+    ) -> Res<Expr> {
         let at = |r: Refusal| r.at(line);
         if args.len() != 7 && args.len() != 10 {
             return refuse(
-                format!("integrate_ode_rk45 with {} argument(s)", args.len()),
+                format!("{call_name} with {} argument(s)", args.len()),
                 "expected 7 or 10 arguments: `(ode_fn, y0, t0, ts, theta, x_r, x_i[, rel_tol, abs_tol, max_steps])`",
             )
             .map_err(at);
         }
         let StanExpr::Ident(fn_name) = strip_parens_expr(&args[0]) else {
             return refuse(
-                "integrate_ode_rk45",
+                call_name,
                 "first argument must be the name of a pure ODE RHS function in `functions {}`",
             )
             .map_err(at);
@@ -1044,7 +1069,7 @@ impl Translator {
         let t0 = self.expr(&args[2], line)?;
         let ts = self.expr(&args[3], line)?;
         let theta = coerce_fn_value(
-            "argument 5 (`theta`) of integrate_ode_rk45",
+            &format!("argument 5 (`theta`) of {call_name}"),
             fn_def.params[2].1,
             self.expr(&args[4], line)?,
         )
@@ -1067,7 +1092,7 @@ impl Translator {
         } else {
             Some(
                 coerce_fn_value(
-                    "argument 6 (`x_r`) of integrate_ode_rk45",
+                    &format!("argument 6 (`x_r`) of {call_name}"),
                     fn_def.params[3].1,
                     self.expr(&args[5], line)?,
                 )
@@ -1079,39 +1104,49 @@ impl Translator {
         } else {
             Some(
                 coerce_fn_value(
-                    "argument 7 (`x_i`) of integrate_ode_rk45",
+                    &format!("argument 7 (`x_i`) of {call_name}"),
                     fn_def.params[4].1,
                     self.expr(&args[6], line)?,
                 )
                 .map_err(at)?,
             )
         };
-        if args.len() == 10 {
-            for tol in &args[7..] {
+        let tols = if args.len() == 10 {
+            let mut tol_vec = Vec::with_capacity(3);
+            for tol in &args[7..10] {
                 let tol_expr = self.expr(tol, line)?;
                 if tol_expr.depends_on_param() {
                     return refuse(
-                        "integrate_ode_rk45 tolerance depending on parameters",
+                        format!("{call_name} tolerance depending on parameters"),
                         "ODE tolerances must be constants or data",
                     )
                     .map_err(at);
                 }
+                tol_vec.push(tol_expr);
             }
-            self.warnings.push(format!(
-                "Line {line}: `integrate_ode_rk45` explicit tolerances (`rel_tol`, `abs_tol`, `max_steps`) are not emitted; `.num` `ode_rk45` uses its built-in DOPRI5 tolerances."
-            ));
-        }
+            if stiff {
+                let [rt, at_e, ms]: [Expr; 3] = tol_vec.try_into().expect("checked len 3");
+                Some([rt, at_e, ms])
+            } else {
+                self.warnings.push(format!(
+                    "Line {line}: `{call_name}` explicit tolerances (`rel_tol`, `abs_tol`, `max_steps`) are not emitted; `.num` `ode_rk45` uses its built-in DOPRI5 tolerances."
+                ));
+                None
+            }
+        } else {
+            None
+        };
         let y0_dims = y0.ty.dims();
         let ts_dims = ts.ty.dims();
         let ([state_dim], [time_dim]) = (y0_dims.as_slice(), ts_dims.as_slice()) else {
             return refuse(
-                "integrate_ode_rk45 shapes",
+                format!("{call_name} shapes"),
                 "expected 1D initial state `y0` and 1D time grid `ts`",
             )
             .map_err(at);
         };
         if !t0.ty.is_scalar() {
-            return refuse("integrate_ode_rk45", "initial time `t0` must be a scalar").map_err(at);
+            return refuse(call_name, "initial time `t0` must be a scalar").map_err(at);
         }
         let time_var = format!("t_ode_{}", self.slice_counter);
         let state_var = format!("y_ode_{}", self.slice_counter);
@@ -1230,15 +1265,498 @@ impl Translator {
             Shape::Scalar,
         );
         Ok(Expr::new(
-            Node::UserOde {
-                y0: Box::new(y0),
-                t0: Box::new(t0),
-                ts: Box::new(ts),
+            Node::UserOde(Box::new(UserOdeNode {
+                stiff,
+                y0,
+                t0,
+                ts,
+                tols,
                 time_var,
                 state_var,
-                rhs: Box::new(rhs),
-            },
+                rhs,
+            })),
             out_ty,
+        ))
+    }
+
+    /// Translates Stan's modern 2.24+ variadic ODE interface:
+    /// `ode_{rk45,bdf}(ode_fn, y0, t0, ts, ...)` and
+    /// `ode_{rk45,bdf}_tol(ode_fn, y0, t0, ts, rel_tol, abs_tol, max_steps, ...)`.
+    #[allow(clippy::too_many_lines)]
+    fn ode_modern(
+        &mut self,
+        call_name: &str,
+        stiff: bool,
+        has_tol: bool,
+        args: &[StanExpr],
+        line: usize,
+    ) -> Res<Expr> {
+        let at = |r: Refusal| r.at(line);
+        let min_args = if has_tol { 7 } else { 4 };
+        if args.len() < min_args {
+            return refuse(
+                format!("{call_name} with {} argument(s)", args.len()),
+                if has_tol {
+                    "expected at least 7 arguments: `(ode_fn, y0, t0, ts, rel_tol, abs_tol, max_steps, ...)`"
+                } else {
+                    "expected at least 4 arguments: `(ode_fn, y0, t0, ts, ...)`"
+                },
+            )
+            .map_err(at);
+        }
+        let StanExpr::Ident(fn_name) = strip_parens_expr(&args[0]) else {
+            return refuse(
+                call_name,
+                "first argument must be the name of a pure ODE RHS function in `functions {}`",
+            )
+            .map_err(at);
+        };
+        if self.overloaded_functions.contains(fn_name) {
+            return refuse(
+                format!("overloaded ODE RHS function {fn_name}"),
+                "the direct Stan importer does not resolve function overloads; give the ODE RHS a unique name",
+            )
+            .map_err(at);
+        }
+        let Some(fn_def) = self.pure_functions.get(fn_name).cloned() else {
+            return refuse(
+                format!("ODE RHS function {fn_name}"),
+                "define the ODE RHS as a straight-line pure function in `functions {}`",
+            )
+            .map_err(at);
+        };
+        let extra_args = &args[min_args..];
+        if fn_def.params.len() != 2 + extra_args.len() {
+            return refuse(
+                format!("ODE RHS function {fn_name}"),
+                format!(
+                    "expected {} parameter(s) `(real t, vector y, ...)` matching `{call_name}` call, got {}",
+                    2 + extra_args.len(),
+                    fn_def.params.len()
+                ),
+            )
+            .map_err(at);
+        }
+        let p0 = fn_def.params[0].1;
+        let p1 = fn_def.params[1].1;
+        if p0
+            != (StanFnParam {
+                base: StanBaseType::Real,
+                array_rank: 0,
+            })
+            || !matches!(
+                p1,
+                StanFnParam {
+                    base: StanBaseType::Vector,
+                    array_rank: 0
+                } | StanFnParam {
+                    base: StanBaseType::Real,
+                    array_rank: 1
+                }
+            )
+        {
+            return refuse(
+                format!("ODE RHS function {fn_name}"),
+                "expected first two parameters `(real t, vector y)`",
+            )
+            .map_err(at);
+        }
+        let y0 = self.expr(&args[1], line)?;
+        let t0 = self.expr(&args[2], line)?;
+        let ts = self.expr(&args[3], line)?;
+        let tols = if has_tol {
+            let mut tol_vec = Vec::with_capacity(3);
+            for tol in &args[4..7] {
+                let tol_expr = self.expr(tol, line)?;
+                if tol_expr.depends_on_param() {
+                    return refuse(
+                        format!("{call_name} tolerance depending on parameters"),
+                        "ODE tolerances must be constants or data",
+                    )
+                    .map_err(at);
+                }
+                tol_vec.push(tol_expr);
+            }
+            let [rt, at_e, ms]: [Expr; 3] = tol_vec.try_into().expect("checked len 3");
+            Some([rt, at_e, ms])
+        } else {
+            None
+        };
+        let mut bound_extras = Vec::with_capacity(extra_args.len());
+        for (idx, extra) in extra_args.iter().enumerate() {
+            let (pname, pty) = &fn_def.params[2 + idx];
+            let val = coerce_fn_value(
+                &format!("extra argument `{pname}` of {call_name}"),
+                *pty,
+                self.expr(extra, line)?,
+            )
+            .map_err(at)?;
+            bound_extras.push((pname.clone(), val));
+        }
+
+        let y0_dims = y0.ty.dims();
+        let ts_dims = ts.ty.dims();
+        let ([state_dim], [time_dim]) = (y0_dims.as_slice(), ts_dims.as_slice()) else {
+            return refuse(
+                format!("{call_name} shapes"),
+                "expected 1D initial state `y0` and 1D time grid `ts`",
+            )
+            .map_err(at);
+        };
+        if !t0.ty.is_scalar() {
+            return refuse(call_name, "initial time `t0` must be a scalar").map_err(at);
+        }
+        let time_var = format!("t_ode_{}", self.slice_counter);
+        let state_var = format!("y_ode_{}", self.slice_counter);
+        self.slice_counter += 1;
+
+        let t_expr = Expr::new(
+            Node::Var {
+                name: time_var.clone(),
+                kind: crate::expr::VarKind::Carry { param: false },
+                range: crate::range::Range::ALL,
+            },
+            Ty::scalar(Scalar::Real),
+        );
+        let state_ty = Ty::vector(state_dim.clone());
+        let state_expr = Expr::new(
+            Node::Var {
+                name: state_var.clone(),
+                kind: crate::expr::VarKind::Carry { param: true },
+                range: crate::range::Range::ALL,
+            },
+            state_ty.clone(),
+        );
+
+        let saved = self.names.clone();
+        self.names
+            .insert(fn_def.params[0].0.clone(), Name::Value(t_expr));
+        self.names
+            .insert(fn_def.params[1].0.clone(), Name::Value(state_expr.clone()));
+        for (pname, pval) in bound_extras {
+            self.names.insert(pname, Name::Value(pval));
+        }
+        let Some(ode_ret_ty) = fn_def.ret_ty else {
+            return refuse(
+                format!("void ODE RHS function {fn_name}"),
+                "ODE RHS must return `vector`",
+            )
+            .map_err(at);
+        };
+        let mut ode_local_types: BTreeMap<String, StanFnParam> = fn_def
+            .params
+            .iter()
+            .map(|(n, ty)| (n.clone(), *ty))
+            .collect();
+        let rhs_raw = (|| {
+            for (lname, lty, lexpr) in &fn_def.locals {
+                let raw = self.expr(lexpr, fn_def.line)?;
+                let target_ty = lty.or_else(|| ode_local_types.get(lname).copied());
+                let v = match target_ty {
+                    Some(ty) => {
+                        ode_local_types.insert(lname.clone(), ty);
+                        coerce_fn_value(&format!("local `{lname}` in {}", fn_def.name), ty, raw)
+                            .map_err(at)?
+                    }
+                    None => raw,
+                };
+                self.names.insert(lname.clone(), Name::Value(v));
+            }
+            let ret_expr = self.expr(&fn_def.ret, fn_def.line)?;
+            coerce_fn_value(
+                &format!("return value of ODE RHS {}", fn_def.name),
+                ode_ret_ty,
+                ret_expr,
+            )
+            .map_err(at)
+        })();
+        self.names = saved;
+        let rhs_raw = rhs_raw?;
+        let rhs = match rhs_raw.node {
+            Node::VecLit(elems) if rhs_raw.ty.dims() == [state_dim.clone()] => {
+                let mut call_args = Vec::with_capacity(elems.len() + 1);
+                call_args.push(state_expr);
+                call_args.extend(elems);
+                Expr::new(Node::Call("vec_like", call_args), state_ty)
+            }
+            _ if rhs_raw.ty.dims() == [state_dim.clone()] => rhs_raw,
+            _ => {
+                return refuse(
+                    format!("ODE RHS {fn_name} return shape"),
+                    "ODE RHS must return a 1D vector matching `y0`'s length",
+                )
+                .map_err(at);
+            }
+        };
+        let out_ty = Ty::new(
+            Scalar::Real,
+            vec![time_dim.clone(), state_dim.clone()],
+            Shape::Scalar,
+        );
+        Ok(Expr::new(
+            Node::UserOde(Box::new(UserOdeNode {
+                stiff,
+                y0,
+                t0,
+                ts,
+                tols,
+                time_var,
+                state_var,
+                rhs,
+            })),
+            out_ty,
+        ))
+    }
+
+    /// Translates Stan's `algebra_solver` (Powell hybrid) and `algebra_solver_newton`:
+    /// in Stan both functions share the exact 5-arg `(system_fn, y_guess, theta, x_r, x_i)` and
+    /// 8-arg `(..., rel_tol, f_tol, max_steps)` overload signatures.
+    #[allow(clippy::too_many_lines)]
+    fn algebra_solver_stan(
+        &mut self,
+        call_name: &str,
+        args: &[StanExpr],
+        line: usize,
+    ) -> Res<Expr> {
+        let at = |r: Refusal| r.at(line);
+        if args.len() != 5 && args.len() != 8 {
+            return refuse(
+                format!("{call_name} with {} argument(s)", args.len()),
+                "expected 5 or 8 arguments: `(system_fn, y_guess, theta, x_r, x_i[, rel_tol, f_tol, max_steps])`",
+            )
+            .map_err(at);
+        }
+        let StanExpr::Ident(fn_name) = strip_parens_expr(&args[0]) else {
+            return refuse(
+                call_name,
+                "first argument must be the name of a pure algebraic system function in `functions {}`",
+            )
+            .map_err(at);
+        };
+        if self.overloaded_functions.contains(fn_name) {
+            return refuse(
+                format!("overloaded algebraic system function {fn_name}"),
+                "the direct Stan importer does not resolve function overloads; give the system function a unique name",
+            )
+            .map_err(at);
+        }
+        let Some(fn_def) = self.pure_functions.get(fn_name).cloned() else {
+            return refuse(
+                format!("algebraic system function {fn_name}"),
+                "define the algebraic system as a straight-line pure function in `functions {}`",
+            )
+            .map_err(at);
+        };
+        let expected_sig = [
+            StanFnParam {
+                base: StanBaseType::Vector,
+                array_rank: 0,
+            },
+            StanFnParam {
+                base: StanBaseType::Vector,
+                array_rank: 0,
+            },
+            StanFnParam {
+                base: StanBaseType::Real,
+                array_rank: 1,
+            },
+            StanFnParam {
+                base: StanBaseType::Int,
+                array_rank: 1,
+            },
+        ];
+        if fn_def.params.len() != 4
+            || fn_def
+                .params
+                .iter()
+                .zip(expected_sig)
+                .any(|((_, pty), exp)| *pty != exp)
+        {
+            return refuse(
+                format!("algebraic system function {fn_name}"),
+                "expected signature `(vector y, vector theta, array[] real x_r, array[] int x_i)`",
+            )
+            .map_err(at);
+        }
+        let y_guess = self.expr(&args[1], line)?;
+        let theta = coerce_fn_value(
+            &format!("argument 3 (`theta`) of {call_name}"),
+            fn_def.params[1].1,
+            self.expr(&args[2], line)?,
+        )
+        .map_err(at)?;
+        let is_empty_data_arg = |e: &StanExpr| -> bool {
+            match strip_parens_expr(e) {
+                StanExpr::Call { name, args }
+                    if name == "rep_array"
+                        && args.len() == 2
+                        && matches!(strip_parens_expr(&args[1]), StanExpr::Num(n) if n.is_zero()) =>
+                {
+                    true
+                }
+                StanExpr::Literal { elements, .. } if elements.is_empty() => true,
+                _ => false,
+            }
+        };
+        let x_r = if is_empty_data_arg(&args[3]) {
+            None
+        } else {
+            Some(
+                coerce_fn_value(
+                    &format!("argument 4 (`x_r`) of {call_name}"),
+                    fn_def.params[2].1,
+                    self.expr(&args[3], line)?,
+                )
+                .map_err(at)?,
+            )
+        };
+        let x_i = if is_empty_data_arg(&args[4]) {
+            None
+        } else {
+            Some(
+                coerce_fn_value(
+                    &format!("argument 5 (`x_i`) of {call_name}"),
+                    fn_def.params[3].1,
+                    self.expr(&args[4], line)?,
+                )
+                .map_err(at)?,
+            )
+        };
+        let tols = if args.len() == 8 {
+            let mut tol_vec = Vec::with_capacity(3);
+            for tol in &args[5..8] {
+                let tol_expr = self.expr(tol, line)?;
+                if tol_expr.depends_on_param() {
+                    return refuse(
+                        format!("{call_name} tolerance depending on parameters"),
+                        "algebra_solver tolerances must be constants or data",
+                    )
+                    .map_err(at);
+                }
+                tol_vec.push(tol_expr);
+            }
+            let [rt, ft, ms]: [Expr; 3] = tol_vec.try_into().expect("checked len 3");
+            Some([rt, ft, ms])
+        } else {
+            None
+        };
+
+        let y_dims = y_guess.ty.dims();
+        let [state_dim] = y_dims.as_slice() else {
+            return refuse(
+                format!("{call_name} shapes"),
+                "expected 1D initial guess `y_guess`",
+            )
+            .map_err(at);
+        };
+        let state_var = format!("y_alg_{}", self.slice_counter);
+        self.slice_counter += 1;
+
+        let state_ty = Ty::vector(state_dim.clone());
+        let state_expr = Expr::new(
+            Node::Var {
+                name: state_var.clone(),
+                kind: crate::expr::VarKind::Carry { param: true },
+                range: crate::range::Range::ALL,
+            },
+            state_ty.clone(),
+        );
+
+        let saved = self.names.clone();
+        self.names
+            .insert(fn_def.params[0].0.clone(), Name::Value(state_expr.clone()));
+        self.names
+            .insert(fn_def.params[1].0.clone(), Name::Value(theta));
+        match x_r {
+            Some(v) => {
+                self.names
+                    .insert(fn_def.params[2].0.clone(), Name::Value(v));
+            }
+            None => {
+                self.names.insert(
+                    fn_def.params[2].0.clone(),
+                    Name::Refused(
+                        Refusal::new("empty x_r in algebra_solver", "x_r was passed as empty")
+                            .at(fn_def.line),
+                    ),
+                );
+            }
+        }
+        match x_i {
+            Some(v) => {
+                self.names
+                    .insert(fn_def.params[3].0.clone(), Name::Value(v));
+            }
+            None => {
+                self.names.insert(
+                    fn_def.params[3].0.clone(),
+                    Name::Refused(
+                        Refusal::new("empty x_i in algebra_solver", "x_i was passed as empty")
+                            .at(fn_def.line),
+                    ),
+                );
+            }
+        }
+        let Some(alg_ret_ty) = fn_def.ret_ty else {
+            return refuse(
+                format!("void algebraic system function {fn_name}"),
+                "algebraic system function must return `vector`",
+            )
+            .map_err(at);
+        };
+        let mut alg_local_types: BTreeMap<String, StanFnParam> = fn_def
+            .params
+            .iter()
+            .map(|(n, ty)| (n.clone(), *ty))
+            .collect();
+        let res_raw = (|| {
+            for (lname, lty, lexpr) in &fn_def.locals {
+                let raw = self.expr(lexpr, fn_def.line)?;
+                let target_ty = lty.or_else(|| alg_local_types.get(lname).copied());
+                let v = match target_ty {
+                    Some(ty) => {
+                        alg_local_types.insert(lname.clone(), ty);
+                        coerce_fn_value(&format!("local `{lname}` in {}", fn_def.name), ty, raw)
+                            .map_err(at)?
+                    }
+                    None => raw,
+                };
+                self.names.insert(lname.clone(), Name::Value(v));
+            }
+            let ret_expr = self.expr(&fn_def.ret, fn_def.line)?;
+            coerce_fn_value(
+                &format!("return value of algebraic system {}", fn_def.name),
+                alg_ret_ty,
+                ret_expr,
+            )
+            .map_err(at)
+        })();
+        self.names = saved;
+        let res_raw = res_raw?;
+        let residual = match res_raw.node {
+            Node::VecLit(elems) if res_raw.ty.dims() == [state_dim.clone()] => {
+                let mut call_args = Vec::with_capacity(elems.len() + 1);
+                call_args.push(state_expr);
+                call_args.extend(elems);
+                Expr::new(Node::Call("vec_like", call_args), state_ty.clone())
+            }
+            _ if res_raw.ty.dims() == [state_dim.clone()] => res_raw,
+            _ => {
+                return refuse(
+                    format!("algebraic system {fn_name} return shape"),
+                    "algebraic system must return a 1D vector matching `y_guess`'s length",
+                )
+                .map_err(at);
+            }
+        };
+        Ok(Expr::new(
+            Node::UserAlgebra(Box::new(UserAlgebraNode {
+                y_guess,
+                tols,
+                state_var,
+                residual,
+            })),
+            state_ty,
         ))
     }
 

@@ -354,7 +354,8 @@ impl Expr {
             | Node::Diag(..)
             | Node::Dense(_)
             | Node::Cholesky(_)
-            | Node::UserOde { .. } => Range::ALL,
+            | Node::UserOde(_)
+            | Node::UserAlgebra(_) => Range::ALL,
         }
     }
 

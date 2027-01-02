@@ -905,6 +905,12 @@ fn expr_uses_only_combined_sum(d: &Density<Constrained>, e: ExprId, mu: VarId, u
             {
                 return false;
             }
+            if let Some(alg_id) = numenomics_model::parse_user_algebra_kernel(&kernel.0)
+                && let Some(alg) = d.user_algebra(alg_id)
+                && (expr_uses_var(d, alg.residual, mu) || expr_uses_var(d, alg.residual, u))
+            {
+                return false;
+            }
             args.iter()
                 .all(|&a| expr_uses_only_combined_sum(d, a, mu, u))
         }
@@ -994,6 +1000,11 @@ fn all_uses_are_combined_sum(
 ) -> bool {
     for ode in &d.user_odes {
         if expr_uses_var(d, ode.rhs, mu) || expr_uses_var(d, ode.rhs, u) {
+            return false;
+        }
+    }
+    for alg in &d.user_algebras {
+        if expr_uses_var(d, alg.residual, mu) || expr_uses_var(d, alg.residual, u) {
             return false;
         }
     }
@@ -1375,8 +1386,15 @@ fn expr_has_any_plate_index(d: &Density<Constrained>, expr: ExprId) -> bool {
             ..
         } => true,
         ExprKind::Atom { .. } => false,
-        ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
+        ExprKind::Map { args, .. } => args.iter().any(|&a| expr_has_any_plate_index(d, a)),
+        ExprKind::Call { kernel, args } => {
             args.iter().any(|&a| expr_has_any_plate_index(d, a))
+                || numenomics_model::parse_user_ode_kernel(&kernel.0)
+                    .and_then(|(_, ode_id)| d.user_ode(ode_id))
+                    .is_some_and(|ode| expr_has_any_plate_index(d, ode.rhs))
+                || numenomics_model::parse_user_algebra_kernel(&kernel.0)
+                    .and_then(|alg_id| d.user_algebra(alg_id))
+                    .is_some_and(|alg| expr_has_any_plate_index(d, alg.residual))
         }
         ExprKind::Reduce { arg, .. } => expr_has_any_plate_index(d, *arg),
         ExprKind::Gather { source, index, .. } => {

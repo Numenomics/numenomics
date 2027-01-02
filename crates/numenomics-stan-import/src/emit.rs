@@ -5365,11 +5365,25 @@ impl Body<'_> {
                 // do not hoist locals out of `step` into the outer scope.
                 self.bind_locals(init);
             }
-            Node::UserOde { y0, t0, ts, .. } => {
-                // `rhs` runs inside the `ode_rk45` closure where `|t, y|` are in scope.
-                self.bind_locals(y0);
-                self.bind_locals(t0);
-                self.bind_locals(ts);
+            Node::UserOde(ode) => {
+                // `rhs` runs inside the ODE closure where `|t, y|` are in scope.
+                self.bind_locals(&ode.y0);
+                self.bind_locals(&ode.t0);
+                self.bind_locals(&ode.ts);
+                if let Some(tol_arr) = &ode.tols {
+                    for te in tol_arr {
+                        self.bind_locals(te);
+                    }
+                }
+            }
+            Node::UserAlgebra(alg) => {
+                // `residual` runs inside the algebra_solver closure where `|y|` is in scope.
+                self.bind_locals(&alg.y_guess);
+                if let Some(tol_arr) = &alg.tols {
+                    for te in tol_arr {
+                        self.bind_locals(te);
+                    }
+                }
             }
             _ => expr.for_children(&mut |child| self.bind_locals(child)),
         }

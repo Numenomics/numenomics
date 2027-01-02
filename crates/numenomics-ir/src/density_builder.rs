@@ -6,10 +6,12 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::algebra_solver::AlgebraSolver;
 use crate::array_map::{ArrayMap, CmpOp, CondBranch, ConstMatrix, packed};
 use crate::compiled_density::{CompiledDensity, DensityBuilder};
 use crate::graph::{Expr, FactorKind};
 use crate::ode::{JacobianEntry, RhsJacobian, Rk45};
+use crate::ode_bdf::Bdf;
 use crate::program::{Program, ProgramBuilder, ProgramScratch};
 use crate::sparse_gaussian::SparseGaussianPlan;
 
@@ -139,11 +141,47 @@ impl CompiledVectorMap {
 /// and forward-sensitivity Jacobian strategy (symbolic or exact reverse-mode AD).
 #[derive(Clone, Debug)]
 pub struct CompiledOdeRhs {
-    n_states: usize,
-    n_params: usize,
-    program: Program,
-    derivatives: Vec<u32>,
-    jacobian: RhsJacobian,
+    pub(crate) n_states: usize,
+    pub(crate) n_params: usize,
+    pub(crate) compiled_active: [bool; 2],
+    pub(crate) has_state_jacobian: bool,
+    pub(crate) program: Program,
+    pub(crate) derivatives: Vec<u32>,
+    pub(crate) jacobian: RhsJacobian,
+}
+
+/// Compiled nonlinear algebraic residual `F(y, theta)` over `n_unknowns + n_params` slots
+/// (`[y_0..y_{n-1}, theta_0..theta_{p-1}]`), paired with its exact Jacobian strategy
+/// (`dF/dy` always present; `dF/dtheta` present when `active_params`).
+#[derive(Clone, Debug)]
+pub struct CompiledAlgSystem {
+    pub(crate) n_unknowns: usize,
+    pub(crate) n_params: usize,
+    pub(crate) compiled_active_params: bool,
+    pub(crate) program: Program,
+    pub(crate) residuals: Vec<u32>,
+    pub(crate) jacobian: RhsJacobian,
+}
+
+impl CompiledAlgSystem {
+    /// Number of algebraic unknowns `K`.
+    #[must_use]
+    pub const fn n_unknowns(&self) -> usize {
+        self.n_unknowns
+    }
+
+    /// Number of captured parameters `P`.
+    #[must_use]
+    pub const fn n_params(&self) -> usize {
+        self.n_params
+    }
+
+    /// `true` iff Jacobian evaluation uses compiled symbolic derivatives rather than
+    /// exact reverse-mode AD fallback.
+    #[must_use]
+    pub const fn uses_symbolic_jacobian(&self) -> bool {
+        matches!(self.jacobian, RhsJacobian::Symbolic(_))
+    }
 }
 
 impl CompiledOdeRhs {
@@ -950,6 +988,165 @@ impl NativeDensityBuilder {
         self.inner.call(ArrayMap::Rk45(Box::new(ode)), &args)
     }
 
+    /// Stiff variable-order BDF1–BDF5 initial-value ODE solver with exact staggered-corrector
+    /// forward sensitivities from a pre-compiled [`CompiledOdeRhs`] (built via
+    /// [`Self::finish_ode_rhs_bdf`]).
+    ///
+    /// Returns `ts.len() * n_states` outputs ordered by time major (`out[t * n_states + s]`).
+    ///
+    /// # Errors
+    /// Returns an error string if dimensions, times, or tolerances are invalid or compilation fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bdf_compiled(
+        &mut self,
+        t0: f64,
+        ts: Vec<f64>,
+        rel_tol: f64,
+        abs_tol: f64,
+        max_steps: usize,
+        z0: &[Expr],
+        theta: &[Expr],
+        rhs: CompiledOdeRhs,
+    ) -> Result<Vec<Expr>, String> {
+        let n_states = z0.len();
+        let n_params = theta.len();
+        if n_states == 0 || rhs.n_states != n_states || rhs.n_params != n_params {
+            return Err(format!(
+                "bdf_compiled dimension mismatch: z0={n_states}, theta={n_params}, rhs=({}, {})",
+                rhs.n_states, rhs.n_params
+            ));
+        }
+        if !t0.is_finite() {
+            return Err(format!("bdf_compiled non-finite t0: {t0}"));
+        }
+        if ts.is_empty() {
+            return Err("bdf_compiled time grid ts must be non-empty".to_owned());
+        }
+        for (i, &t) in ts.iter().enumerate() {
+            let prev = if i == 0 { t0 } else { ts[i - 1] };
+            let valid_order = if i == 0 { t > prev } else { t >= prev };
+            if !(t.is_finite() && valid_order) {
+                return Err(format!(
+                    "bdf_compiled ts[{i}]={t} must be finite and {} {prev}",
+                    if i == 0 {
+                        "strictly greater than"
+                    } else {
+                        "greater than or equal to"
+                    }
+                ));
+            }
+        }
+        if !rel_tol.is_finite() || rel_tol <= 0.0 {
+            return Err(format!(
+                "bdf_compiled rel_tol must be finite and > 0, got {rel_tol}"
+            ));
+        }
+        if !abs_tol.is_finite() || abs_tol <= 0.0 {
+            return Err(format!(
+                "bdf_compiled abs_tol must be finite and > 0, got {abs_tol}"
+            ));
+        }
+        if max_steps == 0 {
+            return Err("bdf_compiled max_steps must be >= 1".to_owned());
+        }
+        let active = [
+            z0.iter().any(|e| e.as_const().is_none()),
+            theta.iter().any(|e| e.as_const().is_none()),
+        ];
+        if !rhs.has_state_jacobian {
+            return Err(
+                "bdf_compiled requires state Jacobian compiled via finish_ode_rhs_bdf".to_owned(),
+            );
+        }
+        if rhs.compiled_active != active {
+            return Err(format!(
+                "bdf_compiled active flags mismatch: rhs compiled for {:?}, call has {active:?}",
+                rhs.compiled_active
+            ));
+        }
+        let ode = Bdf {
+            n_states,
+            n_params,
+            active,
+            t0,
+            ts,
+            rel_tol,
+            abs_tol,
+            max_steps,
+            rhs: rhs.program,
+            derivatives: rhs.derivatives,
+            jacobian: rhs.jacobian,
+        };
+        let mut args = Vec::with_capacity(n_states + n_params);
+        args.extend_from_slice(z0);
+        args.extend_from_slice(theta);
+        self.inner.call(ArrayMap::Bdf(Box::new(ode)), &args)
+    }
+
+    /// Nonlinear algebraic root-finder solving `F(y*, theta) = 0` via damped Newton-Raphson +
+    /// Armijo backtracking line search with exact Implicit Function Theorem reverse-mode VJP,
+    /// from a pre-compiled [`CompiledAlgSystem`] (built via [`Self::finish_algebra_system`]).
+    ///
+    /// Returns `n_unknowns` outputs `y*`.
+    ///
+    /// # Errors
+    /// Returns an error string if dimensions or tolerances are invalid or compilation fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn algebra_solver_compiled(
+        &mut self,
+        rel_tol: f64,
+        f_tol: f64,
+        max_steps: usize,
+        y_guess: &[Expr],
+        theta: &[Expr],
+        system: CompiledAlgSystem,
+    ) -> Result<Vec<Expr>, String> {
+        let n_unknowns = y_guess.len();
+        let n_params = theta.len();
+        if n_unknowns == 0 || system.n_unknowns != n_unknowns || system.n_params != n_params {
+            return Err(format!(
+                "algebra_solver_compiled dimension mismatch: y_guess={n_unknowns}, theta={n_params}, system=({}, {})",
+                system.n_unknowns, system.n_params
+            ));
+        }
+        if !rel_tol.is_finite() || rel_tol <= 0.0 {
+            return Err(format!(
+                "algebra_solver_compiled rel_tol must be finite and > 0, got {rel_tol}"
+            ));
+        }
+        if !f_tol.is_finite() || f_tol <= 0.0 {
+            return Err(format!(
+                "algebra_solver_compiled f_tol must be finite and > 0, got {f_tol}"
+            ));
+        }
+        if max_steps == 0 {
+            return Err("algebra_solver_compiled max_steps must be >= 1".to_owned());
+        }
+        let active_params = theta.iter().any(|e| e.as_const().is_none());
+        if system.compiled_active_params != active_params {
+            return Err(format!(
+                "algebra_solver_compiled active_params mismatch: system compiled for {}, call has {active_params}",
+                system.compiled_active_params
+            ));
+        }
+        let alg = AlgebraSolver {
+            n_unknowns,
+            n_params,
+            active_params,
+            rel_tol,
+            f_tol,
+            max_steps,
+            system: system.program,
+            residuals: system.residuals,
+            jacobian: system.jacobian,
+        };
+        let mut args = Vec::with_capacity(n_unknowns + n_params);
+        args.extend_from_slice(y_guess);
+        args.extend_from_slice(theta);
+        self.inner
+            .call(ArrayMap::AlgebraSolver(Box::new(alg)), &args)
+    }
+
     /// Finalize into an executable [`CompiledDensity`].
     ///
     /// # Errors
@@ -995,6 +1192,8 @@ impl NativeDensityBuilder {
             return Ok(CompiledOdeRhs {
                 n_states,
                 n_params,
+                compiled_active: active,
+                has_state_jacobian: false,
                 program,
                 derivatives,
                 jacobian: RhsJacobian::Symbolic(Vec::new()),
@@ -1038,6 +1237,8 @@ impl NativeDensityBuilder {
             Ok(CompiledOdeRhs {
                 n_states,
                 n_params,
+                compiled_active: active,
+                has_state_jacobian: active[0] || active[1],
                 program,
                 derivatives,
                 jacobian: RhsJacobian::Symbolic(jacobian),
@@ -1048,8 +1249,193 @@ impl NativeDensityBuilder {
             Ok(CompiledOdeRhs {
                 n_states,
                 n_params,
+                compiled_active: active,
+                has_state_jacobian: active[0] || active[1],
                 program,
                 derivatives,
+                jacobian: RhsJacobian::ReverseAd,
+            })
+        }
+    }
+
+    /// Finalize a factor-free builder over `1 + n_states + n_params` slots
+    /// (`[t, z_0..z_{n-1}, theta_0..theta_{p-1}]`) into a [`CompiledOdeRhs`] for
+    /// [`Self::bdf_compiled`].
+    ///
+    /// Unlike [`Self::finish_ode_rhs`], this ALWAYS compiles the exact state Jacobian `df/dy`
+    /// (needed for implicit Newton iterations even when `active == [false, false]`), plus
+    /// `df/dtheta` whenever `active[1]` is true, falling back to exact reverse-mode AD when
+    /// symbolic differentiation is unavailable.
+    ///
+    /// # Errors
+    /// Returns an error string if dimensions mismatch, any factor was added, or lowering fails.
+    pub fn finish_ode_rhs_bdf(
+        self,
+        n_states: usize,
+        n_params: usize,
+        active: [bool; 2],
+        rhs_outputs: &[Expr],
+    ) -> Result<CompiledOdeRhs, String> {
+        let expected_dim = 1 + n_states + n_params;
+        if n_states == 0 || self.dim != expected_dim || rhs_outputs.len() != n_states {
+            return Err(format!(
+                "finish_ode_rhs_bdf dimension mismatch: builder dim={}, expected {expected_dim}, rhs_outputs={} vs n_states={n_states}",
+                self.dim,
+                rhs_outputs.len()
+            ));
+        }
+        let mut pb = self.inner.into_program()?;
+        let mut roots = Vec::with_capacity(n_states);
+        for e in rhs_outputs {
+            roots.push(pb.expr(e)?);
+        }
+        let mut sym_pb = pb.clone();
+        let n_diff_args = if active[1] {
+            n_states + n_params
+        } else {
+            n_states
+        };
+        let args: Vec<u32> = (1..=n_diff_args).map(|s| sym_pb.slot(s)).collect();
+        let mut sym_roots = roots.clone();
+        let mut entries = Vec::new();
+        let mut sym_ok = true;
+        for state in 0..n_states {
+            if let Ok(g) = sym_pb.gradient(sym_roots[state], &args) {
+                for (arg, d) in g.into_iter().enumerate() {
+                    if let Some(d) = d {
+                        entries.push((state, arg));
+                        sym_roots.push(d);
+                    }
+                }
+            } else {
+                sym_ok = false;
+                break;
+            }
+        }
+        if sym_ok {
+            let (program, pos) = sym_pb.finish(&sym_roots);
+            let derivatives = sym_roots[..n_states]
+                .iter()
+                .map(|&r| pos[r as usize])
+                .collect();
+            let jacobian = entries
+                .iter()
+                .zip(&sym_roots[n_states..])
+                .map(|(&(state, arg), &d)| JacobianEntry {
+                    state,
+                    arg,
+                    at: pos[d as usize],
+                })
+                .collect();
+            Ok(CompiledOdeRhs {
+                n_states,
+                n_params,
+                compiled_active: active,
+                has_state_jacobian: true,
+                program,
+                derivatives,
+                jacobian: RhsJacobian::Symbolic(jacobian),
+            })
+        } else {
+            let (program, pos) = pb.finish(&roots);
+            let derivatives = roots.iter().map(|&r| pos[r as usize]).collect();
+            Ok(CompiledOdeRhs {
+                n_states,
+                n_params,
+                compiled_active: active,
+                has_state_jacobian: true,
+                program,
+                derivatives,
+                jacobian: RhsJacobian::ReverseAd,
+            })
+        }
+    }
+
+    /// Finalize a factor-free builder over `n_unknowns + n_params` slots
+    /// (`[y_0..y_{n-1}, theta_0..theta_{p-1}]`) into a [`CompiledAlgSystem`] for
+    /// [`Self::algebra_solver_compiled`].
+    ///
+    /// Always compiles the exact state Jacobian `dF/dy` (for Newton iterations and IFT LU
+    /// factorization) and, when `active_params` is true, compiles `dF/dtheta` (or falls back
+    /// to exact single-pass reverse-mode AD).
+    ///
+    /// # Errors
+    /// Returns an error string if dimensions mismatch, any factor was added, or lowering fails.
+    pub fn finish_algebra_system(
+        self,
+        n_unknowns: usize,
+        n_params: usize,
+        active_params: bool,
+        residual_outputs: &[Expr],
+    ) -> Result<CompiledAlgSystem, String> {
+        let expected_dim = n_unknowns + n_params;
+        if n_unknowns == 0 || self.dim != expected_dim || residual_outputs.len() != n_unknowns {
+            return Err(format!(
+                "finish_algebra_system dimension mismatch: builder dim={}, expected {expected_dim}, outputs={} vs n_unknowns={n_unknowns}",
+                self.dim,
+                residual_outputs.len()
+            ));
+        }
+        let mut pb = self.inner.into_program()?;
+        let mut roots = Vec::with_capacity(n_unknowns);
+        for e in residual_outputs {
+            roots.push(pb.expr(e)?);
+        }
+        let mut sym_pb = pb.clone();
+        let n_diff_args = if active_params {
+            n_unknowns + n_params
+        } else {
+            n_unknowns
+        };
+        let args: Vec<u32> = (0..n_diff_args).map(|s| sym_pb.slot(s)).collect();
+        let mut sym_roots = roots.clone();
+        let mut entries = Vec::new();
+        let mut sym_ok = true;
+        for row in 0..n_unknowns {
+            if let Ok(g) = sym_pb.gradient(sym_roots[row], &args) {
+                for (arg, d) in g.into_iter().enumerate() {
+                    if let Some(d) = d {
+                        entries.push((row, arg));
+                        sym_roots.push(d);
+                    }
+                }
+            } else {
+                sym_ok = false;
+                break;
+            }
+        }
+        if sym_ok {
+            let (program, pos) = sym_pb.finish(&sym_roots);
+            let residuals = sym_roots[..n_unknowns]
+                .iter()
+                .map(|&r| pos[r as usize])
+                .collect();
+            let jacobian = entries
+                .iter()
+                .zip(&sym_roots[n_unknowns..])
+                .map(|(&(state, arg), &d)| JacobianEntry {
+                    state,
+                    arg,
+                    at: pos[d as usize],
+                })
+                .collect();
+            Ok(CompiledAlgSystem {
+                n_unknowns,
+                n_params,
+                compiled_active_params: active_params,
+                program,
+                residuals,
+                jacobian: RhsJacobian::Symbolic(jacobian),
+            })
+        } else {
+            let (program, pos) = pb.finish(&roots);
+            let residuals = roots.iter().map(|&r| pos[r as usize]).collect();
+            Ok(CompiledAlgSystem {
+                n_unknowns,
+                n_params,
+                compiled_active_params: active_params,
+                program,
+                residuals,
                 jacobian: RhsJacobian::ReverseAd,
             })
         }

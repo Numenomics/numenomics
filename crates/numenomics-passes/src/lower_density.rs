@@ -27,10 +27,12 @@ use numenomics_ir::graph::{Expr, FactorKind as IrFactorKind, UnOp};
 use numenomics_ir::sparse_gaussian::{SparseGaussianPlan, SparseGaussianWorkspace};
 use numenomics_ir::{CompiledDensity, ProgramScratch};
 use numenomics_model::{
+    ALGEBRA_SOLVER_DEFAULT_F_TOL, ALGEBRA_SOLVER_DEFAULT_MAX_STEPS, ALGEBRA_SOLVER_DEFAULT_REL_TOL,
     Atom, BijectorKind, Bounds, Density, DensityKernel, DimId, DistFamily, DistModifier, Dtype,
     ExprId, ExprKind, Factor, FactorId, FactorKind, GpKernel, HELMERT_COLLAPSED_PRIOR_KERNEL,
     HELMERT_ZERO_MEAN_PRIOR_KERNEL, LinOp, LinalgKernel, Literal, MATRIX_INVERSE_KERNEL, MapOp,
-    Model, ODE_RK45_DEFAULT_ATOL, ODE_RK45_DEFAULT_MAX_STEPS, ODE_RK45_DEFAULT_RTOL,
+    Model, ODE_BDF_DEFAULT_ATOL, ODE_BDF_DEFAULT_MAX_STEPS, ODE_BDF_DEFAULT_RTOL, ODE_BDF_TWO_POOL,
+    ODE_RK45_DEFAULT_ATOL, ODE_RK45_DEFAULT_MAX_STEPS, ODE_RK45_DEFAULT_RTOL,
     ODE_RK45_LOTKA_VOLTERRA, ODE_RK45_ONE_COMP_MM, ODE_RK45_SIR, PARTIAL_CENTER_FWD_KERNEL,
     PARTIAL_CENTER_PRIOR_KERNEL, QR_THIN_Q_KERNEL, QR_THIN_R_KERNEL, ReduceOp, SCATTER_KERNEL,
     ScanOutput, Support, THIN_QR_LOG_ABS_DET_INV_KERNEL, THIN_QR_Q_AST_KERNEL,
@@ -947,6 +949,7 @@ fn collect_modifier_exprs(m: &DistModifier, out: &mut Vec<ExprId>) {
 /// DAGs run in `O(|DAG|)` time. Reconstruction-only deterministic variables (such as
 /// `z = thin_qr.r_ast_inv(A) @ theta` when no factor reads `z` directly) are omitted so leading
 /// affine peeling can safely skip them.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn collect_live_det_vars(
     density: &Density<numenomics_model::Constrained>,
     model: &Model,
@@ -1024,6 +1027,11 @@ pub(crate) fn collect_live_det_vars(
                         && let Some(ode) = model.user_ode(ode_id)
                     {
                         expr_stack.push(ode.rhs);
+                    }
+                    if let Some(alg_id) = numenomics_model::parse_user_algebra_kernel(&kernel.0)
+                        && let Some(alg) = model.user_algebra(alg_id)
+                    {
+                        expr_stack.push(alg.residual);
                     }
                 }
                 ExprKind::Reduce { arg, .. } => expr_stack.push(*arg),
@@ -1280,6 +1288,11 @@ fn collect_referenced_vars(model: &Model, roots: &[ExprId]) -> BTreeSet<VarId> {
                 {
                     stack.push(ode.rhs);
                 }
+                if let Some(alg_id) = numenomics_model::parse_user_algebra_kernel(&kernel.0)
+                    && let Some(alg) = model.user_algebra(alg_id)
+                {
+                    stack.push(alg.residual);
+                }
             }
             ExprKind::Atom {
                 atom: Atom::Ref(vid),
@@ -1332,6 +1345,11 @@ fn expr_uses_rng(model: &Model, root: ExprId) -> bool {
                     && let Some(ode) = model.user_ode(ode_id)
                 {
                     stack.push(ode.rhs);
+                }
+                if let Some(alg_id) = numenomics_model::parse_user_algebra_kernel(&kernel.0)
+                    && let Some(alg) = model.user_algebra(alg_id)
+                {
+                    stack.push(alg.residual);
                 }
             }
             ExprKind::Atom {
@@ -1682,6 +1700,11 @@ fn collect_direct_vars_in_expr(
                 {
                     stack.push(ode.rhs);
                 }
+                if let Some(alg_id) = numenomics_model::parse_user_algebra_kernel(&kernel.0)
+                    && let Some(alg) = model.user_algebra(alg_id)
+                {
+                    stack.push(alg.residual);
+                }
             }
             ExprKind::Reduce { arg, .. } => stack.push(*arg),
             ExprKind::Gather { source, index, .. } => {
@@ -1741,6 +1764,11 @@ fn collect_vars_in_expr(
                 {
                     stack.push(ode.rhs);
                 }
+                if let Some(alg_id) = numenomics_model::parse_user_algebra_kernel(&kernel.0)
+                    && let Some(alg) = model.user_algebra(alg_id)
+                {
+                    stack.push(alg.residual);
+                }
             }
             ExprKind::Reduce { arg, .. } => stack.push(*arg),
             ExprKind::Gather { source, index, .. } => {
@@ -1779,7 +1807,9 @@ fn expr_contains_user_ode(
         };
         match &node.kind {
             ExprKind::Call { kernel, args } => {
-                if numenomics_model::parse_user_ode_kernel(&kernel.0).is_some() {
+                if numenomics_model::parse_user_ode_kernel(&kernel.0).is_some()
+                    || numenomics_model::parse_user_algebra_kernel(&kernel.0).is_some()
+                {
                     return true;
                 }
                 stack.extend(args.iter().copied());
@@ -3382,6 +3412,24 @@ impl<'a> LowerCtx<'a> {
                     }
                     if ins_y {
                         shadowed_vars.remove(&ode.state_var);
+                    }
+                }
+                if let Some(alg_id) = numenomics_model::parse_user_algebra_kernel(&kernel.0)
+                    && let Some(alg) = self.model.user_algebra(alg_id)
+                {
+                    let ins_y = shadowed_vars.insert(alg.state_var);
+                    let mut res_visited = BTreeSet::new();
+                    self.collect_branch_captures(
+                        alg.residual,
+                        shadowed_dims,
+                        shadowed_vars,
+                        &mut res_visited,
+                        scope_vars,
+                        raw_overrides,
+                        false,
+                    );
+                    if ins_y {
+                        shadowed_vars.remove(&alg.state_var);
                     }
                 }
             }
@@ -6931,12 +6979,10 @@ impl<'a> LowerCtx<'a> {
             return self.lower_linalg_kernel_call(linalg, args);
         }
         if let Some((stiff, ode_id)) = numenomics_model::parse_user_ode_kernel(kernel) {
-            if stiff {
-                return Err(format!(
-                    "stiff user ODE kernel `{kernel}` is not supported in CompiledDensity (no certified stiff integrator yet)"
-                ));
-            }
-            return self.lower_ode_rk45_user(kernel, ode_id, args);
+            return self.lower_ode_user(kernel, stiff, ode_id, args);
+        }
+        if let Some(alg_id) = numenomics_model::parse_user_algebra_kernel(kernel) {
+            return self.lower_algebra_solver_user(kernel, alg_id, args);
         }
         if kernel == ODE_RK45_LOTKA_VOLTERRA {
             return self.lower_ode_rk45_lotka_volterra(args);
@@ -6946,6 +6992,9 @@ impl<'a> LowerCtx<'a> {
         }
         if kernel == ODE_RK45_ONE_COMP_MM {
             return self.lower_ode_rk45_one_comp_mm(args);
+        }
+        if kernel == ODE_BDF_TWO_POOL {
+            return self.lower_ode_bdf_two_pool(args);
         }
         Err(format!(
             "unsupported kernel call `{kernel}` in CompiledDensity lowering"
@@ -8326,6 +8375,12 @@ impl<'a> LowerCtx<'a> {
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let max_steps = max_steps_f as usize;
             (rtol, atol, max_steps)
+        } else if kernel.starts_with("ode_bdf") {
+            (
+                ODE_BDF_DEFAULT_RTOL,
+                ODE_BDF_DEFAULT_ATOL,
+                ODE_BDF_DEFAULT_MAX_STEPS,
+            )
         } else {
             // Explicit canonical default contract shared with `numenomics-ref`.
             (
@@ -8337,10 +8392,63 @@ impl<'a> LowerCtx<'a> {
         Ok((t0, ts, rtol, atol, max_steps))
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn lower_ode_rk45_user(
+    fn parse_algebra_tolerances(
         &mut self,
         kernel: &str,
+        tol_args: Option<&[ExprId]>,
+    ) -> Result<(f64, f64, usize), String> {
+        if let Some(tols) = tol_args {
+            let rel_tol = self
+                .lower_expr(tols[0])?
+                .as_scalar()?
+                .as_const()
+                .ok_or_else(|| format!("{kernel} rel_tol must be constant"))?;
+            let f_tol = self
+                .lower_expr(tols[1])?
+                .as_scalar()?
+                .as_const()
+                .ok_or_else(|| format!("{kernel} f_tol must be constant"))?;
+            let max_steps_f = self
+                .lower_expr(tols[2])?
+                .as_scalar()?
+                .as_const()
+                .ok_or_else(|| format!("{kernel} max_steps must be constant"))?;
+            if !rel_tol.is_finite() || rel_tol <= 0.0 {
+                return Err(format!(
+                    "{kernel} rel_tol must be finite and > 0, got {rel_tol}"
+                ));
+            }
+            if !f_tol.is_finite() || f_tol <= 0.0 {
+                return Err(format!(
+                    "{kernel} f_tol must be finite and > 0, got {f_tol}"
+                ));
+            }
+            let max_safe = f64::from(u32::MAX);
+            if !max_steps_f.is_finite()
+                || max_steps_f < 1.0
+                || max_steps_f.fract() != 0.0
+                || max_steps_f > max_safe
+            {
+                return Err(format!(
+                    "{kernel} max_steps must be a positive integer >= 1, got {max_steps_f}"
+                ));
+            }
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            Ok((rel_tol, f_tol, max_steps_f as usize))
+        } else {
+            Ok((
+                ALGEBRA_SOLVER_DEFAULT_REL_TOL,
+                ALGEBRA_SOLVER_DEFAULT_F_TOL,
+                ALGEBRA_SOLVER_DEFAULT_MAX_STEPS,
+            ))
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn lower_ode_user(
+        &mut self,
+        kernel: &str,
+        stiff: bool,
         ode_id: u32,
         args: &[ExprId],
     ) -> Result<SymTensor, String> {
@@ -8370,9 +8478,9 @@ impl<'a> LowerCtx<'a> {
             .user_ode(ode_id)
             .cloned()
             .ok_or_else(|| format!("missing UserOdeDef id {ode_id} for `{kernel}`"))?;
-        if ode_def.stiff {
+        if ode_def.stiff != stiff {
             return Err(format!(
-                "stiff user ODE kernel `{kernel}` is not supported in CompiledDensity (no certified stiff integrator yet)"
+                "user ODE kernel `{kernel}` stiffness mismatch against UserOdeDef {ode_id}"
             ));
         }
         let state_dim = y0_t.dims[0];
@@ -8494,25 +8602,200 @@ impl<'a> LowerCtx<'a> {
             y0_t.data.iter().any(|e| e.as_const().is_none()),
             captured.iter().any(|e| e.as_const().is_none()),
         ];
-        let compiled_rhs =
-            rhs_ctx
-                .builder
-                .finish_ode_rhs(n_states, n_params, active, &rhs_t.data)?;
-        let out = self.builder.rk45_compiled(
-            t0,
-            ts,
-            rtol,
-            atol,
-            max_steps,
-            &y0_t.data,
-            &captured,
-            compiled_rhs,
-        )?;
+        let out = if stiff {
+            let compiled_rhs =
+                rhs_ctx
+                    .builder
+                    .finish_ode_rhs_bdf(n_states, n_params, active, &rhs_t.data)?;
+            self.builder.bdf_compiled(
+                t0,
+                ts,
+                rtol,
+                atol,
+                max_steps,
+                &y0_t.data,
+                &captured,
+                compiled_rhs,
+            )?
+        } else {
+            let compiled_rhs =
+                rhs_ctx
+                    .builder
+                    .finish_ode_rhs(n_states, n_params, active, &rhs_t.data)?;
+            self.builder.rk45_compiled(
+                t0,
+                ts,
+                rtol,
+                atol,
+                max_steps,
+                &y0_t.data,
+                &captured,
+                compiled_rhs,
+            )?
+        };
         Ok(SymTensor::from_vec(
             vec![time_dim, state_dim],
             vec![n_times, n_states],
             out,
         ))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn lower_algebra_solver_user(
+        &mut self,
+        kernel: &str,
+        alg_id: u32,
+        args: &[ExprId],
+    ) -> Result<SymTensor, String> {
+        if args.len() != 1 && args.len() != 4 {
+            return Err(format!(
+                "algebra solver kernel `{kernel}` expects 1 or 4 args (y_guess[, rel_tol, f_tol, max_steps]), got {}",
+                args.len()
+            ));
+        }
+        let guess_t = self.lower_expr(args[0])?;
+        if guess_t.dims.len() != 1 {
+            return Err(format!(
+                "algebra solver kernel `{kernel}` expects 1D y_guess tensor, got {:?}",
+                guess_t.shape
+            ));
+        }
+        let n_unknowns = guess_t.data.len();
+        if n_unknowns == 0 {
+            return Err(format!(
+                "algebra solver kernel `{kernel}` initial guess y_guess must be non-empty"
+            ));
+        }
+        let alg_def = self
+            .model
+            .user_algebra(alg_id)
+            .cloned()
+            .ok_or_else(|| format!("missing UserAlgebraDef id {alg_id} for `{kernel}`"))?;
+        let state_dim = guess_t.dims[0];
+        if state_dim != alg_def.state_dim {
+            return Err(format!(
+                "algebra solver kernel `{kernel}` y_guess dim {:?} does not match residual dim {:?}",
+                state_dim, alg_def.state_dim
+            ));
+        }
+        let tol_args = (args.len() == 4).then(|| &args[1..4]);
+        let (rel_tol, f_tol, max_steps) = self.parse_algebra_tolerances(kernel, tol_args)?;
+
+        let mut shadowed_dims = BTreeSet::new();
+        let mut shadowed_vars = BTreeSet::from([alg_def.state_var]);
+        let mut visited_exprs = BTreeSet::new();
+        let mut scope_vars = BTreeSet::new();
+        let mut raw_overrides = BTreeMap::new();
+        self.collect_branch_captures(
+            alg_def.residual,
+            &mut shadowed_dims,
+            &mut shadowed_vars,
+            &mut visited_exprs,
+            &mut scope_vars,
+            &mut raw_overrides,
+            true,
+        );
+
+        let mut seen: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut captured: Vec<Expr> = Vec::new();
+        for t in raw_overrides.values() {
+            for e in &t.data {
+                collect_expr_slots(e, &mut seen, &mut captured);
+            }
+        }
+        for &vid in &scope_vars {
+            if let Some(t) = self.vars.get(&vid) {
+                for e in &t.data {
+                    collect_expr_slots(e, &mut seen, &mut captured);
+                }
+            }
+        }
+        let slot_map: BTreeMap<usize, usize> = seen
+            .into_iter()
+            .map(|(outer_s, idx)| (outer_s, n_unknowns + idx))
+            .collect();
+
+        let mut res_overrides = BTreeMap::new();
+        for (eid, t) in raw_overrides {
+            let data = t
+                .data
+                .iter()
+                .map(|e| remap_expr_slots(e, &slot_map))
+                .collect();
+            res_overrides.insert(eid, SymTensor::from_vec(t.dims, t.shape, data));
+        }
+        let mut res_vars = BTreeMap::new();
+        for &vid in &scope_vars {
+            if let Some(t) = self.vars.get(&vid) {
+                let data = t
+                    .data
+                    .iter()
+                    .map(|e| remap_expr_slots(e, &slot_map))
+                    .collect();
+                res_vars.insert(
+                    vid,
+                    SymTensor::from_vec(t.dims.clone(), t.shape.clone(), data),
+                );
+            }
+        }
+        // Bind algebra-local slots: slots 0..n_unknowns = `y`.
+        res_vars.insert(
+            alg_def.state_var,
+            SymTensor::from_vec(
+                vec![alg_def.state_dim],
+                vec![n_unknowns],
+                (0..n_unknowns).map(Expr::slot).collect(),
+            ),
+        );
+
+        let n_params = captured.len();
+        let mut res_ctx = Self {
+            density: self.density,
+            model: self.model,
+            dim_sizes: self.dim_sizes,
+            builder: self.child_builder(n_unknowns + n_params),
+            vars: res_vars,
+            expr_overrides: res_overrides,
+            plate_indices: self.plate_indices.clone(),
+            slice_dims: BTreeMap::new(),
+            presliced_dims: self.presliced_dims.clone(),
+            unit_u_tensors: BTreeMap::new(),
+            positive_data_vars: self.positive_data_vars.clone(),
+            has_mi_nonfinite_data: self.has_mi_nonfinite_data,
+            unconstrained: self.unconstrained,
+            unconditional_factor: false,
+            asserted_pos_finite: BTreeSet::new(),
+            enable_batched_mv_normal: false,
+            enable_check_elision: false,
+            row_products: BTreeMap::new(),
+            thin_qr_cache: BTreeMap::new(),
+            always_outside_support: false,
+        };
+        let res_t = res_ctx.lower_expr(alg_def.residual)?;
+        if res_t.dims != [alg_def.state_dim] || res_t.data.len() != n_unknowns {
+            return Err(format!(
+                "algebra solver residual `{kernel}` expected dims [{:?}] (len {n_unknowns}), got {:?} (len {})",
+                alg_def.state_dim,
+                res_t.dims,
+                res_t.data.len()
+            ));
+        }
+        let active_params = captured.iter().any(|e| e.as_const().is_none());
+        let compiled_sys = res_ctx.builder.finish_algebra_system(
+            n_unknowns,
+            n_params,
+            active_params,
+            &res_t.data,
+        )?;
+        let out = self.builder.algebra_solver_compiled(
+            rel_tol,
+            f_tol,
+            max_steps,
+            &guess_t.data,
+            &captured,
+            compiled_sys,
+        )?;
+        Ok(SymTensor::from_vec(vec![state_dim], vec![n_unknowns], out))
     }
 
     /// Parses `(y0, t0, ts, theta[, rtol, atol, max_steps])` shared by built-in explicit RK45
@@ -8735,6 +9018,56 @@ impl<'a> LowerCtx<'a> {
         Ok(SymTensor::from_vec(
             vec![time_dim, state_dim],
             vec![n_times, n_states],
+            out,
+        ))
+    }
+
+    /// Lowers stiff `ode_bdf_two_pool(y0, t0, ts, theta[, rtol, atol, max_steps])`.
+    ///
+    /// - `y0 = [C1, C2]` (len 2), `theta = [k1, k2, alpha21[, alpha12]]` (len 3 or 4).
+    /// - `dC1/dt = -k1 * C1 + alpha12 * k2 * C2`, `dC2/dt = alpha21 * k1 * C1 - k2 * C2`.
+    fn lower_ode_bdf_two_pool(&mut self, args: &[ExprId]) -> Result<SymTensor, String> {
+        let (y0_t, params_t, time_dim, state_dim, t0, ts, rtol, atol, max_steps) =
+            self.parse_builtin_rk45_args(ODE_BDF_TWO_POOL, args)?;
+        let n_states = y0_t.data.len();
+        let n_params = params_t.data.len();
+        if n_states != 2 || (n_params != 3 && n_params != 4) {
+            return Err(format!(
+                "{ODE_BDF_TWO_POOL} expects y0 len 2 and theta len 3 or 4, got ({n_states}, {n_params})"
+            ));
+        }
+        let n_times = ts.len();
+        let active = [
+            y0_t.data.iter().any(|e| e.as_const().is_none()),
+            params_t.data.iter().any(|e| e.as_const().is_none()),
+        ];
+        let rhs_builder = self.child_builder(1 + 2 + n_params);
+        let c1 = Expr::slot(1);
+        let c2 = Expr::slot(2);
+        let k1 = Expr::slot(3);
+        let k2 = Expr::slot(4);
+        let alpha21 = Expr::slot(5);
+        let dc1 = if n_params == 4 {
+            let alpha12 = Expr::slot(6);
+            -(k1.clone() * c1.clone()) + alpha12 * k2.clone() * c2.clone()
+        } else {
+            -(k1.clone() * c1.clone())
+        };
+        let dc2 = alpha21 * k1 * c1 - k2 * c2;
+        let compiled_rhs = rhs_builder.finish_ode_rhs_bdf(2, n_params, active, &[dc1, dc2])?;
+        let out = self.builder.bdf_compiled(
+            t0,
+            ts,
+            rtol,
+            atol,
+            max_steps,
+            &y0_t.data,
+            &params_t.data,
+            compiled_rhs,
+        )?;
+        Ok(SymTensor::from_vec(
+            vec![time_dim, state_dim],
+            vec![n_times, 2],
             out,
         ))
     }
@@ -12998,6 +13331,11 @@ fn collect_mi_guarded_data_vars(model: &Model) -> BTreeSet<VarId> {
                 {
                     collect_all_expr_vars(model, ode.rhs, out);
                 }
+                if let Some(alg_id) = numenomics_model::parse_user_algebra_kernel(&kernel.0)
+                    && let Some(alg) = model.user_algebra(alg_id)
+                {
+                    collect_all_expr_vars(model, alg.residual, out);
+                }
             }
             ExprKind::Reduce { arg, .. } => collect_all_expr_vars(model, *arg, out),
             ExprKind::Gather { source, index, .. } => {
@@ -15639,9 +15977,19 @@ fn expr_uses_plate(
             .find(|v| v.id == *vid)
             .and_then(|v| v.init)
             .is_some_and(|init| expr_uses_plate(d, init, plate, depth + 1)),
-        ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => args
+        ExprKind::Map { args, .. } => args
             .iter()
             .any(|&a| expr_uses_plate(d, a, plate, depth + 1)),
+        ExprKind::Call { kernel, args } => {
+            args.iter()
+                .any(|&a| expr_uses_plate(d, a, plate, depth + 1))
+                || numenomics_model::parse_user_ode_kernel(&kernel.0)
+                    .and_then(|(_, ode_id)| d.user_ode(ode_id))
+                    .is_some_and(|ode| expr_uses_plate(d, ode.rhs, plate, depth + 1))
+                || numenomics_model::parse_user_algebra_kernel(&kernel.0)
+                    .and_then(|alg_id| d.user_algebra(alg_id))
+                    .is_some_and(|alg| expr_uses_plate(d, alg.residual, plate, depth + 1))
+        }
         ExprKind::Gather { source, index, .. } => {
             expr_uses_plate(d, *source, plate, depth + 1)
                 || expr_uses_plate(d, *index, plate, depth + 1)

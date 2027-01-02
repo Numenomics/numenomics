@@ -753,6 +753,11 @@ fn expr_references_var(
                 {
                     stack.push(ode.rhs);
                 }
+                if let Some(alg_id) = numenomics_model::parse_user_algebra_kernel(&kernel.0)
+                    && let Some(alg) = density.user_algebra(alg_id)
+                {
+                    stack.push(alg.residual);
+                }
             }
             ExprKind::Reduce { arg, .. } => stack.push(*arg),
             ExprKind::Gather { source, index, .. } => {
@@ -2141,6 +2146,33 @@ impl FgLowerCtx<'_> {
         }
     }
 
+    fn collect_user_algebra_deps(&mut self, alg_id: u32, deps: &mut BTreeSet<usize>) {
+        if let Some(alg) = self
+            .density
+            .user_algebra(alg_id)
+            .or_else(|| self.model.user_algebra(alg_id))
+            .cloned()
+        {
+            let state_len = self.dim_sizes.get(&alg.state_dim).copied().unwrap_or(0);
+            let prev_state = self.vars.insert(
+                alg.state_var,
+                FgTensor::from_vec(
+                    vec![alg.state_dim],
+                    vec![state_len],
+                    vec![FgVal::Opaque(BTreeSet::new()); state_len],
+                ),
+            );
+            self.collect_expr_deps_or_all(alg.residual, deps);
+            if let Some(prev) = prev_state {
+                self.vars.insert(alg.state_var, prev);
+            } else {
+                self.vars.remove(&alg.state_var);
+            }
+        } else {
+            deps.extend(0..self.fg.n_slots());
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn lower_call(&mut self, kernel: &str, args: &[ExprId]) -> Result<FgTensor, String> {
         if kernel == VEC_LIKE_KERNEL {
@@ -2567,6 +2599,10 @@ impl FgLowerCtx<'_> {
         if let Some((_, ode_id)) = user_ode {
             self.collect_user_ode_rhs_deps(ode_id, &mut deps);
         }
+        let user_alg = numenomics_model::parse_user_algebra_kernel(kernel);
+        if let Some(alg_id) = user_alg {
+            self.collect_user_algebra_deps(alg_id, &mut deps);
+        }
         if (user_ode.is_some() || numenomics_model::is_ode_kernel(kernel))
             && args.len() >= 3
             && let (Ok(y0_t), Ok(ts_t)) = (self.lower_expr(args[0]), self.lower_expr(args[2]))
@@ -2579,6 +2615,18 @@ impl FgLowerCtx<'_> {
                 vec![ts_t.dims[0], y0_t.dims[0]],
                 vec![n_times, n_states],
                 vec![FgVal::Opaque(deps); n_times * n_states],
+            ));
+        }
+        if user_alg.is_some()
+            && !args.is_empty()
+            && let Ok(guess_t) = self.lower_expr(args[0])
+            && guess_t.dims.len() == 1
+        {
+            let n_states = guess_t.data.len();
+            return Ok(FgTensor::from_vec(
+                vec![guess_t.dims[0]],
+                vec![n_states],
+                vec![FgVal::Opaque(deps); n_states],
             ));
         }
         Ok(FgTensor::scalar(FgVal::Opaque(deps)))
@@ -7412,8 +7460,21 @@ fn factor_transitively_refs_any(
                 }
             }
             ExprKind::Atom { .. } => {}
-            ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
+            ExprKind::Map { args, .. } => {
                 expr_stack.extend(args.iter().copied());
+            }
+            ExprKind::Call { kernel, args } => {
+                expr_stack.extend(args.iter().copied());
+                if let Some((_, ode_id)) = numenomics_model::parse_user_ode_kernel(&kernel.0)
+                    && let Some(ode) = density.user_ode(ode_id)
+                {
+                    expr_stack.push(ode.rhs);
+                }
+                if let Some(alg_id) = numenomics_model::parse_user_algebra_kernel(&kernel.0)
+                    && let Some(alg) = density.user_algebra(alg_id)
+                {
+                    expr_stack.push(alg.residual);
+                }
             }
             ExprKind::Reduce { arg, .. } => expr_stack.push(*arg),
             ExprKind::Gather { source, index, .. } => {
@@ -7756,8 +7817,21 @@ fn expr_uses_any_plate(
                 }
             }
             ExprKind::Atom { .. } => {}
-            ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
+            ExprKind::Map { args, .. } => {
                 stack.extend(args.iter().copied());
+            }
+            ExprKind::Call { kernel, args } => {
+                stack.extend(args.iter().copied());
+                if let Some((_, ode_id)) = numenomics_model::parse_user_ode_kernel(&kernel.0)
+                    && let Some(ode) = density.user_ode(ode_id)
+                {
+                    stack.push(ode.rhs);
+                }
+                if let Some(alg_id) = numenomics_model::parse_user_algebra_kernel(&kernel.0)
+                    && let Some(alg) = density.user_algebra(alg_id)
+                {
+                    stack.push(alg.residual);
+                }
             }
             ExprKind::Reduce { arg, .. } => stack.push(*arg),
             ExprKind::Gather { source, index, .. } => {
@@ -8250,6 +8324,11 @@ fn collect_direct_vars(
                 && let Some(ode) = density.user_ode(ode_id)
             {
                 collect_direct_vars(density, ode.rhs, out);
+            }
+            if let Some(alg_id) = numenomics_model::parse_user_algebra_kernel(&kernel.0)
+                && let Some(alg) = density.user_algebra(alg_id)
+            {
+                collect_direct_vars(density, alg.residual, out);
             }
         }
         ExprKind::Reduce { arg, .. } => collect_direct_vars(density, *arg, out),

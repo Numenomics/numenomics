@@ -842,7 +842,8 @@ model dom_ode[seq Time, seq State = 1](t0: real, ts: real[Time], y_obs: real[Tim
     );
     assert_eq!(g_dom, vec![0.0]);
 
-    // 4. Stiff user `ode_bdf` is still rejected loudly at bind time.
+    // 4. Stiff user `ode_bdf` now compiles natively to BDF1–BDF5 with exact forward sensitivities
+    //    and matches `RefInterpreter` and central FD gradients.
     let bdf_src = r"
 model stiff_bdf[seq Time, seq State = 2](y_init: real[State], t0: real, ts: real[Time], y: real[Time]) {
     k: positive ~ exponential(1.0)
@@ -860,11 +861,31 @@ model stiff_bdf[seq Time, seq State = 2](y_init: real[State], t0: real, ts: real
         .with_reals("t0", vec![0.0])
         .with_reals("ts", vec![0.5, 1.0])
         .with_reals("y", vec![0.8, 0.5]);
-    let bdf_err = ReducedPosterior::bind(plan_bdf, &b_bdf)
-        .expect_err("stiff ode_bdf.user:* must be rejected at bind time");
+    let d_bdf = DataEnv::new()
+        .with_dim("Time", 2)
+        .with_reals("y_init", vec![1.0, 0.0])
+        .with_reals("t0", vec![0.0])
+        .with_reals("ts", vec![0.5, 1.0])
+        .with_reals("y", vec![0.8, 0.5]);
+    let p_bdf = ReducedPosterior::bind(plan_bdf, &b_bdf).expect("bind stiff ode_bdf.user:*");
+    let q_bdf = vec![4.0_f64.ln()]; // k = 4.0 (400x stiffness ratio vs 0.01)
+    let mut g_bdf = vec![0.0];
+    let Outcome::Finite(lp_bdf) = p_bdf.evaluator().value_grad(&q_bdf, &mut g_bdf) else {
+        panic!("expected finite stiff ode_bdf lp");
+    };
+    let Outcome::Finite(ref_bdf) = ref_unconstrained_lp(&m_bdf, &p_bdf, &d_bdf, &q_bdf) else {
+        panic!("expected finite stiff ode_bdf ref lp");
+    };
     assert!(
-        bdf_err.contains("stiff"),
-        "expected stiff rejection diagnostic, got: {bdf_err}"
+        (lp_bdf - ref_bdf).abs() < 1e-10 * (1.0 + ref_bdf.abs()),
+        "stiff ode_bdf compiled vs ref: {lp_bdf:.15} vs {ref_bdf:.15}"
+    );
+    let fd_bdf = central_fd_compiled(&p_bdf, &q_bdf, 1e-5);
+    assert!(
+        (g_bdf[0] - fd_bdf[0]).abs() < 1e-7 * (1.0 + fd_bdf[0].abs()),
+        "stiff ode_bdf grad: {:.12} vs fd={:.12}",
+        g_bdf[0],
+        fd_bdf[0]
     );
 
     // 5. Invalid time grids rejected loudly at bind time.

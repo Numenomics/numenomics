@@ -1170,6 +1170,24 @@ impl SeqExprCloner<'_> {
                         numenomics_model::ODE_RK45_USER_PREFIX
                     };
                     numenomics_model::KernelId::new(format!("{prefix}{new_ode_id}"))
+                } else if let Some(alg_id) = numenomics_model::parse_user_algebra_kernel(&kernel.0)
+                {
+                    let alg = self.orig.user_algebra(alg_id).ok_or_else(|| {
+                        format!(
+                            "unknown UserAlgebraDef id {alg_id} for `{kernel}` during replication"
+                        )
+                    })?;
+                    let new_residual = self.clone_expr(dst, alg.residual)?;
+                    let new_alg_id = dst.add_user_algebra(
+                        alg.state_var,
+                        self.map_dim(alg.state_dim),
+                        new_residual,
+                        alg.span,
+                    );
+                    numenomics_model::KernelId::new(format!(
+                        "{}{new_alg_id}",
+                        numenomics_model::ALGEBRA_SOLVER_USER_PREFIX
+                    ))
                 } else {
                     kernel.clone()
                 };
@@ -1748,6 +1766,33 @@ impl<'m> PlateCopy<'m> {
                             numenomics_model::ODE_RK45_USER_PREFIX
                         };
                         numenomics_model::KernelId::new(format!("{prefix}{new_ode_id}"))
+                    }
+                } else if let Some(alg_id) = numenomics_model::parse_user_algebra_kernel(&kernel.0)
+                {
+                    let alg = model.user_algebra(alg_id).ok_or_else(|| {
+                        format!(
+                            "unknown UserAlgebraDef id {alg_id} for `{kernel}` during replication"
+                        )
+                    })?;
+                    if alg.state_dim == self.old_dim {
+                        return Err(self.unsupported(
+                            "user-defined algebra solver state dimension matches the replicated plate",
+                        ));
+                    }
+                    let new_residual = self.expr(out, alg.residual)?;
+                    if new_residual == alg.residual {
+                        kernel.clone()
+                    } else {
+                        let new_alg_id = out.model.add_user_algebra(
+                            alg.state_var,
+                            alg.state_dim,
+                            new_residual,
+                            alg.span,
+                        );
+                        numenomics_model::KernelId::new(format!(
+                            "{}{new_alg_id}",
+                            numenomics_model::ALGEBRA_SOLVER_USER_PREFIX
+                        ))
                     }
                 } else {
                     kernel.clone()
@@ -2598,5 +2643,142 @@ model seq_ovf[seq Time](y: real[Time]) {
             .bind(&observed, &y_rep)
             .expect_err("bind must reject horizon=usize::MAX without overflowing");
         assert!(err_bind.contains("overflow"), "{err_bind}");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn plated_and_seq_user_algebra_solver_replicates_and_clones_residual_cleanly() {
+        use numenomics_model::Posterior;
+        // 1. Plated `Set` dim: `algebra_solver` residual captures plated parameter `theta[i]`.
+        let plated_src = r"
+model alg_plated[N, seq K = 1](y_guess: real[K], y_obs: real[N]) {
+    mu ~ normal(0.0, 2.0)
+    sigma: positive ~ exponential(1.0)
+    plate i in N {
+        theta[i] ~ normal(mu, 1.0)
+        root = algebra_solver(y_guess) with |y| {
+            vec_like(y, y[0] - theta[i])
+        }
+        observe y_obs[i] ~ normal(root[0], sigma)
+    }
+}
+";
+        let reg = numenomics_syntax::ModuleRegistry::new();
+        let plated_model = numenomics_syntax::compile_source(plated_src, &reg, Some("alg_plated"))
+            .expect("compile alg_plated");
+        let plated_rep = ReplicatedModel::build(&plated_model).expect("replicate alg_plated");
+        assert!(
+            plated_rep.model.user_algebras.len() >= 2,
+            "PlateCopy must clone UserAlgebraDef for the replicated plate, got {}",
+            plated_rep.model.user_algebras.len()
+        );
+        // The cloned algebra residual must rebind `PlateIndex(N)` to the replicated plate dim
+        // (leaving zero stale references to the original plate dim `N`).
+        let orig_n = plated_model
+            .dims
+            .iter()
+            .find(|d| d.name == "N")
+            .expect("orig N dim")
+            .id;
+        let cloned_alg = plated_rep
+            .model
+            .user_algebras
+            .last()
+            .expect("cloned UserAlgebraDef");
+        assert!(
+            !crate::effects::any_reachable(&plated_rep.model, &[cloned_alg.residual], |k| {
+                matches!(
+                    k,
+                    ExprKind::Atom {
+                        atom: Atom::PlateIndex(d),
+                        ..
+                    } if *d == orig_n
+                )
+            }),
+            "cloned plated UserAlgebraDef::residual must NOT reference original plate dim N"
+        );
+        assert!(
+            crate::effects::any_reachable(&plated_rep.model, &[cloned_alg.residual], |k| {
+                matches!(
+                    k,
+                    ExprKind::Atom {
+                        atom: Atom::PlateIndex(d),
+                        ..
+                    } if *d != orig_n
+                )
+            }),
+            "cloned plated UserAlgebraDef::residual must reference the replicated plate dim"
+        );
+        let obs_plated = BoundData::new()
+            .with_dim("N", 3)
+            .with_reals("y_guess", vec![0.0])
+            .with_reals("y_obs", vec![0.5, -0.3, 1.1]);
+        let mut y_rep_plated = BTreeMap::new();
+        y_rep_plated.insert("y_obs".to_owned(), vec![0.2, 0.4, -0.1]);
+        let bound_plated = plated_rep
+            .bind(&obs_plated, &y_rep_plated)
+            .expect("bind replicated plated algebra_solver");
+        let plan_plated = numenomics_passes::compile_plan(
+            &plated_rep.model,
+            numenomics_passes::CompileOptions::default(),
+        )
+        .expect("compile replicated plated algebra_solver plan");
+        let post_plated = numenomics_passes::ReducedPosterior::bind(plan_plated, &bound_plated)
+            .expect("bind replicated plated algebra_solver posterior");
+        let q_p = vec![0.0; post_plated.layout().total_dim];
+        let mut g_p = vec![0.0; post_plated.layout().total_dim];
+        assert!(matches!(
+            post_plated.evaluator().value_grad(&q_p, &mut g_p),
+            numenomics_model::Outcome::Finite(_)
+        ));
+        assert!(g_p.iter().all(|v| v.is_finite()));
+
+        // 2. Independent-sequence `Seq` dim: `SeqExprCloner` must clone `UserAlgebraDef` too!
+        let seq_src = r"
+model alg_seq[seq Time, seq K = 1](y_guess: real[K], y_obs: real[Time]) {
+    mu ~ normal(0.0, 2.0)
+    sigma: positive ~ exponential(1.0)
+    plate t in Time {
+        theta[t] ~ normal(mu, 1.0)
+        root = algebra_solver(y_guess) with |y| {
+            vec_like(y, y[0] - theta[t])
+        }
+        observe y_obs[t] ~ normal(root[0], sigma)
+    }
+}
+";
+        let seq_model = numenomics_syntax::compile_source(seq_src, &reg, Some("alg_seq"))
+            .expect("compile alg_seq");
+        let seq_rep =
+            ReplicatedModel::build_with_policy(&seq_model, Some(SeqSbcPolicy::IndependentSequence))
+                .expect("replicate alg_seq");
+        assert!(
+            seq_rep.model.user_algebras.len() >= 2,
+            "SeqExprCloner must clone UserAlgebraDef for independent sequence replication, got {}",
+            seq_rep.model.user_algebras.len()
+        );
+        let obs_seq = BoundData::new()
+            .with_dim("Time", 3)
+            .with_reals("y_guess", vec![0.0])
+            .with_reals("y_obs", vec![0.5, -0.3, 1.1]);
+        let mut y_rep_seq = BTreeMap::new();
+        y_rep_seq.insert("y_obs".to_owned(), vec![0.2, 0.4, -0.1]);
+        let bound_seq = seq_rep
+            .bind(&obs_seq, &y_rep_seq)
+            .expect("bind replicated seq algebra_solver");
+        let plan_seq = numenomics_passes::compile_plan(
+            &seq_rep.model,
+            numenomics_passes::CompileOptions::default(),
+        )
+        .expect("compile replicated seq algebra_solver plan");
+        let post_seq = numenomics_passes::ReducedPosterior::bind(plan_seq, &bound_seq)
+            .expect("bind replicated seq algebra_solver posterior");
+        let q_s = vec![0.0; post_seq.layout().total_dim];
+        let mut g_s = vec![0.0; post_seq.layout().total_dim];
+        assert!(matches!(
+            post_seq.evaluator().value_grad(&q_s, &mut g_s),
+            numenomics_model::Outcome::Finite(_)
+        ));
+        assert!(g_s.iter().all(|v| v.is_finite()));
     }
 }

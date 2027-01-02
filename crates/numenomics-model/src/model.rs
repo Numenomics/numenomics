@@ -117,6 +117,32 @@ impl UserOdeDef {
     }
 }
 
+/// User-defined symbolic nonlinear algebraic residual `F(y, theta) = 0` stored on [`Model`].
+///
+/// Referenced via [`crate::ExprKind::Call`] with kernel name `"algebra_solver.user:<id>"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserAlgebraDef {
+    /// Unique identifier within the owning [`Model`].
+    pub id: u32,
+    /// Local variable bound to the unknown state vector `y: real[state_dim]`.
+    pub state_var: VarId,
+    /// Named unknown dimension matching `y_guess` and the returned residual `F(y)`.
+    pub state_dim: DimId,
+    /// Symbolic residual expression producing `real[state_dim]`.
+    pub residual: ExprId,
+    /// Source provenance span.
+    pub span: SourceSpan,
+}
+
+impl UserAlgebraDef {
+    pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        enc.write_u32(self.id);
+        enc.write_u32(self.state_var.0);
+        enc.write_u32(self.state_dim.0);
+        enc.write_u32(self.residual.0);
+    }
+}
+
 /// Level 1 IR: immutable generative probabilistic model.
 ///
 /// `Model` is never mutated by optimization passes. Prior/posterior predictive
@@ -141,6 +167,9 @@ pub struct Model {
     /// User-defined symbolic ODE right-hand sides referenced via `ode_*.user:<id>` calls.
     #[serde(default)]
     pub user_odes: Vec<UserOdeDef>,
+    /// User-defined symbolic algebraic systems referenced via `algebra_solver.user:<id>` calls.
+    #[serde(default)]
+    pub user_algebras: Vec<UserAlgebraDef>,
     /// Source span of the model definition.
     pub span: SourceSpan,
 }
@@ -158,6 +187,7 @@ impl Model {
             factors: Vec::new(),
             emits: Vec::new(),
             user_odes: Vec::new(),
+            user_algebras: Vec::new(),
             span,
         }
     }
@@ -305,6 +335,32 @@ impl Model {
         id
     }
 
+    /// Looks up a user-defined symbolic algebraic system definition by identifier.
+    #[must_use]
+    pub fn user_algebra(&self, id: u32) -> Option<&UserAlgebraDef> {
+        self.user_algebras.iter().find(|alg| alg.id == id)
+    }
+
+    /// Appends a user-defined symbolic algebraic system definition and returns its unique `id`.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn add_user_algebra(
+        &mut self,
+        state_var: VarId,
+        state_dim: DimId,
+        residual: ExprId,
+        span: SourceSpan,
+    ) -> u32 {
+        let id = self.user_algebras.len() as u32;
+        self.user_algebras.push(UserAlgebraDef {
+            id,
+            state_var,
+            state_dim,
+            residual,
+            span,
+        });
+        id
+    }
+
     /// Serializes the model's canonical semantic representation (excluding source spans)
     /// into deterministic bytes.
     #[must_use]
@@ -323,6 +379,10 @@ impl Model {
         if !self.user_odes.is_empty() {
             enc.write_tag(0x55);
             enc.write_slice(&self.user_odes, |e, ode| ode.encode_canonical(e));
+        }
+        if !self.user_algebras.is_empty() {
+            enc.write_tag(0x56);
+            enc.write_slice(&self.user_algebras, |e, alg| alg.encode_canonical(e));
         }
         enc.into_bytes()
     }
@@ -362,6 +422,7 @@ impl Model {
             factors: self.factors.clone(),
             jacobians: Vec::new(),
             user_odes: self.user_odes.clone(),
+            user_algebras: self.user_algebras.clone(),
             _frame: PhantomData,
         }
     }
@@ -422,6 +483,9 @@ pub struct Density<F: Frame> {
     /// User-defined symbolic ODE right-hand sides referenced via `ode_*.user:<id>` calls.
     #[serde(default)]
     pub user_odes: Vec<UserOdeDef>,
+    /// User-defined symbolic algebraic systems referenced via `algebra_solver.user:<id>` calls.
+    #[serde(default)]
+    pub user_algebras: Vec<UserAlgebraDef>,
     #[serde(skip)]
     _frame: PhantomData<F>,
 }
@@ -437,6 +501,12 @@ impl<F: Frame> Density<F> {
     #[must_use]
     pub fn user_ode(&self, id: u32) -> Option<&UserOdeDef> {
         self.user_odes.iter().find(|ode| ode.id == id)
+    }
+
+    /// Looks up a user-defined symbolic algebraic system by id.
+    #[must_use]
+    pub fn user_algebra(&self, id: u32) -> Option<&UserAlgebraDef> {
+        self.user_algebras.iter().find(|alg| alg.id == id)
     }
 
     /// Computes a canonical SHA-256 content hash of this [`Density`].
@@ -455,6 +525,10 @@ impl<F: Frame> Density<F> {
         if !self.user_odes.is_empty() {
             enc.write_tag(0x55);
             enc.write_slice(&self.user_odes, |e, ode| ode.encode_canonical(e));
+        }
+        if !self.user_algebras.is_empty() {
+            enc.write_tag(0x56);
+            enc.write_slice(&self.user_algebras, |e, alg| alg.encode_canonical(e));
         }
         enc.finish_hash()
     }
@@ -475,6 +549,7 @@ impl Density<Constrained> {
             factors: self.factors,
             jacobians,
             user_odes: self.user_odes,
+            user_algebras: self.user_algebras,
             _frame: PhantomData,
         }
     }

@@ -17,14 +17,17 @@ use crate::tensor::{
     compute_strides, eval_contract, unflatten,
 };
 use numenomics_model::{
+    ALGEBRA_SOLVER_DEFAULT_F_TOL, ALGEBRA_SOLVER_DEFAULT_MAX_STEPS, ALGEBRA_SOLVER_DEFAULT_REL_TOL,
     Atom, DensityKernel, DimId, DistFamily, DistModifier, Dtype, Evaluator, ExprId, ExprKind,
     FactorKind, FaultKind, GpKernel, HELMERT_COLLAPSED_PRIOR_KERNEL,
     HELMERT_ZERO_MEAN_PRIOR_KERNEL, Layout, LinOp, LinalgKernel, Literal, MATRIX_INVERSE_KERNEL,
-    MapOp, Model, Outcome, PARTIAL_CENTER_FWD_KERNEL, PARTIAL_CENTER_PRIOR_KERNEL, PotentialRole,
-    QR_THIN_Q_KERNEL, QR_THIN_R_KERNEL, SCATTER_KERNEL, ScanOutput, Size, SourceSpan, Support,
+    MapOp, Model, ODE_BDF_DEFAULT_ATOL, ODE_BDF_DEFAULT_MAX_STEPS, ODE_BDF_DEFAULT_RTOL,
+    ODE_RK45_DEFAULT_ATOL, ODE_RK45_DEFAULT_MAX_STEPS, ODE_RK45_DEFAULT_RTOL, Outcome,
+    PARTIAL_CENTER_FWD_KERNEL, PARTIAL_CENTER_PRIOR_KERNEL, PotentialRole, QR_THIN_Q_KERNEL,
+    QR_THIN_R_KERNEL, SCATTER_KERNEL, ScanOutput, Size, SourceSpan, Support,
     THIN_QR_LOG_ABS_DET_INV_KERNEL, THIN_QR_Q_AST_KERNEL, THIN_QR_R_AST_INV_KERNEL,
     VEC_LIKE_KERNEL, VarId, VarKind, VarLayout, expr_uses_plate_index, infer_expr_dims,
-    is_ode_kernel, parse_user_ode_kernel, project_broadcast_flat_index,
+    is_ode_kernel, parse_user_algebra_kernel, parse_user_ode_kernel, project_broadcast_flat_index,
 };
 use std::collections::BTreeMap;
 
@@ -1895,6 +1898,8 @@ impl<'a> EvalContext<'a> {
                         crate::ode::eval_ode_kernel_with_active(&kernel.0, &evaluated, active, site)
                     } else if let Some((stiff, ode_id)) = parse_user_ode_kernel(&kernel.0) {
                         self.eval_user_ode(&kernel.0, stiff, ode_id, &args, site)
+                    } else if let Some(alg_id) = parse_user_algebra_kernel(&kernel.0) {
+                        self.eval_user_algebra(&kernel.0, alg_id, &args, site)
                     } else if kernel.0 == VEC_LIKE_KERNEL {
                         if args.len() < 2 {
                             return Err(Outcome::Fault {
@@ -2433,12 +2438,12 @@ impl<'a> EvalContext<'a> {
         args: &[ExprId],
         site: SourceSpan,
     ) -> Result<Tensor, Outcome> {
-        if args.len() != 3 {
+        if args.len() != 3 && args.len() != 6 {
             return Err(Outcome::Fault {
                 site,
                 kind: FaultKind::DimensionMismatch,
                 message: format!(
-                    "user ODE kernel `{kernel}` expects 3 arguments (y0, t0, ts), got {}",
+                    "user ODE kernel `{kernel}` expects 3 or 6 arguments (y0, t0, ts[, rtol, atol, max_steps]), got {}",
                     args.len()
                 ),
             });
@@ -2446,6 +2451,21 @@ impl<'a> EvalContext<'a> {
         let y0_t = self.eval_expr(args[0])?;
         let init_time_t = self.eval_expr(args[1])?;
         let grid_times_t = self.eval_expr(args[2])?;
+        let (rtol, atol, max_steps) = if args.len() == 6 {
+            self.eval_solver_tols(kernel, &args[3..6], site)?
+        } else if stiff {
+            (
+                ODE_BDF_DEFAULT_RTOL,
+                ODE_BDF_DEFAULT_ATOL,
+                ODE_BDF_DEFAULT_MAX_STEPS,
+            )
+        } else {
+            (
+                ODE_RK45_DEFAULT_RTOL,
+                ODE_RK45_DEFAULT_ATOL,
+                ODE_RK45_DEFAULT_MAX_STEPS,
+            )
+        };
         if y0_t.dims.len() != 1 || grid_times_t.dims.len() != 1 {
             return Err(Outcome::Fault {
                 site,
@@ -2520,9 +2540,27 @@ impl<'a> EvalContext<'a> {
         };
 
         let result = if stiff {
-            crate::ode::solve_trbdf2_general(&y0, t0, &ts, site, &mut eval_rhs)
+            crate::ode::solve_sdirk4_general_with_tol(
+                &y0,
+                t0,
+                &ts,
+                rtol,
+                atol,
+                max_steps,
+                site,
+                &mut eval_rhs,
+            )
         } else {
-            crate::ode::solve_dopri5(&y0, t0, &ts, site, &mut eval_rhs)
+            crate::ode::solve_dopri5_with_tol(
+                &y0,
+                t0,
+                &ts,
+                rtol,
+                atol,
+                max_steps,
+                site,
+                &mut eval_rhs,
+            )
         };
 
         if let Some(prev) = prev_time {
@@ -2542,6 +2580,159 @@ impl<'a> EvalContext<'a> {
             vec![ts.len(), y0.len()],
             &out_data,
         ))
+    }
+
+    fn eval_solver_tols(
+        &mut self,
+        kernel: &str,
+        tol_args: &[ExprId],
+        site: SourceSpan,
+    ) -> Result<(f64, f64, usize), Outcome> {
+        let tol1 = self.eval_expr(tol_args[0])?.to_scalar(site)?.as_f64(site)?;
+        let tol2 = self.eval_expr(tol_args[1])?.to_scalar(site)?.as_f64(site)?;
+        let max_steps_f = self.eval_expr(tol_args[2])?.to_scalar(site)?.as_f64(site)?;
+        if !tol1.is_finite() || tol1 <= 0.0 {
+            return Err(Outcome::Fault {
+                site,
+                kind: FaultKind::DomainError,
+                message: format!(
+                    "solver kernel `{kernel}` first tolerance must be finite and > 0, got {tol1}"
+                ),
+            });
+        }
+        if !tol2.is_finite() || tol2 <= 0.0 {
+            return Err(Outcome::Fault {
+                site,
+                kind: FaultKind::DomainError,
+                message: format!(
+                    "solver kernel `{kernel}` second tolerance must be finite and > 0, got {tol2}"
+                ),
+            });
+        }
+        let max_safe = f64::from(u32::MAX);
+        if !max_steps_f.is_finite()
+            || max_steps_f < 1.0
+            || max_steps_f.fract() != 0.0
+            || max_steps_f > max_safe
+        {
+            return Err(Outcome::Fault {
+                site,
+                kind: FaultKind::DomainError,
+                message: format!(
+                    "solver kernel `{kernel}` max_steps must be a positive integer >= 1, got {max_steps_f}"
+                ),
+            });
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        Ok((tol1, tol2, max_steps_f as usize))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn eval_user_algebra(
+        &mut self,
+        kernel: &str,
+        alg_id: u32,
+        args: &[ExprId],
+        site: SourceSpan,
+    ) -> Result<Tensor, Outcome> {
+        if args.len() != 1 && args.len() != 4 {
+            return Err(Outcome::Fault {
+                site,
+                kind: FaultKind::DimensionMismatch,
+                message: format!(
+                    "algebra solver kernel `{kernel}` expects 1 or 4 arguments (y_guess[, rel_tol, f_tol, max_steps]), got {}",
+                    args.len()
+                ),
+            });
+        }
+        let y_guess_t = self.eval_expr(args[0])?;
+        let (rel_tol, f_tol, max_steps) = if args.len() == 4 {
+            self.eval_solver_tols(kernel, &args[1..4], site)?
+        } else {
+            (
+                ALGEBRA_SOLVER_DEFAULT_REL_TOL,
+                ALGEBRA_SOLVER_DEFAULT_F_TOL,
+                ALGEBRA_SOLVER_DEFAULT_MAX_STEPS,
+            )
+        };
+        if y_guess_t.dims.len() != 1 {
+            return Err(Outcome::Fault {
+                site,
+                kind: FaultKind::DimensionMismatch,
+                message: format!("algebra solver kernel `{kernel}` expects 1D y_guess tensor"),
+            });
+        }
+        let state_dim = y_guess_t.dims[0];
+        let y_guess = y_guess_t.to_f64_vec(site)?;
+        crate::ode::validate_finite_slice(&y_guess, "y_guess", kernel, site)?;
+
+        let Some(alg_def) = self.model.user_algebra(alg_id).cloned() else {
+            return Err(Outcome::Fault {
+                site,
+                kind: FaultKind::MissingBinding,
+                message: format!("missing UserAlgebraDef id {alg_id} for `{kernel}`"),
+            });
+        };
+
+        let prev_state = self.vars.get(&alg_def.state_var).cloned();
+        let state_shape = vec![y_guess.len()];
+        let state_var = alg_def.state_var;
+        let res_expr = alg_def.residual;
+        let res_dim = alg_def.state_dim;
+
+        let mut eval_res = |y: &[f64], f_out: &mut [f64]| -> Result<(), Outcome> {
+            self.vars.insert(
+                state_var,
+                Tensor::from_f64(vec![res_dim], state_shape.clone(), y),
+            );
+            let out = self.eval_expr(res_expr)?;
+            if out.shape != state_shape {
+                return Err(Outcome::Fault {
+                    site,
+                    kind: FaultKind::DimensionMismatch,
+                    message: format!(
+                        "algebra solver residual `{kernel}` expected shape {state_shape:?}, got {:?}",
+                        out.shape
+                    ),
+                });
+            }
+            for (dst, &src) in f_out.iter_mut().zip(&out.data) {
+                let v = src.as_f64(site)?;
+                if !v.is_finite() {
+                    return Err(Outcome::Fault {
+                        site,
+                        kind: if v.is_nan() {
+                            FaultKind::NaN
+                        } else {
+                            FaultKind::Infinity
+                        },
+                        message: format!(
+                            "non-finite entry from algebra solver residual `{kernel}`"
+                        ),
+                    });
+                }
+                *dst = v;
+            }
+            Ok(())
+        };
+
+        let result = crate::ode::solve_algebra_newton_ref(
+            &y_guess,
+            rel_tol,
+            f_tol,
+            max_steps,
+            site,
+            &mut eval_res,
+        );
+
+        if let Some(prev) = prev_state {
+            self.vars.insert(state_var, prev);
+        } else {
+            self.vars.remove(&state_var);
+        }
+
+        let out_data = result?;
+        Ok(Tensor::from_f64(vec![state_dim], state_shape, &out_data))
     }
 
     fn infer_sliced_dims_shape(

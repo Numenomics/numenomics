@@ -1038,11 +1038,17 @@ impl<'a> Formatter<'a> {
                 y0,
                 t0,
                 ts,
+                tols,
                 time_var,
                 state_var,
                 rhs,
             } => {
-                let kw = if *stiff { "ode_bdf" } else { "ode_rk45" };
+                let kw = match (*stiff, tols.is_some()) {
+                    (true, true) => "ode_bdf_tol",
+                    (true, false) => "ode_bdf",
+                    (false, true) => "ode_rk45_tol",
+                    (false, false) => "ode_rk45",
+                };
                 let delim = self
                     .comments
                     .as_ref()
@@ -1052,7 +1058,10 @@ impl<'a> Formatter<'a> {
                     + state_var.chars().count()
                     + leading_unbreakable_width(rhs, 2 + trailing_width);
                 self.out.push_str(kw);
-                let args: [&Expr; 3] = [y0.as_ref(), t0.as_ref(), ts.as_ref()];
+                let mut args: Vec<&Expr> = vec![y0.as_ref(), t0.as_ref(), ts.as_ref()];
+                if let Some(tol_arr) = tols {
+                    args.extend(tol_arr.iter().map(Box::as_ref));
+                }
                 self.format_delimited_list(
                     '(',
                     ')',
@@ -1068,6 +1077,41 @@ impl<'a> Formatter<'a> {
                 );
                 let _ = write!(self.out, " with |{time_var}, {state_var}| {{ ");
                 self.format_expr(rhs, indent, 2 + trailing_width);
+                self.out.push_str(" }");
+            }
+            ExprKind::UserAlgebra {
+                y_guess,
+                tols,
+                state_var,
+                residual,
+            } => {
+                let delim = self
+                    .comments
+                    .as_ref()
+                    .and_then(|ce| ce.find_paren_delims(expr.span));
+                let suffix_lead = " with || { ".len()
+                    + state_var.chars().count()
+                    + leading_unbreakable_width(residual, 2 + trailing_width);
+                self.out.push_str("algebra_solver");
+                let mut args: Vec<&Expr> = vec![y_guess.as_ref()];
+                if let Some(tol_arr) = tols {
+                    args.extend(tol_arr.iter().map(Box::as_ref));
+                }
+                self.format_delimited_list(
+                    '(',
+                    ')',
+                    &args,
+                    indent,
+                    suffix_lead,
+                    delim,
+                    |arg| arg.span,
+                    |buf, arg| format_expr_flat(buf, arg),
+                    |this, arg, arg_indent, arg_trailing| {
+                        this.format_expr(arg, arg_indent, arg_trailing);
+                    },
+                );
+                let _ = write!(self.out, " with |{state_var}| {{ ");
+                self.format_expr(residual, indent, 2 + trailing_width);
                 self.out.push_str(" }");
             }
             ExprKind::Paren(inner) => {
@@ -1226,6 +1270,7 @@ fn format_type_expr_flat(out: &mut String, ty: &TypeExpr) {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn format_expr_flat(out: &mut String, expr: &Expr) {
     match &expr.kind {
         ExprKind::Float(v) => format_float(out, *v),
@@ -1298,19 +1343,49 @@ fn format_expr_flat(out: &mut String, expr: &Expr) {
             y0,
             t0,
             ts,
+            tols,
             time_var,
             state_var,
             rhs,
         } => {
-            let kw = if *stiff { "ode_bdf" } else { "ode_rk45" };
+            let kw = match (*stiff, tols.is_some()) {
+                (true, true) => "ode_bdf_tol",
+                (true, false) => "ode_bdf",
+                (false, true) => "ode_rk45_tol",
+                (false, false) => "ode_rk45",
+            };
             let _ = write!(out, "{kw}(");
             format_expr_flat(out, y0);
             out.push_str(", ");
             format_expr_flat(out, t0);
             out.push_str(", ");
             format_expr_flat(out, ts);
+            if let Some(tol_arr) = tols {
+                for te in tol_arr {
+                    out.push_str(", ");
+                    format_expr_flat(out, te);
+                }
+            }
             let _ = write!(out, ") with |{time_var}, {state_var}| {{ ");
             format_expr_flat(out, rhs);
+            out.push_str(" }");
+        }
+        ExprKind::UserAlgebra {
+            y_guess,
+            tols,
+            state_var,
+            residual,
+        } => {
+            out.push_str("algebra_solver(");
+            format_expr_flat(out, y_guess);
+            if let Some(tol_arr) = tols {
+                for te in tol_arr {
+                    out.push_str(", ");
+                    format_expr_flat(out, te);
+                }
+            }
+            let _ = write!(out, ") with |{state_var}| {{ ");
+            format_expr_flat(out, residual);
             out.push_str(" }");
         }
         ExprKind::Paren(inner) => {
@@ -1361,13 +1436,13 @@ fn leading_unbreakable_width(expr: &Expr, trailing_width: usize) -> usize {
                 prefix + 1 // '('
             }
         }
-        ExprKind::UserOde { stiff, .. } => {
-            if *stiff {
-                "ode_bdf(".len()
-            } else {
-                "ode_rk45(".len()
-            }
-        }
+        ExprKind::UserOde { stiff, tols, .. } => match (*stiff, tols.is_some()) {
+            (true, true) => "ode_bdf_tol(".len(),
+            (true, false) => "ode_bdf(".len(),
+            (false, true) => "ode_rk45_tol(".len(),
+            (false, false) => "ode_rk45(".len(),
+        },
+        ExprKind::UserAlgebra { .. } => "algebra_solver(".len(),
         ExprKind::Index { base, indices } => {
             let tail = 1 + leading_unbreakable_indices_width(indices, trailing_width);
             leading_unbreakable_width(base, tail)
@@ -1413,7 +1488,7 @@ fn expr_contains_wrappable_call(expr: &Expr) -> bool {
             expr_contains_wrappable_call(lhs) || expr_contains_wrappable_call(rhs)
         }
         ExprKind::Call { args, .. } => !args.is_empty(),
-        ExprKind::UserOde { .. } => true,
+        ExprKind::UserOde { .. } | ExprKind::UserAlgebra { .. } => true,
         ExprKind::Index { base, indices } => {
             expr_contains_wrappable_call(base) || indices.iter().any(expr_contains_wrappable_call)
         }
@@ -1528,12 +1603,36 @@ mod tests {
                 strip_expr(body);
             }
             ExprKind::UserOde {
-                y0, t0, ts, rhs, ..
+                y0,
+                t0,
+                ts,
+                tols,
+                rhs,
+                ..
             } => {
                 strip_expr(y0);
                 strip_expr(t0);
                 strip_expr(ts);
+                if let Some(tol_arr) = tols {
+                    for te in tol_arr {
+                        strip_expr(te);
+                    }
+                }
                 strip_expr(rhs);
+            }
+            ExprKind::UserAlgebra {
+                y_guess,
+                tols,
+                residual,
+                ..
+            } => {
+                strip_expr(y_guess);
+                if let Some(tol_arr) = tols {
+                    for te in tol_arr {
+                        strip_expr(te);
+                    }
+                }
+                strip_expr(residual);
             }
         }
     }

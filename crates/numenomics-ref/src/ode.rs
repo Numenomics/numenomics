@@ -22,9 +22,10 @@
 
 use crate::tensor::Tensor;
 use numenomics_model::{
-    FaultKind, ODE_BDF_TWO_POOL, ODE_RK45_DEFAULT_ATOL, ODE_RK45_DEFAULT_MAX_STEPS,
-    ODE_RK45_DEFAULT_RTOL, ODE_RK45_LOTKA_VOLTERRA, ODE_RK45_ONE_COMP_MM, ODE_RK45_SIR, Outcome,
-    SourceSpan, is_rk45_ode_kernel,
+    FaultKind, ODE_BDF_DEFAULT_ATOL, ODE_BDF_DEFAULT_MAX_STEPS, ODE_BDF_DEFAULT_RTOL,
+    ODE_BDF_TWO_POOL, ODE_RK45_DEFAULT_ATOL, ODE_RK45_DEFAULT_MAX_STEPS, ODE_RK45_DEFAULT_RTOL,
+    ODE_RK45_LOTKA_VOLTERRA, ODE_RK45_ONE_COMP_MM, ODE_RK45_SIR, Outcome, SourceSpan,
+    ode_kernel_accepts_tol,
 };
 
 const RK45_RTOL: f64 = ODE_RK45_DEFAULT_RTOL;
@@ -33,9 +34,9 @@ const RK45_MAX_STEPS: usize = ODE_RK45_DEFAULT_MAX_STEPS;
 const RK45_FIRST_STEP: f64 = 0.1;
 const RK45_MAX_REJECTIONS: usize = 500;
 
-const TRBDF2_RTOL: f64 = 1e-10;
-const TRBDF2_ATOL: f64 = 1e-12;
-const TRBDF2_MAX_STEPS: usize = 200_000;
+const TRBDF2_RTOL: f64 = ODE_BDF_DEFAULT_RTOL;
+const TRBDF2_ATOL: f64 = ODE_BDF_DEFAULT_ATOL;
+const TRBDF2_MAX_STEPS: usize = ODE_BDF_DEFAULT_MAX_STEPS;
 
 /// Evaluates one of the registered ODE solver kernels on tensor arguments `(y0, t0, ts, theta)`
 /// (or `(y0, t0, ts, theta, rtol, atol, max_steps)` for explicit RK45 kernels
@@ -63,7 +64,7 @@ pub fn eval_ode_kernel_with_active(
     active: [bool; 2],
     site: SourceSpan,
 ) -> Result<Tensor, Outcome> {
-    let accepts_tol = is_rk45_ode_kernel(kernel);
+    let accepts_tol = ode_kernel_accepts_tol(kernel);
     if args.len() != 4 && !(accepts_tol && args.len() == 7) {
         return Err(Outcome::Fault {
             site,
@@ -121,6 +122,8 @@ pub fn eval_ode_kernel_with_active(
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let max_steps = max_steps_f as usize;
         (rtol, atol, max_steps)
+    } else if kernel == ODE_BDF_TWO_POOL {
+        (TRBDF2_RTOL, TRBDF2_ATOL, TRBDF2_MAX_STEPS)
     } else {
         (RK45_RTOL, RK45_ATOL, RK45_MAX_STEPS)
     };
@@ -288,7 +291,16 @@ pub fn eval_ode_kernel_with_active(
             let alpha21 = theta[2];
             let alpha12 = if theta.len() == 4 { theta[3] } else { 0.0 };
             let mat = [-k1, alpha12 * k2, alpha21 * k1, -k2];
-            solve_trbdf2_linear2([y0[0], y0[1]], t0, &ts, mat, site)?
+            solve_trbdf2_linear2_with_tol(
+                [y0[0], y0[1]],
+                t0,
+                &ts,
+                mat,
+                rtol,
+                atol,
+                max_steps,
+                site,
+            )?
         }
         other => {
             return Err(Outcome::Fault {
@@ -396,6 +408,7 @@ pub(crate) fn validate_time_grid(t0: f64, ts: &[f64], site: SourceSpan) -> Resul
 
 /// Scale-aware adaptive Dormand-Prince RK4(5) (DOPRI5) integrator with FSAL property
 /// using default `(RK45_RTOL, RK45_ATOL, RK45_MAX_STEPS)`.
+#[allow(dead_code)]
 pub(crate) fn solve_dopri5<F>(
     y0: &[f64],
     t0: f64,
@@ -858,11 +871,15 @@ where
 /// Uses exact analytical 2×2 linear solves and step-doubling error estimation,
 /// retaining strict L-stability (accepting the 2-half-step TR-BDF2 value directly)
 /// for extreme eigenvalue stiffness ratios (`1e4+`).
-fn solve_trbdf2_linear2(
+#[allow(clippy::too_many_arguments)]
+fn solve_trbdf2_linear2_with_tol(
     y0: [f64; 2],
     t0: f64,
     ts: &[f64],
     mat: [f64; 4],
+    rtol: f64,
+    atol: f64,
+    max_steps: usize,
     site: SourceSpan,
 ) -> Result<Vec<f64>, Outcome> {
     let mut out = Vec::with_capacity(ts.len() * 2);
@@ -872,20 +889,21 @@ fn solve_trbdf2_linear2(
 
     let mut t = t0;
     let mut y = y0;
-    let mut step_size = (ts[ts.len() - 1] - t0).max(1e-12) * 1e-3;
-    let mut steps = 0usize;
+    let f0 = [mat[0] * y[0] + mat[1] * y[1], mat[2] * y[0] + mat[3] * y[1]];
+    let mut step_size = initial_step_size(&y, &f0, ts[ts.len() - 1] - t0, rtol, atol);
 
     for &t_target in ts {
         if (t_target - t).abs() <= 0.0 {
             out.extend_from_slice(&y);
             continue;
         }
+        let mut steps = 0usize;
         while t < t_target {
-            if steps >= TRBDF2_MAX_STEPS {
+            if steps >= max_steps {
                 return Err(Outcome::Fault {
                     site,
                     kind: FaultKind::BudgetExceeded,
-                    message: format!("TR-BDF2 ODE solver exceeded max steps ({TRBDF2_MAX_STEPS})"),
+                    message: format!("TR-BDF2 ODE solver exceeded max steps ({max_steps})"),
                 });
             }
             let remaining = t_target - t;
@@ -919,7 +937,7 @@ fn solve_trbdf2_linear2(
             let mut sum_sq = 0.0_f64;
             for i in 0..2 {
                 let err_i = (y_half2[i] - y_full[i]).abs() / 3.0;
-                let scale = TRBDF2_ATOL + TRBDF2_RTOL * y[i].abs().max(y_half2[i].abs());
+                let scale = atol + rtol * y[i].abs().max(y_half2[i].abs());
                 let ratio = err_i / scale;
                 sum_sq += ratio * ratio;
             }
@@ -1001,12 +1019,484 @@ fn trbdf2_step_linear2(y: [f64; 2], mat: [f64; 4], h: f64) -> Option<[f64; 2]> {
     }
 }
 
+/// Independent pure-Rust adaptive 5-stage 4th-order L-stable stiffly accurate SDIRK4(3)
+/// integrator (Hairer & Wanner II, Section IV.6, Table 6.5, `gamma = 1/4`) for general
+/// stiff `N`-dimensional ODEs `dy/dt = f(t, y)`.
+///
+/// Deliberately uses a completely independent numerical family (one-step SDIRK with
+/// central-FD Jacobian) from `numenomics-ir`'s multistep BDF1–BDF5 for differential
+/// verification in `audit_plan`.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) fn solve_sdirk4_general_with_tol<F>(
+    y0: &[f64],
+    t0: f64,
+    ts: &[f64],
+    rtol: f64,
+    atol: f64,
+    max_steps: usize,
+    site: SourceSpan,
+    mut rhs: F,
+) -> Result<Vec<f64>, Outcome>
+where
+    F: FnMut(f64, &[f64], &mut [f64]) -> Result<(), Outcome>,
+{
+    const GAMMA: f64 = 0.25;
+    const C: [f64; 5] = [0.25, 0.75, 11.0 / 20.0, 0.5, 1.0];
+    // Off-diagonal lower-triangular Butcher coefficients A[s][j] (j < s).
+    const A: [[f64; 5]; 5] = [
+        [0.0, 0.0, 0.0, 0.0, 0.0],
+        [0.5, 0.0, 0.0, 0.0, 0.0],
+        [17.0 / 50.0, -1.0 / 25.0, 0.0, 0.0, 0.0],
+        [371.0 / 1360.0, -137.0 / 2720.0, 15.0 / 544.0, 0.0, 0.0],
+        [25.0 / 24.0, -49.0 / 48.0, 125.0 / 16.0, -85.0 / 12.0, 0.0],
+    ];
+    // Error weights e_s = b_s - b_hat_s (b = [25/24, -49/48, 125/16, -85/12, 1/4],
+    // b_hat = [59/48, -17/96, 225/32, -85/12, 0]).
+    const E: [f64; 5] = [
+        25.0 / 24.0 - 59.0 / 48.0,
+        -49.0 / 48.0 - (-17.0 / 96.0),
+        125.0 / 16.0 - 225.0 / 32.0,
+        0.0,
+        0.25,
+    ];
+
+    let n = y0.len();
+    let mut out = Vec::with_capacity(ts.len() * n);
+    if ts.is_empty() {
+        return Ok(out);
+    }
+
+    let mut t = t0;
+    let mut y = y0.to_vec();
+    let mut f0 = vec![0.0_f64; n];
+    rhs(t, &y, &mut f0)?;
+
+    let mut step_size = initial_step_size(&y, &f0, ts[ts.len() - 1] - t0, rtol, atol);
+
+    let mut ks = [
+        vec![0.0_f64; n],
+        vec![0.0_f64; n],
+        vec![0.0_f64; n],
+        vec![0.0_f64; n],
+        vec![0.0_f64; n],
+    ];
+    let mut base = vec![0.0_f64; n];
+    let mut y_stage = vec![0.0_f64; n];
+
+    for &t_target in ts {
+        if (t_target - t).abs() <= 0.0 {
+            out.extend_from_slice(&y);
+            continue;
+        }
+        let mut steps = 0usize;
+        while t < t_target {
+            if steps >= max_steps {
+                return Err(Outcome::Fault {
+                    site,
+                    kind: FaultKind::BudgetExceeded,
+                    message: format!("SDIRK4 ODE solver exceeded max steps ({max_steps})"),
+                });
+            }
+            let remaining = t_target - t;
+            let step = step_size.min(remaining);
+            if step <= 0.0 {
+                return Err(Outcome::Fault {
+                    site,
+                    kind: FaultKind::DomainError,
+                    message: "SDIRK4 step size underflowed to zero".into(),
+                });
+            }
+            steps += 1;
+
+            let dh = GAMMA * step;
+            let mut mat = build_implicit_matrix(t, &y, dh, &mut rhs)?;
+            let mut stage_ok = true;
+            let mut y_guess = y.clone();
+
+            for s in 0..5 {
+                base.copy_from_slice(&y);
+                for j in 0..s {
+                    let a_sj = A[s][j] * step;
+                    if a_sj != 0.0 {
+                        for i in 0..n {
+                            base[i] += a_sj * ks[j][i];
+                        }
+                    }
+                }
+                let t_stage = t + C[s] * step;
+                let Some(sol) = newton_solve_stage_with_tol(
+                    t_stage, &y_guess, &base, dh, rtol, atol, &mut mat, &mut rhs,
+                )?
+                else {
+                    stage_ok = false;
+                    break;
+                };
+                y_stage.copy_from_slice(&sol);
+                for i in 0..n {
+                    ks[s][i] = (y_stage[i] - base[i]) / dh;
+                }
+                y_guess.copy_from_slice(&y_stage);
+            }
+
+            if !stage_ok || !y_stage.iter().all(|v| v.is_finite()) {
+                step_size = 0.5 * step;
+                if (t + step_size - t).abs() <= 0.0 {
+                    return Err(Outcome::Fault {
+                        site,
+                        kind: FaultKind::BudgetExceeded,
+                        message: "SDIRK4 implicit solver failed down to machine precision".into(),
+                    });
+                }
+                continue;
+            }
+
+            let mut sum_sq = 0.0_f64;
+            for i in 0..n {
+                let err_i = step
+                    * (E[0] * ks[0][i]
+                        + E[1] * ks[1][i]
+                        + E[2] * ks[2][i]
+                        + E[3] * ks[3][i]
+                        + E[4] * ks[4][i]);
+                let scale = atol + rtol * y[i].abs().max(y_stage[i].abs());
+                let ratio = err_i / scale;
+                sum_sq += ratio * ratio;
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let err_norm = (sum_sq / (n as f64)).sqrt();
+            let hit_target = (remaining - step).abs() <= f64::EPSILON * t_target.abs().max(1.0);
+
+            if err_norm <= 1.0 && err_norm.is_finite() {
+                t = if hit_target { t_target } else { t + step };
+                y.copy_from_slice(&y_stage);
+                let factor = if err_norm <= 0.0 {
+                    5.0
+                } else {
+                    (0.9 * err_norm.powf(-0.25)).clamp(0.2, 5.0)
+                };
+                if !hit_target {
+                    step_size = step * factor;
+                } else if factor > 1.0 {
+                    step_size = step_size.max(step * factor.min(2.0));
+                }
+            } else {
+                let factor = if err_norm.is_finite() && err_norm > 0.0 {
+                    (0.9 * err_norm.powf(-0.25)).clamp(0.1, 0.5)
+                } else {
+                    0.25
+                };
+                step_size = step * factor;
+                if (t + step_size - t).abs() <= 0.0 {
+                    return Err(Outcome::Fault {
+                        site,
+                        kind: FaultKind::BudgetExceeded,
+                        message: "SDIRK4 step size collapsed below machine precision".into(),
+                    });
+                }
+            }
+        }
+        out.extend_from_slice(&y);
+    }
+
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn newton_solve_stage_with_tol<F>(
+    t_stage: f64,
+    y_init: &[f64],
+    base_rhs: &[f64],
+    dh: f64,
+    rtol: f64,
+    atol: f64,
+    mat: &mut Vec<f64>,
+    rhs: &mut F,
+) -> Result<Option<Vec<f64>>, Outcome>
+where
+    F: FnMut(f64, &[f64], &mut [f64]) -> Result<(), Outcome>,
+{
+    let n = y_init.len();
+    let mut y_cur = y_init.to_vec();
+    let mut f_cur = vec![0.0_f64; n];
+    let mut res = vec![0.0_f64; n];
+    let newton_tol = (10.0 * f64::EPSILON / rtol).max(0.01_f64.min(rtol.sqrt()));
+
+    for iter in 0..12usize {
+        if iter == 4 || iter == 8 {
+            *mat = build_implicit_matrix(t_stage, &y_cur, dh, rhs)?;
+        }
+        if rhs(t_stage, &y_cur, &mut f_cur).is_err() {
+            return Ok(None);
+        }
+        for i in 0..n {
+            res[i] = base_rhs[i] + dh * f_cur[i] - y_cur[i];
+        }
+        let Some(delta) = solve_linear_system(n, mat, &res) else {
+            return Ok(None);
+        };
+        let mut sum_sq = 0.0_f64;
+        for i in 0..n {
+            let next_val = y_cur[i] + delta[i];
+            if !next_val.is_finite() {
+                return Ok(None);
+            }
+            let scale = atol + rtol * y_cur[i].abs().max(next_val.abs());
+            let r = delta[i] / scale;
+            sum_sq += r * r;
+            y_cur[i] = next_val;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let norm = (sum_sq / (n as f64)).sqrt();
+        if norm.is_finite() && norm <= newton_tol {
+            return Ok(Some(y_cur));
+        }
+    }
+    Ok(None)
+}
+
+/// Independent pure-Rust damped Newton-Raphson algebraic root-finder with central-FD Jacobian,
+/// partial-pivoting Gaussian elimination, Armijo backtracking line search on `0.5 * ||F(y)||_2^2`,
+/// strict `(rel_tol, f_tol, max_steps)` convergence verification, and nonsingular Jacobian check.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn solve_algebra_newton_ref<F>(
+    y_guess: &[f64],
+    rel_tol: f64,
+    f_tol: f64,
+    max_steps: usize,
+    site: SourceSpan,
+    mut residual: F,
+) -> Result<Vec<f64>, Outcome>
+where
+    F: FnMut(&[f64], &mut [f64]) -> Result<(), Outcome>,
+{
+    let n = y_guess.len();
+    if n == 0 {
+        return Err(Outcome::Fault {
+            site,
+            kind: FaultKind::DimensionMismatch,
+            message: "`algebra_solver` initial guess must be non-empty".into(),
+        });
+    }
+    let mut y = y_guess.to_vec();
+    let mut f = vec![0.0_f64; n];
+    residual(&y, &mut f)?;
+    if !f.iter().all(|v| v.is_finite()) {
+        return Err(Outcome::Fault {
+            site,
+            kind: FaultKind::NaN,
+            message: "`algebra_solver` non-finite initial residual".into(),
+        });
+    }
+
+    let norms = |v: &[f64]| -> (f64, f64) {
+        let mut inf = 0.0_f64;
+        let mut s2 = 0.0_f64;
+        for &x in v {
+            inf = inf.max(x.abs());
+            s2 += x * x;
+        }
+        (inf, 0.5 * s2)
+    };
+    let rel_step_norm = |step: &[f64], cur: &[f64]| -> f64 {
+        step.iter()
+            .zip(cur)
+            .fold(0.0_f64, |m, (&s, &c)| m.max(s.abs() / (1.0 + c.abs())))
+    };
+
+    let build_fd_jac = |yv: &[f64], res_fn: &mut F| -> Result<Vec<f64>, Outcome> {
+        let mut jac = vec![0.0_f64; n * n];
+        let mut yp = yv.to_vec();
+        let mut fp = vec![0.0_f64; n];
+        let mut fm = vec![0.0_f64; n];
+        for col in 0..n {
+            let orig = yv[col];
+            let eps = 1e-7 * (1.0 + orig.abs());
+            yp[col] = orig + eps;
+            res_fn(&yp, &mut fp)?;
+            yp[col] = orig - eps;
+            res_fn(&yp, &mut fm)?;
+            yp[col] = orig;
+            let inv = 0.5 / eps;
+            for row in 0..n {
+                jac[row * n + col] = (fp[row] - fm[row]) * inv;
+            }
+        }
+        Ok(jac)
+    };
+
+    let (mut f_inf, mut phi) = norms(&f);
+    let mut converged = false;
+
+    if f_inf <= f_tol {
+        let jac = build_fd_jac(&y, &mut residual)?;
+        let neg_f: Vec<f64> = f.iter().map(|v| -v).collect();
+        let Some(step) = solve_linear_system_strict(n, &jac, &neg_f) else {
+            return Err(Outcome::Fault {
+                site,
+                kind: FaultKind::DomainError,
+                message: "`algebra_solver` singular Jacobian at initial root".into(),
+            });
+        };
+        if rel_step_norm(&step, &y) <= rel_tol {
+            converged = true;
+        }
+    }
+
+    let mut y_cand = vec![0.0_f64; n];
+    let mut f_cand = vec![0.0_f64; n];
+    let mut iter = 0usize;
+    while !converged && iter < max_steps {
+        iter += 1;
+        let jac = build_fd_jac(&y, &mut residual)?;
+        let neg_f: Vec<f64> = f.iter().map(|v| -v).collect();
+        let Some(step) = solve_linear_system_strict(n, &jac, &neg_f) else {
+            return Err(Outcome::Fault {
+                site,
+                kind: FaultKind::DomainError,
+                message: "`algebra_solver` encountered singular Jacobian".into(),
+            });
+        };
+
+        let mut alpha = 1.0_f64;
+        let mut accepted = false;
+        let mut cand_inf = 0.0_f64;
+        let mut cand_phi = 0.0_f64;
+        for _ls in 0..=25usize {
+            let mut ok = true;
+            for i in 0..n {
+                let v = y[i] + alpha * step[i];
+                if !v.is_finite() {
+                    ok = false;
+                    break;
+                }
+                y_cand[i] = v;
+            }
+            if ok && residual(&y_cand, &mut f_cand).is_ok() && f_cand.iter().all(|v| v.is_finite())
+            {
+                let (ci, cp) = norms(&f_cand);
+                if ci.is_finite()
+                    && cp.is_finite()
+                    && (cp <= (1.0 - 2.0 * 1e-4 * alpha) * phi
+                        || ci <= f_tol
+                        || cp <= 1e-30 * phi.max(1.0))
+                {
+                    cand_inf = ci;
+                    cand_phi = cp;
+                    accepted = true;
+                    break;
+                }
+            }
+            alpha *= 0.5;
+        }
+        if !accepted {
+            return Err(Outcome::Fault {
+                site,
+                kind: FaultKind::DomainError,
+                message: "`algebra_solver` line search failed to decrease residual".into(),
+            });
+        }
+        let scaled_step: Vec<f64> = step.iter().map(|s| alpha * s).collect();
+        let sr = rel_step_norm(&scaled_step, &y_cand);
+        y.copy_from_slice(&y_cand);
+        f.copy_from_slice(&f_cand);
+        f_inf = cand_inf;
+        phi = cand_phi;
+        if f_inf <= f_tol && sr <= rel_tol {
+            converged = true;
+        }
+    }
+
+    if !converged || f_inf > f_tol || !y.iter().all(|v| v.is_finite()) {
+        return Err(Outcome::Fault {
+            site,
+            kind: FaultKind::BudgetExceeded,
+            message: format!("`algebra_solver` failed to converge within max_steps ({max_steps})"),
+        });
+    }
+
+    // Certify non-singular Jacobian at the converged root (IFT validity).
+    let jac = build_fd_jac(&y, &mut residual)?;
+    let ones = vec![1.0_f64; n];
+    if solve_linear_system_strict(n, &jac, &ones).is_none() {
+        return Err(Outcome::Fault {
+            site,
+            kind: FaultKind::DomainError,
+            message: "`algebra_solver` singular Jacobian at converged root".into(),
+        });
+    }
+    Ok(y)
+}
+
+/// Solves `A x = b` via Gaussian elimination with partial pivoting and relative pivot
+/// singularity check (`1e-13 * max_abs(A)`).
+fn solve_linear_system_strict(n: usize, mat: &[f64], rhs: &[f64]) -> Option<Vec<f64>> {
+    let mut max_abs = 0.0_f64;
+    for &v in mat {
+        if !v.is_finite() {
+            return None;
+        }
+        max_abs = max_abs.max(v.abs());
+    }
+    if !max_abs.is_finite() || max_abs <= 0.0 {
+        return None;
+    }
+    let thresh = (1e-13 * max_abs).max(1e-30);
+    let mut work = mat.to_vec();
+    let mut sol_rhs = rhs.to_vec();
+    for pivot_col in 0..n {
+        let mut pivot_row = pivot_col;
+        let mut pivot_abs = work[pivot_col * n + pivot_col].abs();
+        for row in (pivot_col + 1)..n {
+            let cand = work[row * n + pivot_col].abs();
+            if cand > pivot_abs {
+                pivot_abs = cand;
+                pivot_row = row;
+            }
+        }
+        if !pivot_abs.is_finite() || pivot_abs <= thresh {
+            return None;
+        }
+        if pivot_row != pivot_col {
+            for col in pivot_col..n {
+                work.swap(pivot_col * n + col, pivot_row * n + col);
+            }
+            sol_rhs.swap(pivot_col, pivot_row);
+        }
+        let diag = work[pivot_col * n + pivot_col];
+        for row in (pivot_col + 1)..n {
+            let factor = work[row * n + pivot_col] / diag;
+            work[row * n + pivot_col] = 0.0;
+            for col in (pivot_col + 1)..n {
+                work[row * n + col] -= factor * work[pivot_col * n + col];
+            }
+            sol_rhs[row] -= factor * sol_rhs[pivot_col];
+        }
+    }
+    let mut result = vec![0.0_f64; n];
+    for row in (0..n).rev() {
+        let mut sum = sol_rhs[row];
+        for col in (row + 1)..n {
+            sum -= work[row * n + col] * result[col];
+        }
+        let diag = work[row * n + row];
+        if !diag.is_finite() || diag.abs() <= thresh {
+            return None;
+        }
+        let val = sum / diag;
+        if !val.is_finite() {
+            return None;
+        }
+        result[row] = val;
+    }
+    Some(result)
+}
+
 /// Adaptive L-stable implicit TR-BDF2 integrator for general `N`-dimensional
 /// (potentially stiff or nonlinear) ODEs `dy/dt = f(t, y)`.
 ///
 /// Uses central finite-difference Jacobians, modified Newton iteration, and
 /// pure-Rust Gaussian elimination with partial pivoting (zero shared kernels).
-#[allow(clippy::too_many_lines)]
+#[allow(dead_code, clippy::too_many_lines)]
 pub(crate) fn solve_trbdf2_general<F>(
     y0: &[f64],
     t0: f64,

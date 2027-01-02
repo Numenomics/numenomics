@@ -507,6 +507,173 @@ pub fn matrix_inverse_row_major(n: usize, a: &[f64]) -> Result<Vec<f64>, &'stati
     Ok(inv)
 }
 
+/// In-place row-major dense LU factorization with partial pivoting (`P A = L U`).
+///
+/// Stores unit-lower multipliers `L[i, j]` (`i > j`) and upper triangle `U[i, j]` (`j >= i`)
+/// in `a` (`n * n`, row-major), and pivot row swaps in `piv` (`n`).
+///
+/// Returns `false` (fail closed) if `n == 0`, dimensions mismatch, any entry is non-finite,
+/// or any pivot satisfies `|U[k, k]| <= singular_rel_tol * max_abs(A)` or `<= 1e-300`.
+#[must_use]
+pub fn lu_factor_in_place(
+    n: usize,
+    a: &mut [f64],
+    piv: &mut [usize],
+    singular_rel_tol: f64,
+) -> bool {
+    let Some(expected) = n.checked_mul(n) else {
+        return false;
+    };
+    if n == 0 || a.len() < expected || piv.len() < n {
+        return false;
+    }
+    let mut max_abs = 0.0_f64;
+    for &v in &a[..expected] {
+        if !v.is_finite() {
+            return false;
+        }
+        max_abs = max_abs.max(v.abs());
+    }
+    if !max_abs.is_finite() || max_abs <= 0.0 {
+        return false;
+    }
+    let thresh = (singular_rel_tol * max_abs).max(1e-300);
+
+    for k in 0..n {
+        let mut pivot_row = k;
+        let mut pivot_abs = a[k * n + k].abs();
+        for row in (k + 1)..n {
+            let cand = a[row * n + k].abs();
+            if cand > pivot_abs {
+                pivot_abs = cand;
+                pivot_row = row;
+            }
+        }
+        if !pivot_abs.is_finite() || pivot_abs <= thresh {
+            return false;
+        }
+        piv[k] = pivot_row;
+        if pivot_row != k {
+            for col in 0..n {
+                a.swap(k * n + col, pivot_row * n + col);
+            }
+        }
+        let inv_diag = 1.0 / a[k * n + k];
+        if !inv_diag.is_finite() {
+            return false;
+        }
+        for row in (k + 1)..n {
+            let factor = a[row * n + k] * inv_diag;
+            a[row * n + k] = factor;
+            if factor != 0.0 {
+                for col in (k + 1)..n {
+                    a[row * n + col] -= factor * a[k * n + col];
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Solves `A x = b` in place given the LU factorization `(lu, piv)` from [`lu_factor_in_place`].
+///
+/// Overwrites `rhs[..n]` with `x`. Returns `false` if dimensions mismatch or any output entry
+/// is non-finite.
+#[must_use]
+pub fn lu_solve_in_place(n: usize, lu: &[f64], piv: &[usize], rhs: &mut [f64]) -> bool {
+    let Some(expected) = n.checked_mul(n) else {
+        return false;
+    };
+    if n == 0 || lu.len() < expected || piv.len() < n || rhs.len() < n {
+        return false;
+    }
+    // Apply row permutation P b.
+    for (k, &p) in piv.iter().enumerate().take(n) {
+        if p >= n {
+            return false;
+        }
+        if p != k {
+            rhs.swap(k, p);
+        }
+    }
+    // Forward substitution: L y = P b (unit lower triangular).
+    for i in 1..n {
+        let mut sum = rhs[i];
+        let row = &lu[i * n..i * n + i];
+        for (j, &l_ij) in row.iter().enumerate() {
+            sum -= l_ij * rhs[j];
+        }
+        rhs[i] = sum;
+    }
+    // Back substitution: U x = y.
+    for i in (0..n).rev() {
+        let mut sum = rhs[i];
+        let row = &lu[i * n..(i + 1) * n];
+        for j in (i + 1)..n {
+            sum -= row[j] * rhs[j];
+        }
+        let diag = row[i];
+        let val = sum / diag;
+        if !val.is_finite() {
+            return false;
+        }
+        rhs[i] = val;
+    }
+    true
+}
+
+/// Solves `A^T x = b` in place given the LU factorization `(lu, piv)` of `A` from
+/// [`lu_factor_in_place`].
+///
+/// Since `P A = L U`, `A^T = U^T L^T P`, so solving `U^T y = b`, `L^T z = y`, and applying
+/// `x = P^T z` yields `A^T x = b` without re-factoring or transposing `A`.
+///
+/// Overwrites `rhs[..n]` with `x`. Returns `false` if dimensions mismatch or any output entry
+/// is non-finite.
+#[must_use]
+pub fn lu_solve_transpose_in_place(n: usize, lu: &[f64], piv: &[usize], rhs: &mut [f64]) -> bool {
+    let Some(expected) = n.checked_mul(n) else {
+        return false;
+    };
+    if n == 0 || lu.len() < expected || piv.len() < n || rhs.len() < n {
+        return false;
+    }
+    // Forward substitution: U^T y = b.
+    for i in 0..n {
+        let mut sum = rhs[i];
+        for j in 0..i {
+            sum -= lu[j * n + i] * rhs[j];
+        }
+        let val = sum / lu[i * n + i];
+        if !val.is_finite() {
+            return false;
+        }
+        rhs[i] = val;
+    }
+    // Back substitution: L^T z = y (unit upper triangular).
+    for i in (0..n).rev() {
+        let mut sum = rhs[i];
+        for j in (i + 1)..n {
+            sum -= lu[j * n + i] * rhs[j];
+        }
+        if !sum.is_finite() {
+            return false;
+        }
+        rhs[i] = sum;
+    }
+    // Apply inverse permutation x = P^T z (reverse swap order).
+    for k in (0..n).rev() {
+        let p = piv[k];
+        if p >= n {
+            return false;
+        }
+        if p != k {
+            rhs.swap(k, p);
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -704,6 +871,49 @@ mod tests {
     fn transpose_panics_cleanly_on_dim_overflow() {
         let huge = 1_usize << (usize::BITS / 2);
         transpose(huge, huge, &[], &mut []);
+    }
+
+    #[test]
+    fn lu_factor_solve_and_transpose_solve_exact() {
+        for n in [1usize, 2, 3, 5, 8] {
+            let a = noise(n * n, (n * 97 + 13) as u64);
+            let b = noise(n, (n * 53 + 7) as u64);
+            let mut lu = a.clone();
+            let mut piv = vec![0usize; n];
+            assert!(lu_factor_in_place(n, &mut lu, &mut piv, 1e-14));
+
+            // Solve A x = b
+            let mut x = b.clone();
+            assert!(lu_solve_in_place(n, &lu, &piv, &mut x));
+            for i in 0..n {
+                let ax_i: f64 = (0..n).map(|j| a[i * n + j] * x[j]).sum();
+                assert!(
+                    (ax_i - b[i]).abs() < 1e-12,
+                    "n={n} (A x)[{i}]={ax_i} != {}",
+                    b[i]
+                );
+            }
+
+            // Solve A^T y = b
+            let mut y = b.clone();
+            assert!(lu_solve_transpose_in_place(n, &lu, &piv, &mut y));
+            for i in 0..n {
+                let aty_i: f64 = (0..n).map(|j| a[j * n + i] * y[j]).sum();
+                assert!(
+                    (aty_i - b[i]).abs() < 1e-12,
+                    "n={n} (A^T y)[{i}]={aty_i} != {}",
+                    b[i]
+                );
+            }
+        }
+        // Singular and non-finite matrices must fail closed.
+        let mut sing = vec![1.0, 2.0, 2.0, 4.0];
+        let mut piv = vec![0usize; 2];
+        assert!(!lu_factor_in_place(2, &mut sing, &mut piv, 1e-14));
+        let mut zero = vec![0.0; 4];
+        assert!(!lu_factor_in_place(2, &mut zero, &mut piv, 1e-14));
+        let mut nan = vec![1.0, f64::NAN, 0.0, 1.0];
+        assert!(!lu_factor_in_place(2, &mut nan, &mut piv, 1e-14));
     }
 
     #[test]

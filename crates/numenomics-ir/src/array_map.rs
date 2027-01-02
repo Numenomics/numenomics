@@ -14,8 +14,10 @@ use numenomics_core::special;
 use numenomics_core::vmath::Operand;
 use numenomics_core::{simd, vmath};
 
+use crate::algebra_solver::AlgebraSolver;
 use crate::fused_mlp::FusedDenseMlp;
 use crate::ode::Rk45;
+use crate::ode_bdf::Bdf;
 use crate::program::{Program, ProgramScratch};
 use crate::sparse_gaussian::SparseGaussianPlan;
 use crate::sparse_rows::SparseRows;
@@ -325,6 +327,12 @@ pub(crate) enum ArrayMap {
     GaussMarginal(Arc<SparseGaussianPlan>),
     /// States at the output times, by time, of an initial value problem.
     Rk45(Box<Rk45>),
+    /// Stiff initial value problem integrated by adaptive variable-order BDF1–BDF5 with exact
+    /// staggered-corrector forward sensitivities.
+    Bdf(Box<Bdf>),
+    /// Nonlinear algebraic root-finder `F(y*, theta) = 0` with damped Newton-Raphson + Armijo
+    /// line search and exact Implicit Function Theorem reverse-mode VJP.
+    AlgebraSolver(Box<AlgebraSolver>),
     /// Regularized lower incomplete gamma `P(a, x)` (`[a, x] -> [P]`).
     GammaP,
     /// Regularized upper incomplete gamma `Q(a, x)` (`[a, x] -> [Q]`).
@@ -382,6 +390,8 @@ impl ArrayMap {
             | Self::GaussTransport(_)
             | Self::GaussMarginal(_)
             | Self::Rk45(_)
+            | Self::Bdf(_)
+            | Self::AlgebraSolver(_)
             | Self::GammaP
             | Self::GammaQ
             | Self::LogGammaP
@@ -494,6 +504,14 @@ impl ArrayMap {
                 fnv_mix_u64(h, 20);
                 ode.mix_fingerprint(h);
             }
+            Self::Bdf(ode) => {
+                fnv_mix_u64(h, 33);
+                ode.mix_fingerprint(h);
+            }
+            Self::AlgebraSolver(alg) => {
+                fnv_mix_u64(h, 34);
+                alg.mix_fingerprint(h);
+            }
             Self::GammaP => fnv_mix_u64(h, 21),
             Self::GammaQ => fnv_mix_u64(h, 22),
             Self::LogGammaP => fnv_mix_u64(h, 23),
@@ -531,6 +549,8 @@ impl ArrayMap {
             Self::GaussTransport(plan) => plan.a_nnz() + 2 * plan.dim(),
             Self::GaussMarginal(plan) => plan.a_nnz() + plan.dim(),
             Self::Rk45(ode) => ode.n_in(),
+            Self::Bdf(ode) => ode.n_in(),
+            Self::AlgebraSolver(alg) => alg.n_in(),
             Self::IncBeta | Self::LogIncBeta | Self::LogIncBetaComp | Self::HalfStudentTLcdf => 3,
             Self::LogIncBetaRatio | Self::StudentTLccdf => 4,
             Self::Floor | Self::Ceil => 1,
@@ -568,6 +588,8 @@ impl ArrayMap {
             Self::Hmm(chains) => chains.lanes(),
             Self::GaussTransport(plan) => plan.dim() + 1,
             Self::Rk45(ode) => ode.n_out(),
+            Self::Bdf(ode) => ode.n_out(),
+            Self::AlgebraSolver(alg) => alg.n_out(),
         }
     }
 
@@ -600,6 +622,8 @@ impl ArrayMap {
             Self::GaussTransport(plan) => 2 * plan.l_nnz() + plan.dim(),
             Self::GaussMarginal(plan) => 2 * plan.l_nnz() + plan.dim(),
             Self::Rk45(ode) => ode.n_work(),
+            Self::Bdf(ode) => ode.n_work(),
+            Self::AlgebraSolver(alg) => alg.n_work(),
             Self::GammaP | Self::GammaQ | Self::LogGammaP | Self::LogGammaQ => 2,
             Self::IncBeta | Self::LogIncBeta | Self::LogIncBetaComp | Self::HalfStudentTLcdf => 3,
             Self::LogIncBetaRatio | Self::StudentTLccdf => 4,
@@ -896,6 +920,8 @@ impl ArrayMap {
             // numerical target density and support boundary for mixed-mode callers
             // (teleportation/IMH, MAMS, BridgeLogZ, tempered HMC).
             Self::Rk45(ode) => ode.solve(x, out, work),
+            Self::Bdf(ode) => ode.solve(x, out, work),
+            Self::AlgebraSolver(alg) => alg.solve(x, out, work),
             Self::GammaP => {
                 if GRAD {
                     let (v, da, dx) = special::gamma_p_and_grad(x[0], x[1]);
@@ -1203,6 +1229,8 @@ impl ArrayMap {
                 }
             }
             Self::Rk45(ode) => ode.vjp(work, g_out, g_in),
+            Self::Bdf(ode) => ode.vjp(work, g_out, g_in),
+            Self::AlgebraSolver(alg) => alg.vjp(work, g_out, g_in),
             Self::GammaP
             | Self::GammaQ
             | Self::LogGammaP
