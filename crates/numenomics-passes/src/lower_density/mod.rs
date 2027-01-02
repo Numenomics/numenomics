@@ -53,27 +53,27 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// Tolerance for symmetry of covariance matrices and zero upper triangle of Cholesky factors.
-pub(super) const MATRIX_STRUCTURE_TOL: f64 = 1e-8;
+const MATRIX_STRUCTURE_TOL: f64 = 1e-8;
 
 /// Minimum multiply-add work before emitting a fused BLAS/SIMD `ConstMatMul` or `MatMul`.
-pub(super) const MIN_MATMUL_WORK: usize = 64;
+const MIN_MATMUL_WORK: usize = 64;
 
 /// Lowered dynamic comparison `(cmp, lhs_id, rhs_id, lhs_tensor, rhs_tensor)`.
-pub(super) type DirectDynamicCmp = (BranchCmp, ExprId, ExprId, SymTensor, SymTensor);
+type DirectDynamicCmp = (BranchCmp, ExprId, ExprId, SymTensor, SymTensor);
 
 /// Untaken-lane finite witness tensor `(dims, shape, values)`.
-pub(super) type UntakenWitnessTensor = (Vec<DimId>, Vec<usize>, Vec<f64>);
+type UntakenWitnessTensor = (Vec<DimId>, Vec<usize>, Vec<f64>);
 
 /// Symbolic row-major tensor of `numenomics-ir` [`Expr`] elements.
 #[derive(Clone, Debug)]
-pub(super) struct SymTensor {
-    pub(super) dims: Vec<DimId>,
-    pub(super) shape: Vec<usize>,
-    pub(super) data: Vec<Expr>,
+struct SymTensor {
+    dims: Vec<DimId>,
+    shape: Vec<usize>,
+    data: Vec<Expr>,
 }
 
 impl SymTensor {
-    pub(super) fn scalar(expr: Expr) -> Self {
+    fn scalar(expr: Expr) -> Self {
         Self {
             dims: Vec::new(),
             shape: Vec::new(),
@@ -81,15 +81,15 @@ impl SymTensor {
         }
     }
 
-    pub(super) fn from_vec(dims: Vec<DimId>, shape: Vec<usize>, data: Vec<Expr>) -> Self {
+    fn from_vec(dims: Vec<DimId>, shape: Vec<usize>, data: Vec<Expr>) -> Self {
         Self { dims, shape, data }
     }
 
-    pub(super) fn is_scalar(&self) -> bool {
+    fn is_scalar(&self) -> bool {
         self.dims.is_empty() && self.data.len() == 1
     }
 
-    pub(super) fn as_scalar(&self) -> Result<&Expr, String> {
+    fn as_scalar(&self) -> Result<&Expr, String> {
         if self.data.len() == 1 {
             Ok(&self.data[0])
         } else {
@@ -668,7 +668,7 @@ pub(crate) fn lower_post_constrained(
 ///
 /// # Errors
 /// Returns an error string if dimensions/data are missing or lowering fails.
-pub(super) fn collect_modifier_exprs(m: &DistModifier, out: &mut Vec<ExprId>) {
+fn collect_modifier_exprs(m: &DistModifier, out: &mut Vec<ExprId>) {
     match m {
         DistModifier::Trunc(b) | DistModifier::Cens(b) => {
             if let Some(lo) = b.lo {
@@ -1017,7 +1017,7 @@ pub(crate) fn compile_emits_evaluator(
 /// Runtime `AssertPosFinite` witnesses yield `0.0` (zero derivative) inside support and an
 /// internal `NaN` on violation without short-circuiting straight-line ops; public soundness
 /// relies on `CompiledDensity` rejecting non-finite objectives before reverse-mode AD or HVP.
-pub(super) enum SupportWitness {
+enum SupportWitness {
     /// Statically verified inside support at bind/lower time: emits zero runtime ops.
     Valid,
     /// Statically violated at bind/lower time: factor is `-inf` (`OutsideSupport`) everywhere.
@@ -1029,13 +1029,13 @@ pub(super) enum SupportWitness {
 
 /// Accumulates static and branchless runtime support witnesses for one distribution factor.
 #[derive(Default)]
-pub(super) struct WitnessAccum {
-    pub(super) outside: bool,
-    pub(super) terms: Vec<Expr>,
+struct WitnessAccum {
+    outside: bool,
+    terms: Vec<Expr>,
 }
 
 impl WitnessAccum {
-    pub(super) fn push(&mut self, witness: SupportWitness) {
+    fn push(&mut self, witness: SupportWitness) {
         match witness {
             SupportWitness::Valid => {}
             SupportWitness::OutsideSupport => self.outside = true,
@@ -1043,7 +1043,7 @@ impl WitnessAccum {
         }
     }
 
-    pub(super) fn apply(self, lp: Expr) -> Expr {
+    fn apply(self, lp: Expr) -> Expr {
         if self.outside || lp.as_const().is_some_and(|v| !v.is_finite()) {
             Expr::c(f64::NEG_INFINITY)
         } else if self.terms.is_empty() {
@@ -1055,50 +1055,50 @@ impl WitnessAccum {
 }
 
 #[allow(clippy::struct_excessive_bools)]
-pub(super) struct LowerCtx<'a> {
-    pub(super) density: &'a Density<numenomics_model::Constrained>,
-    pub(super) model: &'a Model,
-    pub(super) dim_sizes: &'a BTreeMap<DimId, usize>,
-    pub(super) builder: NativeDensityBuilder,
-    pub(super) vars: BTreeMap<VarId, SymTensor>,
+struct LowerCtx<'a> {
+    density: &'a Density<numenomics_model::Constrained>,
+    model: &'a Model,
+    dim_sizes: &'a BTreeMap<DimId, usize>,
+    builder: NativeDensityBuilder,
+    vars: BTreeMap<VarId, SymTensor>,
     /// Pre-captured static/plate-indexed subexpressions (e.g. `x[i]` inside a `CondBranch`)
     /// so branches capture only the single element slot instead of the entire array `x`.
-    pub(super) expr_overrides: BTreeMap<ExprId, SymTensor>,
-    pub(super) plate_indices: BTreeMap<DimId, usize>,
+    expr_overrides: BTreeMap<ExprId, SymTensor>,
+    plate_indices: BTreeMap<DimId, usize>,
     /// Active per-lane coordinate slices during vectorized `select` / `&&` / `||` lowering
     /// (supports repeated axes like `[N, N]` by storing coordinates in axis order).
-    pub(super) slice_dims: BTreeMap<DimId, Vec<usize>>,
+    slice_dims: BTreeMap<DimId, Vec<usize>>,
     /// Number of occurrences per dimension already pre-sliced out of captured tensors in this
     /// isolated branch context.
-    pub(super) presliced_dims: BTreeMap<DimId, usize>,
+    presliced_dims: BTreeMap<DimId, usize>,
     /// Maps `var_id` -> unconstrained `Expr::slot(u)` tensor for `IntervalLogit(0, 1)` vars
     /// carrying the exact `(dims, shape)` of `vars[var_id]`, so `Beta`, `LogMix`, and `1 - a`
     /// dependent bounds stay finite at extreme `u` and match `val_t` stride-for-stride.
-    pub(super) unit_u_tensors: BTreeMap<VarId, SymTensor>,
+    unit_u_tensors: BTreeMap<VarId, SymTensor>,
     /// Data variables whose actual bound values were verified strictly positive and finite.
-    pub(super) positive_data_vars: BTreeSet<VarId>,
+    positive_data_vars: BTreeSet<VarId>,
     /// `true` when any `| mi(...)`-guarded real data variable contained a non-finite entry.
-    pub(super) has_mi_nonfinite_data: bool,
+    has_mi_nonfinite_data: bool,
     /// `true` when lowering in unconstrained space (Pass 6 bijectors enforce param supports).
-    pub(super) unconstrained: bool,
+    unconstrained: bool,
     /// `true` when currently lowering an unconditional top-level factor whose witnesses are
     /// guaranteed to execute on every posterior evaluation (never inside `CondBranch`/`log_mix`).
-    pub(super) unconditional_factor: bool,
+    unconditional_factor: bool,
     /// Bound `Expr::Slot(sid)` handles for which `UnOp::AssertPosFinite` has ALREADY been
     /// unconditionally emitted into the top-level log-density. Subsequent identical checks on
     /// the same SSA handle are elided without ever weakening IEEE-754 boundary soundness
     /// (`exp(-1000) == 0.0`, `sigmoid(40.0) == 1.0`).
-    pub(super) asserted_pos_finite: BTreeSet<usize>,
+    asserted_pos_finite: BTreeSet<usize>,
     /// Enable batched `MvNormalChol`/`MvNormal` (`SolveLowerMulti` + hoisted `log_det`).
-    pub(super) enable_batched_mv_normal: bool,
+    enable_batched_mv_normal: bool,
     /// Enable `AssertPosFinite` check deduplication / bijector-check elision.
-    pub(super) enable_check_elision: bool,
+    enable_check_elision: bool,
     /// Cached Stan-scaled thin-QR decompositions keyed by the design matrix `ExprId` so
     /// row-dot models (`dot(Q_ast[i], theta)`) and `Q_ast` / `R_ast^{-1}` / `log_abs_det_inv`
     /// compute QR exactly once per design matrix and enforce the same rank & condition-number
     /// checks at bind time as at compile time.
-    pub(super) thin_qr_cache: BTreeMap<ExprId, (Vec<DimId>, Vec<usize>, ThinQrDesignReport)>,
+    thin_qr_cache: BTreeMap<ExprId, (Vec<DimId>, Vec<usize>, ThinQrDesignReport)>,
     /// Plate dimension and vector of predicted values by row-dot site.
-    pub(super) row_products: BTreeMap<ExprId, (DimId, Vec<Expr>)>,
-    pub(super) always_outside_support: bool,
+    row_products: BTreeMap<ExprId, (DimId, Vec<Expr>)>,
+    always_outside_support: bool,
 }

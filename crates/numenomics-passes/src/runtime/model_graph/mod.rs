@@ -40,7 +40,7 @@ use std::f64::consts::LN_2;
 
 /// Element of a symbolic tensor lowered for `FactorGraph` construction.
 #[derive(Clone, Debug)]
-pub(super) enum FgVal {
+enum FgVal {
     /// Exact white-box `numenomics-ir` expression over unconstrained/peeled coordinates.
     Pure(Expr),
     /// Non-representable construct (e.g. dynamic non-minmax `select`, ODE, Cholesky),
@@ -49,14 +49,14 @@ pub(super) enum FgVal {
 }
 
 impl FgVal {
-    pub(super) fn as_const(&self) -> Option<f64> {
+    fn as_const(&self) -> Option<f64> {
         match self {
             Self::Pure(e) => e.as_const(),
             Self::Opaque(_) => None,
         }
     }
 
-    pub(super) fn collect_slots(&self, out: &mut BTreeSet<usize>) {
+    fn collect_slots(&self, out: &mut BTreeSet<usize>) {
         match self {
             Self::Pure(e) => collect_expr_slots(e, out),
             Self::Opaque(deps) => out.extend(deps.iter().copied()),
@@ -65,14 +65,14 @@ impl FgVal {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct FgTensor {
-    pub(super) dims: Vec<DimId>,
-    pub(super) shape: Vec<usize>,
-    pub(super) data: Vec<FgVal>,
+struct FgTensor {
+    dims: Vec<DimId>,
+    shape: Vec<usize>,
+    data: Vec<FgVal>,
 }
 
 impl FgTensor {
-    pub(super) fn scalar(val: FgVal) -> Self {
+    fn scalar(val: FgVal) -> Self {
         Self {
             dims: Vec::new(),
             shape: Vec::new(),
@@ -80,15 +80,15 @@ impl FgTensor {
         }
     }
 
-    pub(super) fn from_vec(dims: Vec<DimId>, shape: Vec<usize>, data: Vec<FgVal>) -> Self {
+    fn from_vec(dims: Vec<DimId>, shape: Vec<usize>, data: Vec<FgVal>) -> Self {
         Self { dims, shape, data }
     }
 
-    pub(super) fn is_scalar(&self) -> bool {
+    fn is_scalar(&self) -> bool {
         self.dims.is_empty() && self.data.len() == 1
     }
 
-    pub(super) fn as_scalar(&self) -> Result<&FgVal, String> {
+    fn as_scalar(&self) -> Result<&FgVal, String> {
         if self.data.len() == 1 {
             Ok(&self.data[0])
         } else {
@@ -100,7 +100,7 @@ impl FgTensor {
     }
 }
 
-pub(super) fn fg_bcast_elem(t: &FgTensor, idx: usize) -> Result<&FgVal, String> {
+fn fg_bcast_elem(t: &FgTensor, idx: usize) -> Result<&FgVal, String> {
     if t.data.len() == 1 {
         Ok(&t.data[0])
     } else if idx < t.data.len() {
@@ -339,7 +339,7 @@ pub(crate) fn build_native_model_graph(
     }
 }
 
-pub(super) fn fits_symbolic_input_budget(
+fn fits_symbolic_input_budget(
     density: &Density<numenomics_model::Constrained>,
     sizes: &BTreeMap<DimId, usize>,
 ) -> bool {
@@ -363,7 +363,7 @@ pub(super) fn fits_symbolic_input_budget(
 }
 
 /// Detect Pass 0 leading affine reparameterization `u = A @ z + b` on `density`.
-pub(super) fn detect_leading_affine_peel(
+fn detect_leading_affine_peel(
     density: &Density<numenomics_model::Constrained>,
     model: &Model,
     dim_sizes: &BTreeMap<DimId, usize>,
@@ -413,7 +413,7 @@ pub(super) fn detect_leading_affine_peel(
 
 /// Match `A @ z`, `A @ z + b`, `b + A @ z`, or `A @ z - b` where `A` is a constant `d x d`
 /// row-major matrix and `b` is a constant `d`-vector (or scalar broadcast to `d`).
-pub(super) fn match_affine_init(
+fn match_affine_init(
     density: &Density<numenomics_model::Constrained>,
     expr: ExprId,
     z_var: VarId,
@@ -458,7 +458,7 @@ pub(super) fn match_affine_init(
     }
 }
 
-pub(super) fn match_contract_expr(
+fn match_contract_expr(
     density: &Density<numenomics_model::Constrained>,
     expr: ExprId,
     z_var: VarId,
@@ -472,7 +472,7 @@ pub(super) fn match_contract_expr(
     match_const_matvec(density, inputs, output, z_var, d, dim_sizes, data_vars)
 }
 
-pub(super) fn match_const_matvec(
+fn match_const_matvec(
     density: &Density<numenomics_model::Constrained>,
     inputs: &[(ExprId, Vec<u8>)],
     output: &[u8],
@@ -502,7 +502,7 @@ pub(super) fn match_const_matvec(
     eval_const_matrix(density, *a_expr, d, dim_sizes, data_vars)
 }
 
-pub(super) fn eval_const_matrix(
+fn eval_const_matrix(
     density: &Density<numenomics_model::Constrained>,
     expr: ExprId,
     d: usize,
@@ -516,7 +516,7 @@ pub(super) fn eval_const_matrix(
     Some(vals)
 }
 
-pub(super) fn eval_const_vec(
+fn eval_const_vec(
     density: &Density<numenomics_model::Constrained>,
     expr: ExprId,
     d: usize,
@@ -536,7 +536,7 @@ pub(super) fn eval_const_vec(
     }
 }
 
-pub(super) fn eval_const_tensor(
+fn eval_const_tensor(
     density: &Density<numenomics_model::Constrained>,
     expr: ExprId,
     dim_sizes: &BTreeMap<DimId, usize>,
@@ -616,7 +616,7 @@ pub(super) fn eval_const_tensor(
     }
 }
 
-pub(super) fn other_code_reads_var(
+fn other_code_reads_var(
     density: &Density<numenomics_model::Constrained>,
     model: &Model,
     z_var: VarId,
@@ -688,7 +688,7 @@ pub(super) fn other_code_reads_var(
     false
 }
 
-pub(super) fn modifier_exprs(m: &DistModifier) -> Vec<ExprId> {
+fn modifier_exprs(m: &DistModifier) -> Vec<ExprId> {
     let mut out = Vec::new();
     match m {
         DistModifier::Trunc(b) | DistModifier::Cens(b) => {
@@ -710,7 +710,7 @@ pub(super) fn modifier_exprs(m: &DistModifier) -> Vec<ExprId> {
     out
 }
 
-pub(super) fn expr_references_var(
+fn expr_references_var(
     density: &Density<numenomics_model::Constrained>,
     root: ExprId,
     target: VarId,
@@ -768,26 +768,26 @@ pub(super) fn expr_references_var(
     false
 }
 
-pub(super) struct FgLowerCtx<'a> {
-    pub(super) plan: Option<&'a CompiledPlan>,
-    pub(super) data: Option<&'a BoundData>,
-    pub(super) expected_dim: usize,
-    pub(super) density: &'a Density<numenomics_model::Constrained>,
-    pub(super) model: &'a Model,
-    pub(super) dim_sizes: &'a BTreeMap<DimId, usize>,
-    pub(super) vars: BTreeMap<VarId, FgTensor>,
-    pub(super) plate_indices: BTreeMap<DimId, usize>,
-    pub(super) unit_u_tensors: BTreeMap<VarId, FgTensor>,
-    pub(super) zero_sum_unconstrained_slots: BTreeMap<VarId, (usize, usize)>,
-    pub(super) thin_qr_cache: BTreeMap<ExprId, (Vec<DimId>, Vec<usize>, ThinQrDesignReport)>,
-    pub(super) non_normal_slots: BTreeSet<usize>,
-    pub(super) has_log_sum_exp: bool,
-    pub(super) fg: &'a mut FactorGraph,
-    pub(super) factor_counter: usize,
+struct FgLowerCtx<'a> {
+    plan: Option<&'a CompiledPlan>,
+    data: Option<&'a BoundData>,
+    expected_dim: usize,
+    density: &'a Density<numenomics_model::Constrained>,
+    model: &'a Model,
+    dim_sizes: &'a BTreeMap<DimId, usize>,
+    vars: BTreeMap<VarId, FgTensor>,
+    plate_indices: BTreeMap<DimId, usize>,
+    unit_u_tensors: BTreeMap<VarId, FgTensor>,
+    zero_sum_unconstrained_slots: BTreeMap<VarId, (usize, usize)>,
+    thin_qr_cache: BTreeMap<ExprId, (Vec<DimId>, Vec<usize>, ThinQrDesignReport)>,
+    non_normal_slots: BTreeSet<usize>,
+    has_log_sum_exp: bool,
+    fg: &'a mut FactorGraph,
+    factor_counter: usize,
 }
 
 impl FgLowerCtx<'_> {
-    pub(super) fn next_label(&mut self, prefix: &str) -> String {
+    fn next_label(&mut self, prefix: &str) -> String {
         let id = self.factor_counter;
         self.factor_counter += 1;
         format!("{prefix}_{id}")
@@ -798,7 +798,7 @@ impl FgLowerCtx<'_> {
     /// If lowering fails (e.g. indexing into an opaque ODE solution tensor), conservatively
     /// records **all** unconstrained slots (`0..self.fg.n_slots()`) so downstream Schur or
     /// Woodbury extraction can never falsely eliminate a coordinate touched by the factor.
-    pub(super) fn collect_expr_deps_or_all(&mut self, expr: ExprId, out: &mut BTreeSet<usize>) {
+    fn collect_expr_deps_or_all(&mut self, expr: ExprId, out: &mut BTreeSet<usize>) {
         match self.lower_expr(expr) {
             Ok(t) => {
                 for v in &t.data {
@@ -811,11 +811,7 @@ impl FgLowerCtx<'_> {
         }
     }
 
-    pub(super) fn emit_opaque_deps(
-        &mut self,
-        name: &str,
-        deps: &BTreeSet<usize>,
-    ) -> Result<(), String> {
+    fn emit_opaque_deps(&mut self, name: &str, deps: &BTreeSet<usize>) -> Result<(), String> {
         // Always emit an `OpaqueLeaf` even when `deps` is empty (parameter-independent opaque
         // factors such as constant `mv_normal`, `ode_rk45`, or constant marginals) so
         // `FactorGraph::has_opaque()` stays true and `ModelGraph::compile_density()` fails closed
@@ -835,11 +831,7 @@ impl FgLowerCtx<'_> {
         Ok(())
     }
 
-    pub(super) fn emit_expr_factor(
-        &mut self,
-        label_prefix: &str,
-        val: &FgVal,
-    ) -> Result<(), String> {
+    fn emit_expr_factor(&mut self, label_prefix: &str, val: &FgVal) -> Result<(), String> {
         match val {
             FgVal::Pure(e) => {
                 if e.as_const() == Some(0.0) {
@@ -856,7 +848,7 @@ impl FgLowerCtx<'_> {
     }
 
     #[allow(clippy::too_many_lines)]
-    pub(super) fn lower_state_var(
+    fn lower_state_var(
         &mut self,
         v: &VarDecl,
         u_offset: usize,
@@ -1249,7 +1241,7 @@ impl FgLowerCtx<'_> {
         Ok(())
     }
 
-    pub(super) fn lower_bound_for_var(
+    fn lower_bound_for_var(
         &mut self,
         bound: ExprId,
         var_dims: &[DimId],
