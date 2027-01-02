@@ -628,6 +628,7 @@ fn r_sample_stan_cascade(
 }
 
 mod ppl;
+mod sbi;
 
 extendr_module! {
     mod numenomics;
@@ -636,4 +637,5 @@ extendr_module! {
     fn r_sample_golden_cascade;
     fn r_sample_stan_cascade;
     use ppl;
+    use sbi;
 }

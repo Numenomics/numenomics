@@ -121,3 +121,31 @@ numenomics_ppl_bind_tabular <- function(tabular_json, source, model, column_map_
 numenomics_ppl_bind_tabular_predict <- function(fit_json, tabular_json, column_map_json, known_encodings_json) {
   .Call(wrap__numenomics_ppl_bind_tabular_predict, fit_json, tabular_json, column_map_json, known_encodings_json)
 }
+
+numenomics_sbi_verify <- function(artifact_json) {
+  .Call(wrap__numenomics_sbi_verify, artifact_json)
+}
+
+numenomics_sbi_fit <- function(request_json) {
+  .Call(wrap__numenomics_sbi_fit, request_json)
+}
+
+numenomics_sbi_sample <- function(artifact_json, obs_json, draws, seed) {
+  .Call(wrap__numenomics_sbi_sample, artifact_json, obs_json, draws, seed)
+}
+
+numenomics_sbi_log_prob <- function(artifact_json, obs_json, theta_json) {
+  .Call(wrap__numenomics_sbi_log_prob, artifact_json, obs_json, theta_json)
+}
+
+numenomics_sbi_prior_shift <- function(artifact_json, obs_json, candidates_json, log_ratios_json, draws, seed) {
+  .Call(wrap__numenomics_sbi_prior_shift, artifact_json, obs_json, candidates_json, log_ratios_json, draws, seed)
+}
+
+numenomics_sbi_diagnose <- function(artifact_json, obs_json) {
+  .Call(wrap__numenomics_sbi_diagnose, artifact_json, obs_json)
+}
+
+numenomics_sbi_compare <- function(request_json) {
+  .Call(wrap__numenomics_sbi_compare, request_json)
+}

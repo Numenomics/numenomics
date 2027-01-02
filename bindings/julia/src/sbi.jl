@@ -1,0 +1,411 @@
+# ============================================================================
+# Pure-Rust Simulation-Based Inference (`.numsbi/v1`) Bindings via `libnumenomics_ffi`
+# ============================================================================
+
+"""
+    NumenomicsPrismHandle
+
+Opaque handle wrapping a verified Rust `NumenomicsPrismModel` allocated by
+`numenomics-ffi`. Automatically freed via `numenomics_prism_free` in its
+finalizer or deterministically via `close(handle)`.
+"""
+mutable struct NumenomicsPrismHandle
+    ptr::Ptr{Cvoid}
+    d_y::Int
+    d_theta::Int
+    closed::Bool
+
+    function NumenomicsPrismHandle(ptr::Ptr{Cvoid}, d_y::Int, d_theta::Int)
+        handle = new(ptr, d_y, d_theta, false)
+        finalizer(handle) do h
+            if !h.closed && h.ptr != C_NULL
+                ccall(_dlsym(:numenomics_prism_free), Cvoid, (Ptr{Cvoid},), h.ptr)
+                h.ptr = C_NULL
+                h.closed = true
+            end
+        end
+        return handle
+    end
+end
+
+function Base.close(h::NumenomicsPrismHandle)
+    if !h.closed && h.ptr != C_NULL
+        ccall(_dlsym(:numenomics_prism_free), Cvoid, (Ptr{Cvoid},), h.ptr)
+        h.ptr = C_NULL
+        h.closed = true
+    end
+    return nothing
+end
+
+function _take_ffi_string(ptr::Ptr{Cchar})::String
+    ptr == C_NULL && error("unexpected NULL JSON string from numenomics-ffi")
+    try
+        return unsafe_string(ptr)
+    finally
+        ccall(_dlsym(:numenomics_string_free), Cvoid, (Ptr{Cchar},), ptr)
+    end
+end
+
+"""
+    sbi_verify(artifact_json::AbstractString) -> Dict{String, Any}
+
+Verify any `.numsbi/v1` JSON artifact offline against `NumsbiArtifactV1::verify_contract`,
+returning the structured receipt dictionary (`"status" => "ACCEPTED" | "REJECTED"`,
+provenance fields, and `"errors"`).
+"""
+function sbi_verify(artifact_json::AbstractString)::Dict{String, Any}
+    receipt_ref = Ref{Ptr{Cchar}}(C_NULL)
+    err_ref = Ref{Ptr{Cvoid}}(C_NULL)
+    s = String(artifact_json)
+    status = ccall(
+        _dlsym(:numenomics_sbi_verify_json),
+        Cint,
+        (Cstring, Ref{Ptr{Cchar}}, Ref{Ptr{Cvoid}}),
+        s,
+        receipt_ref,
+        err_ref,
+    )
+    if err_ref[] != C_NULL
+        ccall(_dlsym(:numenomics_error_free), Cvoid, (Ptr{Cvoid},), err_ref[])
+        err_ref[] = C_NULL
+    end
+    if receipt_ref[] != C_NULL
+        return _json_to_plain(JSON3.read(_take_ffi_string(receipt_ref[])))
+    end
+    error("numenomics_sbi_verify_json failed with status $(status) without receipt")
+end
+
+"""
+    sbi_fit(train_y::AbstractMatrix{<:Real}, train_theta::AbstractMatrix{<:Real};
+            seed::Integer=42, config::Union{Nothing, Dict}=nothing) -> NumenomicsPrismHandle
+
+Fit a pure-Rust CPU `f64` Prism portfolio on row-indexed dense matrices `train_y (n_train, d_y)`
+and `train_theta (n_train, d_theta)`.
+"""
+function sbi_fit(
+    train_y::AbstractMatrix{<:Real},
+    train_theta::AbstractMatrix{<:Real};
+    seed::Integer = 42,
+    config::Union{Nothing, AbstractDict} = nothing,
+)::NumenomicsPrismHandle
+    n_train, d_y = size(train_y)
+    n_th, d_theta = size(train_theta)
+    n_train == n_th || throw(ArgumentError("row mismatch: train_y has $(n_train), train_theta has $(n_th)"))
+    # Convert Julia column-major (n, d) to C row-major flat buffer
+    y_flat = vec(permutedims(Float64.(train_y)))
+    th_flat = vec(permutedims(Float64.(train_theta)))
+    cfg_str = config === nothing ? nothing : JSON3.write(config)
+    model_ref = Ref{Ptr{Cvoid}}(C_NULL)
+    err_ref = Ref{Ptr{Cvoid}}(C_NULL)
+    GC.@preserve y_flat th_flat cfg_str begin
+        cfg_ptr = cfg_str === nothing ? C_NULL : Base.unsafe_convert(Cstring, cfg_str)
+        status = ccall(
+            _dlsym(:numenomics_prism_fit_dense),
+            Cint,
+            (
+                Ptr{Cdouble},
+                Csize_t,
+                Csize_t,
+                Ptr{Cdouble},
+                Csize_t,
+                Ptr{Int32},
+                Ptr{Cdouble},
+                Ptr{Cdouble},
+                Ptr{Cchar},
+                UInt64,
+                Ref{Ptr{Cvoid}},
+                Ptr{Ptr{Cchar}},
+                Ref{Ptr{Cvoid}},
+            ),
+            y_flat,
+            Csize_t(n_train),
+            Csize_t(d_y),
+            th_flat,
+            Csize_t(d_theta),
+            C_NULL,
+            C_NULL,
+            C_NULL,
+            cfg_ptr,
+            UInt64(seed),
+            model_ref,
+            C_NULL,
+            err_ref,
+        )
+        _check_status(status, err_ref)
+    end
+    return NumenomicsPrismHandle(model_ref[], d_y, d_theta)
+end
+
+"""
+    sbi_to_numsbi(model::NumenomicsPrismHandle; artifact_id=nothing, model_id=nothing, simulator_version=nothing) -> String
+
+Export `model` as a contract-verified `.numsbi/v1` JSON string.
+"""
+function sbi_to_numsbi(
+    model::NumenomicsPrismHandle;
+    artifact_id::Union{Nothing, AbstractString} = nothing,
+    model_id::Union{Nothing, AbstractString} = nothing,
+    simulator_version::Union{Nothing, AbstractString} = nothing,
+)::String
+    model.closed && error("NumenomicsPrismHandle is closed")
+    out_ref = Ref{Ptr{Cchar}}(C_NULL)
+    err_ref = Ref{Ptr{Cvoid}}(C_NULL)
+    a_s = artifact_id === nothing ? nothing : String(artifact_id)
+    m_s = model_id === nothing ? nothing : String(model_id)
+    v_s = simulator_version === nothing ? nothing : String(simulator_version)
+    GC.@preserve model a_s m_s v_s begin
+        a_ptr = a_s === nothing ? C_NULL : Base.unsafe_convert(Cstring, a_s)
+        m_ptr = m_s === nothing ? C_NULL : Base.unsafe_convert(Cstring, m_s)
+        v_ptr = v_s === nothing ? C_NULL : Base.unsafe_convert(Cstring, v_s)
+        status = ccall(
+            _dlsym(:numenomics_prism_to_numsbi_json),
+            Cint,
+            (Ptr{Cvoid}, Ptr{Cchar}, Ptr{Cchar}, Ptr{Cchar}, Ref{Ptr{Cchar}}, Ref{Ptr{Cvoid}}),
+            model.ptr,
+            a_ptr,
+            m_ptr,
+            v_ptr,
+            out_ref,
+            err_ref,
+        )
+        _check_status(status, err_ref)
+    end
+    return _take_ffi_string(out_ref[])
+end
+
+"""
+    sbi_load(artifact_json::AbstractString) -> NumenomicsPrismHandle
+
+Load and contract-verify a `.numsbi/v1` `Prism` artifact into a [`NumenomicsPrismHandle`].
+Fails closed on contract violations and non-`Prism` (`GraphIr`) payloads.
+"""
+function sbi_load(artifact_json::AbstractString)::NumenomicsPrismHandle
+    s = String(artifact_json)
+    model_ref = Ref{Ptr{Cvoid}}(C_NULL)
+    err_ref = Ref{Ptr{Cvoid}}(C_NULL)
+    status = ccall(
+        _dlsym(:numenomics_prism_from_numsbi_json),
+        Cint,
+        (Cstring, Ref{Ptr{Cvoid}}, Ref{Ptr{Cvoid}}),
+        s,
+        model_ref,
+        err_ref,
+    )
+    _check_status(status, err_ref)
+    # Query exact parameter/observation dimensions from diagnose_json
+    tmp = NumenomicsPrismHandle(model_ref[], 0, 0)
+    diag = sbi_diagnose(tmp)
+    tmp.d_theta = Int(diag["param_dim"])
+    schema_s = String(diag["observation_schema"])
+    m = match(r"DenseVector\((\d+)\)", schema_s)
+    tmp.d_y = m === nothing ? 0 : parse(Int, m.captures[1])
+    return tmp
+end
+
+"""
+    sbi_sample(model::NumenomicsPrismHandle, obs::AbstractVector{<:Real};
+               draws::Integer=1000, seed::Integer=1, return_log_q::Bool=true)
+
+Sample `draws` posterior draws for dense observation `obs`, returning `(draws, log_qs, ood_score)`.
+Set `return_log_q=false` when querying `PosteriorSampler` artifacts.
+"""
+function sbi_sample(
+    model::NumenomicsPrismHandle,
+    obs::AbstractVector{<:Real};
+    draws::Integer = 1000,
+    seed::Integer = 1,
+    return_log_q::Bool = true,
+)
+    model.closed && error("NumenomicsPrismHandle is closed")
+    y_vec = Float64.(obs)
+    n_draws = Int(draws)
+    n_draws >= 1 || throw(ArgumentError("draws must be >= 1"))
+    out_samples = Vector{Float64}(undef, n_draws * model.d_theta)
+    out_lqs = return_log_q ? Vector{Float64}(undef, n_draws) : nothing
+    out_ood = Vector{Float64}(undef, 1)
+    err_ref = Ref{Ptr{Cvoid}}(C_NULL)
+    GC.@preserve model y_vec out_samples out_lqs out_ood begin
+        lq_ptr = out_lqs === nothing ? C_NULL : pointer(out_lqs)
+        status = ccall(
+            _dlsym(:numenomics_prism_sample_dense),
+            Cint,
+            (
+                Ptr{Cvoid},
+                Ptr{Cdouble},
+                Csize_t,
+                Csize_t,
+                UInt64,
+                Ptr{Cdouble},
+                Ptr{Cdouble},
+                Ptr{Cdouble},
+                Ref{Ptr{Cvoid}},
+            ),
+            model.ptr,
+            y_vec,
+            Csize_t(1),
+            Csize_t(n_draws),
+            UInt64(seed),
+            out_samples,
+            lq_ptr,
+            out_ood,
+            err_ref,
+        )
+        _check_status(status, err_ref)
+    end
+    draws_mat = permutedims(reshape(out_samples, model.d_theta, n_draws))
+    return (draws = draws_mat, log_qs = out_lqs, ood_score = out_ood[1])
+end
+
+"""
+    sbi_log_prob(model::NumenomicsPrismHandle, obs::AbstractVector{<:Real},
+                 theta::AbstractMatrix{<:Real}) -> Vector{Float64}
+
+Evaluate normalized `log q(theta | obs)` (fails closed on `PosteriorSampler` and boundary saturation).
+"""
+function sbi_log_prob(
+    model::NumenomicsPrismHandle,
+    obs::AbstractVector{<:Real},
+    theta::AbstractMatrix{<:Real},
+)::Vector{Float64}
+    model.closed && error("NumenomicsPrismHandle is closed")
+    n_pts, d_th = size(theta)
+    d_th == model.d_theta || throw(ArgumentError("theta width $(d_th) != model d_theta $(model.d_theta)"))
+    y_vec = Float64.(obs)
+    th_flat = vec(permutedims(Float64.(theta)))
+    out_lp = Vector{Float64}(undef, n_pts)
+    err_ref = Ref{Ptr{Cvoid}}(C_NULL)
+    GC.@preserve model y_vec th_flat out_lp begin
+        status = ccall(
+            _dlsym(:numenomics_prism_log_prob_dense),
+            Cint,
+            (
+                Ptr{Cvoid},
+                Ptr{Cdouble},
+                Csize_t,
+                Ptr{Cdouble},
+                Csize_t,
+                Ptr{Cdouble},
+                Ref{Ptr{Cvoid}},
+            ),
+            model.ptr,
+            y_vec,
+            Csize_t(1),
+            th_flat,
+            Csize_t(n_pts),
+            out_lp,
+            err_ref,
+        )
+        _check_status(status, err_ref)
+    end
+    return out_lp
+end
+
+"""
+    sbi_prior_shift(candidates::AbstractMatrix{<:Real}, log_ratios::AbstractVector{<:Real};
+                    n_out::Integer=size(candidates, 1), seed::Integer=1)
+
+Zero-retrain HZ-PSIS prior-shift importance resampling, returning `(draws, ess, psis_k_hat)`.
+"""
+function sbi_prior_shift(
+    candidates::AbstractMatrix{<:Real},
+    log_ratios::AbstractVector{<:Real};
+    n_out::Integer = size(candidates, 1),
+    seed::Integer = 1,
+)
+    n_cands, d_th = size(candidates)
+    length(log_ratios) == n_cands || throw(ArgumentError("log_ratios length mismatch"))
+    n_o = Int(n_out)
+    c_flat = vec(permutedims(Float64.(candidates)))
+    lr_vec = Float64.(log_ratios)
+    out_draws = Vector{Float64}(undef, n_o * d_th)
+    out_ess = Ref{Cdouble}(0.0)
+    out_khat = Ref{Cdouble}(NaN)
+    err_ref = Ref{Ptr{Cvoid}}(C_NULL)
+    GC.@preserve c_flat lr_vec out_draws begin
+        status = ccall(
+            _dlsym(:numenomics_prism_prior_shift_resample),
+            Cint,
+            (
+                Ptr{Cdouble},
+                Ptr{Cdouble},
+                Csize_t,
+                Csize_t,
+                Csize_t,
+                UInt64,
+                Ptr{Cdouble},
+                Ref{Cdouble},
+                Ref{Cdouble},
+                Ref{Ptr{Cvoid}},
+            ),
+            c_flat,
+            lr_vec,
+            Csize_t(n_cands),
+            Csize_t(d_th),
+            Csize_t(n_o),
+            UInt64(seed),
+            out_draws,
+            out_ess,
+            out_khat,
+            err_ref,
+        )
+        _check_status(status, err_ref)
+    end
+    return (
+        draws = permutedims(reshape(out_draws, d_th, n_o)),
+        ess = out_ess[],
+        psis_k_hat = out_khat[],
+    )
+end
+
+"""
+    sbi_diagnose(model::NumenomicsPrismHandle; obs=nothing) -> Dict{String, Any}
+
+Return calibration, stacking, provenance, and optional dense-observation OOD diagnostics.
+"""
+function sbi_diagnose(
+    model::NumenomicsPrismHandle;
+    obs::Union{Nothing, AbstractVector{<:Real}} = nothing,
+)::Dict{String, Any}
+    model.closed && error("NumenomicsPrismHandle is closed")
+    y_vec = obs === nothing ? nothing : Float64.(obs)
+    out_ref = Ref{Ptr{Cchar}}(C_NULL)
+    err_ref = Ref{Ptr{Cvoid}}(C_NULL)
+    GC.@preserve model y_vec begin
+        y_ptr = y_vec === nothing ? C_NULL : pointer(y_vec)
+        y_len = y_vec === nothing ? Csize_t(0) : Csize_t(length(y_vec))
+        status = ccall(
+            _dlsym(:numenomics_prism_diagnose_json),
+            Cint,
+            (Ptr{Cvoid}, Ptr{Cdouble}, Csize_t, Ref{Ptr{Cchar}}, Ref{Ptr{Cvoid}}),
+            model.ptr,
+            y_ptr,
+            y_len,
+            out_ref,
+            err_ref,
+        )
+        _check_status(status, err_ref)
+    end
+    return _json_to_plain(JSON3.read(_take_ffi_string(out_ref[])))
+end
+
+"""
+    sbi_compare(request::AbstractDict) -> Dict{String, Any}
+
+Run calibrated multi-model comparison with conformal all-OOD abstention (`bf_suppressed=true`,
+`log_bayes_factors=nothing` when `OodAbstain`).
+"""
+function sbi_compare(request::AbstractDict)::Dict{String, Any}
+    req_str = JSON3.write(request)
+    out_ref = Ref{Ptr{Cchar}}(C_NULL)
+    err_ref = Ref{Ptr{Cvoid}}(C_NULL)
+    status = ccall(
+        _dlsym(:numenomics_sbi_compare_json),
+        Cint,
+        (Cstring, Ref{Ptr{Cchar}}, Ref{Ptr{Cvoid}}),
+        req_str,
+        out_ref,
+        err_ref,
+    )
+    _check_status(status, err_ref)
+    return _json_to_plain(JSON3.read(_take_ffi_string(out_ref[])))
+end
