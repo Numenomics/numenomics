@@ -362,7 +362,8 @@ fn stmts_have_disallowed_read(
             }
             StanStmt::CheckGrainsize { expr, line }
             | StanStmt::TargetPlusEq { expr, line }
-            | StanStmt::VarPlusEq { expr, line, .. } => {
+            | StanStmt::VarPlusEq { expr, line, .. }
+            | StanStmt::Return { expr, line } => {
                 if expr_has_disallowed_read(expr, target, expected_vars) {
                     return Some(*line);
                 }
@@ -1062,7 +1063,8 @@ pub(super) fn collect_written_names(stmt: &StanStmt, out: &mut BTreeSet<String>)
         }
         StanStmt::Sample { .. }
         | StanStmt::CheckGrainsize { .. }
-        | StanStmt::TargetPlusEq { .. } => {}
+        | StanStmt::TargetPlusEq { .. }
+        | StanStmt::Return { .. } => {}
     }
 }
 

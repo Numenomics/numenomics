@@ -5,6 +5,10 @@ use crate::ast::{
     StanBaseType, StanBinOp, StanDecl, StanExpr, StanFnDef, StanFnParam, StanIndex, StanNum,
     StanType, StanUnOp,
 };
+use crate::brms_helpers::{
+    CountKernelKind, GpHelperSpec, VerifiedHelper, ZeroInflatedHurdleSpec, ZeroModelKind,
+    ZeroProbLink,
+};
 use crate::dims::DimTable;
 use crate::expr::{BinOp, Dim, Expr, Node, Scalar, Shape, Tri, Ty, UserAlgebraNode, UserOdeNode};
 use crate::functions::{self, SKIPS_NAN};
@@ -13,6 +17,15 @@ use crate::refusal::{Refusal, refuse};
 use std::collections::{BTreeMap, BTreeSet};
 
 type Res<T> = Result<T, StanImportError>;
+
+/// Resolved user-defined density function from `functions {}`.
+#[derive(Debug, Clone)]
+pub(crate) enum UserDensityFn {
+    /// Pure straight-line `_lpdf` / `_lpmf` function eligible for general inlining.
+    Pure(StanFnDef),
+    /// Structurally-verified canonical `brms` `zero_inflated_*` / `hurdle_*` `_lpmf`.
+    ZeroInflatedOrHurdle(ZeroInflatedHurdleSpec),
+}
 
 /// What a Stan name stands for at the current point of the program.
 #[derive(Debug, Clone)]
@@ -78,10 +91,14 @@ pub(crate) struct Translator {
     pub(crate) overloaded_functions: BTreeSet<String>,
     /// Pure straight-line user-defined functions eligible for ODE RHS / inlining.
     pub(crate) pure_functions: BTreeMap<String, StanFnDef>,
+    /// Structurally-verified canonical `brms` helpers (`zero_inflated_*`, `hurdle_*`, `gp_*`, `mo`).
+    pub(crate) verified_helpers: BTreeMap<String, VerifiedHelper>,
     /// Non-fatal translation warnings emitted during expression translation.
     pub(crate) warnings: Vec<String>,
     /// Current pure function inline recursion depth.
     pub(crate) inline_depth: usize,
+    /// Active call stack of user-defined functions currently being inlined (cycle detection).
+    pub(crate) active_inlines: Vec<String>,
     /// Names whose value was used.
     pub(crate) reads: BTreeSet<String>,
     /// What the expression being translated has to satisfy.
@@ -297,7 +314,31 @@ impl Translator {
             } => self.literal(elements, *bracketed, line),
             StanExpr::Call { name, args } => self.call(name, args, line),
             StanExpr::DistCall { name, value, args } => {
-                self.check_not_user_defined(name, line)?;
+                if (name.ends_with("_lupdf") || name.ends_with("_lupmf"))
+                    && self.is_user_defined_density(name)
+                {
+                    return refuse(
+                        format!("{name} inside an expression"),
+                        "unnormalized user-defined `_lupdf` / `_lupmf` densities are only supported as `target +=` terms or `~` statements, not inside expressions",
+                    )
+                    .map_err(at);
+                }
+                if let Some(user_fn) = self.resolve_user_density_fn(name, false).map_err(at)? {
+                    let val = self.expr(value, line)?;
+                    let arg_vals = self.exprs(args, line)?;
+                    return match user_fn {
+                        UserDensityFn::Pure(fn_def) => {
+                            let mut all = Vec::with_capacity(1 + arg_vals.len());
+                            all.push(val);
+                            all.extend(arg_vals);
+                            self.inline_pure_fn_evaled(&fn_def, all, line)
+                        }
+                        UserDensityFn::ZeroInflatedOrHurdle(spec) => {
+                            self.lower_zero_inflated_or_hurdle_expr(name, spec, val, arg_vals, line)
+                        }
+                    };
+                }
+                self.check_not_user_defined_density(name, line)?;
                 if let Some(dist) = name.strip_suffix("_cdf") {
                     let value = self.expr(value, line)?;
                     let args = self.exprs(args, line)?;
@@ -818,6 +859,100 @@ impl Translator {
         Ok(())
     }
 
+    pub(crate) fn is_user_defined_density(&self, name: &str) -> bool {
+        self.functions.contains(name)
+            || canonical_normalized_density_name(name)
+                .as_deref()
+                .is_some_and(|c| self.functions.contains(c))
+    }
+
+    pub(crate) fn check_not_user_defined_density(&self, name: &str, line: usize) -> Res<()> {
+        self.check_not_user_defined(name, line)?;
+        if let Some(canonical) = canonical_normalized_density_name(name) {
+            self.check_not_user_defined(&canonical, line)?;
+        }
+        Ok(())
+    }
+
+    /// Resolves a user-defined `_lpdf`/`_lpmf`/`_lupdf`/`_lupmf` function from `functions {}`,
+    /// rejecting overloaded definitions and returning `None` for non-user or unverified helpers.
+    ///
+    /// When `allow_unnormalized_alias` is `true` (statement-level `target +=` context),
+    /// calling `foo_lupdf`/`foo_lupmf` falls back to a defined `foo_lpdf`/`foo_lpmf` per
+    /// Stan's probability-function alias rule (callers must still treat the call as
+    /// unnormalized so parameter-dependent weights fail closed).
+    pub(crate) fn resolve_user_density_fn(
+        &self,
+        name: &str,
+        allow_unnormalized_alias: bool,
+    ) -> Result<Option<UserDensityFn>, Refusal> {
+        let canonical = allow_unnormalized_alias
+            .then(|| canonical_normalized_density_name(name))
+            .flatten();
+        if self.overloaded_functions.contains(name)
+            || canonical
+                .as_deref()
+                .is_some_and(|c| self.overloaded_functions.contains(c))
+            || (self.functions.contains(name)
+                && canonical
+                    .as_deref()
+                    .is_some_and(|c| self.functions.contains(c)))
+        {
+            return refuse(
+                format!("overloaded user-defined function {name}"),
+                "the direct Stan importer does not resolve function overloads; give each overload a distinct name",
+            );
+        }
+        if let Some(fn_def) = self.pure_functions.get(name).or_else(|| {
+            canonical
+                .as_deref()
+                .and_then(|c| self.pure_functions.get(c))
+        }) {
+            return Ok(Some(UserDensityFn::Pure(fn_def.clone())));
+        }
+        if let Some(VerifiedHelper::ZeroInflatedOrHurdle(spec)) =
+            self.verified_helpers.get(name).or_else(|| {
+                canonical
+                    .as_deref()
+                    .and_then(|c| self.verified_helpers.get(c))
+            })
+        {
+            return Ok(Some(UserDensityFn::ZeroInflatedOrHurdle(*spec)));
+        }
+        Ok(None)
+    }
+
+    /// Evaluates a function body in a closed, capture-free Stan function scope containing ONLY
+    /// `bindings` (no caller locals, parameters, data, or recurrence/RNG bindings leak in,
+    /// and formal parameter reads never pollute caller `self.reads`).
+    fn with_closed_fn_scope<T>(
+        &mut self,
+        bindings: Vec<(String, Name)>,
+        f: impl FnOnce(&mut Self) -> Res<T>,
+    ) -> Res<T> {
+        let saved_names = std::mem::take(&mut self.names);
+        let saved_reads = std::mem::take(&mut self.reads);
+        let saved_carry = self.recurrence_carry.take();
+        let saved_siblings = std::mem::take(&mut self.outer_plate_siblings);
+        let saved_helpers = std::mem::take(&mut self.recurrence_step_helpers);
+        let saved_rng_gq = std::mem::take(&mut self.rng_gq_vars);
+        let saved_rng_local = std::mem::take(&mut self.rng_local_vars);
+        let saved_rng_consumed = std::mem::take(&mut self.rng_local_consumed);
+        for (k, v) in bindings {
+            self.names.insert(k, v);
+        }
+        let res = f(self);
+        self.names = saved_names;
+        self.reads = saved_reads;
+        self.recurrence_carry = saved_carry;
+        self.outer_plate_siblings = saved_siblings;
+        self.recurrence_step_helpers = saved_helpers;
+        self.rng_gq_vars = saved_rng_gq;
+        self.rng_local_vars = saved_rng_local;
+        self.rng_local_consumed = saved_rng_consumed;
+        res
+    }
+
     #[allow(clippy::too_many_lines)]
     fn call(&mut self, name: &str, args: &[StanExpr], line: usize) -> Res<Expr> {
         if name == "integrate_ode_rk45" {
@@ -850,6 +985,17 @@ impl Translator {
         }
         if let Some(fn_def) = self.pure_functions.get(name).cloned() {
             return self.inline_pure_fn(&fn_def, args, line);
+        }
+        if let Some(helper) = self.verified_helpers.get(name).cloned() {
+            return match helper {
+                VerifiedHelper::GpKernel(spec) => self.lower_gp_helper(name, spec, args, line),
+                VerifiedHelper::Monotonic(_) => self.lower_monotonic_helper(name, args, line),
+                VerifiedHelper::ZeroInflatedOrHurdle(_) => refuse(
+                    format!("user-defined density function {name}"),
+                    "call `_lpmf` helpers with conditioning syntax `target += fn_lpmf(y | ...)`",
+                )
+                .map_err(|r| r.at(line)),
+            };
         }
         self.check_not_user_defined(name, line)?;
         let at = |refusal: Refusal| refusal.at(line);
@@ -933,26 +1079,35 @@ impl Translator {
     }
 
     fn inline_pure_fn(&mut self, fn_def: &StanFnDef, args: &[StanExpr], line: usize) -> Res<Expr> {
+        let arg_vals = self.exprs(args, line)?;
+        self.inline_pure_fn_evaled(fn_def, arg_vals, line)
+    }
+
+    pub(crate) fn inline_pure_fn_evaled(
+        &mut self,
+        fn_def: &StanFnDef,
+        arg_vals: Vec<Expr>,
+        line: usize,
+    ) -> Res<Expr> {
         let at = |r: Refusal| r.at(line);
-        if self.inline_depth >= 16 {
+        if self.active_inlines.contains(&fn_def.name) || self.inline_depth >= 16 {
             return refuse(
                 format!("recursive user-defined function {}", fn_def.name),
                 "recursive functions cannot be inlined into `.num`",
             )
             .map_err(at);
         }
-        if args.len() != fn_def.params.len() {
+        if arg_vals.len() != fn_def.params.len() {
             return refuse(
-                format!("{} with {} argument(s)", fn_def.name, args.len()),
+                format!("{} with {} argument(s)", fn_def.name, arg_vals.len()),
                 format!("expected {}", fn_def.params.len()),
             )
             .map_err(at);
         }
-        let arg_vals = self.exprs(args, line)?;
-        let mut coerced = Vec::with_capacity(arg_vals.len());
+        let mut bindings = Vec::with_capacity(arg_vals.len());
         for (idx, ((pname, pty), val)) in fn_def.params.iter().zip(arg_vals).enumerate() {
             let v = coerce_fn_arg(&fn_def.name, idx + 1, *pty, val).map_err(at)?;
-            coerced.push((pname.clone(), v));
+            bindings.push((pname.clone(), Name::Value(v)));
         }
         let Some(ret_ty) = fn_def.ret_ty else {
             return refuse(
@@ -961,18 +1116,115 @@ impl Translator {
             )
             .map_err(at);
         };
+        let mut local_types: BTreeMap<String, StanFnParam> = fn_def
+            .params
+            .iter()
+            .map(|(pname, pty)| (pname.clone(), *pty))
+            .collect();
         self.inline_depth += 1;
-        let saved = self.names.clone();
-        let mut local_types: BTreeMap<String, StanFnParam> = BTreeMap::new();
-        for (p, v) in coerced {
-            self.names.insert(p, Name::Value(v));
-        }
-        for (pname, pty) in &fn_def.params {
-            local_types.insert(pname.clone(), *pty);
-        }
-        let res = (|| {
+        self.active_inlines.push(fn_def.name.clone());
+        let res = self.with_closed_fn_scope(bindings, |this| {
             for (lname, lty, lexpr) in &fn_def.locals {
-                let raw = self.expr(lexpr, fn_def.line)?;
+                let raw = this.expr(lexpr, fn_def.line)?;
+                let target_ty = lty.or_else(|| local_types.get(lname).copied());
+                let mut v = match target_ty {
+                    Some(ty) => {
+                        local_types.insert(lname.clone(), ty);
+                        coerce_fn_value(&format!("local `{lname}` in {}", fn_def.name), ty, raw)
+                            .map_err(at)?
+                    }
+                    None => raw,
+                };
+                // Bind ODE / algebraic solver locals via `Node::Local` so multiple reads
+                // (e.g. `y[1, 1]` and `y[1, 2]` in `LV(...)`) share one solver invocation.
+                if matches!(v.node, Node::UserOde(_) | Node::UserAlgebra(_)) {
+                    let ty = v.ty.clone();
+                    v = Expr::new(
+                        Node::Local {
+                            name: format!("{}_{}", fn_def.name, lname),
+                            def: Box::new(v),
+                        },
+                        ty,
+                    );
+                }
+                this.names.insert(lname.clone(), Name::Value(v));
+            }
+            let ret_raw = this.expr(&fn_def.ret, fn_def.line)?;
+            coerce_fn_value(&format!("return value of {}", fn_def.name), ret_ty, ret_raw)
+                .map_err(at)
+        });
+        self.active_inlines.pop();
+        self.inline_depth -= 1;
+        res
+    }
+
+    /// When a pure `_lpdf`/`_lpmf` wrapper's final `return` is a direct density call
+    /// `return inner_lpdf(y_expr | args...);`, evaluates its locals and the returned density
+    /// call's operands in a closed scope so the caller can lower it as a declarative `.num`
+    /// factor (preserving `observe` / `mv_normal_chol` / `beta_binomial` structure).
+    pub(crate) fn eval_pure_fn_to_dist_call(
+        &mut self,
+        fn_def: &StanFnDef,
+        arg_vals: Vec<Expr>,
+        line: usize,
+    ) -> Res<Option<(String, Expr, Vec<Expr>)>> {
+        let StanExpr::DistCall {
+            name: inner_name,
+            value: inner_val,
+            args: inner_args,
+        } = strip_parens_expr(&fn_def.ret)
+        else {
+            return Ok(None);
+        };
+        let is_density_ret = inner_name.ends_with("_lpdf")
+            || inner_name.ends_with("_lpmf")
+            || inner_name.ends_with("_lupdf")
+            || inner_name.ends_with("_lupmf");
+        if !is_density_ret {
+            return Ok(None);
+        }
+        let at = |r: Refusal| r.at(line);
+        if self.active_inlines.contains(&fn_def.name) || self.inline_depth >= 16 {
+            return refuse(
+                format!("recursive user-defined function {}", fn_def.name),
+                "recursive functions cannot be inlined into `.num`",
+            )
+            .map_err(at);
+        }
+        if arg_vals.len() != fn_def.params.len() {
+            return refuse(
+                format!("{} with {} argument(s)", fn_def.name, arg_vals.len()),
+                format!("expected {}", fn_def.params.len()),
+            )
+            .map_err(at);
+        }
+        if fn_def.ret_ty
+            != Some(StanFnParam {
+                base: StanBaseType::Real,
+                array_rank: 0,
+            })
+        {
+            return refuse(
+                format!("return type of density function {}", fn_def.name),
+                "a user-defined `_lpdf` / `_lpmf` function must return `real`",
+            )
+            .map_err(at);
+        }
+        let mut bindings = Vec::with_capacity(arg_vals.len());
+        for (idx, ((pname, pty), val)) in fn_def.params.iter().zip(arg_vals).enumerate() {
+            let v = coerce_fn_arg(&fn_def.name, idx + 1, *pty, val).map_err(at)?;
+            bindings.push((pname.clone(), Name::Value(v)));
+        }
+        let mut local_types: BTreeMap<String, StanFnParam> = fn_def
+            .params
+            .iter()
+            .map(|(pname, pty)| (pname.clone(), *pty))
+            .collect();
+        self.inline_depth += 1;
+        self.active_inlines.push(fn_def.name.clone());
+        let res = self.with_closed_fn_scope(bindings, |this| {
+            for (lname, lty, lexpr) in &fn_def.locals {
+                let raw = this.expr(lexpr, fn_def.line)?;
                 let target_ty = lty.or_else(|| local_types.get(lname).copied());
                 let v = match target_ty {
                     Some(ty) => {
@@ -982,15 +1234,334 @@ impl Translator {
                     }
                     None => raw,
                 };
-                self.names.insert(lname.clone(), Name::Value(v));
+                this.names.insert(lname.clone(), Name::Value(v));
             }
-            let ret_raw = self.expr(&fn_def.ret, fn_def.line)?;
-            coerce_fn_value(&format!("return value of {}", fn_def.name), ret_ty, ret_raw)
-                .map_err(at)
-        })();
-        self.names = saved;
+            let ev_val = this.expr(inner_val, fn_def.line)?;
+            let ev_args = this.exprs(inner_args, fn_def.line)?;
+            Ok(Some((inner_name.clone(), ev_val, ev_args)))
+        });
+        self.active_inlines.pop();
         self.inline_depth -= 1;
         res
+    }
+
+    /// Lowers a structurally-verified `brms` `gp_exp_quad` (or `gp_matern32`, `gp_matern52`,
+    /// `gp_exponential`) helper call to `cholesky(kernel(...) + diag(jitter, N)) @ zgp`.
+    #[allow(clippy::too_many_lines)]
+    fn lower_gp_helper(
+        &mut self,
+        fn_name: &str,
+        spec: GpHelperSpec,
+        args: &[StanExpr],
+        line: usize,
+    ) -> Res<Expr> {
+        let at = |r: Refusal| r.at(line);
+        if args.len() != 4 {
+            return refuse(
+                format!("{fn_name} with {} argument(s)", args.len()),
+                "expected 4 arguments `(x, sdgp, lscale, zgp)`",
+            )
+            .map_err(at);
+        }
+        let mut arg_vals = self.exprs(args, line)?.into_iter();
+        let x = arg_vals.next().expect("x");
+        let sdgp = coerce_fn_arg(
+            fn_name,
+            2,
+            StanFnParam {
+                base: StanBaseType::Real,
+                array_rank: 0,
+            },
+            arg_vals.next().expect("sdgp"),
+        )
+        .map_err(at)?;
+        let lscale = coerce_fn_arg(
+            fn_name,
+            3,
+            StanFnParam {
+                base: StanBaseType::Vector,
+                array_rank: 0,
+            },
+            arg_vals.next().expect("lscale"),
+        )
+        .map_err(at)?;
+        let zgp = coerce_fn_arg(
+            fn_name,
+            4,
+            StanFnParam {
+                base: StanBaseType::Vector,
+                array_rank: 0,
+            },
+            arg_vals.next().expect("zgp"),
+        )
+        .map_err(at)?;
+
+        let [n_dim] = x.ty.array.as_slice() else {
+            return refuse(
+                format!("argument 1 (`x`) of {fn_name}"),
+                "expected a 1D array of GP inputs (`array[N] real` or `array[N] vector[D]`)",
+            )
+            .map_err(at);
+        };
+        let n_dim = n_dim.clone();
+        if zgp.ty.dims() != [n_dim.clone()] {
+            return refuse(
+                format!("argument 4 (`zgp`) of {fn_name}"),
+                "expected `zgp` to have the same length as `x`",
+            )
+            .map_err(at);
+        }
+        let lscale_dims = lscale.ty.dims();
+        let [lscale_dim] = lscale_dims.as_slice() else {
+            return refuse(
+                format!("argument 3 (`lscale`) of {fn_name}"),
+                "expected a 1D length-scale vector",
+            )
+            .map_err(at);
+        };
+        let lscale_dim = lscale_dim.clone();
+
+        let cov = if self.dims.static_size(&lscale_dim) == Some(1) {
+            let l1 = lscale.at(0, Expr::int(1)).map_err(at)?;
+            functions::call(spec.cov_stan_name, vec![x, sdgp, l1], self.need).map_err(at)?
+        } else if spec.supports_ard
+            && spec.cov_stan_name == "gp_exp_quad_cov"
+            && let Shape::Vector(feat_dim) | Shape::RowVector(feat_dim) = &x.ty.shape
+            && *feat_dim == lscale_dim
+        {
+            if !sdgp.is_valid_scale(self.need) || !lscale.is_valid_scale(self.need) {
+                return refuse(
+                    format!("{fn_name} with a possibly negative hyperparameter"),
+                    "Stan rejects hyperparameters that are not positive; declare them with `<lower=0>`",
+                )
+                .map_err(at);
+            }
+            // Exact ARD squared-exponential identity:
+            // `prod_d exp(-0.5 * (x_{i,d} - x_{j,d})^2 / l_d^2) = rbf(x @ diag(inv(l)), sdgp, 1.0)`.
+            let feat_dim = feat_dim.clone();
+            let x_ty = x.ty.clone();
+            let x_mat = Expr::new(x.node, Ty::matrix(n_dim.clone(), feat_dim.clone()));
+            let inv_l = Expr::map1("inv", lscale);
+            let scaled_mat = Expr::mul(x_mat, Expr::diag(inv_l, feat_dim)).map_err(at)?;
+            let x_scaled = Expr::new(scaled_mat.node, x_ty);
+            functions::call(
+                spec.cov_stan_name,
+                vec![x_scaled, sdgp, Expr::real(1.0)],
+                self.need,
+            )
+            .map_err(at)?
+        } else {
+            return refuse(
+                format!("non-isotropic length-scale vector in {fn_name}"),
+                "isotropic GPs require `vector[1] lscale`; ARD (`iso = FALSE`) is supported for `gp_exp_quad` when `lscale` shares the input feature dimension `D`",
+            )
+            .map_err(at);
+        };
+
+        let cov_jitter =
+            Expr::bin(BinOp::Add, cov, Expr::diag(Expr::real(spec.jitter), n_dim)).map_err(at)?;
+        let chol =
+            functions::call("cholesky_decompose", vec![cov_jitter], self.need).map_err(at)?;
+        Expr::mul(chol, zgp).map_err(at)
+    }
+
+    /// Lowers a structurally-verified `brms` `mo(vector scale, int i)` call to an exact
+    /// prefix-sum lookup over `cumulative_sum(scale)` scaled by `rows(scale)`.
+    fn lower_monotonic_helper(
+        &mut self,
+        fn_name: &str,
+        args: &[StanExpr],
+        line: usize,
+    ) -> Res<Expr> {
+        let at = |r: Refusal| r.at(line);
+        if args.len() != 2 {
+            return refuse(
+                format!("{fn_name} with {} argument(s)", args.len()),
+                "expected 2 arguments `(scale, i)`",
+            )
+            .map_err(at);
+        }
+        let mut arg_vals = self.exprs(args, line)?.into_iter();
+        let scale = coerce_fn_arg(
+            fn_name,
+            1,
+            StanFnParam {
+                base: StanBaseType::Vector,
+                array_rank: 0,
+            },
+            arg_vals.next().expect("scale"),
+        )
+        .map_err(at)?;
+        let idx = coerce_fn_arg(
+            fn_name,
+            2,
+            StanFnParam {
+                base: StanBaseType::Int,
+                array_rank: 0,
+            },
+            arg_vals.next().expect("i"),
+        )
+        .map_err(at)?;
+        if idx.depends_on_param() {
+            return refuse(
+                format!("{fn_name} index depending on parameters"),
+                "monotonic category indices must be data or constants",
+            )
+            .map_err(at);
+        }
+        let scale_dims = scale.ty.dims();
+        let [d_dim] = scale_dims.as_slice() else {
+            return refuse(fn_name, "expected a 1D simplex/vector `scale`").map_err(at);
+        };
+        let d_dim = d_dim.clone();
+        if let Some(k) = idx.const_int() {
+            if k < 0 {
+                return refuse(
+                    format!("negative index {k} in {fn_name}"),
+                    "monotonic index must be in `0..=rows(scale)`",
+                )
+                .map_err(at);
+            }
+            if k == 0 {
+                return Ok(Expr::real(0.0));
+            }
+            let csum = functions::call("cumulative_sum", vec![scale], self.need).map_err(at)?;
+            let picked = csum.at(0, Expr::int(i64::from(k))).map_err(at)?;
+            return Expr::bin(BinOp::Mul, Expr::dim_size(d_dim), picked).map_err(at);
+        }
+        let csum = functions::call("cumulative_sum", vec![scale], self.need).map_err(at)?;
+        let is_zero = Expr::bin(BinOp::Eq, idx.clone(), Expr::int(0)).map_err(at)?;
+        // Guard the 1-based lookup index with `select(i == 0, 1, i)` so eager evaluation
+        // never gathers at out-of-bounds `-1` when `i == 0`.
+        let safe_idx = Expr::map("select", vec![is_zero.clone(), Expr::int(1), idx]).map_err(at)?;
+        let picked = csum.at(0, safe_idx).map_err(at)?;
+        let scaled = Expr::bin(BinOp::Mul, Expr::dim_size(d_dim), picked).map_err(at)?;
+        Expr::map("select", vec![is_zero, Expr::real(0.0), scaled]).map_err(at)
+    }
+
+    /// Lowers a structurally-verified `zero_inflated_*` / `hurdle_*` `_lpmf` call in
+    /// expression context (e.g., `generated quantities` `log_lik` or `log_mix`).
+    #[allow(clippy::too_many_lines)]
+    fn lower_zero_inflated_or_hurdle_expr(
+        &mut self,
+        fn_name: &str,
+        spec: ZeroInflatedHurdleSpec,
+        y: Expr,
+        args: Vec<Expr>,
+        line: usize,
+    ) -> Res<Expr> {
+        let at = |r: Refusal| r.at(line);
+        let expected = match spec.count {
+            CountKernelKind::Poisson | CountKernelKind::PoissonLog => 2,
+            CountKernelKind::NegBin2 | CountKernelKind::NegBin2Log => 3,
+        };
+        if args.len() != expected {
+            return refuse(
+                format!("{fn_name} with {} argument(s)", 1 + args.len()),
+                format!("expected {} argument(s)", 1 + expected),
+            )
+            .map_err(at);
+        }
+        let y = coerce_fn_arg(
+            fn_name,
+            1,
+            StanFnParam {
+                base: StanBaseType::Int,
+                array_rank: 0,
+            },
+            y,
+        )
+        .map_err(at)?;
+        let mut coerced = Vec::with_capacity(args.len());
+        for (i, a) in args.into_iter().enumerate() {
+            coerced.push(
+                coerce_fn_arg(
+                    fn_name,
+                    i + 2,
+                    StanFnParam {
+                        base: StanBaseType::Real,
+                        array_rank: 0,
+                    },
+                    a,
+                )
+                .map_err(at)?,
+            );
+        }
+        let prob_arg = coerced.pop().expect("zi/hu arg");
+        let bern_dist = match spec.zero_prob {
+            ZeroProbLink::Prob => "bernoulli",
+            ZeroProbLink::Logit => "bernoulli_logit",
+        };
+        let count_dist = match spec.count {
+            CountKernelKind::Poisson => "poisson",
+            CountKernelKind::PoissonLog => "poisson_log",
+            CountKernelKind::NegBin2 => "neg_binomial_2",
+            CountKernelKind::NegBin2Log => "neg_binomial_2_log",
+        };
+        let b1 = functions::lpmf(
+            bern_dist,
+            Expr::int(1),
+            vec![prob_arg.clone()],
+            self.need,
+            false,
+            &self.dims,
+            self.in_generated_quantities,
+        )
+        .map_err(at)?;
+        let b0 = functions::lpmf(
+            bern_dist,
+            Expr::int(0),
+            vec![prob_arg],
+            self.need,
+            false,
+            &self.dims,
+            self.in_generated_quantities,
+        )
+        .map_err(at)?;
+        let count0 = functions::lpmf(
+            count_dist,
+            Expr::int(0),
+            coerced.clone(),
+            self.need,
+            false,
+            &self.dims,
+            self.in_generated_quantities,
+        )
+        .map_err(at)?;
+        let count_y = functions::lpmf(
+            count_dist,
+            y.clone(),
+            coerced,
+            self.need,
+            false,
+            &self.dims,
+            self.in_generated_quantities,
+        )
+        .map_err(at)?;
+        let is_zero = Expr::bin(BinOp::Eq, y, Expr::int(0)).map_err(at)?;
+        match spec.kind {
+            ZeroModelKind::ZeroInflated => {
+                let zero_branch = Expr::map(
+                    "log_add_exp",
+                    vec![b1, Expr::bin(BinOp::Add, b0.clone(), count0).map_err(at)?],
+                )
+                .map_err(at)?;
+                let pos_branch = Expr::bin(BinOp::Add, b0, count_y).map_err(at)?;
+                Expr::map("select", vec![is_zero, zero_branch, pos_branch]).map_err(at)
+            }
+            ZeroModelKind::Hurdle => {
+                // `log(1 - P(Y = 0)) = log_diff_exp(0.0, log_p0)`.
+                let log_1m_p0 =
+                    Expr::map("log_diff_exp", vec![Expr::real(0.0), count0]).map_err(at)?;
+                let pos_branch = Expr::bin(
+                    BinOp::Sub,
+                    Expr::bin(BinOp::Add, b0, count_y).map_err(at)?,
+                    log_1m_p0,
+                )
+                .map_err(at)?;
+                Expr::map("select", vec![is_zero, b1, pos_branch]).map_err(at)
+            }
+        }
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1170,43 +1741,6 @@ impl Translator {
             state_ty.clone(),
         );
 
-        let saved = self.names.clone();
-        self.names
-            .insert(fn_def.params[0].0.clone(), Name::Value(t_expr));
-        self.names
-            .insert(fn_def.params[1].0.clone(), Name::Value(state_expr.clone()));
-        self.names
-            .insert(fn_def.params[2].0.clone(), Name::Value(theta));
-        match x_r {
-            Some(v) => {
-                self.names
-                    .insert(fn_def.params[3].0.clone(), Name::Value(v));
-            }
-            None => {
-                self.names.insert(
-                    fn_def.params[3].0.clone(),
-                    Name::Refused(
-                        Refusal::new("empty x_r in ODE RHS", "x_r was passed as empty")
-                            .at(fn_def.line),
-                    ),
-                );
-            }
-        }
-        match x_i {
-            Some(v) => {
-                self.names
-                    .insert(fn_def.params[4].0.clone(), Name::Value(v));
-            }
-            None => {
-                self.names.insert(
-                    fn_def.params[4].0.clone(),
-                    Name::Refused(
-                        Refusal::new("empty x_i in ODE RHS", "x_i was passed as empty")
-                            .at(fn_def.line),
-                    ),
-                );
-            }
-        }
         let Some(ode_ret_ty) = fn_def.ret_ty else {
             return refuse(
                 format!("void ODE RHS function {fn_name}"),
@@ -1214,14 +1748,39 @@ impl Translator {
             )
             .map_err(at);
         };
+        let bindings = vec![
+            (fn_def.params[0].0.clone(), Name::Value(t_expr)),
+            (fn_def.params[1].0.clone(), Name::Value(state_expr.clone())),
+            (fn_def.params[2].0.clone(), Name::Value(theta)),
+            (
+                fn_def.params[3].0.clone(),
+                match x_r {
+                    Some(v) => Name::Value(v),
+                    None => Name::Refused(
+                        Refusal::new("empty x_r in ODE RHS", "x_r was passed as empty")
+                            .at(fn_def.line),
+                    ),
+                },
+            ),
+            (
+                fn_def.params[4].0.clone(),
+                match x_i {
+                    Some(v) => Name::Value(v),
+                    None => Name::Refused(
+                        Refusal::new("empty x_i in ODE RHS", "x_i was passed as empty")
+                            .at(fn_def.line),
+                    ),
+                },
+            ),
+        ];
         let mut ode_local_types: BTreeMap<String, StanFnParam> = fn_def
             .params
             .iter()
             .map(|(n, ty)| (n.clone(), *ty))
             .collect();
-        let rhs_raw = (|| {
+        let rhs_raw = self.with_closed_fn_scope(bindings, |this| {
             for (lname, lty, lexpr) in &fn_def.locals {
-                let raw = self.expr(lexpr, fn_def.line)?;
+                let raw = this.expr(lexpr, fn_def.line)?;
                 let target_ty = lty.or_else(|| ode_local_types.get(lname).copied());
                 let v = match target_ty {
                     Some(ty) => {
@@ -1231,18 +1790,16 @@ impl Translator {
                     }
                     None => raw,
                 };
-                self.names.insert(lname.clone(), Name::Value(v));
+                this.names.insert(lname.clone(), Name::Value(v));
             }
-            let ret_expr = self.expr(&fn_def.ret, fn_def.line)?;
+            let ret_expr = this.expr(&fn_def.ret, fn_def.line)?;
             coerce_fn_value(
                 &format!("return value of ODE RHS {}", fn_def.name),
                 ode_ret_ty,
                 ret_expr,
             )
             .map_err(at)
-        })();
-        self.names = saved;
-        let rhs_raw = rhs_raw?;
+        })?;
         let rhs = match rhs_raw.node {
             Node::VecLit(elems) if rhs_raw.ty.dims() == [state_dim.clone()] => {
                 let mut call_args = Vec::with_capacity(elems.len() + 1);
@@ -1428,14 +1985,6 @@ impl Translator {
             state_ty.clone(),
         );
 
-        let saved = self.names.clone();
-        self.names
-            .insert(fn_def.params[0].0.clone(), Name::Value(t_expr));
-        self.names
-            .insert(fn_def.params[1].0.clone(), Name::Value(state_expr.clone()));
-        for (pname, pval) in bound_extras {
-            self.names.insert(pname, Name::Value(pval));
-        }
         let Some(ode_ret_ty) = fn_def.ret_ty else {
             return refuse(
                 format!("void ODE RHS function {fn_name}"),
@@ -1443,14 +1992,20 @@ impl Translator {
             )
             .map_err(at);
         };
+        let mut bindings = Vec::with_capacity(2 + bound_extras.len());
+        bindings.push((fn_def.params[0].0.clone(), Name::Value(t_expr)));
+        bindings.push((fn_def.params[1].0.clone(), Name::Value(state_expr.clone())));
+        for (pname, pval) in bound_extras {
+            bindings.push((pname, Name::Value(pval)));
+        }
         let mut ode_local_types: BTreeMap<String, StanFnParam> = fn_def
             .params
             .iter()
             .map(|(n, ty)| (n.clone(), *ty))
             .collect();
-        let rhs_raw = (|| {
+        let rhs_raw = self.with_closed_fn_scope(bindings, |this| {
             for (lname, lty, lexpr) in &fn_def.locals {
-                let raw = self.expr(lexpr, fn_def.line)?;
+                let raw = this.expr(lexpr, fn_def.line)?;
                 let target_ty = lty.or_else(|| ode_local_types.get(lname).copied());
                 let v = match target_ty {
                     Some(ty) => {
@@ -1460,18 +2015,16 @@ impl Translator {
                     }
                     None => raw,
                 };
-                self.names.insert(lname.clone(), Name::Value(v));
+                this.names.insert(lname.clone(), Name::Value(v));
             }
-            let ret_expr = self.expr(&fn_def.ret, fn_def.line)?;
+            let ret_expr = this.expr(&fn_def.ret, fn_def.line)?;
             coerce_fn_value(
                 &format!("return value of ODE RHS {}", fn_def.name),
                 ode_ret_ty,
                 ret_expr,
             )
             .map_err(at)
-        })();
-        self.names = saved;
-        let rhs_raw = rhs_raw?;
+        })?;
         let rhs = match rhs_raw.node {
             Node::VecLit(elems) if rhs_raw.ty.dims() == [state_dim.clone()] => {
                 let mut call_args = Vec::with_capacity(elems.len() + 1);
@@ -1490,8 +2043,8 @@ impl Translator {
         };
         let out_ty = Ty::new(
             Scalar::Real,
-            vec![time_dim.clone(), state_dim.clone()],
-            Shape::Scalar,
+            vec![time_dim.clone()],
+            Shape::Vector(state_dim.clone()),
         );
         Ok(Expr::new(
             Node::UserOde(Box::new(UserOdeNode {
@@ -1662,41 +2215,6 @@ impl Translator {
             state_ty.clone(),
         );
 
-        let saved = self.names.clone();
-        self.names
-            .insert(fn_def.params[0].0.clone(), Name::Value(state_expr.clone()));
-        self.names
-            .insert(fn_def.params[1].0.clone(), Name::Value(theta));
-        match x_r {
-            Some(v) => {
-                self.names
-                    .insert(fn_def.params[2].0.clone(), Name::Value(v));
-            }
-            None => {
-                self.names.insert(
-                    fn_def.params[2].0.clone(),
-                    Name::Refused(
-                        Refusal::new("empty x_r in algebra_solver", "x_r was passed as empty")
-                            .at(fn_def.line),
-                    ),
-                );
-            }
-        }
-        match x_i {
-            Some(v) => {
-                self.names
-                    .insert(fn_def.params[3].0.clone(), Name::Value(v));
-            }
-            None => {
-                self.names.insert(
-                    fn_def.params[3].0.clone(),
-                    Name::Refused(
-                        Refusal::new("empty x_i in algebra_solver", "x_i was passed as empty")
-                            .at(fn_def.line),
-                    ),
-                );
-            }
-        }
         let Some(alg_ret_ty) = fn_def.ret_ty else {
             return refuse(
                 format!("void algebraic system function {fn_name}"),
@@ -1704,14 +2222,38 @@ impl Translator {
             )
             .map_err(at);
         };
+        let bindings = vec![
+            (fn_def.params[0].0.clone(), Name::Value(state_expr.clone())),
+            (fn_def.params[1].0.clone(), Name::Value(theta)),
+            (
+                fn_def.params[2].0.clone(),
+                match x_r {
+                    Some(v) => Name::Value(v),
+                    None => Name::Refused(
+                        Refusal::new("empty x_r in algebra_solver", "x_r was passed as empty")
+                            .at(fn_def.line),
+                    ),
+                },
+            ),
+            (
+                fn_def.params[3].0.clone(),
+                match x_i {
+                    Some(v) => Name::Value(v),
+                    None => Name::Refused(
+                        Refusal::new("empty x_i in algebra_solver", "x_i was passed as empty")
+                            .at(fn_def.line),
+                    ),
+                },
+            ),
+        ];
         let mut alg_local_types: BTreeMap<String, StanFnParam> = fn_def
             .params
             .iter()
             .map(|(n, ty)| (n.clone(), *ty))
             .collect();
-        let res_raw = (|| {
+        let res_raw = self.with_closed_fn_scope(bindings, |this| {
             for (lname, lty, lexpr) in &fn_def.locals {
-                let raw = self.expr(lexpr, fn_def.line)?;
+                let raw = this.expr(lexpr, fn_def.line)?;
                 let target_ty = lty.or_else(|| alg_local_types.get(lname).copied());
                 let v = match target_ty {
                     Some(ty) => {
@@ -1721,18 +2263,16 @@ impl Translator {
                     }
                     None => raw,
                 };
-                self.names.insert(lname.clone(), Name::Value(v));
+                this.names.insert(lname.clone(), Name::Value(v));
             }
-            let ret_expr = self.expr(&fn_def.ret, fn_def.line)?;
+            let ret_expr = this.expr(&fn_def.ret, fn_def.line)?;
             coerce_fn_value(
                 &format!("return value of algebraic system {}", fn_def.name),
                 alg_ret_ty,
                 ret_expr,
             )
             .map_err(at)
-        })();
-        self.names = saved;
-        let res_raw = res_raw?;
+        })?;
         let residual = match res_raw.node {
             Node::VecLit(elems) if res_raw.ty.dims() == [state_dim.clone()] => {
                 let mut call_args = Vec::with_capacity(elems.len() + 1);
@@ -1785,10 +2325,19 @@ impl Translator {
     }
 }
 
+pub(crate) fn canonical_normalized_density_name(name: &str) -> Option<String> {
+    if let Some(stem) = name.strip_suffix("_lupdf") {
+        Some(format!("{stem}_lpdf"))
+    } else {
+        name.strip_suffix("_lupmf")
+            .map(|stem| format!("{stem}_lpmf"))
+    }
+}
+
 /// Validates that call argument `arg` matches the Stan parameter signature `param`
 /// and promotes `int` arguments passed to a `real` (or `array[] real`) parameter
 /// (preserving Stan's real-division semantics inside the inlined function body).
-fn coerce_fn_arg(
+pub(crate) fn coerce_fn_arg(
     fn_name: &str,
     arg_pos: usize,
     param: StanFnParam,
