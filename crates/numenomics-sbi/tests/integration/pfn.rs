@@ -1,4 +1,6 @@
-//! End-to-end tests through the public Rust API.
+//! End-to-end tests through the deprecated legacy `pfn` public Rust API.
+#![allow(deprecated)]
+
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_sbi::pfn::{
     Context, DYADIC_M, DeFinettiEpistemicPFN, FrozenPfn, JointPrediction, PfnConfig, PfnMode,

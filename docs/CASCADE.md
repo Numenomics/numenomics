@@ -189,4 +189,4 @@ Runnable multi-file examples live in the crate `examples/` directories:
 
 - **Custom `SyncOracle` with multi-chain NUTS:** `cargo run -p numenomics-engine --example nuts_custom_oracle` ([source](../crates/numenomics-engine/examples/nuts_custom_oracle.rs))
 - **Tour of specialized algorithms (Importance + HZ-PSIS, Jet-Sheaf Atlas, Polished INLA, Coalescence HMC, CROWN-OS\*):** `cargo run -p numenomics-engine --example algorithms_tour` ([source](../crates/numenomics-engine/examples/algorithms_tour.rs))
-- **Simulation-based inference (`Prism`) and joint predictive PFNs (`DeFinettiEpistemicPFN`):** `cargo build --release -p numenomics-sbi --example pfn_worker` ([`numenomics-sbi`](../crates/numenomics-sbi/src/lib.rs))
+- **Simulation-based inference (`Prism`) and PFN v2 (`RawPredictivePfn`, `FrozenPfnV2`, `BaggedMartingalePosterior`):** `cargo build --release -p numenomics-sbi --example pfn_v2_worker` ([`numenomics-sbi`](../crates/numenomics-sbi/src/lib.rs))

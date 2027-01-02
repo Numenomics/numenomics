@@ -219,12 +219,13 @@ impl BoundedTailBijectiveFlow {
 ///
 /// Returns [`SbiError::InsufficientData`] when `conformal_rank(M, a_dyadic) > M`.
 pub fn exact_conformal_radius_dyadic(abs_u: &[f64], a_dyadic: u64) -> Result<f64> {
+    const DYADIC_M: u64 = 1 << 24;
     if abs_u.is_empty() {
         return Err(SbiError::InsufficientData {
             detail: "empty calibration set for conformal quantile".into(),
         });
     }
-    if a_dyadic == 0 || a_dyadic >= crate::pfn::DYADIC_M {
+    if a_dyadic == 0 || a_dyadic >= DYADIC_M {
         return Err(invalid("dyadic alpha numerator must lie in 1..2^24"));
     }
     let mut sorted: Vec<f64> = abs_u.iter().copied().map(f64::abs).collect();

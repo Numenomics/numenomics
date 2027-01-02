@@ -181,7 +181,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-For custom log-density oracles, Cascade (`run_cascade` / `run_cascade_with_model`), simulation-based inference (`Prism`, `DeFinettiEpistemicPFN`), and specialized samplers, see [docs/CASCADE.md](docs/CASCADE.md) and [`crates/numenomics-engine/examples/`](crates/numenomics-engine/examples/).
+For custom log-density oracles, Cascade (`run_cascade` / `run_cascade_with_model`), simulation-based inference (`Prism`, `pfn_v2`), and specialized samplers, see [docs/CASCADE.md](docs/CASCADE.md) and [`crates/numenomics-engine/examples/`](crates/numenomics-engine/examples/).
 
 ### Julia & C ABI
 
@@ -275,7 +275,7 @@ cargo run --profile dist -p numenomics-engine --bin num_bench -- \
 | [`numenomics-engine`](crates/numenomics-engine/src/lib.rs) | Top-level Rust facade, canonical `cascade` module, `numenomics-worker` binary, and runnable examples |
 | [`numenomics-cascade`](crates/numenomics-cascade/src/lib.rs) | Canonical two-layer Cascade posterior inference engine (`Adaptive-WALNUTS`, `FrozenStudentImh`, `ESS+ASIS`, fast modes `optimize`/`laplace`/`pathfinder`, and always-on white-box `ModelGraph` passes) |
 | [`numenomics-algo`](crates/numenomics-algo/src/lib.rs) | NUTS, MAMS, importance sampling, and specialized samplers (`default-features = false` portable to `wasm32`) |
-| [`numenomics-sbi`](crates/numenomics-sbi/src/lib.rs) | `Prism` simulation-based posterior estimation and `DeFinettiEpistemicPFN` joint predictive networks |
+| [`numenomics-sbi`](crates/numenomics-sbi/src/lib.rs) | `Prism` simulation-based posterior estimation and `pfn_v2` continuous multivariate & raw tabular PFNs |
 | [`numenomics-ir`](crates/numenomics-ir/src/lib.rs) | Factor-graph intermediate representation and exact structural reductions |
 | [`numenomics-gpu`](crates/numenomics-gpu/src/lib.rs) | Vulkan (`wgpu` + `SHADER_F64`) compute kernels, Spatial-JIT Krylov–Magnus, Speculative HMC, and batched SoA ROW-MHMC |
 | [`numenomics-stan`](crates/numenomics-stan/src/lib.rs) | BridgeStan C ABI loader and process-isolated worker pool |

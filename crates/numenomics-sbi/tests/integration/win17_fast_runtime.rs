@@ -10,6 +10,8 @@ use numenomics_sbi::adapter::{
     StudentTDefensiveProposal,
 };
 use numenomics_sbi::cap::{CapBlockProposal, CapConfig, CapHeadKind, block_csir_step};
+#[cfg(feature = "legacy-pfn")]
+#[allow(deprecated)]
 use numenomics_sbi::pfn::{
     Context, DeFinettiEpistemicPFN, PfnConfig, PfnMode, Query, ResponseKind, VisibleSpec,
 };
@@ -187,6 +189,8 @@ fn cap_block_csir_cached_fast_path_is_bit_exact_across_heads_k_and_bad_contexts(
     }
 }
 
+#[cfg(feature = "legacy-pfn")]
+#[allow(deprecated)]
 #[test]
 fn pfn_autodiscover_predict_is_deterministic_and_valid() {
     let mut rng = Substream::new(321, PhaseDomain::Pilot, 0, 0);
@@ -486,6 +490,8 @@ fn prism_chart_mixture_chunked_batch_matches_scalar_across_chunk_boundary() {
     }
 }
 
+#[cfg(feature = "legacy-pfn")]
+#[allow(deprecated)]
 #[test]
 fn pfn_learned_head_projectivity_adversarial_cancellation() {
     use numenomics_sbi::pfn::FrozenPfn;
@@ -564,6 +570,8 @@ fn pfn_learned_head_projectivity_adversarial_cancellation() {
     );
 }
 
+#[cfg(feature = "legacy-pfn")]
+#[allow(deprecated)]
 #[test]
 fn pfn_emissions_rejects_oversized_allocations_before_design_compute() {
     // 8 states, 4096 cells, 513 queries => r*m = 4104 <= 2^24, r*m*k = 16_809_984 > 2^24.
@@ -599,6 +607,8 @@ fn pfn_emissions_rejects_oversized_allocations_before_design_compute() {
     ));
 }
 
+#[cfg(feature = "legacy-pfn")]
+#[allow(deprecated)]
 #[test]
 fn pfn_train_batch_rejects_oversized_aggregate_logits_before_retaining() {
     use numenomics_sbi::pfn::TrainingTask;
@@ -657,6 +667,8 @@ fn pfn_train_batch_rejects_oversized_aggregate_logits_before_retaining() {
     ));
 }
 
+#[cfg(feature = "legacy-pfn")]
+#[allow(deprecated)]
 #[test]
 fn pfn_subnormal_sd_zero_knot_and_subnormal_df_produce_finite_predictions() {
     let net = DeFinettiEpistemicPFN::new(

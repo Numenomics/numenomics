@@ -10,10 +10,16 @@
     clippy::too_many_lines
 )]
 
-use core::f64::consts::{PI, TAU};
+use core::f64::consts::PI;
+#[cfg(feature = "legacy-pfn")]
+use core::f64::consts::TAU;
 
+#[cfg(feature = "legacy-pfn")]
 use faer::{Mat, Side};
+#[cfg(feature = "legacy-pfn")]
 use numenomics_core::rng::{PhaseDomain, Substream};
+#[cfg(feature = "legacy-pfn")]
+#[allow(deprecated)]
 use numenomics_sbi::pfn::{
     Context, DYADIC_M, DeFinettiEpistemicPFN, FrozenPfn, Grid, JointPrediction, PfnConfig, PfnMode,
     PredictionTable, Query, ResponseKind, VisibleSpec,
@@ -22,8 +28,11 @@ use numenomics_sbi::{
     ExternalProposalAdapter, ProposalContext, ProposalScope, StudentTDefensiveProposal,
 };
 
+#[cfg(feature = "legacy-pfn")]
 const HALF_LN_2PI: f64 = 0.918_938_533_204_672_8;
 
+#[cfg(feature = "legacy-pfn")]
+#[allow(deprecated)]
 fn analytic_frozen_pfn() -> FrozenPfn {
     let mut rng = Substream::new(0x32_1000, PhaseDomain::Pilot, 0, 0);
     DeFinettiEpistemicPFN::new(
@@ -38,10 +47,12 @@ fn analytic_frozen_pfn() -> FrozenPfn {
     .expect("freeze PFN")
 }
 
+#[cfg(feature = "legacy-pfn")]
 fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
+#[cfg(feature = "legacy-pfn")]
 fn sigmoid(x: f64) -> f64 {
     if x >= 0.0 {
         1.0 / (1.0 + (-x).exp())
@@ -51,6 +62,7 @@ fn sigmoid(x: f64) -> f64 {
     }
 }
 
+#[cfg(feature = "legacy-pfn")]
 fn softplus(x: f64) -> f64 {
     if x > 0.0 {
         x + (-x).exp().ln_1p()
@@ -59,6 +71,7 @@ fn softplus(x: f64) -> f64 {
     }
 }
 
+#[cfg(feature = "legacy-pfn")]
 fn log_sum_exp(xs: &[f64]) -> f64 {
     let m = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     if !m.is_finite() {
@@ -72,6 +85,8 @@ fn ln_gamma_ref(x: f64) -> f64 {
 }
 
 /// Independent naive O(n*d) AR(1) objective matching the original pre-Win32 formulation.
+#[cfg(feature = "legacy-pfn")]
+#[allow(deprecated)]
 fn naive_ar_objective(c: &Context, s: &VisibleSpec, simplex: bool, z: &[f64]) -> (f64, Vec<f64>) {
     let rho_index = s.feature_dim - usize::from(simplex);
     let mut beta = z[..rho_index].to_vec();
@@ -139,6 +154,7 @@ fn naive_ar_objective(c: &Context, s: &VisibleSpec, simplex: bool, z: &[f64]) ->
     (loss, grad)
 }
 
+#[cfg(feature = "legacy-pfn")]
 fn backsolve(lower: &Mat<f64>, rhs: &[f64]) -> Vec<f64> {
     let mut out = rhs.to_vec();
     for i in (0..out.len()).rev() {
@@ -151,6 +167,7 @@ fn backsolve(lower: &Mat<f64>, rhs: &[f64]) -> Vec<f64> {
     out
 }
 
+#[cfg(feature = "legacy-pfn")]
 fn whiten(lower: &Mat<f64>, rhs: &[f64]) -> Vec<f64> {
     let mut out = vec![0.0; rhs.len()];
     for i in 0..rhs.len() {
@@ -164,6 +181,8 @@ fn whiten(lower: &Mat<f64>, rhs: &[f64]) -> Vec<f64> {
 }
 
 /// Independent reference Laplace-quadrature predictive mean & variance using FD Hessian.
+#[cfg(feature = "legacy-pfn")]
+#[allow(deprecated)]
 fn reference_ar_predict_moments(
     c: &Context,
     s: &VisibleSpec,
@@ -278,6 +297,8 @@ fn reference_ar_predict_moments(
     (mean, var)
 }
 
+#[cfg(feature = "legacy-pfn")]
+#[allow(deprecated)]
 #[test]
 fn ar_end_to_end_condition_and_predict_parity_across_bad_conditions() {
     let frozen = analytic_frozen_pfn();
@@ -425,6 +446,8 @@ fn ar_end_to_end_condition_and_predict_parity_across_bad_conditions() {
     }
 }
 
+#[cfg(feature = "legacy-pfn")]
+#[allow(deprecated)]
 #[test]
 fn media_condition_and_predict_parity_small_zero_spend_and_extreme() {
     let frozen = analytic_frozen_pfn();
@@ -573,6 +596,8 @@ fn adapter_student_t_cached_log_prob_parity_and_bad_conditions() {
     assert!(prop.eval_log_prob(&with_neg_inf).is_none());
 }
 
+#[cfg(feature = "legacy-pfn")]
+#[allow(deprecated)]
 fn naive_table_linear_moments(table: &PredictionTable, a: &[f64]) -> (f64, Option<f64>) {
     let m_f = DYADIC_M as f64;
     let cell_info = |i: usize| -> (f64, Option<f64>) {
@@ -634,6 +659,8 @@ fn naive_table_linear_moments(table: &PredictionTable, a: &[f64]) -> (f64, Optio
     (mean, variance)
 }
 
+#[cfg(feature = "legacy-pfn")]
+#[allow(deprecated)]
 #[test]
 fn law_from_table_parity_across_grid_sizes_and_degenerate_weights() {
     for &r in &[1usize, 8, 32] {
