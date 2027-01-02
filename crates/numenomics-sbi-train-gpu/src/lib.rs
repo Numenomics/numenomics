@@ -52,6 +52,7 @@ pub mod parity;
 pub mod robust_dense;
 pub mod rqs;
 pub mod set_transformer;
+pub mod spectral_multiscale;
 pub mod spectral_seq;
 pub mod stage0_transport;
 pub mod tarflow;
@@ -62,8 +63,8 @@ pub mod uhfm;
 pub use ar_simformer::{ArSimformerConfig, ArSimformerTokenAttn};
 pub use arch_router::{
     DEFAULT_PORTABLE_MAX_VRAM_MIB, GpuSbiArchitecturePlan, GpuSbiEncoderPlan, GpuSbiFlowPlan,
-    GpuSbiObsModality, GpuSbiRoutingRequest, RQS_SPLINE_MAX_DIM, TARFLOW_MIN_DIM,
-    select_gpu_sbi_architecture,
+    GpuSbiObsModality, GpuSbiRoutingRequest, RQS_SPLINE_MAX_DIM, SPECTRAL_MULTISCALE_MIN_DIM,
+    TARFLOW_MIN_DIM, select_gpu_sbi_architecture,
 };
 pub use batched_ensemble::{
     BatchedDualCouplingConfig, BatchedDualCouplingEnsemble, CpuCompactMlpMember,
@@ -91,7 +92,7 @@ pub use low_rank_base::{
 };
 pub use mask_encoder::{MaskEncoderConfig, MaskInvariantTokenEncoder};
 pub use optimizers::{
-    GuardedLbfgsConfig, GuardedLbfgsOutcome, ParamGroupKind, PsgdKronConfig,
+    GuardedLbfgsConfig, GuardedLbfgsOutcome, MUON_MIN_FROB_NORM, ParamGroupKind, PsgdKronConfig,
     PsgdKronPreconditioner, batched_polar_express_muon_update, cautious_update_mask,
     classify_param_group, guarded_val_inner_lbfgs_polish, polar_express_muon_update,
     routed_batched_muon_update, routed_muon_update, soda_anchor_step,
@@ -107,6 +108,11 @@ pub use set_transformer::{
     BucketedSetBatch, CpuFullSabSnapshot, CpuSetLinear, CpuSetTransformerSnapshot, SET_BUCKETS,
     SetTransformerConfig, SetTransformerEncoder, bucket_set_len,
 };
+pub use spectral_multiscale::{
+    CpuRealDctEncoderSnapshot, CpuSpecLinear, CpuSpectralMultiscaleSnapshot,
+    SpectralMultiscaleConfig, SpectralMultiscaleFlow, make_dct1d_f64, make_dct2d_radial_f64,
+    make_dct2d_radial_modes, multiscale_band_dims,
+};
 pub use spectral_seq::{
     CpuSeqConv1d, CpuSeqLinear, CpuSpectralSequenceSnapshot, SpectralSequenceConfig,
     SpectralSequenceEncoder,
@@ -121,10 +127,10 @@ pub use tarflow::{
 };
 pub use trainer::{
     CpuRqsEnsembleF32Ext, CpuRqsEnsembleSnapshot, ExportedDensePosterior,
-    ExportedDensePosteriorExt, ExportedFlowCore, ExportedPosterior, ExportedStage0,
-    ExportedStructuredEncoder, ExportedStructuredPosterior, ExportedStructuredPosteriorExt,
-    ExportedTarFlowPosterior, FitExportOutput, FitExportReport, HeldoutEvalMetrics,
-    SupportBoundSpec, TrainDataset, TrainOptions, default_driver_build_id, default_gpu_arch,
-    default_train_backend, fit_and_export,
+    ExportedDensePosteriorExt, ExportedFlowCore, ExportedPosterior,
+    ExportedSpectralMultiscalePosterior, ExportedStage0, ExportedStructuredEncoder,
+    ExportedStructuredPosterior, ExportedStructuredPosteriorExt, ExportedTarFlowPosterior,
+    FitExportOutput, FitExportReport, HeldoutEvalMetrics, SupportBoundSpec, TrainDataset,
+    TrainOptions, default_driver_build_id, default_gpu_arch, default_train_backend, fit_and_export,
 };
 pub use uhfm::{UhfmConfig, UhfmFlowMap, UhfmPredictionKind, semigroup_warmup_weight};

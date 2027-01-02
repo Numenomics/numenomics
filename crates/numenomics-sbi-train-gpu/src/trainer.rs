@@ -42,7 +42,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::arch_router::{
     DEFAULT_PORTABLE_MAX_VRAM_MIB, GpuSbiArchitecturePlan, GpuSbiFlowPlan, GpuSbiObsModality,
-    GpuSbiRoutingRequest, select_gpu_sbi_architecture,
+    GpuSbiRoutingRequest, SPECTRAL_MULTISCALE_MIN_DIM, select_gpu_sbi_architecture,
 };
 use crate::batched_ensemble::{
     BatchedDualCouplingConfig, BatchedDualCouplingEnsemble, IsotropicRmsScaler,
@@ -51,6 +51,9 @@ use crate::batched_ensemble::{
 use crate::gmm_coupling::{BatchedRqsCouplingEnsemble, CpuCouplingFlowF32Ext, GmmCouplingConfig};
 use crate::parity::{build_grad_parity_receipt, build_log_density_parity_evidence};
 use crate::rqs::rqs_forward_burn;
+use crate::spectral_multiscale::{
+    CpuSpectralMultiscaleSnapshot, SpectralMultiscaleConfig, SpectralMultiscaleFlow,
+};
 use crate::stage0_transport::Stage0RidgeTransport;
 use crate::tarflow::{CpuTarFlowSnapshot, TarFlowCausalTransformer, TarFlowConfig};
 
@@ -76,6 +79,9 @@ pub struct TrainDataset {
     /// Held-out structured test observations `[N_test][L_i][obs_dim]` for `ExchangeableSet` and `Sequence1D`.
     #[serde(default)]
     pub test_ys_structured: Option<Vec<Vec<Vec<f64>>>>,
+    /// Optional 2D spatial grid `(grid_h, grid_w)` for `Dense` spatial fields (`grid_h * grid_w == param_dim == obs_dim`).
+    #[serde(default)]
+    pub spatial_grid: Option<(usize, usize)>,
 }
 
 /// Options controlling [`fit_and_export`].
@@ -119,14 +125,18 @@ impl Default for TrainOptions {
     }
 }
 
-/// Detect compiled Burn backend provenance tag.
+/// Detect compiled Burn backend provenance tag (platform-aware for macOS Metal vs Vulkan).
 #[must_use]
 pub const fn default_train_backend() -> TrainBackendKind {
     #[cfg(feature = "cuda")]
     {
         TrainBackendKind::BurnCuda
     }
-    #[cfg(all(not(feature = "cuda"), feature = "wgpu"))]
+    #[cfg(all(not(feature = "cuda"), feature = "wgpu", target_os = "macos"))]
+    {
+        TrainBackendKind::BurnWgpuMetal
+    }
+    #[cfg(all(not(feature = "cuda"), feature = "wgpu", not(target_os = "macos")))]
     {
         TrainBackendKind::BurnWgpuVulkan
     }
@@ -136,14 +146,21 @@ pub const fn default_train_backend() -> TrainBackendKind {
     }
 }
 
-/// Detect default hardware tier matching the compiled backend.
+/// Detect hardware-neutral default hardware tier matching the compiled backend.
+///
+/// Defaults CUDA builds to generic [`GpuArchTier::NvidiaSm80To90`] rather than hardcoding a
+/// Blackwell-only tier; callers running on `sm_120` or `sm_75` should override `TrainOptions.arch`.
 #[must_use]
 pub const fn default_gpu_arch() -> GpuArchTier {
     #[cfg(feature = "cuda")]
     {
-        GpuArchTier::NvidiaSm120Blackwell
+        GpuArchTier::NvidiaSm80To90
     }
-    #[cfg(all(not(feature = "cuda"), feature = "wgpu"))]
+    #[cfg(all(not(feature = "cuda"), feature = "wgpu", target_os = "macos"))]
+    {
+        GpuArchTier::AppleMetal
+    }
+    #[cfg(all(not(feature = "cuda"), feature = "wgpu", not(target_os = "macos")))]
     {
         GpuArchTier::OtherVulkan
     }
@@ -160,7 +177,11 @@ pub const fn default_driver_build_id() -> &'static str {
     {
         "burn-0.22.1-cubecl-0.11.4-cuda"
     }
-    #[cfg(all(not(feature = "cuda"), feature = "wgpu"))]
+    #[cfg(all(not(feature = "cuda"), feature = "wgpu", target_os = "macos"))]
+    {
+        "burn-0.22.1-cubecl-0.11.4-wgpu-metal"
+    }
+    #[cfg(all(not(feature = "cuda"), feature = "wgpu", not(target_os = "macos")))]
     {
         "burn-0.22.1-cubecl-0.11.4-wgpu"
     }
@@ -448,16 +469,186 @@ impl ExportedTarFlowPosterior {
     }
 }
 
+/// Complete backend-free CPU `f64` 2D spatial real-DCT multiscale posterior snapshot embedded
+/// inside `.numsbi/v1` `GraphIr`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExportedSpectralMultiscalePosterior {
+    pub param_dim: usize,
+    pub obs_dim: usize,
+    pub bounds: Vec<SupportBoundSpec>,
+    pub scaler: IsotropicRmsScaler,
+    pub spectral_multiscale: CpuSpectralMultiscaleSnapshot,
+}
+
+impl ExportedSpectralMultiscalePosterior {
+    /// Fail-closed structural, scaler, and 3-band spectral flow validation for untrusted snapshots.
+    ///
+    /// # Errors
+    /// Returns [`SbiError`] if any dimension, bound, scaler, or spectral multiscale field is invalid.
+    pub fn validate(&self) -> Result<(), SbiError> {
+        if self.param_dim < 32 || self.obs_dim != self.param_dim {
+            return Err(SbiError::InvalidConfig {
+                detail: format!(
+                    "ExportedSpectralMultiscalePosterior requires param_dim == obs_dim >= 32 (got {}/{})",
+                    self.param_dim, self.obs_dim
+                ),
+            });
+        }
+        if self.bounds.len() != self.param_dim {
+            return Err(SbiError::DimensionMismatch {
+                expected: self.param_dim,
+                actual: self.bounds.len(),
+            });
+        }
+        for (j, &b) in self.bounds.iter().enumerate() {
+            if !b.is_valid() {
+                return Err(SbiError::InvalidConfig {
+                    detail: format!("invalid support bound at coord {j}: {b:?}"),
+                });
+            }
+        }
+        if self.scaler.mean.len() != self.obs_dim || self.scaler.scale.len() != self.obs_dim {
+            return Err(SbiError::InvalidConfig {
+                detail: format!(
+                    "scaler length mismatch: mean={} scale={} expected obs_dim={}",
+                    self.scaler.mean.len(),
+                    self.scaler.scale.len(),
+                    self.obs_dim
+                ),
+            });
+        }
+        if !self.scaler.mean.iter().all(|v| v.is_finite())
+            || !self.scaler.scale.iter().all(|&s| s.is_finite() && s > 0.0)
+        {
+            return Err(SbiError::InvalidConfig {
+                detail: "scaler mean/scale must be finite with scale > 0".to_owned(),
+            });
+        }
+        self.spectral_multiscale
+            .validate(self.param_dim, self.obs_dim)?;
+        Ok(())
+    }
+
+    /// Reconstruct and validate a pure-Rust CPU `f64` spectral multiscale posterior from `.numsbi/v1`.
+    ///
+    /// # Errors
+    /// Returns [`SbiError`] if the payload is not a valid `SpectralMultiscale` `GraphIr` snapshot.
+    pub fn from_numsbi_artifact(artifact: &NumsbiArtifactV1) -> Result<Self, SbiError> {
+        match &artifact.payload {
+            ArtifactPayloadV1::GraphIr(ir) => {
+                let post = serde_json::from_str::<Self>(&ir.config_json).map_err(|e| {
+                    SbiError::InvalidConfig {
+                        detail: format!(
+                            "failed to decode ExportedSpectralMultiscalePosterior from GraphIr config_json: {e}"
+                        ),
+                    }
+                })?;
+                if post.param_dim != ir.param_dim {
+                    return Err(SbiError::DimensionMismatch {
+                        expected: ir.param_dim,
+                        actual: post.param_dim,
+                    });
+                }
+                post.validate()?;
+                Ok(post)
+            }
+            ArtifactPayloadV1::Prism(_) => Err(SbiError::InvalidConfig {
+                detail: "expected GraphIr payload for ExportedSpectralMultiscalePosterior"
+                    .to_owned(),
+            }),
+        }
+    }
+
+    /// Exact pure-Rust CPU `f64` normalized `log q(theta | y)`.
+    /// Returns `-inf` on invalid lengths, non-finite inputs, numerical overflow, or out-of-support `theta`.
+    #[must_use]
+    pub fn log_prob_theta_f64(&self, theta: &[f64], y: &[f64]) -> f64 {
+        if self.validate().is_err()
+            || theta.len() != self.param_dim
+            || y.len() != self.obs_dim
+            || !y.iter().all(|v| v.is_finite())
+        {
+            return f64::NEG_INFINITY;
+        }
+        let Some((u, ld_sup)) = support_forward_vec(&self.bounds, theta, false) else {
+            return f64::NEG_INFINITY;
+        };
+        let x = self.scaler.transform_row(y);
+        let total = self.spectral_multiscale.log_prob_z_f64(&u, &x) + ld_sup;
+        if total.is_finite() {
+            total
+        } else {
+            f64::NEG_INFINITY
+        }
+    }
+
+    /// Exact pure-Rust CPU `f64` posterior sampling `theta ~ q(theta | y)` via coarse-to-fine
+    /// 3-band sampling + separable real 2D IDCT-II.
+    ///
+    /// # Errors
+    /// Returns [`SbiError`] if snapshot validation fails, `y` is malformed/non-finite, or
+    /// sampling produces non-finite or out-of-support draws.
+    pub fn sample_theta_f64(
+        &self,
+        y: &[f64],
+        n_draws: usize,
+        rng: &mut Substream,
+    ) -> Result<Vec<Vec<f64>>, SbiError> {
+        self.validate()?;
+        if y.len() != self.obs_dim {
+            return Err(SbiError::DimensionMismatch {
+                expected: self.obs_dim,
+                actual: y.len(),
+            });
+        }
+        if !y.iter().all(|v| v.is_finite()) {
+            return Err(SbiError::NumericalFailure {
+                detail: "non-finite observation in ExportedSpectralMultiscalePosterior::sample_theta_f64"
+                    .to_owned(),
+            });
+        }
+        let x = self.scaler.transform_row(y);
+        let mut draws = Vec::with_capacity(n_draws);
+        for _ in 0..n_draws {
+            let u = self.spectral_multiscale.sample_z_f64(&x, rng)?;
+            if !u.iter().all(|v| v.is_finite()) {
+                return Err(SbiError::NumericalFailure {
+                    detail: "non-finite latent sample in ExportedSpectralMultiscalePosterior"
+                        .to_owned(),
+                });
+            }
+            let th = support_inverse_vec(&self.bounds, &u);
+            if !th.iter().all(|v| v.is_finite())
+                || !self
+                    .bounds
+                    .iter()
+                    .zip(th.iter())
+                    .all(|(&b, &t)| b.is_in_strict_support(t))
+            {
+                return Err(SbiError::NumericalFailure {
+                    detail:
+                        "out-of-support or non-finite draw in ExportedSpectralMultiscalePosterior"
+                            .to_owned(),
+                });
+            }
+            draws.push(th);
+        }
+        Ok(draws)
+    }
+}
+
 /// Unified pure-Rust CPU `f64` posterior returned by [`fit_and_export`] or decoded from `.numsbi/v1`.
 #[derive(Clone, Debug)]
 pub enum ExportedPosterior {
     Dense(Box<ExportedDensePosterior>),
     Structured(Box<ExportedStructuredPosterior>),
     TarFlow(Box<ExportedTarFlowPosterior>),
+    SpectralMultiscale(Box<ExportedSpectralMultiscalePosterior>),
 }
 
 impl ExportedPosterior {
-    /// Reconstruct and validate a dense, structured, or high-D `TarFlow` `GraphIr` posterior from `.numsbi/v1`.
+    /// Reconstruct and validate a dense, structured, `TarFlow`, or `SpectralMultiscale` `GraphIr`
+    /// posterior from `.numsbi/v1`.
     ///
     /// # Errors
     /// Returns [`SbiError`] if decoding or validation fails.
@@ -471,7 +662,11 @@ impl ExportedPosterior {
             serde_json::from_str(&ir.config_json).map_err(|e| SbiError::InvalidConfig {
                 detail: format!("failed to parse GraphIr config_json: {e}"),
             })?;
-        if raw.get("tarflow").is_some() {
+        if raw.get("spectral_multiscale").is_some() {
+            Ok(Self::SpectralMultiscale(Box::new(
+                ExportedSpectralMultiscalePosterior::from_numsbi_artifact(artifact)?,
+            )))
+        } else if raw.get("tarflow").is_some() {
             Ok(Self::TarFlow(Box::new(
                 ExportedTarFlowPosterior::from_numsbi_artifact(artifact)?,
             )))
@@ -493,7 +688,7 @@ impl ExportedPosterior {
     pub fn as_dense(&self) -> Option<&ExportedDensePosterior> {
         match self {
             Self::Dense(p) => Some(p.as_ref()),
-            Self::Structured(_) | Self::TarFlow(_) => None,
+            Self::Structured(_) | Self::TarFlow(_) | Self::SpectralMultiscale(_) => None,
         }
     }
 
@@ -502,7 +697,7 @@ impl ExportedPosterior {
     pub fn as_structured(&self) -> Option<&ExportedStructuredPosterior> {
         match self {
             Self::Structured(p) => Some(p.as_ref()),
-            Self::Dense(_) | Self::TarFlow(_) => None,
+            Self::Dense(_) | Self::TarFlow(_) | Self::SpectralMultiscale(_) => None,
         }
     }
 
@@ -511,7 +706,16 @@ impl ExportedPosterior {
     pub fn as_tarflow(&self) -> Option<&ExportedTarFlowPosterior> {
         match self {
             Self::TarFlow(p) => Some(p.as_ref()),
-            Self::Dense(_) | Self::Structured(_) => None,
+            Self::Dense(_) | Self::Structured(_) | Self::SpectralMultiscale(_) => None,
+        }
+    }
+
+    /// Borrow the 2D spatial `SpectralMultiscale` posterior variant, if applicable.
+    #[must_use]
+    pub fn as_spectral_multiscale(&self) -> Option<&ExportedSpectralMultiscalePosterior> {
+        match self {
+            Self::SpectralMultiscale(p) => Some(p.as_ref()),
+            Self::Dense(_) | Self::Structured(_) | Self::TarFlow(_) => None,
         }
     }
 
@@ -521,6 +725,7 @@ impl ExportedPosterior {
         match self {
             Self::Dense(p) => p.log_prob_theta_f64(theta, y),
             Self::TarFlow(p) => p.log_prob_theta_f64(theta, y),
+            Self::SpectralMultiscale(p) => p.log_prob_theta_f64(theta, y),
             Self::Structured(_) => f64::NEG_INFINITY,
         }
     }
@@ -538,6 +743,7 @@ impl ExportedPosterior {
         match self {
             Self::Dense(p) => p.sample_theta_f64(y, n_draws, rng),
             Self::TarFlow(p) => p.sample_theta_f64(y, n_draws, rng),
+            Self::SpectralMultiscale(p) => p.sample_theta_f64(y, n_draws, rng),
             Self::Structured(_) => Err(SbiError::InvalidConfig {
                 detail: "sample_theta_f64 requires a dense posterior; use sample_structured_f64"
                     .to_owned(),
@@ -550,7 +756,7 @@ impl ExportedPosterior {
     pub fn log_prob_structured_f64(&self, theta: &[f64], obs_rows: &[Vec<f64>]) -> f64 {
         match self {
             Self::Structured(p) => p.log_prob_structured_f64(theta, obs_rows),
-            Self::Dense(_) | Self::TarFlow(_) => f64::NEG_INFINITY,
+            Self::Dense(_) | Self::TarFlow(_) | Self::SpectralMultiscale(_) => f64::NEG_INFINITY,
         }
     }
 
@@ -566,11 +772,13 @@ impl ExportedPosterior {
     ) -> Result<Vec<Vec<f64>>, SbiError> {
         match self {
             Self::Structured(p) => p.sample_structured_f64(obs_rows, n_draws, rng),
-            Self::Dense(_) | Self::TarFlow(_) => Err(SbiError::InvalidConfig {
-                detail:
-                    "sample_structured_f64 requires a structured posterior; use sample_theta_f64"
-                        .to_owned(),
-            }),
+            Self::Dense(_) | Self::TarFlow(_) | Self::SpectralMultiscale(_) => {
+                Err(SbiError::InvalidConfig {
+                    detail:
+                        "sample_structured_f64 requires a structured posterior; use sample_theta_f64"
+                            .to_owned(),
+                })
+            }
         }
     }
 }
@@ -643,7 +851,9 @@ pub(crate) fn energy_score(draws: &[Vec<f64>], truth: &[f64]) -> f64 {
 /// Measure op-family VJP parity on `ad_dev` covering:
 /// 1. `shifted_softplus_arcsinh_burn` (including `raw == 0`),
 /// 2. `rqs_forward_burn` w.r.t. BOTH input `x` AND spline `raw` parameters (`rqs_backward_1d`),
-/// 3. dense `Tensor::matmul` w.r.t. BOTH operands `A` and `B` (`C @ B^T` and `A^T @ C`).
+/// 3. dense `Tensor::matmul` w.r.t. BOTH operands `A` and `B` (`C @ B^T` and `A^T @ C`),
+/// 4. `Conv1d` w.r.t. input `x`, `weight`, and `bias` against exact CPU `f64` cross-correlation,
+/// 5. scaled dot-product attention `softmax(Q K^T / sqrt(d_k)) V` w.r.t. `Q`, `K`, and `V`.
 pub(crate) fn measure_op_vjp_parity(ad_dev: &Device) -> (Vec<f64>, Vec<f64>) {
     // 1) shifted_softplus_arcsinh_burn VJP at 8 points including 0.0
     let xs = [-4.0_f32, -1.5, -0.25, 0.0, 0.25, 1.5, 4.0, 8.0];
@@ -761,6 +971,186 @@ pub(crate) fn measure_op_vjp_parity(ad_dev: &Device) -> (Vec<f64>, Vec<f64>) {
             ref_g.push(ref_a);
             gpu_g.push(f64::from(gb[i * 4 + k]));
             ref_g.push(ref_b);
+        }
+    }
+
+    // 4) Conv1d VJP w.r.t. input `x`, `weight`, and `bias` (`B=2, C_in=2, C_out=2, L=5, K=3, pad=1`)
+    {
+        use burn::nn::PaddingConfig1d;
+        use burn::nn::conv::Conv1dConfig;
+        let (cb, cin, cout, cl, ck) = (2_usize, 2_usize, 2_usize, 5_usize, 3_usize);
+        let conv = Conv1dConfig::new(cin, cout, ck)
+            .with_padding(PaddingConfig1d::Explicit(1, 1))
+            .init(ad_dev);
+        let x_v: Vec<f32> = (0..(cb * cin * cl))
+            .map(|_| (0.6 * rng.normal_f64()) as f32)
+            .collect();
+        let u_v: Vec<f32> = (0..(cb * cout * cl))
+            .map(|_| (0.6 * rng.normal_f64()) as f32)
+            .collect();
+        let w_v: Vec<f32> = conv.weight.val().into_data().try_to_vec().unwrap();
+        let x_t = Tensor::<1>::from_floats(x_v.as_slice(), ad_dev)
+            .reshape([cb, cin, cl])
+            .require_grad();
+        let u_t = Tensor::<1>::from_floats(u_v.as_slice(), ad_dev).reshape([cb, cout, cl]);
+        let y_t = conv.forward(x_t.clone());
+        let cg = (y_t * u_t).sum().backward();
+        let gx: Vec<f32> = x_t.grad(&cg).unwrap().into_data().try_to_vec().unwrap();
+        let gw: Vec<f32> = conv
+            .weight
+            .grad(&cg)
+            .unwrap()
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+        let gb_conv: Vec<f32> = conv
+            .bias
+            .as_ref()
+            .unwrap()
+            .grad(&cg)
+            .unwrap()
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+        let mut ref_gx = vec![0.0_f64; cb * cin * cl];
+        let mut ref_gw = vec![0.0_f64; cout * cin * ck];
+        let mut ref_gb = vec![0.0_f64; cout];
+        for b in 0..cb {
+            for oc in 0..cout {
+                for t in 0..cl {
+                    let u_val = f64::from(u_v[(b * cout + oc) * cl + t]);
+                    ref_gb[oc] += u_val;
+                    for ic in 0..cin {
+                        for k in 0..ck {
+                            let ti = t as isize + k as isize - 1;
+                            if ti >= 0 && (ti as usize) < cl {
+                                let xi = (b * cin + ic) * cl + (ti as usize);
+                                let wi = (oc * cin + ic) * ck + k;
+                                ref_gx[xi] += u_val * f64::from(w_v[wi]);
+                                ref_gw[wi] += u_val * f64::from(x_v[xi]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (&g, &r) in gx.iter().zip(ref_gx.iter()) {
+            gpu_g.push(f64::from(g));
+            ref_g.push(r);
+        }
+        for (&g, &r) in gw.iter().zip(ref_gw.iter()) {
+            gpu_g.push(f64::from(g));
+            ref_g.push(r);
+        }
+        for (&g, &r) in gb_conv.iter().zip(ref_gb.iter()) {
+            gpu_g.push(f64::from(g));
+            ref_g.push(r);
+        }
+    }
+
+    // 5) Scaled dot-product attention VJP (`softmax(Q K^T / sqrt(d_k)) V`) w.r.t. `Q`, `K`, `V`
+    {
+        let (ab, ah, al, ad) = (2_usize, 2_usize, 3_usize, 2_usize);
+        let n_qkv = ab * ah * al * ad;
+        let q_v: Vec<f32> = (0..n_qkv)
+            .map(|_| (0.5 * rng.normal_f64()) as f32)
+            .collect();
+        let k_v: Vec<f32> = (0..n_qkv)
+            .map(|_| (0.5 * rng.normal_f64()) as f32)
+            .collect();
+        let v_v: Vec<f32> = (0..n_qkv)
+            .map(|_| (0.5 * rng.normal_f64()) as f32)
+            .collect();
+        let u_v: Vec<f32> = (0..n_qkv)
+            .map(|_| (0.5 * rng.normal_f64()) as f32)
+            .collect();
+
+        let qt = Tensor::<1>::from_floats(q_v.as_slice(), ad_dev)
+            .reshape([ab, ah, al, ad])
+            .require_grad();
+        let kt = Tensor::<1>::from_floats(k_v.as_slice(), ad_dev)
+            .reshape([ab, ah, al, ad])
+            .require_grad();
+        let vt = Tensor::<1>::from_floats(v_v.as_slice(), ad_dev)
+            .reshape([ab, ah, al, ad])
+            .require_grad();
+        let ut = Tensor::<1>::from_floats(u_v.as_slice(), ad_dev).reshape([ab, ah, al, ad]);
+        let inv_sqrt_d = 1.0_f32 / (ad as f32).sqrt();
+        let scores = qt
+            .clone()
+            .matmul(kt.clone().swap_dims(2, 3))
+            .mul_scalar(inv_sqrt_d);
+        let probs = burn::tensor::activation::softmax(scores, 3);
+        let out_t = probs.matmul(vt.clone());
+        let ag = (out_t * ut).sum().backward();
+        let gq: Vec<f32> = qt.grad(&ag).unwrap().into_data().try_to_vec().unwrap();
+        let gk: Vec<f32> = kt.grad(&ag).unwrap().into_data().try_to_vec().unwrap();
+        let gv: Vec<f32> = vt.grad(&ag).unwrap().into_data().try_to_vec().unwrap();
+
+        let attn_loss_f64 = |qv: &[f64], kv: &[f64], vv: &[f64]| -> f64 {
+            let scale64 = 1.0 / (ad as f64).sqrt();
+            let mut total = 0.0_f64;
+            for bh in 0..(ab * ah) {
+                let base = bh * al * ad;
+                for i in 0..al {
+                    let mut logits = [0.0_f64; 3];
+                    let mut m = f64::NEG_INFINITY;
+                    for j in 0..al {
+                        let mut dot = 0.0_f64;
+                        for d in 0..ad {
+                            dot += qv[base + i * ad + d] * kv[base + j * ad + d];
+                        }
+                        logits[j] = dot * scale64;
+                        m = m.max(logits[j]);
+                    }
+                    let mut exps = [0.0_f64; 3];
+                    let mut s = 0.0_f64;
+                    for j in 0..al {
+                        exps[j] = (logits[j] - m).exp();
+                        s += exps[j];
+                    }
+                    for d in 0..ad {
+                        let mut o = 0.0_f64;
+                        for j in 0..al {
+                            o += (exps[j] / s) * vv[base + j * ad + d];
+                        }
+                        total += o * f64::from(u_v[base + i * ad + d]);
+                    }
+                }
+            }
+            total
+        };
+        let mut q64: Vec<f64> = q_v.iter().map(|&v| f64::from(v)).collect();
+        let mut k64: Vec<f64> = k_v.iter().map(|&v| f64::from(v)).collect();
+        let mut v64: Vec<f64> = v_v.iter().map(|&v| f64::from(v)).collect();
+        let eps_a = 1e-6_f64;
+        for idx in 0..n_qkv {
+            let oq = q64[idx];
+            q64[idx] = oq + eps_a;
+            let lp = attn_loss_f64(&q64, &k64, &v64);
+            q64[idx] = oq - eps_a;
+            let lm = attn_loss_f64(&q64, &k64, &v64);
+            q64[idx] = oq;
+            gpu_g.push(f64::from(gq[idx]));
+            ref_g.push((lp - lm) / (2.0 * eps_a));
+
+            let ok = k64[idx];
+            k64[idx] = ok + eps_a;
+            let lp = attn_loss_f64(&q64, &k64, &v64);
+            k64[idx] = ok - eps_a;
+            let lm = attn_loss_f64(&q64, &k64, &v64);
+            k64[idx] = ok;
+            gpu_g.push(f64::from(gk[idx]));
+            ref_g.push((lp - lm) / (2.0 * eps_a));
+
+            let ov = v64[idx];
+            v64[idx] = ov + eps_a;
+            let lp = attn_loss_f64(&q64, &k64, &v64);
+            v64[idx] = ov - eps_a;
+            let lm = attn_loss_f64(&q64, &k64, &v64);
+            v64[idx] = ov;
+            gpu_g.push(f64::from(gv[idx]));
+            ref_g.push((lp - lm) / (2.0 * eps_a));
         }
     }
 
@@ -949,14 +1339,30 @@ pub fn fit_and_export(
         }
     }
 
+    if let Some((gh, gw)) = dataset.spatial_grid
+        && (gh < 4
+            || gw < 4
+            || dataset.param_dim < SPECTRAL_MULTISCALE_MIN_DIM
+            || gh.checked_mul(gw) != Some(dataset.param_dim)
+            || dataset.obs_dim != dataset.param_dim)
+    {
+        return Err(SbiError::InvalidConfig {
+            detail: format!(
+                "invalid spatial_grid ({gh}, {gw}) for param_dim={}, obs_dim={} (requires Dense, param_dim == obs_dim >= {SPECTRAL_MULTISCALE_MIN_DIM}, gh >= 4, gw >= 4)",
+                dataset.param_dim, dataset.obs_dim
+            ),
+        });
+    }
+
     let mut plan = select_gpu_sbi_architecture(GpuSbiRoutingRequest {
         theta_dim: dataset.param_dim,
         n_sim: n_total,
         modality: dataset.modality,
         max_vram_mib: opts.max_vram_mib,
+        spatial_grid: dataset.spatial_grid,
     });
 
-    // 1) Deterministic 90/10 train/val split + CPU f64 support, IsotropicRmsScaler, Stage-0 Schur
+    // 1) Deterministic 90/10 train/val split + CPU f64 support, IsotropicRmsScaler, optional Stage-0
     let mut split_rng = Substream::new(opts.seed, PhaseDomain::Pilot, 0x5350_4C54, 0);
     let mut perm: Vec<usize> = (0..n_total).collect();
     for i in (1..n_total).rev() {
@@ -984,12 +1390,21 @@ pub fn fit_and_export(
     let scaler = IsotropicRmsScaler::fit_train_only(&y_tr_raw, 100.0);
     let x_tr: Vec<Vec<f64>> = y_tr_raw.iter().map(|r| scaler.transform_row(r)).collect();
 
-    let stage0 = Stage0RidgeTransport::fit_train_only(&u_tr, &x_tr, 1e-4)?;
+    let is_spectral_spatial = matches!(plan.flow, GpuSbiFlowPlan::SpectralMultiscale { .. });
+    let stage0_opt = if is_spectral_spatial {
+        None
+    } else {
+        Some(Stage0RidgeTransport::fit_train_only(&u_tr, &x_tr, 1e-4)?)
+    };
 
     let mut z_tr = Vec::with_capacity(n_tr);
     for i in 0..n_tr {
-        let (z, _) = stage0.whiten_f64(&u_tr[i], &x_tr[i])?;
-        z_tr.push(z);
+        if let Some(ref s0) = stage0_opt {
+            let (z, _) = s0.whiten_f64(&u_tr[i], &x_tr[i])?;
+            z_tr.push(z);
+        } else {
+            z_tr.push(u_tr[i].clone());
+        }
     }
 
     let mut z_val = Vec::with_capacity(n_val);
@@ -1002,8 +1417,12 @@ pub fn fit_and_export(
                 }
             })?;
         let x = scaler.transform_row(&dataset.ys[idx]);
-        let (z, _) = stage0.whiten_f64(&u, &x)?;
-        z_val.push(z);
+        if let Some(ref s0) = stage0_opt {
+            let (z, _) = s0.whiten_f64(&u, &x)?;
+            z_val.push(z);
+        } else {
+            z_val.push(u);
+        }
         x_val.push(x);
     }
 
@@ -1026,7 +1445,9 @@ pub fn fit_and_export(
     // while keeping VRAM well below the 8 GB portability ceiling.
     let default_bs = if matches!(
         opts.backend,
-        TrainBackendKind::BurnCuda | TrainBackendKind::BurnWgpuVulkan
+        TrainBackendKind::BurnCuda
+            | TrainBackendKind::BurnWgpuVulkan
+            | TrainBackendKind::BurnWgpuMetal
     ) {
         if n_tr >= 2048 {
             plan.batch_size.max(256)
@@ -1058,6 +1479,7 @@ pub fn fit_and_export(
     enum TrainedDenseCore {
         Dense(ExportedFlowCore),
         TarFlow(CpuTarFlowSnapshot),
+        SpectralMultiscale(Box<CpuSpectralMultiscaleSnapshot>),
     }
 
     // 2) Router-driven Burn GPU training + parity probing
@@ -1919,11 +2341,325 @@ pub fn fit_and_export(
                 grad_rec,
             )
         }
+        GpuSbiFlowPlan::SpectralMultiscale {
+            grid_h,
+            grid_w,
+            num_members,
+            enc_dim,
+            hidden_width,
+        } => {
+            let lr = opts.learning_rate.unwrap_or(1.0e-3);
+            let wd = opts.weight_decay.unwrap_or(3.0e-3);
+            // Exact CPU f64 2D DCT-II + diagonal spectral whitening (zero TF32 cancellation noise!)
+            let (spec_mean, spec_std) =
+                SpectralMultiscaleFlow::fit_spectral_norm_f64(&z_tr, grid_h, grid_w)?;
+            let spec_ld_f64: f64 = -spec_std.iter().map(|&s| s.ln()).sum::<f64>();
+            let s_tr = SpectralMultiscaleFlow::transform_rows_to_spectral_f64(
+                &z_tr, grid_h, grid_w, &spec_mean, &spec_std,
+            )?;
+            let s_val = SpectralMultiscaleFlow::transform_rows_to_spectral_f64(
+                &z_val, grid_h, grid_w, &spec_mean, &spec_std,
+            )?;
+            let s_probe = SpectralMultiscaleFlow::transform_rows_to_spectral_f64(
+                &z_probe, grid_h, grid_w, &spec_mean, &spec_std,
+            )?;
+
+            let s_tr_f32: Vec<f32> = s_tr
+                .iter()
+                .flat_map(|r| r.iter().map(|&v| v as f32))
+                .collect();
+            let s_tr_dev = Tensor::<1>::from_floats(s_tr_f32.as_slice(), &ad_dev)
+                .reshape([n_tr, dataset.param_dim]);
+
+            let cfg = SpectralMultiscaleConfig {
+                grid_h,
+                grid_w,
+                enc_dim,
+                num_members,
+                hidden_width,
+                seed: opts.seed,
+            };
+            plan.ensemble_members = num_members;
+
+            let mut model = SpectralMultiscaleFlow::new(cfg, &ad_dev);
+            let mut optim = AdamWConfig::new()
+                .with_weight_decay(wd)
+                .with_cautious_weight_decay(true)
+                .init();
+            let mut step_rng = Substream::new(opts.seed, PhaseDomain::Pilot, 0x5350_4543, 0);
+            let mut order: Vec<usize> = (0..n_tr).collect();
+
+            let s_val_f32: Vec<f32> = s_val
+                .iter()
+                .flat_map(|r| r.iter().map(|&v| v as f32))
+                .collect();
+            let x_val_f32: Vec<f32> = x_val
+                .iter()
+                .flat_map(|r| r.iter().map(|&v| v as f32))
+                .collect();
+            let ts_val = Tensor::<1>::from_floats(s_val_f32.as_slice(), &ad_dev)
+                .reshape([n_val, dataset.param_dim]);
+            let tx_val = Tensor::<1>::from_floats(x_val_f32.as_slice(), &ad_dev)
+                .reshape([n_val, dataset.obs_dim]);
+            let w_unif: Vec<f32> = vec![1.0_f32 / (num_members as f32); num_members];
+
+            let eval_val_mean = |m: &SpectralMultiscaleFlow| -> f64 {
+                let mut sum = 0.0_f64;
+                let chunk = 128_usize;
+                let mut off = 0_usize;
+                while off < n_val {
+                    let end = (off + chunk).min(n_val);
+                    let lps: Vec<f32> = m
+                        .log_prob_spectral_stacked(
+                            ts_val.clone().slice([off..end, 0..dataset.param_dim]),
+                            tx_val.clone().slice([off..end, 0..dataset.obs_dim]),
+                            &w_unif,
+                            &w_unif,
+                            &w_unif,
+                        )
+                        .into_data()
+                        .try_to_vec()
+                        .unwrap();
+                    sum += lps.iter().map(|&v| f64::from(v)).sum::<f64>();
+                    off = end;
+                }
+                sum / (n_val as f64) + spec_ld_f64
+            };
+
+            let mut best_val = eval_val_mean(&model);
+            let mut best_model = model.clone();
+            let mut no_improve = 0_usize;
+            let mut step_idx = 0_usize;
+            let mut epochs_done = 0_usize;
+
+            for ep in 0..opts.epochs {
+                for i in (1..n_tr).rev() {
+                    let j = (step_rng.uniform_f64().clamp(0.0, 1.0 - 1e-12) * ((i + 1) as f64))
+                        as usize;
+                    order.swap(i, j);
+                }
+                let order_i32: Vec<i32> = order.iter().map(|&v| v as i32).collect();
+                let order_dev =
+                    Tensor::<1, Int>::from_data(TensorData::new(order_i32, [n_tr]), &ad_dev);
+                for blk in 0..steps_per_epoch {
+                    let idx = order_dev.clone().slice(blk * bs..(blk + 1) * bs);
+                    let ts_b = s_tr_dev.clone().select(0, idx.clone());
+                    let tx_b = x_tr_dev.clone().select(0, idx);
+                    let loss = model.train_loss_spectral(ts_b, tx_b);
+                    let grads = GradientsParams::from_grads(loss.backward(), &model);
+                    let cur_lr = cosine_lr(lr, step_idx, total_steps);
+                    model = optim.step(cur_lr, model, grads);
+                    step_idx += 1;
+                }
+                epochs_done = ep + 1;
+                let v = eval_val_mean(&model);
+                if v.is_finite() && v > best_val + 1e-4 {
+                    best_val = v;
+                    best_model = model.clone();
+                    no_improve = 0;
+                } else {
+                    no_improve += 1;
+                    if no_improve >= opts.patience {
+                        break;
+                    }
+                }
+            }
+
+            // Per-band EM simplex stacking on inner validation
+            let mut mat_low: Vec<Vec<f64>> = vec![Vec::with_capacity(n_val); num_members];
+            let mut mat_mid: Vec<Vec<f64>> = vec![Vec::with_capacity(n_val); num_members];
+            let mut mat_high: Vec<Vec<f64>> = vec![Vec::with_capacity(n_val); num_members];
+            let chunk = 128_usize;
+            let mut off = 0_usize;
+            while off < n_val {
+                let end = (off + chunk).min(n_val);
+                let (bl, bm, bh) = best_model.eval_band_member_lps_spectral(
+                    ts_val.clone().slice([off..end, 0..dataset.param_dim]),
+                    tx_val.clone().slice([off..end, 0..dataset.obs_dim]),
+                );
+                for mi in 0..num_members {
+                    mat_low[mi].extend_from_slice(&bl[mi]);
+                    mat_mid[mi].extend_from_slice(&bm[mi]);
+                    mat_high[mi].extend_from_slice(&bh[mi]);
+                }
+                off = end;
+            }
+            let w_low = fit_log_score_stacking_weights_f64(&mat_low, 100);
+            let w_mid = fit_log_score_stacking_weights_f64(&mat_mid, 100);
+            let w_high = fit_log_score_stacking_weights_f64(&mat_high, 100);
+            let w_low_f32: Vec<f32> = w_low.iter().map(|&w| w as f32).collect();
+            let w_mid_f32: Vec<f32> = w_mid.iter().map(|&w| w as f32).collect();
+            let w_high_f32: Vec<f32> = w_high.iter().map(|&w| w as f32).collect();
+
+            let stacked_band_mean = |mat: &[Vec<f64>], w: &[f64]| -> f64 {
+                let ws: f64 = w.iter().sum();
+                (0..n_val)
+                    .map(|i| {
+                        let terms: Vec<f64> = mat
+                            .iter()
+                            .zip(w.iter())
+                            .map(|(row, &wi)| {
+                                if wi <= 0.0 {
+                                    f64::NEG_INFINITY
+                                } else {
+                                    (wi / ws).ln() + row[i]
+                                }
+                            })
+                            .collect();
+                        log_sum_exp(&terms)
+                    })
+                    .sum::<f64>()
+                    / (n_val as f64)
+            };
+            let stacked_val = stacked_band_mean(&mat_low, &w_low)
+                + stacked_band_mean(&mat_mid, &w_mid)
+                + stacked_band_mean(&mat_high, &w_high)
+                + spec_ld_f64;
+
+            let snap =
+                best_model.export_cpu_snapshot(spec_mean, spec_std, w_low.clone(), w_mid, w_high);
+            let sp_f32: Vec<f32> = s_probe
+                .iter()
+                .flat_map(|r| r.iter().map(|&v| v as f32))
+                .collect();
+            let xp_f32: Vec<f32> = x_probe
+                .iter()
+                .flat_map(|r| r.iter().map(|&v| v as f32))
+                .collect();
+            let gpu_lp: Vec<f64> = best_model
+                .log_prob_spectral_stacked(
+                    Tensor::<1>::from_floats(sp_f32.as_slice(), &ad_dev)
+                        .reshape([n_probe, dataset.param_dim]),
+                    Tensor::<1>::from_floats(xp_f32.as_slice(), &ad_dev)
+                        .reshape([n_probe, dataset.obs_dim]),
+                    &w_low_f32,
+                    &w_mid_f32,
+                    &w_high_f32,
+                )
+                .into_data()
+                .try_to_vec::<f32>()
+                .unwrap()
+                .into_iter()
+                .map(f64::from)
+                .collect();
+            let cpu32_lp: Vec<f64> = (0..n_probe)
+                .map(|i| {
+                    snap.log_prob_s_cpu_f32(
+                        &sp_f32[i * dataset.param_dim..(i + 1) * dataset.param_dim],
+                        &xp_f32[i * dataset.obs_dim..(i + 1) * dataset.obs_dim],
+                    )
+                })
+                .collect();
+            let cpu64_lp: Vec<f64> = (0..n_probe)
+                .map(|i| snap.log_prob_s_f64(&s_probe[i], &x_probe[i]))
+                .collect();
+            let parity_ev = build_log_density_parity_evidence(&gpu_lp, &cpu32_lp, &cpu64_lp);
+
+            let (op_g, op_r) = measure_op_vjp_parity(&ad_dev);
+            let dom_mi = w_low
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map_or(0, |(idx, _)| idx);
+            let d_low = snap.d_low;
+            let n_enc_chk = snap.encoder.fc2.bias.len().min(4);
+            let n_act_chk = d_low.min(4);
+            let (bat_g, bat_r) = measure_full_batch_vjp_parity(
+                &ad_dev,
+                &s_probe,
+                &x_probe,
+                |ts, tx| {
+                    best_model.log_prob_spectral_stacked(
+                        ts,
+                        tx,
+                        &w_low_f32,
+                        &w_mid_f32,
+                        &w_high_f32,
+                    )
+                },
+                |grads| {
+                    let mut out = Vec::with_capacity(n_enc_chk + n_act_chk);
+                    let g_enc = best_model
+                        .enc_fc2_bias_grad_f64(grads)
+                        .expect("missing spectral encoder.fc2.bias grad");
+                    out.extend_from_slice(&g_enc[..n_enc_chk]);
+                    let g_act = best_model
+                        .flow_low_act_bias_grad_f64(grads)
+                        .expect("missing spectral flow_low.acts[0].bias grad");
+                    out.extend_from_slice(&g_act[dom_mi * d_low..dom_mi * d_low + n_act_chk]);
+                    out
+                },
+                |s, x| snap.log_prob_s_f64(s, x),
+                |ss, xs| {
+                    let eps = 1e-5_f64;
+                    let mut out = Vec::with_capacity(n_enc_chk + n_act_chk);
+                    let mut s_mut = snap.clone();
+                    for k in 0..n_enc_chk {
+                        let orig = s_mut.encoder.fc2.bias[k];
+                        s_mut.encoder.fc2.bias[k] = orig + eps;
+                        let lp_p: f64 = ss
+                            .iter()
+                            .zip(xs.iter())
+                            .map(|(s, x)| s_mut.log_prob_s_f64(s, x))
+                            .sum();
+                        s_mut.encoder.fc2.bias[k] = orig - eps;
+                        let lp_m: f64 = ss
+                            .iter()
+                            .zip(xs.iter())
+                            .map(|(s, x)| s_mut.log_prob_s_f64(s, x))
+                            .sum();
+                        s_mut.encoder.fc2.bias[k] = orig;
+                        out.push((lp_p - lp_m) / (2.0 * eps));
+                    }
+                    for j in 0..n_act_chk {
+                        let orig = s_mut.flow_low.members[dom_mi].blocks[0].act_bias[j];
+                        s_mut.flow_low.members[dom_mi].blocks[0].act_bias[j] = orig + eps;
+                        let lp_p: f64 = ss
+                            .iter()
+                            .zip(xs.iter())
+                            .map(|(s, x)| s_mut.log_prob_s_f64(s, x))
+                            .sum();
+                        s_mut.flow_low.members[dom_mi].blocks[0].act_bias[j] = orig - eps;
+                        let lp_m: f64 = ss
+                            .iter()
+                            .zip(xs.iter())
+                            .map(|(s, x)| s_mut.log_prob_s_f64(s, x))
+                            .sum();
+                        s_mut.flow_low.members[dom_mi].blocks[0].act_bias[j] = orig;
+                        out.push((lp_p - lp_m) / (2.0 * eps));
+                    }
+                    out
+                },
+            );
+            let grad_rec = build_grad_parity_receipt(
+                opts.driver_build_id.clone(),
+                &op_g,
+                &op_r,
+                &bat_g,
+                &bat_r,
+                5.0e-2,
+            );
+            let visits = snap.coupling_visits();
+            let req_depth = visits.len();
+            let blobs = snap.to_named_tensor_blobs();
+            (
+                GraphTopologyKind::GmmCouplingFlow,
+                TrainedDenseCore::SpectralMultiscale(Box::new(snap)),
+                visits,
+                req_depth,
+                blobs,
+                w_low,
+                epochs_done,
+                stacked_val,
+                parity_ev,
+                grad_rec,
+            )
+        }
     };
 
     let train_wall_s = t_start.elapsed().as_secs_f64();
 
-    // Include CPU f64 preprocessing blobs (scaler + LOO-GCV Ridge-Cholesky Stage-0) in GraphIr tensors
+    // Include CPU f64 preprocessing blobs (scaler + optional Stage-0) in GraphIr tensors
     blobs.push(NamedTensorBlob {
         name: "preprocess.scaler.mean".to_owned(),
         shape: vec![scaler.mean.len()],
@@ -1934,29 +2670,32 @@ pub fn fit_and_export(
         shape: vec![scaler.scale.len()],
         data: scaler.scale.clone(),
     });
-    blobs.push(NamedTensorBlob {
-        name: "preprocess.stage0.mean_u".to_owned(),
-        shape: vec![stage0.mean_u.len()],
-        data: stage0.mean_u.clone(),
-    });
-    blobs.push(NamedTensorBlob {
-        name: "preprocess.stage0.mean_x".to_owned(),
-        shape: vec![stage0.mean_x.len()],
-        data: stage0.mean_x.clone(),
-    });
-    blobs.push(NamedTensorBlob {
-        name: "preprocess.stage0.weight".to_owned(),
-        shape: vec![stage0.obs_dim, stage0.param_dim],
-        data: stage0.weight.clone(),
-    });
-    blobs.push(NamedTensorBlob {
-        name: "preprocess.stage0.chol_lower".to_owned(),
-        shape: vec![stage0.param_dim, stage0.param_dim],
-        data: stage0.chol_lower.clone(),
-    });
+    if let Some(ref stage0) = stage0_opt {
+        blobs.push(NamedTensorBlob {
+            name: "preprocess.stage0.mean_u".to_owned(),
+            shape: vec![stage0.mean_u.len()],
+            data: stage0.mean_u.clone(),
+        });
+        blobs.push(NamedTensorBlob {
+            name: "preprocess.stage0.mean_x".to_owned(),
+            shape: vec![stage0.mean_x.len()],
+            data: stage0.mean_x.clone(),
+        });
+        blobs.push(NamedTensorBlob {
+            name: "preprocess.stage0.weight".to_owned(),
+            shape: vec![stage0.obs_dim, stage0.param_dim],
+            data: stage0.weight.clone(),
+        });
+        blobs.push(NamedTensorBlob {
+            name: "preprocess.stage0.chol_lower".to_owned(),
+            shape: vec![stage0.param_dim, stage0.param_dim],
+            data: stage0.chol_lower.clone(),
+        });
+    }
 
     let config_json = match trained_core {
         TrainedDenseCore::Dense(flow_core) => {
+            let stage0 = stage0_opt.expect("Dense core requires Stage0RidgeTransport");
             let posterior = ExportedDensePosterior {
                 param_dim: dataset.param_dim,
                 obs_dim: dataset.obs_dim,
@@ -1970,6 +2709,7 @@ pub fn fit_and_export(
             })?
         }
         TrainedDenseCore::TarFlow(tarflow) => {
+            let stage0 = stage0_opt.expect("TarFlow core requires Stage0RidgeTransport");
             let posterior = ExportedTarFlowPosterior {
                 param_dim: dataset.param_dim,
                 obs_dim: dataset.obs_dim,
@@ -1980,6 +2720,20 @@ pub fn fit_and_export(
             };
             serde_json::to_string(&posterior).map_err(|e| SbiError::InvalidConfig {
                 detail: format!("failed to serialize ExportedTarFlowPosterior config_json: {e}"),
+            })?
+        }
+        TrainedDenseCore::SpectralMultiscale(spectral_multiscale) => {
+            let posterior = ExportedSpectralMultiscalePosterior {
+                param_dim: dataset.param_dim,
+                obs_dim: dataset.obs_dim,
+                bounds: dataset.bounds.clone(),
+                scaler,
+                spectral_multiscale: *spectral_multiscale,
+            };
+            serde_json::to_string(&posterior).map_err(|e| SbiError::InvalidConfig {
+                detail: format!(
+                    "failed to serialize ExportedSpectralMultiscalePosterior config_json: {e}"
+                ),
             })?
         }
     };
@@ -2158,6 +2912,7 @@ mod tests {
             test_thetas: Some(test_thetas),
             test_ys: Some(test_ys),
             test_ys_structured: None,
+            spatial_grid: None,
         }
     }
 
@@ -2223,6 +2978,7 @@ mod tests {
             test_thetas: Some(test_thetas),
             test_ys: None,
             test_ys_structured: Some(test_ys_structured),
+            spatial_grid: None,
         }
     }
 
@@ -2371,6 +3127,67 @@ mod tests {
         assert!(post.sample_theta_f64(&[0.0], 4, &mut bad_rng).is_err());
         let held = out.report.heldout.as_ref().unwrap();
         assert!(held.mean_heldout_log_q.is_finite() && held.mean_energy_score.is_finite());
+    }
+
+    #[test]
+    fn end_to_end_spatial_spectral_multiscale_trains_exports_verified_numsbi_and_reloads_on_cpu_f64()
+     {
+        let mut ds = make_synthetic_dataset(128, 128, 100);
+        ds.spatial_grid = Some((8, 16));
+        let opts = TrainOptions {
+            artifact_id: "e2e-128d-spectral".to_owned(),
+            epochs: 3,
+            patience: 3,
+            eval_n_draws: 8,
+            max_vram_mib: 512,
+            allow_dev_cuda_022: cfg!(feature = "cuda"),
+            ..TrainOptions::default()
+        };
+        let out = fit_and_export(&ds, &opts, &Device::default())
+            .expect("fit_and_export 128D SpectralMultiscale failed");
+        assert!(matches!(
+            out.report.plan.flow,
+            GpuSbiFlowPlan::SpectralMultiscale {
+                grid_h: 8,
+                grid_w: 16,
+                num_members: 1,
+                enc_dim: 64,
+                hidden_width: 64,
+            }
+        ));
+        assert_eq!(out.report.plan.ensemble_members, 1);
+        assert!(out.report.parity_median_nats < 2e-2);
+        assert!(out.report.grad_max_rel_err < 5e-2);
+        if !cfg!(feature = "cuda") {
+            assert!(out.report.contract_verified);
+        }
+        let json = serde_json::to_string(&out.artifact).unwrap();
+        let parsed: NumsbiArtifactV1 = serde_json::from_str(&json).unwrap();
+        let unified = ExportedPosterior::from_numsbi_artifact(&parsed).unwrap();
+        let post = unified
+            .as_spectral_multiscale()
+            .expect("expected SpectralMultiscale posterior");
+        let th0 = &ds.test_thetas.as_ref().unwrap()[0];
+        let y0 = &ds.test_ys.as_ref().unwrap()[0];
+        let lp = post.log_prob_theta_f64(th0, y0);
+        assert!(
+            lp.is_finite(),
+            "reloaded 128D SpectralMultiscale log_q must be finite: {lp}"
+        );
+        assert_eq!(post.log_prob_theta_f64(&[0.0], y0), f64::NEG_INFINITY);
+        let mut bad_rng = Substream::new(9, PhaseDomain::Pilot, 0x5350_4539, 0);
+        assert!(post.sample_theta_f64(&[0.0], 4, &mut bad_rng).is_err());
+        let held = out.report.heldout.as_ref().unwrap();
+        assert!(held.mean_heldout_log_q.is_finite() && held.mean_energy_score.is_finite());
+
+        // Malformed spatial_grid (obs mismatch or sub-128D) fails closed instead of silently ignoring
+        let mut bad_ds = make_synthetic_dataset(128, 32, 100);
+        bad_ds.spatial_grid = Some((8, 16));
+        assert!(fit_and_export(&bad_ds, &opts, &Device::default()).is_err());
+
+        let mut small_ds = make_synthetic_dataset(36, 36, 100);
+        small_ds.spatial_grid = Some((6, 6));
+        assert!(fit_and_export(&small_ds, &opts, &Device::default()).is_err());
     }
 
     #[test]

@@ -515,11 +515,18 @@ pub(crate) fn fit_and_export_structured(
         }
     }
 
+    if dataset.spatial_grid.is_some() {
+        return Err(SbiError::InvalidConfig {
+            detail: "spatial_grid is only supported for GpuSbiObsModality::Dense".to_owned(),
+        });
+    }
+
     let mut plan: GpuSbiArchitecturePlan = select_gpu_sbi_architecture(GpuSbiRoutingRequest {
         theta_dim: dataset.param_dim,
         n_sim: n_total,
         modality: dataset.modality,
         max_vram_mib: opts.max_vram_mib,
+        spatial_grid: None,
     });
 
     // 1) Deterministic 90/10 split + CPU f64 support, per-item/step IsotropicRmsScaler, marginal Stage-0
@@ -620,7 +627,9 @@ pub(crate) fn fit_and_export_structured(
     };
     let default_bs = if matches!(
         opts.backend,
-        TrainBackendKind::BurnCuda | TrainBackendKind::BurnWgpuVulkan
+        TrainBackendKind::BurnCuda
+            | TrainBackendKind::BurnWgpuVulkan
+            | TrainBackendKind::BurnWgpuMetal
     ) {
         let base_gpu_bs = if n_tr >= 2048 {
             plan.batch_size.max(256)
@@ -853,7 +862,8 @@ pub(crate) fn fit_and_export_structured(
                 .enumerate()
                 .max_by(|a, b| a.1.total_cmp(b.1))
                 .map_or(0, |(idx, _)| idx);
-            let n_enc_chk = enc_snap.rho1.bias.len().min(4);
+            let n_phi0_chk = enc_snap.phi0.bias.len().min(2);
+            let n_enc_chk = enc_snap.rho1.bias.len().min(2);
             let l2_len = ens_snap.members[dom_mi].blocks[0].l2.bias.len();
             let n_l2_chk = l2_len.min(4);
             let (bat_g, bat_r) = measure_structured_vjp_parity(
@@ -863,7 +873,11 @@ pub(crate) fn fit_and_export_structured(
                 dataset.obs_dim,
                 |tz, ob, mk| best_model.log_prob_stacked(tz, ob, mk, &stack_w_f32),
                 |grads| {
-                    let mut out = Vec::with_capacity(n_enc_chk + n_l2_chk);
+                    let mut out = Vec::with_capacity(n_phi0_chk + n_enc_chk + n_l2_chk);
+                    let g_phi0 = best_model
+                        .encoder
+                        .phi0_bias_grad_f64(grads)
+                        .expect("missing set encoder phi0.bias grad");
                     let g_enc = best_model
                         .encoder
                         .rho1_bias_grad_f64(grads)
@@ -872,6 +886,7 @@ pub(crate) fn fit_and_export_structured(
                         .flow
                         .first_block_l2_bias_grad_f64(grads)
                         .expect("missing rqs blocks[0].l2.bias grad");
+                    out.extend_from_slice(&g_phi0[..n_phi0_chk]);
                     out.extend_from_slice(&g_enc[..n_enc_chk]);
                     out.extend_from_slice(&g_l2[dom_mi * l2_len..dom_mi * l2_len + n_l2_chk]);
                     out
@@ -882,8 +897,25 @@ pub(crate) fn fit_and_export_structured(
                 },
                 |zs, obss| {
                     let eps = 1e-5_f64;
-                    let mut out = Vec::with_capacity(n_enc_chk + n_l2_chk);
+                    let mut out = Vec::with_capacity(n_phi0_chk + n_enc_chk + n_l2_chk);
                     let mut e_mut = enc_snap.clone();
+                    for k in 0..n_phi0_chk {
+                        let orig = e_mut.phi0.bias[k];
+                        e_mut.phi0.bias[k] = orig + eps;
+                        let lp_p: f64 = zs
+                            .iter()
+                            .zip(obss.iter())
+                            .map(|(z, o)| ens_snap.log_prob_u_f64(z, &e_mut.forward_f64(o)))
+                            .sum();
+                        e_mut.phi0.bias[k] = orig - eps;
+                        let lp_m: f64 = zs
+                            .iter()
+                            .zip(obss.iter())
+                            .map(|(z, o)| ens_snap.log_prob_u_f64(z, &e_mut.forward_f64(o)))
+                            .sum();
+                        e_mut.phi0.bias[k] = orig;
+                        out.push((lp_p - lp_m) / (2.0 * eps));
+                    }
                     for k in 0..n_enc_chk {
                         let orig = e_mut.rho1.bias[k];
                         e_mut.rho1.bias[k] = orig + eps;
@@ -1136,7 +1168,8 @@ pub(crate) fn fit_and_export_structured(
                 .enumerate()
                 .max_by(|a, b| a.1.total_cmp(b.1))
                 .map_or(0, |(idx, _)| idx);
-            let n_enc_chk = enc_snap.rho1.bias.len().min(4);
+            let n_phi0_chk = enc_snap.phi0.bias.len().min(2);
+            let n_enc_chk = enc_snap.rho1.bias.len().min(2);
             let n_act_chk = d_param.min(4);
             let (bat_g, bat_r) = measure_structured_vjp_parity(
                 &ad_dev,
@@ -1145,7 +1178,11 @@ pub(crate) fn fit_and_export_structured(
                 dataset.obs_dim,
                 |tz, ob, mk| best_model.log_prob_stacked(tz, ob, mk, &stack_w_f32),
                 |grads| {
-                    let mut out = Vec::with_capacity(n_enc_chk + n_act_chk);
+                    let mut out = Vec::with_capacity(n_phi0_chk + n_enc_chk + n_act_chk);
+                    let g_phi0 = best_model
+                        .encoder
+                        .phi0_bias_grad_f64(grads)
+                        .expect("missing set encoder phi0.bias grad");
                     let g_enc = best_model
                         .encoder
                         .rho1_bias_grad_f64(grads)
@@ -1154,6 +1191,7 @@ pub(crate) fn fit_and_export_structured(
                         .flow
                         .first_actnorm_bias_grad_f64(grads)
                         .expect("missing dual acts[0].bias grad");
+                    out.extend_from_slice(&g_phi0[..n_phi0_chk]);
                     out.extend_from_slice(&g_enc[..n_enc_chk]);
                     out.extend_from_slice(&g_act[dom_mi * d_param..dom_mi * d_param + n_act_chk]);
                     out
@@ -1164,8 +1202,25 @@ pub(crate) fn fit_and_export_structured(
                 },
                 |zs, obss| {
                     let eps = 1e-5_f64;
-                    let mut out = Vec::with_capacity(n_enc_chk + n_act_chk);
+                    let mut out = Vec::with_capacity(n_phi0_chk + n_enc_chk + n_act_chk);
                     let mut e_mut = enc_snap.clone();
+                    for k in 0..n_phi0_chk {
+                        let orig = e_mut.phi0.bias[k];
+                        e_mut.phi0.bias[k] = orig + eps;
+                        let lp_p: f64 = zs
+                            .iter()
+                            .zip(obss.iter())
+                            .map(|(z, o)| snap.log_prob_z_f64(z, &e_mut.forward_f64(o)))
+                            .sum();
+                        e_mut.phi0.bias[k] = orig - eps;
+                        let lp_m: f64 = zs
+                            .iter()
+                            .zip(obss.iter())
+                            .map(|(z, o)| snap.log_prob_z_f64(z, &e_mut.forward_f64(o)))
+                            .sum();
+                        e_mut.phi0.bias[k] = orig;
+                        out.push((lp_p - lp_m) / (2.0 * eps));
+                    }
                     for k in 0..n_enc_chk {
                         let orig = e_mut.rho1.bias[k];
                         e_mut.rho1.bias[k] = orig + eps;
@@ -1409,7 +1464,8 @@ pub(crate) fn fit_and_export_structured(
                 .enumerate()
                 .max_by(|a, b| a.1.total_cmp(b.1))
                 .map_or(0, |(idx, _)| idx);
-            let n_enc_chk = enc_snap.rho1.bias.len().min(4);
+            let n_conv0_chk = enc_snap.conv0.bias.len().min(2);
+            let n_enc_chk = enc_snap.rho1.bias.len().min(2);
             let l2_len = ens_snap.members[dom_mi].blocks[0].l2.bias.len();
             let n_l2_chk = l2_len.min(4);
             let (bat_g, bat_r) = measure_structured_vjp_parity(
@@ -1419,7 +1475,11 @@ pub(crate) fn fit_and_export_structured(
                 dataset.obs_dim,
                 |tz, ob, mk| best_model.log_prob_stacked(tz, ob, mk, &stack_w_f32),
                 |grads| {
-                    let mut out = Vec::with_capacity(n_enc_chk + n_l2_chk);
+                    let mut out = Vec::with_capacity(n_conv0_chk + n_enc_chk + n_l2_chk);
+                    let g_conv0 = best_model
+                        .encoder
+                        .conv0_bias_grad_f64(grads)
+                        .expect("missing seq encoder conv0.bias grad");
                     let g_enc = best_model
                         .encoder
                         .rho1_bias_grad_f64(grads)
@@ -1428,6 +1488,7 @@ pub(crate) fn fit_and_export_structured(
                         .flow
                         .first_block_l2_bias_grad_f64(grads)
                         .expect("missing rqs blocks[0].l2.bias grad");
+                    out.extend_from_slice(&g_conv0[..n_conv0_chk]);
                     out.extend_from_slice(&g_enc[..n_enc_chk]);
                     out.extend_from_slice(&g_l2[dom_mi * l2_len..dom_mi * l2_len + n_l2_chk]);
                     out
@@ -1438,8 +1499,25 @@ pub(crate) fn fit_and_export_structured(
                 },
                 |zs, obss| {
                     let eps = 1e-5_f64;
-                    let mut out = Vec::with_capacity(n_enc_chk + n_l2_chk);
+                    let mut out = Vec::with_capacity(n_conv0_chk + n_enc_chk + n_l2_chk);
                     let mut e_mut = enc_snap.clone();
+                    for k in 0..n_conv0_chk {
+                        let orig = e_mut.conv0.bias[k];
+                        e_mut.conv0.bias[k] = orig + eps;
+                        let lp_p: f64 = zs
+                            .iter()
+                            .zip(obss.iter())
+                            .map(|(z, o)| ens_snap.log_prob_u_f64(z, &e_mut.forward_f64(o)))
+                            .sum();
+                        e_mut.conv0.bias[k] = orig - eps;
+                        let lp_m: f64 = zs
+                            .iter()
+                            .zip(obss.iter())
+                            .map(|(z, o)| ens_snap.log_prob_u_f64(z, &e_mut.forward_f64(o)))
+                            .sum();
+                        e_mut.conv0.bias[k] = orig;
+                        out.push((lp_p - lp_m) / (2.0 * eps));
+                    }
                     for k in 0..n_enc_chk {
                         let orig = e_mut.rho1.bias[k];
                         e_mut.rho1.bias[k] = orig + eps;
@@ -1694,7 +1772,8 @@ pub(crate) fn fit_and_export_structured(
                 .enumerate()
                 .max_by(|a, b| a.1.total_cmp(b.1))
                 .map_or(0, |(idx, _)| idx);
-            let n_enc_chk = enc_snap.rho1.bias.len().min(4);
+            let n_conv0_chk = enc_snap.conv0.bias.len().min(2);
+            let n_enc_chk = enc_snap.rho1.bias.len().min(2);
             let n_act_chk = d_param.min(4);
             let (bat_g, bat_r) = measure_structured_vjp_parity(
                 &ad_dev,
@@ -1703,7 +1782,11 @@ pub(crate) fn fit_and_export_structured(
                 dataset.obs_dim,
                 |tz, ob, mk| best_model.log_prob_stacked(tz, ob, mk, &stack_w_f32),
                 |grads| {
-                    let mut out = Vec::with_capacity(n_enc_chk + n_act_chk);
+                    let mut out = Vec::with_capacity(n_conv0_chk + n_enc_chk + n_act_chk);
+                    let g_conv0 = best_model
+                        .encoder
+                        .conv0_bias_grad_f64(grads)
+                        .expect("missing seq encoder conv0.bias grad");
                     let g_enc = best_model
                         .encoder
                         .rho1_bias_grad_f64(grads)
@@ -1712,6 +1795,7 @@ pub(crate) fn fit_and_export_structured(
                         .flow
                         .first_actnorm_bias_grad_f64(grads)
                         .expect("missing dual acts[0].bias grad");
+                    out.extend_from_slice(&g_conv0[..n_conv0_chk]);
                     out.extend_from_slice(&g_enc[..n_enc_chk]);
                     out.extend_from_slice(&g_act[dom_mi * d_param..dom_mi * d_param + n_act_chk]);
                     out
@@ -1722,8 +1806,25 @@ pub(crate) fn fit_and_export_structured(
                 },
                 |zs, obss| {
                     let eps = 1e-5_f64;
-                    let mut out = Vec::with_capacity(n_enc_chk + n_act_chk);
+                    let mut out = Vec::with_capacity(n_conv0_chk + n_enc_chk + n_act_chk);
                     let mut e_mut = enc_snap.clone();
+                    for k in 0..n_conv0_chk {
+                        let orig = e_mut.conv0.bias[k];
+                        e_mut.conv0.bias[k] = orig + eps;
+                        let lp_p: f64 = zs
+                            .iter()
+                            .zip(obss.iter())
+                            .map(|(z, o)| snap.log_prob_z_f64(z, &e_mut.forward_f64(o)))
+                            .sum();
+                        e_mut.conv0.bias[k] = orig - eps;
+                        let lp_m: f64 = zs
+                            .iter()
+                            .zip(obss.iter())
+                            .map(|(z, o)| snap.log_prob_z_f64(z, &e_mut.forward_f64(o)))
+                            .sum();
+                        e_mut.conv0.bias[k] = orig;
+                        out.push((lp_p - lp_m) / (2.0 * eps));
+                    }
                     for k in 0..n_enc_chk {
                         let orig = e_mut.rho1.bias[k];
                         e_mut.rho1.bias[k] = orig + eps;
