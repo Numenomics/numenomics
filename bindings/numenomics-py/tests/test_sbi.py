@@ -219,10 +219,14 @@ class TestNumenomicsSbiPolicyAndEscalation(unittest.TestCase):
         if native is not None and hasattr(native, "sbi_verify_policy_json"):
             return
         try:
-            ppl._find_cli_binary()
-            return
+            help_out = ppl._run_cli(["sbi", "--help"])
+            if "verify-policy" in help_out and "escalate" in help_out:
+                return
         except RuntimeError:
-            self.skipTest("neither compiled `_numenomics` policy symbols nor `numenomics` CLI binary found")
+            pass
+        self.skipTest(
+            "neither compiled `_numenomics` policy symbols nor `numenomics sbi verify-policy/escalate` CLI found"
+        )
 
     def test_verify_policy_non_fm_and_error_receipts(self) -> None:
         # Accepted normalized AR Riemann-Bar + Lomax policy
@@ -265,8 +269,9 @@ class TestNumenomicsSbiPolicyAndEscalation(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, expected_code):
                 verify_policy(bad, raise_on_reject=True)
 
-        # Malformed JSON, invalid kind, unknown field, and invalid schema fail closed
+        # Malformed JSON, non-object JSON, invalid kind, unknown field, and invalid schema fail closed
         self.assertEqual(verify_policy("{not json")["errors"][0]["code"], "POLICY_INVALID_JSON")
+        self.assertEqual(verify_policy("[]")["errors"][0]["code"], "POLICY_INVALID_KIND")
         self.assertEqual(verify_policy({"schema": "sbi-policy/v1"})["errors"][0]["code"], "POLICY_INVALID_KIND")
         self.assertEqual(
             verify_policy(dict(good_ar, unknown_extra=1))["errors"][0]["code"],
@@ -301,6 +306,16 @@ class TestNumenomicsSbiPolicyAndEscalation(unittest.TestCase):
         self.assertEqual(p2["route"], "escalate_mcmc_smc")
         self.assertEqual(verify_policy(p2, raise_on_reject=True)["status"], "ACCEPTED")
 
+        # Tier 2 via require_exact_asymptotics=True even at low PSIS k-hat
+        p2_exact = escalate(
+            ood_rejected=False,
+            has_explicit_likelihood=True,
+            psis_k_hat=0.20,
+            require_exact_asymptotics=True,
+        )
+        self.assertEqual(p2_exact["route"], "escalate_mcmc_smc")
+        self.assertEqual(verify_policy(p2_exact, raise_on_reject=True)["status"], "ACCEPTED")
+
         # Tier 3: implicit simulator OOD -> tsnpe_defensive_round
         p3 = escalate(
             ood_rejected=True,
@@ -310,19 +325,42 @@ class TestNumenomicsSbiPolicyAndEscalation(unittest.TestCase):
         self.assertEqual(p3["route"], "tsnpe_defensive_round")
         self.assertEqual(verify_policy(p3, raise_on_reject=True)["status"], "ACCEPTED")
 
-        # Fail closed on invalid inputs (non-finite float, non-bool flag, bool-as-float, zero beta)
+        # Fail closed on invalid inputs & Tier-2/Tier-3 guard violations
         with self.assertRaises(ValueError):
             escalate(ood_rejected=False, has_explicit_likelihood=True, psis_k_hat=math.nan)
         with self.assertRaises(ValueError):
             escalate(ood_rejected=1, has_explicit_likelihood=True)  # type: ignore[arg-type]
         with self.assertRaises(ValueError):
             escalate(ood_rejected=False, has_explicit_likelihood=True, psis_k_hat=True)  # type: ignore[arg-type]
-        with self.assertRaises(ValueError):
-            escalate(
-                ood_rejected=True,
-                has_explicit_likelihood=False,
-                tsnpe_defensive_beta=0.0,
-            )
+        for bad_kwargs in (
+            # Defensive beta out of (0, 1]
+            {"ood_rejected": True, "has_explicit_likelihood": False, "tsnpe_defensive_beta": 0.0},
+            {"ood_rejected": True, "has_explicit_likelihood": False, "tsnpe_defensive_beta": 1.5},
+            # Unfrozen transport before MCMC sampling
+            {
+                "ood_rejected": False,
+                "has_explicit_likelihood": True,
+                "psis_k_hat": 0.85,
+                "transport_frozen_before_sampling": False,
+            },
+            # Light-tailed base on heavy-tailed target (Lipschitz barrier violation)
+            {
+                "ood_rejected": False,
+                "has_explicit_likelihood": True,
+                "psis_k_hat": 0.85,
+                "target_is_heavy_tailed": True,
+                "base_is_heavy_tailed": False,
+            },
+            # Bridge proposal not cross-fitted
+            {
+                "ood_rejected": False,
+                "has_explicit_likelihood": True,
+                "psis_k_hat": 0.85,
+                "bridge_cross_fitted": False,
+            },
+        ):
+            with self.assertRaises(ValueError):
+                escalate(**bad_kwargs)
         # Non-finite float inside mapping returns structured POLICY_INVALID_JSON receipt
         nan_rec = verify_policy({"schema": "sbi-policy/v1", "kind": "non_fm", "x": math.nan})
         self.assertEqual(nan_rec["status"], "REJECTED")

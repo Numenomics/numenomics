@@ -1260,11 +1260,22 @@ mod policy_tests {
             "NONFM_CMF_MUST_BE_SAMPLER"
         );
 
-        // Unknown field in escalate request fails closed
+        // Unknown field, bool-for-float, and non-object top-level JSON fail closed
         let err = escalate_json_inner(
             r#"{"ood_rejected":false,"has_explicit_likelihood":true,"transport_frozen_before_sampling":true,"target_is_heavy_tailed":false,"base_is_heavy_tailed":false,"bridge_cross_fitted":true,"extra":1}"#,
         )
         .unwrap_err();
         assert!(err.contains("unknown field"));
+
+        let bool_float_err = escalate_json_inner(
+            r#"{"ood_rejected":false,"psis_k_hat":true,"has_explicit_likelihood":true,"transport_frozen_before_sampling":true,"target_is_heavy_tailed":false,"base_is_heavy_tailed":false,"bridge_cross_fitted":true}"#,
+        )
+        .unwrap_err();
+        assert!(bool_float_err.contains("psis_k_hat"));
+
+        let arr_receipt: Value =
+            serde_json::from_str(&verify_policy_json_inner("[]").unwrap()).unwrap();
+        assert_eq!(arr_receipt["status"], "REJECTED");
+        assert_eq!(arr_receipt["errors"][0]["code"], "POLICY_INVALID_KIND");
     }
 }

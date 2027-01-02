@@ -204,13 +204,11 @@ try:
         run_stan_nuts,
         sbi_compare_json,
         sbi_diagnose_json,
-        sbi_escalate_json,
         sbi_fit_json,
         sbi_log_prob_json,
         sbi_prior_shift_json,
         sbi_sample_json,
         sbi_verify_json,
-        sbi_verify_policy_json,
     )
 
     __all__ += [
@@ -240,14 +238,20 @@ try:
         "run_stan_nuts",
         "sbi_compare_json",
         "sbi_diagnose_json",
-        "sbi_escalate_json",
         "sbi_fit_json",
         "sbi_log_prob_json",
         "sbi_prior_shift_json",
         "sbi_sample_json",
         "sbi_verify_json",
-        "sbi_verify_policy_json",
     ]
 except ImportError:
     # Allow pure-Python model construction + export_num() without a built wheel.
+    pass
+
+try:
+    from ._numenomics import sbi_escalate_json, sbi_verify_policy_json
+
+    __all__ += ["sbi_escalate_json", "sbi_verify_policy_json"]
+except ImportError:
+    # Keep existing native exports intact if a stale compiled extension lacks policy symbols.
     pass
