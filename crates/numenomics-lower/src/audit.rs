@@ -541,11 +541,23 @@ pub fn try_count_reduced_coords(
     if plan.coordinates != CoordinateSpace::Unconstrained {
         return try_count_state_coords(&plan.post_constrained.state_vars, &plan.model, dim_sizes);
     }
+    let resolve_post_dim = |did: numenomics_model::DimId| -> Option<usize> {
+        if let Some(d) = plan.post_constrained.dims.iter().find(|dd| dd.id == did) {
+            return match &d.size {
+                numenomics_model::Size::Static(n) => Some(*n),
+                numenomics_model::Size::Dynamic(name) => dim_sizes
+                    .get(name)
+                    .or_else(|| dim_sizes.get(&d.name))
+                    .copied(),
+            };
+        }
+        try_resolve_dim_len(&plan.model, did, dim_sizes)
+    };
     let mut total = 0usize;
     for v in &plan.post_constrained.state_vars {
         let mut c_len = 1usize;
         for &did in &v.ty.dims {
-            c_len = c_len.checked_mul(try_resolve_dim_len(&plan.model, did, dim_sizes)?)?;
+            c_len = c_len.checked_mul(resolve_post_dim(did)?)?;
         }
         let bij = plan
             .bijectors

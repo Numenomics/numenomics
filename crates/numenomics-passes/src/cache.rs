@@ -146,6 +146,8 @@ fn plan_key(model: &Model, opts: CompileOptions) -> ContentHash {
         enable_dense_gp,
         enable_dynamic_block,
         enable_kronecker_gp,
+        enable_circulant_gp,
+        circulant_gp_min_dim,
         enable_thin_qr,
         enable_helmert_collapse,
         enable_helmert_zero_mean,
@@ -160,6 +162,8 @@ fn plan_key(model: &Model, opts: CompileOptions) -> ContentHash {
     enc.write_bool(enable_dense_gp);
     enc.write_bool(enable_dynamic_block);
     enc.write_bool(enable_kronecker_gp);
+    enc.write_bool(enable_circulant_gp);
+    enc.write_u64(circulant_gp_min_dim as u64);
     enc.write_bool(enable_thin_qr);
     enc.write_bool(enable_helmert_collapse);
     enc.write_bool(enable_helmert_zero_mean);
@@ -256,6 +260,8 @@ model cache_test(y: real) {
         enc_old.write_bool(base_opts.enable_dense_gp);
         enc_old.write_bool(base_opts.enable_dynamic_block);
         enc_old.write_bool(base_opts.enable_kronecker_gp);
+        enc_old.write_bool(base_opts.enable_circulant_gp);
+        enc_old.write_u64(base_opts.circulant_gp_min_dim as u64);
         enc_old.write_bool(base_opts.enable_thin_qr);
         enc_old.write_bool(base_opts.enable_helmert_collapse);
         enc_old.write_bool(base_opts.enable_helmert_zero_mean);
@@ -279,6 +285,7 @@ model cache_test(y: real) {
             AblatablePass::HoistInvDiv,
             AblatablePass::BatchedMvNormal,
             AblatablePass::KroneckerGp,
+            AblatablePass::CirculantGp,
             AblatablePass::ThinQr,
             AblatablePass::HelmertCollapse,
             AblatablePass::HelmertZeroMean,

@@ -484,6 +484,17 @@ impl CompiledDensity {
         h
     }
 
+    /// Returns any fail-closed circulant GP fault recorded during the last evaluation
+    /// (`NonPsdEmbedding` when fixed `M` loses PSD at sampled `(alpha, rho)`, or
+    /// `InvalidHyperparams` when `alpha <= 0` or `rho <= 0`).
+    #[must_use]
+    pub fn circulant_fault(
+        &self,
+        scratch: &DensityScratch,
+    ) -> Option<crate::array_map::CirculantFaultKind> {
+        self.program.circulant_fault(&scratch.program.aux)
+    }
+
     /// Log-density at `theta`; `-inf` outside the support or where it is not finite.
     ///
     /// # Panics

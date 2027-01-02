@@ -5,6 +5,7 @@
 //! Zero OS threads, filesystem, sockets, `libloading`, GPU runtimes, BLAS/LAPACK, or `std::time`.
 
 pub mod cert;
+pub mod circulant_gp;
 pub mod dense;
 pub mod golden;
 pub mod hmm;

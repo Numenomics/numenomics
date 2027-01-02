@@ -1198,6 +1198,7 @@ dependencies = [
 name = "numenomics-ref"
 version = "0.10.0"
 dependencies = [
+ "numenomics-core",
  "numenomics-model",
  "numenomics-syntax",
 ]

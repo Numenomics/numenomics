@@ -8,12 +8,12 @@
 //! - Rejects cyclic `Support` bound dependencies and stage violations (`Static < Data < Param < Draw`).
 
 use crate::expr::{
-    Atom, DensityKernel, ExprKind, ExprStore, HELMERT_COLLAPSED_PRIOR_KERNEL,
-    HELMERT_ZERO_MEAN_PRIOR_KERNEL, LinOp, LinalgKernel, Literal, MATRIX_INVERSE_KERNEL, MapOp,
-    PARTIAL_CENTER_FWD_KERNEL, PARTIAL_CENTER_PRIOR_KERNEL, QR_THIN_Q_KERNEL, QR_THIN_R_KERNEL,
-    SCATTER_KERNEL, ScanOutput, THIN_QR_LOG_ABS_DET_INV_KERNEL, THIN_QR_Q_AST_KERNEL,
-    THIN_QR_R_AST_INV_KERNEL, VEC_LIKE_KERNEL, is_ode_kernel, ode_kernel_accepts_tol,
-    parse_user_algebra_kernel, parse_user_ode_kernel,
+    Atom, CIRCULANT_GP_WHITEN_KERNEL, DensityKernel, ExprKind, ExprStore,
+    HELMERT_COLLAPSED_PRIOR_KERNEL, HELMERT_ZERO_MEAN_PRIOR_KERNEL, LinOp, LinalgKernel, Literal,
+    MATRIX_INVERSE_KERNEL, MapOp, PARTIAL_CENTER_FWD_KERNEL, PARTIAL_CENTER_PRIOR_KERNEL,
+    QR_THIN_Q_KERNEL, QR_THIN_R_KERNEL, SCATTER_KERNEL, ScanOutput, THIN_QR_LOG_ABS_DET_INV_KERNEL,
+    THIN_QR_Q_AST_KERNEL, THIN_QR_R_AST_INV_KERNEL, VEC_LIKE_KERNEL, is_ode_kernel,
+    ode_kernel_accepts_tol, parse_user_algebra_kernel, parse_user_ode_kernel,
 };
 use crate::factor::{DistFamily, DistModifier, Factor, FactorKind, FactorRole, PotentialRole};
 use crate::model::{Model, VarKind};
@@ -1827,6 +1827,18 @@ impl<'a> Checker<'a> {
         }
         if kernel == PARTIAL_CENTER_PRIOR_KERNEL {
             return Ty::scalar_real(stage);
+        }
+        if kernel == CIRCULANT_GP_WHITEN_KERNEL {
+            let out_dims = arg_tys
+                .get(1)
+                .and_then(|t| t.dims.first().copied())
+                .map_or_else(Vec::new, |d| vec![d]);
+            return Ty {
+                dtype: Dtype::Real,
+                dims: out_dims,
+                support: Support::Real,
+                stage,
+            };
         }
         if kernel == MATRIX_INVERSE_KERNEL {
             return self.infer_matrix_inverse_call(&arg_tys, span);
@@ -4272,6 +4284,12 @@ where
             }
             if name == PARTIAL_CENTER_FWD_KERNEL && args.len() >= 4 {
                 return infer_expr_dims(exprs, args[2], var_dims);
+            }
+            if name == CIRCULANT_GP_WHITEN_KERNEL && args.len() >= 8 {
+                let x_dims = infer_expr_dims(exprs, args[1], var_dims)?;
+                if let Some(&d0) = x_dims.first() {
+                    return Ok(vec![d0]);
+                }
             }
             if name == MATRIX_INVERSE_KERNEL && args.len() == 1 {
                 return infer_expr_dims(exprs, args[0], var_dims);

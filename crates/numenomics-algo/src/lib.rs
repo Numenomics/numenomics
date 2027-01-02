@@ -17,7 +17,7 @@ pub mod cascade_pde;
 pub mod cascade_pdmp;
 #[cfg(feature = "cascade-sbi")]
 pub mod cascade_sbi;
-pub mod circulant_gp;
+pub use numenomics_core::circulant_gp;
 pub mod coalescence;
 pub mod crown_os;
 pub mod importance;

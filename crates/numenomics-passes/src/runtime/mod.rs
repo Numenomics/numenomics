@@ -59,7 +59,7 @@ use numenomics_cert::{CertWitness, ConjugateFamily};
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_core::special::{HALF_LN_2PI, LN_PI, digamma, lgamma, sigmoid, softplus};
 use numenomics_ir::sparse_gaussian::SparseGaussianWorkspace;
-use numenomics_ir::{DensityScratch, ProgramScratch};
+use numenomics_ir::{CirculantFaultKind, DensityScratch, ProgramScratch};
 use numenomics_model::{
     Atom, BijectorKind, DistFamily, Draw, Evaluator, ExprKind, FactorId, FactorKind, Facts,
     FaultKind, Layout, Outcome, Posterior, Support, VarId, VarLayout,
@@ -84,10 +84,14 @@ fn build_posterior_facts(plan: &CompiledPlan, data: &BoundData) -> Facts {
         1 + plan.non_centerings.len()
             + plan.partial_centerings.len()
             + plan.thin_qr_rewrites.len()
+            + plan.circulant_gp_rewrites.len()
             + 2 * plan.helmert_collapses.len()
             + plan.helmert_zero_means.len(),
     );
     notes.push(plan.explain(&data.dim_sizes));
+    for cg in &plan.circulant_gp_rewrites {
+        notes.push(format!("{PASS5_AUX_FACT_PREFIX}{}", cg.whitened_name));
+    }
     for nc in &plan.non_centerings {
         notes.push(format!("{PASS5_AUX_FACT_PREFIX}{}", nc.non_centered_name));
     }
@@ -521,6 +525,7 @@ impl ReducedPosterior {
             && plan.dynamic_block_eliminations.is_empty()
             && plan.conjugate_eliminations.is_empty()
             && plan.kronecker_gp_eliminations.is_empty()
+            && plan.circulant_gp_rewrites.is_empty()
             && plan.thin_qr_rewrites.is_empty()
             && plan.helmert_collapses.is_empty()
             && plan.helmert_zero_means.is_empty()
@@ -2493,6 +2498,16 @@ impl ReducedPosterior {
             }
             let mut lp = lowered.compiled.log_density(q, &mut scratch.cd);
             if !lp.is_finite() {
+                if let Some(CirculantFaultKind::NonPsdEmbedding) =
+                    lowered.compiled.circulant_fault(&scratch.cd)
+                {
+                    return Outcome::Fault {
+                        site: self.plan.model.span,
+                        kind: FaultKind::NonPositiveDefinite,
+                        message: "circulant GP embedding is not strictly PSD at sampled hyperparameters for fixed M"
+                            .into(),
+                    };
+                }
                 return Outcome::OutsideSupport;
             }
             if !self.hmm_blocks.is_empty()
@@ -2632,6 +2647,7 @@ impl ReducedPosterior {
 
     /// Evaluates log-density and exact analytic gradient using reusable `scratch`
     /// (zero heap allocations on the hot path once `scratch` is warmed up).
+    #[allow(clippy::too_many_lines)]
     pub fn eval_value_grad(
         &self,
         q: &[f64],
@@ -2668,6 +2684,16 @@ impl ReducedPosterior {
             let mut lp = lowered.compiled.log_density_grad(q, g_out, &mut scratch.cd);
             if !lp.is_finite() {
                 g_out.fill(0.0);
+                if let Some(CirculantFaultKind::NonPsdEmbedding) =
+                    lowered.compiled.circulant_fault(&scratch.cd)
+                {
+                    return Outcome::Fault {
+                        site: self.plan.model.span,
+                        kind: FaultKind::NonPositiveDefinite,
+                        message: "circulant GP embedding is not strictly PSD at sampled hyperparameters for fixed M"
+                            .into(),
+                    };
+                }
                 return Outcome::OutsideSupport;
             }
             if !self.hmm_blocks.is_empty()

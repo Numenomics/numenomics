@@ -7,13 +7,14 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::algebra_solver::AlgebraSolver;
-use crate::array_map::{ArrayMap, CmpOp, CondBranch, ConstMatrix, packed};
+use crate::array_map::{ArrayMap, CirculantWhitenOp, CmpOp, CondBranch, ConstMatrix, packed};
 use crate::compiled_density::{CompiledDensity, DensityBuilder};
 use crate::graph::{Expr, FactorKind};
 use crate::ode::{JacobianEntry, RhsJacobian, Rk45};
 use crate::ode_bdf::Bdf;
 use crate::program::{Program, ProgramBuilder, ProgramScratch};
 use crate::sparse_gaussian::SparseGaussianPlan;
+use numenomics_core::circulant_gp::{CirculantEmbedding1D, CirculantEmbedding2D};
 
 /// Comparison operator for conditional branches in [`NativeDensityBuilder`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -446,6 +447,87 @@ impl NativeDensityBuilder {
         let mut outs = self.inner.call(ArrayMap::GaussMarginal(plan), &args)?;
         outs.pop()
             .ok_or_else(|| "gauss_marginal missing scalar output".to_owned())
+    }
+
+    /// Exact 1D circulant-embedding spectral whitening `f = P Q diag(sqrt(lambda)) w`
+    /// (`O(M log M)` forward + reverse VJP with zero steady-state allocations).
+    ///
+    /// Pass `dynamic_hp = None` when `(alpha, rho)` are `Stage::Data` (fixed at bind time), or
+    /// `Some((alpha_expr, rho_expr, nugget))` when `(alpha, rho)` are sampled parameters.
+    ///
+    /// # Errors
+    /// Returns an error string if `w.len() != emb.embed_size()`.
+    pub fn circulant_whiten_1d(
+        &mut self,
+        emb: CirculantEmbedding1D,
+        w: &[Expr],
+        dynamic_hp: Option<(&Expr, &Expr, f64)>,
+    ) -> Result<Vec<Expr>, String> {
+        if w.len() != emb.embed_size() {
+            return Err(format!(
+                "circulant_whiten_1d expects w len {}, got {}",
+                emb.embed_size(),
+                w.len()
+            ));
+        }
+        match dynamic_hp {
+            None => self.inner.call(
+                ArrayMap::CirculantWhiten(Arc::new(CirculantWhitenOp::Fixed1D(emb))),
+                w,
+            ),
+            Some((alpha, rho, nugget)) => {
+                let mut args = Vec::with_capacity(w.len() + 2);
+                args.extend_from_slice(w);
+                args.push(alpha.clone());
+                args.push(rho.clone());
+                self.inner.call(
+                    ArrayMap::CirculantWhiten(Arc::new(CirculantWhitenOp::Dynamic1D {
+                        base: emb,
+                        nugget,
+                    })),
+                    &args,
+                )
+            }
+        }
+    }
+
+    /// Exact 2D BCCB/BTTB circulant-embedding spectral whitening `f = (P1 ⊗ P2) Q_2D diag(sqrt(lambda)) w`
+    /// (`O(M1 M2 log(M1 M2))` forward + reverse VJP with zero steady-state allocations).
+    ///
+    /// # Errors
+    /// Returns an error string if `w.len() != emb.embed_size()`.
+    pub fn circulant_whiten_2d(
+        &mut self,
+        emb: CirculantEmbedding2D,
+        w: &[Expr],
+        dynamic_hp: Option<(&Expr, &Expr, f64)>,
+    ) -> Result<Vec<Expr>, String> {
+        if w.len() != emb.embed_size() {
+            return Err(format!(
+                "circulant_whiten_2d expects w len {}, got {}",
+                emb.embed_size(),
+                w.len()
+            ));
+        }
+        match dynamic_hp {
+            None => self.inner.call(
+                ArrayMap::CirculantWhiten(Arc::new(CirculantWhitenOp::Fixed2D(emb))),
+                w,
+            ),
+            Some((alpha, rho, nugget)) => {
+                let mut args = Vec::with_capacity(w.len() + 2);
+                args.extend_from_slice(w);
+                args.push(alpha.clone());
+                args.push(rho.clone());
+                self.inner.call(
+                    ArrayMap::CirculantWhiten(Arc::new(CirculantWhitenOp::Dynamic2D {
+                        base: emb,
+                        nugget,
+                    })),
+                    &args,
+                )
+            }
+        }
     }
 
     /// Constant-matrix product `X B` where `X` is `rows x cols` column-major and `B` is

@@ -346,8 +346,10 @@ impl GpKernel {
         }
     }
 
-    pub(crate) fn encode_canonical(self, enc: &mut CanonicalEncoder) {
-        let tag: u8 = match self {
+    /// Stable canonical integer tag for this kernel family.
+    #[must_use]
+    pub const fn tag(self) -> u8 {
+        match self {
             Self::Rbf => 0,
             Self::Matern32 => 1,
             Self::Matern52 => 2,
@@ -355,8 +357,26 @@ impl GpKernel {
             Self::WhiteNoise => 4,
             Self::OrnsteinUhlenbeck => 5,
             Self::Periodic => 6,
-        };
-        enc.write_tag(tag);
+        }
+    }
+
+    /// Reconstructs a [`GpKernel`] from its canonical [`Self::tag`].
+    #[must_use]
+    pub const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::Rbf),
+            1 => Some(Self::Matern32),
+            2 => Some(Self::Matern52),
+            3 => Some(Self::Linear),
+            4 => Some(Self::WhiteNoise),
+            5 => Some(Self::OrnsteinUhlenbeck),
+            6 => Some(Self::Periodic),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn encode_canonical(self, enc: &mut CanonicalEncoder) {
+        enc.write_tag(self.tag());
     }
 }
 
@@ -823,6 +843,10 @@ pub const PARTIAL_CENTER_FWD_KERNEL: &str = "partial_center.fwd";
 /// Registered kernel name for partial-centering latent prior
 /// `z[g] ~ N(0, sigma_g^(2 * (1 - alpha_g)))` (`NumenomicsPPL.partialCenter_hierarchical_sound`).
 pub const PARTIAL_CENTER_PRIOR_KERNEL: &str = "partial_center.prior";
+/// Registered kernel name for Pass 5 exact 1D/2D circulant-embedding spectral whitening
+/// `f = mu + P Q diag(sqrt(lambda)) w`
+/// (`NumenomicsPPL.V011CirculantSkewT.circulantWhitening_posterior_soundRewrite`).
+pub const CIRCULANT_GP_WHITEN_KERNEL: &str = "circulant_gp.whiten_forward";
 /// Kernel name prefix for user-defined explicit RK4(5) symbolic ODE RHS definitions.
 pub const ODE_RK45_USER_PREFIX: &str = "ode_rk45.user:";
 /// Kernel name prefix for user-defined stiff BDF symbolic ODE RHS definitions.

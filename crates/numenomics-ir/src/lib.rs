@@ -55,6 +55,7 @@ mod sparse_rows;
 pub mod stan_mir;
 pub mod wiener;
 
+pub use array_map::CirculantFaultKind;
 pub use compiled_density::{
     CompiledDensity, CompiledDensityStats, CondBranchSummary, DensityScratch, DensityScratch4Wide,
 };

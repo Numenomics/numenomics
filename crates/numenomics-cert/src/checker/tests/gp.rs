@@ -1311,3 +1311,474 @@ fn dense_gp_accepts_valid_and_rejects_all_5_contract_mutant_violations() {
 fn m_post_ref(d: &Density<Constrained>) -> Density<Constrained> {
     d.clone()
 }
+
+#[allow(clippy::too_many_lines)]
+fn build_valid_circulant_gp_1d() -> (
+    Density<Constrained>,
+    Density<Constrained>,
+    crate::cert::CirculantGpWitness,
+    RewriteCertificate,
+) {
+    use crate::cert::{
+        CirculantGpWitness, KERNEL_CIRCULANT_GP_WHITEN, RULE_CIRCULANT_GP_WHITEN,
+        THEOREM_CIRCULANT_GP_WHITEN,
+    };
+    use numenomics_model::{Dim, FactorId, KernelId, Size, Ty, VarDecl};
+    let sp = SourceSpan::SYNTHETIC;
+    let dim_n = DimId(0);
+    let dim_m = DimId(1);
+    let mut model = Model::new("circulant_gp_cert_test", None, sp);
+    model.dims.push(Dim {
+        id: dim_n,
+        name: "N".into(),
+        kind: DimKind::Set,
+        size: Size::Static(32),
+        span: sp,
+    });
+    let zero = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Real(0.0)),
+            dims: Vec::new(),
+        },
+        sp,
+    );
+    let one = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Real(1.0)),
+            dims: Vec::new(),
+        },
+        sp,
+    );
+    let jitter = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Real(1e-6)),
+            dims: Vec::new(),
+        },
+        sp,
+    );
+
+    let x_var = VarId(0);
+    let alpha_var = VarId(1);
+    let rho_var = VarId(2);
+    let f_var = VarId(3);
+    let y_var = VarId(4);
+    let w_var = VarId(5);
+
+    let x_ref = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(x_var),
+            dims: Vec::new(),
+        },
+        sp,
+    );
+    let alpha_ref = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(alpha_var),
+            dims: Vec::new(),
+        },
+        sp,
+    );
+    let rho_ref = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(rho_var),
+            dims: Vec::new(),
+        },
+        sp,
+    );
+    let f_ref = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(f_var),
+            dims: Vec::new(),
+        },
+        sp,
+    );
+    let cov_expr = model.exprs.push(
+        ExprKind::LinOp(LinOp::Sum(vec![
+            LinOp::Kernel {
+                dim: dim_n,
+                kernel: GpKernel::Rbf,
+                inputs: x_ref,
+                params: vec![alpha_ref, rho_ref],
+            },
+            LinOp::Diag {
+                dim: dim_n,
+                diag: jitter,
+            },
+        ])),
+        sp,
+    );
+    let plate_n = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::PlateIndex(dim_n),
+            dims: Vec::new(),
+        },
+        sp,
+    );
+    let y_ref = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(y_var),
+            dims: Vec::new(),
+        },
+        sp,
+    );
+    let y_i = model.exprs.push(
+        ExprKind::Gather {
+            source: y_ref,
+            dim: dim_n,
+            axis: 0,
+            index: plate_n,
+        },
+        sp,
+    );
+    let f_i = model.exprs.push(
+        ExprKind::Gather {
+            source: f_ref,
+            dim: dim_n,
+            axis: 0,
+            index: plate_n,
+        },
+        sp,
+    );
+
+    model.vars.extend([
+        VarDecl {
+            id: x_var,
+            name: "x".into(),
+            kind: VarKind::Data,
+            ty: Ty {
+                dtype: Dtype::Real,
+                dims: vec![dim_n],
+                support: Support::Real,
+                stage: Stage::Data,
+            },
+            init: None,
+            span: sp,
+        },
+        VarDecl {
+            id: alpha_var,
+            name: "alpha".into(),
+            kind: VarKind::Param,
+            ty: Ty {
+                dtype: Dtype::Real,
+                dims: Vec::new(),
+                support: Support::Lower(zero),
+                stage: Stage::Param,
+            },
+            init: None,
+            span: sp,
+        },
+        VarDecl {
+            id: rho_var,
+            name: "rho".into(),
+            kind: VarKind::Param,
+            ty: Ty {
+                dtype: Dtype::Real,
+                dims: Vec::new(),
+                support: Support::Lower(zero),
+                stage: Stage::Param,
+            },
+            init: None,
+            span: sp,
+        },
+        VarDecl {
+            id: f_var,
+            name: "f".into(),
+            kind: VarKind::Param,
+            ty: Ty {
+                dtype: Dtype::Real,
+                dims: vec![dim_n],
+                support: Support::Real,
+                stage: Stage::Param,
+            },
+            init: None,
+            span: sp,
+        },
+        VarDecl {
+            id: y_var,
+            name: "y".into(),
+            kind: VarKind::Data,
+            ty: Ty {
+                dtype: Dtype::Int,
+                dims: vec![dim_n],
+                support: Support::Real,
+                stage: Stage::Data,
+            },
+            init: None,
+            span: sp,
+        },
+    ]);
+    model.factors.extend([
+        Factor {
+            id: FactorId(0),
+            plates: Vec::new(),
+            kind: FactorKind::Dist {
+                family: DistFamily::MvNormal,
+                value: f_ref,
+                args: vec![zero, cov_expr],
+                role: FactorRole::Latent,
+            },
+            modifier: None,
+            span: sp,
+        },
+        Factor {
+            id: FactorId(1),
+            plates: vec![dim_n],
+            kind: FactorKind::Dist {
+                family: DistFamily::PoissonLog,
+                value: y_i,
+                args: vec![f_i],
+                role: FactorRole::Observed,
+            },
+            modifier: None,
+            span: sp,
+        },
+    ]);
+    let pre = model.to_constrained_density();
+
+    let mut post = pre.clone();
+    post.dims.push(Dim {
+        id: dim_m,
+        name: "f_circ_m".into(),
+        kind: DimKind::Set,
+        size: Size::Static(64),
+        span: sp,
+    });
+    post.state_vars[2] = VarDecl {
+        id: w_var,
+        name: "f_circ_w".into(),
+        kind: VarKind::Param,
+        ty: Ty {
+            dtype: Dtype::Real,
+            dims: vec![dim_m],
+            support: Support::Real,
+            stage: Stage::Param,
+        },
+        init: None,
+        span: sp,
+    };
+    let w_ref = post.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(w_var),
+            dims: Vec::new(),
+        },
+        sp,
+    );
+    let k_tag = post.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Int(i64::from(GpKernel::Rbf.tag()))),
+            dims: Vec::new(),
+        },
+        sp,
+    );
+    let m1_e = post.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Int(64)),
+            dims: Vec::new(),
+        },
+        sp,
+    );
+    let m2_e = post.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Int(0)),
+            dims: Vec::new(),
+        },
+        sp,
+    );
+    let call_expr = post.exprs.push(
+        ExprKind::Call {
+            kernel: KernelId::new(KERNEL_CIRCULANT_GP_WHITEN),
+            args: vec![w_ref, x_ref, alpha_ref, rho_ref, jitter, k_tag, m1_e, m2_e],
+        },
+        sp,
+    );
+    post.deterministic_vars.push(VarDecl {
+        id: f_var,
+        name: "f".into(),
+        kind: VarKind::Deterministic,
+        ty: Ty {
+            dtype: Dtype::Real,
+            dims: vec![dim_n],
+            support: Support::Real,
+            stage: Stage::Param,
+        },
+        init: Some(call_expr),
+        span: sp,
+    });
+    let plate_m = post.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::PlateIndex(dim_m),
+            dims: Vec::new(),
+        },
+        sp,
+    );
+    let w_k = post.exprs.push(
+        ExprKind::Gather {
+            source: w_ref,
+            dim: dim_m,
+            axis: 0,
+            index: plate_m,
+        },
+        sp,
+    );
+    post.factors[0] = Factor {
+        id: FactorId(2),
+        plates: vec![dim_m],
+        kind: FactorKind::Dist {
+            family: DistFamily::Normal,
+            value: w_k,
+            args: vec![zero, one],
+            role: FactorRole::Latent,
+        },
+        modifier: None,
+        span: sp,
+    };
+
+    let witness = CirculantGpWitness {
+        gp_var: f_var,
+        whitened_var: w_var,
+        latent_dim: dim_n,
+        embed_dim: dim_m,
+        embed_m1: 64,
+        embed_m2: 0,
+        prior_factor_id: FactorId(0),
+        std_prior_factor_id: FactorId(2),
+        prior_mean: zero,
+        prior_covariance: cov_expr,
+        kernel: GpKernel::Rbf,
+        inputs_expr: x_ref,
+        amplitude_expr: alpha_ref,
+        lengthscale_expr: rho_ref,
+        period_expr: None,
+        jitter_expr: Some(jitter),
+    };
+    let cert = RewriteCertificate::seal(
+        RULE_CIRCULANT_GP_WHITEN,
+        THEOREM_CIRCULANT_GP_WHITEN,
+        pre.model_hash,
+        pre.content_hash(),
+        post.content_hash(),
+        CertWitness::CirculantGp(witness.clone()),
+    );
+    (pre, post, witness, cert)
+}
+
+#[test]
+fn circulant_gp_tcb_accepts_valid_and_rejects_mutants() {
+    use crate::cert::{RULE_CIRCULANT_GP_WHITEN, THEOREM_CIRCULANT_GP_WHITEN};
+    use numenomics_model::{ExprId, Size};
+    let (pre, post, w, cert) = build_valid_circulant_gp_1d();
+    verify_certificate(&pre, &post, &cert).expect("valid 1D circulant GP must verify");
+
+    let seal = |p_pre: &Density<Constrained>,
+                p_post: &Density<Constrained>,
+                mw: crate::cert::CirculantGpWitness| {
+        RewriteCertificate::seal(
+            RULE_CIRCULANT_GP_WHITEN,
+            THEOREM_CIRCULANT_GP_WHITEN,
+            p_pre.model_hash,
+            p_pre.content_hash(),
+            p_post.content_hash(),
+            CertWitness::CirculantGp(mw),
+        )
+    };
+
+    // 1. Mutated witness: wrong embed_m1 (not matching post.dims Size::Static(64))
+    {
+        let mut mw = w.clone();
+        mw.embed_m1 = 128;
+        assert!(matches!(
+            verify_certificate(&pre, &post, &seal(&pre, &post, mw)),
+            Err(CertError::InvalidCirculantGp(_))
+        ));
+    }
+
+    // 2. Non-power-of-two embed_m1 -> InvalidCirculantGp
+    {
+        let mut mw = w.clone();
+        mw.embed_m1 = 48;
+        let mut m_post = post.clone();
+        m_post.dims[1].size = Size::Static(48);
+        assert!(matches!(
+            verify_certificate(&pre, &m_post, &seal(&pre, &m_post, mw)),
+            Err(CertError::InvalidCirculantGp(_))
+        ));
+    }
+
+    // 3. M < D -> InvalidCirculantGp
+    {
+        let mut mw = w.clone();
+        mw.embed_m1 = 16;
+        let mut m_post = post.clone();
+        m_post.dims[1].size = Size::Static(16);
+        assert!(matches!(
+            verify_certificate(&pre, &m_post, &seal(&pre, &m_post, mw)),
+            Err(CertError::InvalidCirculantGp(_))
+        ));
+    }
+
+    // 4. Non-positive hyperparameter (alpha has Support::Real instead of Lower(0)) -> UnprovedPositiveDefiniteness
+    {
+        let mut m_pre = pre.clone();
+        let mut m_post = post.clone();
+        m_pre.state_vars[0].ty.support = Support::Real;
+        m_post.state_vars[0].ty.support = Support::Real;
+        assert!(matches!(
+            verify_certificate(&m_pre, &m_post, &seal(&m_pre, &m_post, w.clone())),
+            Err(CertError::UnprovedPositiveDefiniteness(_))
+        ));
+    }
+
+    // 5. Missing standard-normal prior (sigma = 2.0 instead of 1.0) -> InvalidPostFactors
+    {
+        let mut m_post = post.clone();
+        let two = m_post.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(2.0)),
+                dims: Vec::new(),
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        if let FactorKind::Dist { args, .. } = &mut m_post.factors[0].kind {
+            args[1] = two;
+        }
+        assert!(matches!(
+            verify_certificate(&pre, &m_post, &seal(&pre, &m_post, w.clone())),
+            Err(CertError::InvalidPostFactors(_))
+        ));
+    }
+
+    // 6. Wrong kernel (Linear is not stationary circulant) -> InvalidCirculantGp
+    {
+        let mut mw = w.clone();
+        mw.kernel = GpKernel::Linear;
+        assert!(matches!(
+            verify_certificate(&pre, &post, &seal(&pre, &post, mw)),
+            Err(CertError::InvalidCirculantGp(_))
+        ));
+    }
+
+    // 7. Periodic in 2D -> InvalidCirculantGp
+    {
+        let mut mw = w.clone();
+        mw.kernel = GpKernel::Periodic;
+        mw.embed_m1 = 8;
+        mw.embed_m2 = 8;
+        assert!(matches!(
+            verify_certificate(&pre, &post, &seal(&pre, &post, mw)),
+            Err(CertError::InvalidCirculantGp(_))
+        ));
+    }
+
+    // 8. Leaked reference: support bound on alpha references f -> LeakedVariableReference
+    {
+        let mut m_pre = pre.clone();
+        let mut m_post = post.clone();
+        let f_ref = ExprId(6);
+        m_pre.state_vars[0].ty.support = Support::Lower(f_ref);
+        m_post.state_vars[0].ty.support = Support::Lower(f_ref);
+        assert!(matches!(
+            verify_certificate(&m_pre, &m_post, &seal(&m_pre, &m_post, w)),
+            Err(CertError::LeakedVariableReference(_))
+        ));
+    }
+}

@@ -2,6 +2,7 @@
 //! LLVM codegen, linking, and target/ disk bloat across test targets).
 
 mod builtin_ode_rk45;
+mod circulant_gp_pass5;
 mod common;
 mod compiled_cdfs_parity;
 mod dense_gp;
