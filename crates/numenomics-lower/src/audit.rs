@@ -1612,16 +1612,30 @@ fn apply_non_centerings(
             } else {
                 pc.alphas[g]
             };
-            #[allow(clippy::float_cmp)]
-            let scale_pow = if alpha_g == 0.0 {
-                1.0
-            } else if alpha_g == 1.0 {
-                s_g
+            if pc.from_non_centered {
+                let one_m_a = 1.0 - alpha_g;
+                #[allow(clippy::float_cmp)]
+                let inv_scale_pow = if one_m_a == 0.0 {
+                    1.0
+                } else if one_m_a == 1.0 {
+                    1.0 / s_g
+                } else {
+                    (1.0 / s_g).powf(one_m_a)
+                };
+                centered.push(inv_scale_pow * z);
+                log_jacobian -= one_m_a * s_g.ln();
             } else {
-                s_g.powf(alpha_g)
-            };
-            centered.push(at(loc, g) + scale_pow * z);
-            log_jacobian += alpha_g * s_g.ln();
+                #[allow(clippy::float_cmp)]
+                let scale_pow = if alpha_g == 0.0 {
+                    1.0
+                } else if alpha_g == 1.0 {
+                    s_g
+                } else {
+                    s_g.powf(alpha_g)
+                };
+                centered.push(at(loc, g) + scale_pow * z);
+                log_jacobian += alpha_g * s_g.ln();
+            }
         }
         scratch
             .reals

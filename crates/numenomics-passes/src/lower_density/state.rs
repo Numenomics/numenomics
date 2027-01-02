@@ -1162,6 +1162,15 @@ impl<'a> LowerCtx<'a> {
         if let Some(pc) = pc_by_centered.get(&dv.id) {
             let tensor = self.lower_expr(init)?;
             let g_len = self.dim_sizes[&pc.plate_dim];
+            if let Some(m_dim) = pc.unit_leading_dim {
+                let m_len = self.dim_sizes[&m_dim];
+                if m_len != 1 {
+                    return Err(format!(
+                        "partial-centered variable `{}` requires unit leading dim {m_dim:?} == 1, got {m_len}",
+                        pc.centered_name
+                    ));
+                }
+            }
             if tensor.data.len() != g_len {
                 return Err(format!(
                     "partial-centered variable `{}` lowered len {} != plate dim `{}` len {g_len}",
@@ -1187,13 +1196,18 @@ impl<'a> LowerCtx<'a> {
                 } else {
                     pc.alphas[g]
                 };
-                if alpha_g != 0.0 {
+                let jac_exp = if pc.from_non_centered {
+                    -(1.0 - alpha_g)
+                } else {
+                    alpha_g
+                };
+                if jac_exp != 0.0 {
                     let s_g = if scale_t.data.len() == 1 {
                         scale_t.data[0].clone()
                     } else {
                         scale_t.data[g].clone()
                     };
-                    jac_terms.push(Expr::c(alpha_g) * s_g.ln());
+                    jac_terms.push(Expr::c(jac_exp) * s_g.ln());
                 }
             }
             return Ok(Some(jac_terms));

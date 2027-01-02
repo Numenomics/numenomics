@@ -16,6 +16,8 @@
 #![forbid(unsafe_code)]
 
 use crate::logquad::{collect_expr_vars, expr_uses_var, factor_uses_var, support_bounds_use_var};
+use crate::runtime::BoundData;
+use crate::thin_qr::{eval_thin_qr_design_matrix, is_strictly_data_design_var};
 use numenomics_cert::{CertError, CertWitness, RewriteCertificate, verify_certificate};
 pub use numenomics_cert::{
     ConjugateFamily, ConjugateObsAccess, ConjugateObsWitness, ConjugateProofScope,
@@ -26,16 +28,17 @@ pub use numenomics_cert::{
     THEOREM_CONJUGATE_GAMMA_POISSON, THEOREM_CONJUGATE_GAMMA_POISSON_PLATED,
 };
 use numenomics_model::{
-    Atom, Constrained, Decision, DecisionStatus, Density, DimId, DistFamily, Dtype, Evidence,
-    ExprId, ExprKind, Factor, FactorId, FactorKind, FactorRole, Kernel, KernelId, KernelKind,
-    Literal, MapOp, PotentialRole, Rewrite, RuleId, Size, SourceSpan, Stage, Support, VarId,
+    Atom, Constrained, Decision, DecisionStatus, Density, DimId, DistFamily, DistModifier, Dtype,
+    Evidence, ExprId, ExprKind, Factor, FactorId, FactorKind, FactorRole, Kernel, KernelId,
+    KernelKind, Literal, MapOp, PotentialRole, ReduceOp, Rewrite, RuleId, Size, SourceSpan, Stage,
+    Support, VarId,
 };
 use std::collections::BTreeSet;
 
 /// One absorbed conjugate observation factor inside [`NonGaussianConjugateElimination`].
 #[derive(Debug, Clone)]
 pub struct ConjugateObsFactor {
-    /// Factor ID of the unmodified `Observed` likelihood in `pre`.
+    /// Factor ID of the `Observed` likelihood in `pre`.
     pub factor_id: FactorId,
     /// Access pattern into the eliminated latent variable.
     pub access: ConjugateObsAccess,
@@ -43,6 +46,8 @@ pub struct ConjugateObsFactor {
     pub obs_dim_name: Option<String>,
     /// Index map data variable name (when `access` is [`ConjugateObsAccess::IndexedMap`]).
     pub index_map_name: Option<String>,
+    /// Design matrix data variable name (when `access` is [`ConjugateObsAccess::UnitDesignCol`]).
+    pub design_var_name: Option<String>,
     /// Observed count data variable ID `y`.
     pub obs_var: VarId,
     /// Observed count data variable name `y`.
@@ -51,6 +56,8 @@ pub struct ConjugateObsFactor {
     /// For `GammaPoisson`: optional non-negative exposure expression `e` (`None` denotes `1.0`).
     /// For `DirichletMultinomial`: `None`.
     pub aux_expr: Option<ExprId>,
+    /// Optional `Stage::Data` missingness indicator expression from `DistModifier::Mi`.
+    pub missing_mask: Option<ExprId>,
 }
 
 /// Discovered and certified Pass 4 non-Gaussian conjugate elimination record.
@@ -82,6 +89,8 @@ pub struct NonGaussianConjugateElimination {
     pub marginal_factor_id: FactorId,
     /// Certified expression in `post.exprs` calling the conjugate reconstruction kernel.
     pub reconstruct_expr: ExprId,
+    /// Dead deterministic wrapper variables (e.g., `mu_2 = mu + X @ b`) pruned from `post`.
+    pub pruned_det_vars: Vec<VarId>,
     /// Verified rewrite certificate (`CertWitness::NonGaussianConjugate`).
     pub certificate: RewriteCertificate,
     /// Exact proof-carrying rewrite (`Density<Constrained> -> Density<Constrained>`).
@@ -95,6 +104,7 @@ struct MatchedObs {
     obs_plate: Option<DimId>,
     obs_var: VarId,
     aux_expr: Option<ExprId>,
+    missing_mask: Option<ExprId>,
 }
 
 /// Shared zero-overhead production admission gate for Pass 4 non-Gaussian conjugate collapse
@@ -141,7 +151,7 @@ pub const fn check_conjugate_collapse_production_gate(
     }
 }
 
-/// Attempts one Pass 4 non-Gaussian conjugate elimination on `pre`.
+/// Attempts one Pass 4 non-Gaussian conjugate elimination on `pre` (data-independent).
 ///
 /// Emits a [`RewriteCertificate`] backed by `pudding@8c71b251` (`V010StructuralPasses.lean`) and
 /// immediately replays it through [`verify_certificate`] before returning `Evidence::Proved`.
@@ -149,9 +159,24 @@ pub const fn check_conjugate_collapse_production_gate(
 /// # Errors
 /// Returns [`CertError`] only on unrecoverable internal errors; uncertifiable candidates decline
 /// cleanly (`Ok(None)`).
-#[allow(clippy::too_many_lines, clippy::unnecessary_wraps)]
 pub fn eliminate_non_gaussian_conjugate(
     pre: &Density<Constrained>,
+) -> Result<Option<NonGaussianConjugateElimination>, CertError> {
+    eliminate_non_gaussian_conjugate_with_data(pre, None)
+}
+
+/// Attempts one Pass 4 non-Gaussian conjugate elimination on `pre`, additionally using
+/// concrete `data` when provided to recognize 1-column unit-design projections
+/// (`(zeros(N) +) X @ b` with `K == 1` and `X[i, 0] == 1.0` for all `i`, as emitted by `brms`
+/// identity-link Beta-Binomial / Gamma-Poisson models).
+///
+/// # Errors
+/// Returns [`CertError`] only on unrecoverable internal errors; uncertifiable candidates decline
+/// cleanly (`Ok(None)`).
+#[allow(clippy::too_many_lines, clippy::unnecessary_wraps)]
+pub fn eliminate_non_gaussian_conjugate_with_data(
+    pre: &Density<Constrained>,
+    data: Option<&BoundData>,
 ) -> Result<Option<NonGaussianConjugateElimination>, CertError> {
     for var in &pre.state_vars {
         if var.ty.dtype != Dtype::Real {
@@ -228,10 +253,13 @@ pub fn eliminate_non_gaussian_conjugate(
         };
 
         let support_bounds_ref_latent = support_bounds_use_var(pre, var.id);
-        let det_uses_var = pre
+        let pruned_det_vars: Vec<VarId> = pre
             .deterministic_vars
             .iter()
-            .any(|dv| dv.init.is_some_and(|init| expr_uses_var(pre, init, var.id)));
+            .filter(|dv| dv.init.is_some_and(|init| expr_uses_var(pre, init, var.id)))
+            .map(|dv| dv.id)
+            .collect();
+        let pruned_set: BTreeSet<VarId> = pruned_det_vars.iter().copied().collect();
 
         // Verify strict algebraic positivity & freedom from `var.id` and foreign plates.
         let p1_ok = !expr_uses_var(pre, prior_param1, var.id)
@@ -244,8 +272,9 @@ pub fn eliminate_non_gaussian_conjugate(
         });
         let hyperparams_positive = p1_ok && p2_ok;
 
-        // 3. Scan every other factor referencing `var.id`: ALL must be valid unmodified conjugate
-        //    observations; any extra use, modifier, non-conjugate link, or unsafe indexing refuses
+        // 3. Scan every other factor referencing `var.id`: ALL must be valid conjugate
+        //    observations (unmodified or carrying a strictly `Stage::Data` `| mi(mask)` modifier);
+        //    any extra use, unsupported modifier, non-conjugate link, or unsafe indexing refuses
         //    elimination.
         let mut matched_obs: Vec<MatchedObs> = Vec::new();
         let mut has_obs_modifiers = false;
@@ -257,19 +286,26 @@ pub fn eliminate_non_gaussian_conjugate(
             if !factor_uses_var(pre, factor, var.id) {
                 continue;
             }
-            if factor.modifier.is_some() {
-                has_obs_modifiers = true;
-            }
-            if let Some(obs) =
-                match_conjugate_obs(pre, factor, family, var.id, plate_dim, event_dim)
-            {
+            if let Some(obs) = match_conjugate_obs(
+                pre,
+                factor,
+                family,
+                var.id,
+                plate_dim,
+                event_dim,
+                &pruned_set,
+                data,
+            ) {
                 matched_obs.push(obs);
             } else {
+                if factor.modifier.is_some() {
+                    has_obs_modifiers = true;
+                }
                 all_obs_matched = false;
             }
         }
         let has_factor_modifiers = prior_factor.modifier.is_some() || has_obs_modifiers;
-        let isolated_fiber = !det_uses_var && all_obs_matched && !matched_obs.is_empty();
+        let isolated_fiber = all_obs_matched && !matched_obs.is_empty();
 
         // Compile-time structural & static-dimension admission via the shared production gate
         // (dynamic dimensions and concrete observation domain values `obs_in_domain` are validated
@@ -305,6 +341,8 @@ pub fn eliminate_non_gaussian_conjugate(
         // 4. Construct `post: Density<Constrained>` and emit `NonGaussianConjugateWitness`.
         let mut post = pre.clone();
         post.state_vars.retain(|v| v.id != var.id);
+        post.deterministic_vars
+            .retain(|v| !pruned_set.contains(&v.id));
 
         let mut elim_fids: BTreeSet<FactorId> = BTreeSet::new();
         elim_fids.insert(prior_factor.id);
@@ -366,6 +404,24 @@ pub fn eliminate_non_gaussian_conjugate(
                 } else {
                     None
                 };
+            let design_var_name =
+                if let ConjugateObsAccess::UnitDesignCol { design_var, .. } = obs.access {
+                    let x_ref = post.exprs.push(
+                        ExprKind::Atom {
+                            atom: Atom::Ref(design_var),
+                            dims: Vec::new(),
+                        },
+                        obs.span,
+                    );
+                    call_args.push(x_ref);
+                    Some(lookup_any_var_name(pre, design_var))
+                } else {
+                    None
+                };
+            if let Some(mask) = obs.missing_mask {
+                collect_expr_vars(pre, mask, &mut scope);
+                call_args.push(mask);
+            }
 
             let obs_dim_name = obs.obs_plate.map(|d| lookup_dim_name(pre, d));
             let obs_var_name = lookup_data_var_name(pre, obs.obs_var);
@@ -375,19 +431,22 @@ pub fn eliminate_non_gaussian_conjugate(
                 access: obs.access.clone(),
                 obs_var: obs.obs_var,
                 aux_expr: obs.aux_expr,
+                missing_mask: obs.missing_mask,
             });
             wrapper_obs.push(ConjugateObsFactor {
                 factor_id: obs.factor_id,
                 access: obs.access.clone(),
                 obs_dim_name,
                 index_map_name,
+                design_var_name,
                 obs_var: obs.obs_var,
                 obs_var_name,
                 aux_expr: obs.aux_expr,
+                missing_mask: obs.missing_mask,
             });
         }
 
-        scope.retain(|&vid| vid != var.id);
+        scope.retain(|&vid| vid != var.id && !pruned_set.contains(&vid));
         scope.sort_unstable();
         scope.dedup();
 
@@ -429,6 +488,7 @@ pub fn eliminate_non_gaussian_conjugate(
             obs_factors: witness_obs,
             marginal_factor_id,
             reconstruct_expr,
+            pruned_det_vars: pruned_det_vars.clone(),
         };
 
         let theorem = witness.expected_theorem();
@@ -511,6 +571,7 @@ pub fn eliminate_non_gaussian_conjugate(
             obs_factors: wrapper_obs,
             marginal_factor_id,
             reconstruct_expr,
+            pruned_det_vars,
             certificate,
             rewrite,
         }));
@@ -570,7 +631,7 @@ fn find_conjugate_prior(
     found
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn match_conjugate_obs(
     d: &Density<Constrained>,
     factor: &Factor,
@@ -578,11 +639,23 @@ fn match_conjugate_obs(
     var_id: VarId,
     plate_dim: Option<DimId>,
     event_dim: Option<DimId>,
+    pruned_set: &BTreeSet<VarId>,
+    data: Option<&BoundData>,
 ) -> Option<MatchedObs> {
-    if factor.modifier.is_some() || factor.plates.len() > 1 {
+    if factor.plates.len() > 1 {
         return None;
     }
     let obs_plate = factor.plates.first().copied();
+    let missing_mask = match &factor.modifier {
+        None => None,
+        Some(DistModifier::Mi { is_missing }) => {
+            if !is_strictly_data_expr_in_plate(d, *is_missing, obs_plate) {
+                return None;
+            }
+            Some(*is_missing)
+        }
+        Some(_) => return None,
+    };
     let expected_obs_dist = match family {
         ConjugateFamily::BetaBinomial => DistFamily::Binomial,
         ConjugateFamily::GammaPoisson => DistFamily::Poisson,
@@ -628,7 +701,9 @@ fn match_conjugate_obs(
             if !is_strictly_data_expr_in_plate(d, n_expr, obs_plate) {
                 return None;
             }
-            let access = match_latent_access(d, p_expr, var_id, plate_dim, obs_plate)?;
+            let access = match_latent_access(
+                d, p_expr, family, var_id, plate_dim, obs_plate, pruned_set, data,
+            )?;
             Some(MatchedObs {
                 factor_id: factor.id,
                 span: factor.span,
@@ -636,6 +711,7 @@ fn match_conjugate_obs(
                 obs_plate,
                 obs_var,
                 aux_expr: Some(n_expr),
+                missing_mask,
             })
         }
         ConjugateFamily::GammaPoisson => {
@@ -643,7 +719,9 @@ fn match_conjugate_obs(
                 return None;
             }
             let rate_expr = args[0];
-            if let Some(access) = match_latent_access(d, rate_expr, var_id, plate_dim, obs_plate) {
+            if let Some(access) = match_latent_access(
+                d, rate_expr, family, var_id, plate_dim, obs_plate, pruned_set, data,
+            ) {
                 return Some(MatchedObs {
                     factor_id: factor.id,
                     span: factor.span,
@@ -651,6 +729,7 @@ fn match_conjugate_obs(
                     obs_plate,
                     obs_var,
                     aux_expr: None,
+                    missing_mask,
                 });
             }
             let ExprKind::Map {
@@ -664,8 +743,9 @@ fn match_conjugate_obs(
                 return None;
             }
             for &(exp_side, lam_side) in &[(margs[0], margs[1]), (margs[1], margs[0])] {
-                if let Some(access) = match_latent_access(d, lam_side, var_id, plate_dim, obs_plate)
-                    && is_strictly_data_expr_in_plate(d, exp_side, obs_plate)
+                if let Some(access) = match_latent_access(
+                    d, lam_side, family, var_id, plate_dim, obs_plate, pruned_set, data,
+                ) && is_strictly_data_expr_in_plate(d, exp_side, obs_plate)
                     && !expr_is_negative_const(d, exp_side)
                 {
                     return Some(MatchedObs {
@@ -675,6 +755,7 @@ fn match_conjugate_obs(
                         obs_plate,
                         obs_var,
                         aux_expr: Some(exp_side),
+                        missing_mask,
                     });
                 }
             }
@@ -684,7 +765,9 @@ fn match_conjugate_obs(
             if args.len() != 1 {
                 return None;
             }
-            let access = match_latent_access(d, args[0], var_id, plate_dim, obs_plate)?;
+            let access = match_latent_access(
+                d, args[0], family, var_id, plate_dim, obs_plate, pruned_set, data,
+            )?;
             Some(MatchedObs {
                 factor_id: factor.id,
                 span: factor.span,
@@ -692,17 +775,22 @@ fn match_conjugate_obs(
                 obs_plate,
                 obs_var,
                 aux_expr: None,
+                missing_mask,
             })
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn match_latent_access(
     d: &Density<Constrained>,
     expr: ExprId,
+    family: ConjugateFamily,
     var_id: VarId,
     plate_dim: Option<DimId>,
     obs_plate: Option<DimId>,
+    pruned_set: &BTreeSet<VarId>,
+    data: Option<&BoundData>,
 ) -> Option<ConjugateObsAccess> {
     match plate_dim {
         None => is_direct_var_ref(d, expr, var_id)
@@ -712,33 +800,398 @@ fn match_latent_access(
             if od == pdim && is_plate_gather(d, expr, var_id, pdim) {
                 return Some(ConjugateObsAccess::DirectPlate);
             }
-            let ExprKind::Gather {
+            if let ExprKind::Gather {
                 source,
                 dim,
                 axis: 0,
                 index,
             } = d.exprs.get(expr)?.kind
-            else {
-                return None;
-            };
-            if dim != pdim || !is_direct_var_ref(d, source, var_id) {
-                return None;
-            }
-            let idx_var = extract_plate_gather_var(d, index, od)?;
-            d.data_vars
-                .iter()
-                .any(|v| {
+                && dim == pdim
+                && is_direct_var_ref(d, source, var_id)
+                && let Some(idx_var) = extract_plate_gather_var(d, index, od)
+                && d.data_vars.iter().any(|v| {
                     v.id == idx_var
                         && v.ty.dtype == Dtype::Index(pdim)
                         && v.ty.dims.as_slice() == [od]
                         && matches!(v.ty.stage, Stage::Static | Stage::Data)
                 })
-                .then_some(ConjugateObsAccess::IndexedMap {
+            {
+                return Some(ConjugateObsAccess::IndexedMap {
                     obs_dim: od,
                     index_map_var: idx_var,
-                })
+                });
+            }
+            if matches!(
+                family,
+                ConjugateFamily::BetaBinomial | ConjugateFamily::GammaPoisson
+            ) && let Some(bound) = data
+            {
+                return match_unit_design_col_access(d, expr, var_id, pdim, od, pruned_set, bound);
+            }
+            None
         }
     }
+}
+
+fn resolve_dim_len_opt(d: &Density<Constrained>, dim: DimId, data: &BoundData) -> Option<usize> {
+    let decl = d.dims.iter().find(|x| x.id == dim)?;
+    match &decl.size {
+        Size::Static(n) => Some(*n),
+        Size::Dynamic(name) => data
+            .dim_sizes
+            .get(name)
+            .or_else(|| data.dim_sizes.get(&decl.name))
+            .copied(),
+    }
+}
+
+fn is_zero_expr(d: &Density<Constrained>, expr: ExprId, depth: usize) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    let Some(node) = d.exprs.get(expr) else {
+        return false;
+    };
+    match &node.kind {
+        ExprKind::Atom {
+            atom:
+                Atom::Const(Literal::Real(v))
+                | Atom::Fill {
+                    value: Literal::Real(v),
+                },
+            ..
+        } => *v == 0.0,
+        ExprKind::Atom {
+            atom:
+                Atom::Const(Literal::Int(v))
+                | Atom::Fill {
+                    value: Literal::Int(v),
+                },
+            ..
+        } => *v == 0,
+        ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            ..
+        } => d
+            .deterministic_vars
+            .iter()
+            .find(|v| v.id == *vid)
+            .and_then(|v| v.init)
+            .is_some_and(|init| is_zero_expr(d, init, depth + 1)),
+        ExprKind::Gather { source, .. } => is_zero_expr(d, *source, depth + 1),
+        ExprKind::Map {
+            op: MapOp::Neg,
+            args,
+        } if args.len() == 1 => is_zero_expr(d, args[0], depth + 1),
+        ExprKind::Map {
+            op: MapOp::Add | MapOp::Sub,
+            args,
+        } if args.len() == 2 => {
+            is_zero_expr(d, args[0], depth + 1) && is_zero_expr(d, args[1], depth + 1)
+        }
+        _ => false,
+    }
+}
+
+fn strip_zero_and_pruned_aliases(
+    d: &Density<Constrained>,
+    mut expr: ExprId,
+    pruned_set: &BTreeSet<VarId>,
+) -> ExprId {
+    for _ in 0..32 {
+        let Some(node) = d.exprs.get(expr) else {
+            break;
+        };
+        match &node.kind {
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                dims,
+            } if dims.is_empty() && pruned_set.contains(vid) => {
+                if let Some(init) = d
+                    .deterministic_vars
+                    .iter()
+                    .find(|v| v.id == *vid)
+                    .and_then(|v| v.init)
+                {
+                    expr = init;
+                    continue;
+                }
+                break;
+            }
+            ExprKind::Map {
+                op: MapOp::Add,
+                args,
+            } if args.len() == 2 => {
+                if is_zero_expr(d, args[0], 0) {
+                    expr = args[1];
+                    continue;
+                }
+                if is_zero_expr(d, args[1], 0) {
+                    expr = args[0];
+                    continue;
+                }
+                break;
+            }
+            ExprKind::Map {
+                op: MapOp::Sub,
+                args,
+            } if args.len() == 2 && is_zero_expr(d, args[1], 0) => {
+                expr = args[0];
+            }
+            _ => break,
+        }
+    }
+    expr
+}
+
+fn lookup_design_var_candidate(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    obs_dim: DimId,
+    pdim: DimId,
+) -> Option<(VarId, bool)> {
+    let check_ref = |e: ExprId, expect_tr: bool| -> Option<(VarId, bool)> {
+        let vid = extract_direct_var_ref(d, e)?;
+        if !is_strictly_data_design_var(d, vid) {
+            return None;
+        }
+        let v = d
+            .data_vars
+            .iter()
+            .chain(&d.deterministic_vars)
+            .find(|v| v.id == vid)?;
+        if v.ty.dtype != Dtype::Real {
+            return None;
+        }
+        let expected = if expect_tr {
+            [pdim, obs_dim]
+        } else {
+            [obs_dim, pdim]
+        };
+        (v.ty.dims.as_slice() == expected).then_some((vid, expect_tr))
+    };
+    if let Some(found) = check_ref(expr, false) {
+        return Some(found);
+    }
+    if let Some(ExprKind::Contract { inputs, output }) = d.exprs.get(expr).map(|n| &n.kind)
+        && inputs.len() == 1
+        && inputs[0].1.len() == 2
+        && output.len() == 2
+        && inputs[0].1[0] != inputs[0].1[1]
+        && output[0] == inputs[0].1[1]
+        && output[1] == inputs[0].1[0]
+    {
+        return check_ref(inputs[0].0, true);
+    }
+    None
+}
+
+#[allow(clippy::too_many_lines)]
+fn match_unit_design_col_access(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    var_id: VarId,
+    pdim: DimId,
+    obs_dim: DimId,
+    pruned_set: &BTreeSet<VarId>,
+    data: &BoundData,
+) -> Option<ConjugateObsAccess> {
+    // Require concrete `K == 1` and `N >= 1`.
+    if resolve_dim_len_opt(d, pdim, data) != Some(1) {
+        return None;
+    }
+    let obs_len = resolve_dim_len_opt(d, obs_dim, data)?;
+    if obs_len == 0 {
+        return None;
+    }
+
+    let inner = strip_zero_and_pruned_aliases(d, expr, pruned_set);
+    let node = d.exprs.get(inner)?;
+    let is_obs_idx = |idx: ExprId| {
+        matches!(
+            d.exprs.get(idx).map(|n| &n.kind),
+            Some(ExprKind::Atom {
+                atom: Atom::PlateIndex(p),
+                ..
+            }) if *p == obs_dim
+        )
+    };
+
+    let mut matched_design: Option<(VarId, bool)> = None;
+
+    // Case A: `vec[i]` where `vec` is `(zeros +) X @ b` (or `b @ X` / `transpose(X) @ b`).
+    if let ExprKind::Gather {
+        source,
+        dim,
+        axis: 0,
+        index,
+    } = &node.kind
+        && *dim == obs_dim
+        && is_obs_idx(*index)
+    {
+        let vec_e = strip_zero_and_pruned_aliases(d, *source, pruned_set);
+        match d.exprs.get(vec_e).map(|n| &n.kind) {
+            Some(ExprKind::Contract { inputs, output })
+                if inputs.len() == 2 && output.len() == 1 =>
+            {
+                let out_lbl = output[0];
+                let check = |(m_e, m_lbls): &(ExprId, Vec<u8>),
+                             (v_e, v_lbls): &(ExprId, Vec<u8>)| {
+                    if !is_direct_var_ref(d, *v_e, var_id)
+                        || m_lbls.len() != 2
+                        || v_lbls.len() != 1
+                        || m_lbls[0] == m_lbls[1]
+                    {
+                        return None;
+                    }
+                    if m_lbls[0] == out_lbl && m_lbls[1] == v_lbls[0] {
+                        return lookup_design_var_candidate(d, *m_e, obs_dim, pdim);
+                    }
+                    if m_lbls[0] == v_lbls[0] && m_lbls[1] == out_lbl {
+                        let vid = extract_direct_var_ref(d, *m_e)?;
+                        if !is_strictly_data_design_var(d, vid) {
+                            return None;
+                        }
+                        let v = d
+                            .data_vars
+                            .iter()
+                            .chain(&d.deterministic_vars)
+                            .find(|v| v.id == vid)?;
+                        return (v.ty.dtype == Dtype::Real
+                            && v.ty.dims.as_slice() == [pdim, obs_dim])
+                        .then_some((vid, true));
+                    }
+                    None
+                };
+                matched_design =
+                    check(&inputs[0], &inputs[1]).or_else(|| check(&inputs[1], &inputs[0]));
+            }
+            Some(ExprKind::Reduce {
+                op: ReduceOp::Sum,
+                dims,
+                arg,
+            }) if dims.as_slice() == [pdim] => {
+                if let Some(ExprKind::Map {
+                    op: MapOp::Mul,
+                    args,
+                }) = d.exprs.get(*arg).map(|n| &n.kind)
+                    && args.len() == 2
+                {
+                    let check = |x_e: ExprId, v_e: ExprId| {
+                        is_direct_var_ref(d, v_e, var_id)
+                            .then(|| lookup_design_var_candidate(d, x_e, obs_dim, pdim))
+                            .flatten()
+                    };
+                    matched_design = check(args[0], args[1]).or_else(|| check(args[1], args[0]));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Case B: `X[i] @ b`, `b @ X[i]`, or `sum(X[i] * b, pdim)`.
+    if matched_design.is_none() {
+        let match_row = |row_e: ExprId| -> Option<(VarId, bool)> {
+            let ExprKind::Gather {
+                source,
+                dim,
+                axis,
+                index,
+            } = &d.exprs.get(row_e)?.kind
+            else {
+                return None;
+            };
+            if *dim != obs_dim || !is_obs_idx(*index) {
+                return None;
+            }
+            if *axis == 0
+                && let Some(found) = lookup_design_var_candidate(d, *source, obs_dim, pdim)
+            {
+                return Some(found);
+            }
+            if *axis == usize::from(pdim == obs_dim)
+                && let Some(vid) = extract_direct_var_ref(d, *source)
+                && is_strictly_data_design_var(d, vid)
+                && d.data_vars.iter().chain(&d.deterministic_vars).any(|v| {
+                    v.id == vid
+                        && v.ty.dtype == Dtype::Real
+                        && v.ty.dims.as_slice() == [pdim, obs_dim]
+                })
+            {
+                return Some((vid, true));
+            }
+            None
+        };
+        match &node.kind {
+            ExprKind::Contract { inputs, output } if inputs.len() == 2 && output.is_empty() => {
+                let check = |(r_e, r_lbls): &(ExprId, Vec<u8>),
+                             (v_e, v_lbls): &(ExprId, Vec<u8>)| {
+                    if r_lbls.len() == 1
+                        && v_lbls.len() == 1
+                        && r_lbls[0] == v_lbls[0]
+                        && is_direct_var_ref(d, *v_e, var_id)
+                    {
+                        match_row(*r_e)
+                    } else {
+                        None
+                    }
+                };
+                matched_design =
+                    check(&inputs[0], &inputs[1]).or_else(|| check(&inputs[1], &inputs[0]));
+            }
+            ExprKind::Reduce {
+                op: ReduceOp::Sum,
+                dims,
+                arg,
+            } if dims.as_slice() == [pdim] => {
+                if let Some(ExprKind::Map {
+                    op: MapOp::Mul,
+                    args,
+                }) = d.exprs.get(*arg).map(|n| &n.kind)
+                    && args.len() == 2
+                {
+                    let check = |r_e: ExprId, v_e: ExprId| {
+                        is_direct_var_ref(d, v_e, var_id)
+                            .then(|| match_row(r_e))
+                            .flatten()
+                    };
+                    matched_design = check(args[0], args[1]).or_else(|| check(args[1], args[0]));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let (design_var, transposed) = matched_design?;
+
+    // Strictly verify on concrete `BoundData` that EVERY entry of `X` equals `1.0`.
+    let values = if let Some(dv) = d.data_vars.iter().find(|v| v.id == design_var) {
+        data.reals.get(&dv.name)?.clone()
+    } else {
+        eval_thin_qr_design_matrix(d, design_var, obs_dim, pdim, transposed, data).ok()?
+    };
+    if values.len() != obs_len
+        || !values
+            .iter()
+            .all(|&v| v.is_finite() && v.to_bits() == 1.0_f64.to_bits())
+    {
+        return None;
+    }
+
+    Some(ConjugateObsAccess::UnitDesignCol {
+        obs_dim,
+        design_var,
+        transposed,
+    })
+}
+
+fn lookup_any_var_name(d: &Density<Constrained>, vid: VarId) -> String {
+    d.data_vars
+        .iter()
+        .chain(&d.deterministic_vars)
+        .chain(&d.state_vars)
+        .find(|v| v.id == vid)
+        .map_or_else(|| format!("var_{}", vid.0), |v| v.name.clone())
 }
 
 fn lookup_dim_name(d: &Density<Constrained>, dim: DimId) -> String {

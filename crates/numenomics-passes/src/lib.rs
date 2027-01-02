@@ -34,7 +34,7 @@ pub use conjugate::{
     THEOREM_CONJUGATE_BETA_BINOMIAL_AGGREGATED, THEOREM_CONJUGATE_DIRICHLET_MULTINOMIAL,
     THEOREM_CONJUGATE_DIRICHLET_MULTINOMIAL_IDENTITY, THEOREM_CONJUGATE_GAMMA_POISSON,
     THEOREM_CONJUGATE_GAMMA_POISSON_PLATED, check_conjugate_collapse_production_gate,
-    eliminate_non_gaussian_conjugate,
+    eliminate_non_gaussian_conjugate, eliminate_non_gaussian_conjugate_with_data,
 };
 pub use dense_gp::{
     DenseGpAnalysis, DenseGpCertDecline, DenseGpCertDeclineReason, DenseGpDecline,

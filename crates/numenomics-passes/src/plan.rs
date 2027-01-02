@@ -1,6 +1,8 @@
 //! Fixed pass stack (Passes 0..6) and user-facing `explain()` reporting (RFC §4.3, §5.2).
 
-use crate::conjugate::{NonGaussianConjugateElimination, eliminate_non_gaussian_conjugate};
+use crate::conjugate::{
+    NonGaussianConjugateElimination, eliminate_non_gaussian_conjugate_with_data,
+};
 use crate::dense_gp::{
     DenseGpAnalysis, DenseGpCertDecline, DenseGpElimination, collect_dense_gp_referenced_vars,
     dense_gp_bindable_in_density, dense_gp_decline_decisions, eliminate_dense_gp,
@@ -1257,7 +1259,7 @@ fn compile_with_passes(
             decisions.extend(db_declines);
         }
         if opts.is_pass_enabled(AblatablePass::Conjugate) {
-            while let Some(conj) = eliminate_non_gaussian_conjugate(&current)? {
+            while let Some(conj) = eliminate_non_gaussian_conjugate_with_data(&current, data)? {
                 opts.admit(&conj.rewrite, &conj.certificate)?;
                 decisions.push(conj.rewrite.explain.clone());
                 current = conj.rewrite.post.clone();
@@ -2803,6 +2805,7 @@ fn verify_helmert_zero_mean_wrapper_matches_cert(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn verify_partial_center_wrapper_matches_cert(
     step_pre: &Density<Constrained>,
     pc: &PartialCenterRewrite,
@@ -2831,6 +2834,9 @@ fn verify_partial_center_wrapper_matches_cert(
         || pc.plate_dim_name != plate_dim_name
         || pc.prior_factor_id != w.prior_factor_id
         || pc.partial_prior_factor_id != w.partial_prior_factor_id
+        || pc.from_non_centered != w.from_non_centered
+        || pc.unit_leading_dim != w.unit_leading_dim
+        || pc.scaled_det_var != w.scaled_det_var
         || wrapper_alpha_bits != w.alpha_bits
     {
         return Err(CertError::InvalidPartialCenter(format!(
@@ -2838,6 +2844,10 @@ fn verify_partial_center_wrapper_matches_cert(
             pc.centered_name
         )));
     }
+    let expected_dims: Vec<DimId> = match pc.unit_leading_dim {
+        Some(m) => vec![m, pc.plate_dim],
+        None => vec![pc.plate_dim],
+    };
     let post = &pc.rewrite.post;
     let z_ok = post.state_vars.iter().any(|v| {
         v.id == pc.partial_var
@@ -2845,7 +2855,7 @@ fn verify_partial_center_wrapper_matches_cert(
             && v.kind == numenomics_model::VarKind::Param
             && v.ty.stage == numenomics_model::Stage::Param
             && v.init.is_none()
-            && v.ty.dims.as_slice() == [pc.plate_dim]
+            && v.ty.dims == expected_dims
     });
     let Some(binding) = post.deterministic_vars.last() else {
         return Err(CertError::InvalidPartialCenter(format!(
@@ -2855,7 +2865,7 @@ fn verify_partial_center_wrapper_matches_cert(
     };
     let det_meta_ok = binding.id == pc.centered_var
         && binding.name == pc.centered_name
-        && binding.ty.dims.as_slice() == [pc.plate_dim];
+        && binding.ty.dims == expected_dims;
     let Some(init) = binding.init else {
         return Err(CertError::InvalidPartialCenter(format!(
             "PartialCenterRewrite `{}` deterministic binding missing init",
@@ -2865,34 +2875,71 @@ fn verify_partial_center_wrapper_matches_cert(
     // `w.loc`/`w.scale` are the raw pre-lifting expressions in `step_pre.exprs`, whereas
     // `pc.loc`/`pc.scale` are the vectorized plate-free expressions in `post.exprs`.
     // `verify_certificate` already proved that `binding.init` calls
-    // `partial_center.fwd(post_loc, post_scale, partial_var, alpha...)` with valid plate-free
-    // liftings of `(w.loc, w.scale)`, so checking exact equality against `binding.init` pins
-    // `pc.loc`/`pc.scale` to the certified post expressions while allowing plate-indexed priors.
-    let init_ok = matches!(
-        post.exprs.get(init).map(|n| &n.kind),
-        Some(ExprKind::Call { kernel, args })
-            if kernel.0 == numenomics_model::PARTIAL_CENTER_FWD_KERNEL
-                && args.len() == 3 + w.alpha_bits.len()
-                && args[0] == pc.loc
-                && args[1] == pc.scale
-                && matches!(
-                    post.exprs.get(args[2]).map(|n| &n.kind),
-                    Some(ExprKind::Atom {
-                        atom: Atom::Ref(vid),
-                        dims,
-                    }) if *vid == pc.partial_var && dims.is_empty()
-                )
-                && args[3..]
-                    .iter()
-                    .zip(&w.alpha_bits)
-                    .all(|(&e, &bits)| matches!(
-                        post.exprs.get(e).map(|n| &n.kind),
+    // `partial_center.fwd(...)` with valid liftings of `(w.loc, w.scale)`, so checking exact
+    // equality against `binding.init` pins `pc.loc`/`pc.scale` to the certified post expressions.
+    let init_ok = if w.from_non_centered {
+        let one_minus_bits: Vec<u64> = w
+            .alpha_bits
+            .iter()
+            .map(|&b| (1.0 - f64::from_bits(b)).to_bits())
+            .collect();
+        matches!(
+            post.exprs.get(init).map(|n| &n.kind),
+            Some(ExprKind::Call { kernel, args })
+                if kernel.0 == numenomics_model::PARTIAL_CENTER_FWD_KERNEL
+                    && args.len() == 3 + w.alpha_bits.len()
+                    && matches!(
+                        post.exprs.get(args[1]).map(|n| &n.kind),
+                        Some(ExprKind::Map {
+                            op: numenomics_model::MapOp::Inv,
+                            args: inv_args,
+                        }) if inv_args.as_slice() == [pc.scale]
+                    )
+                    && matches!(
+                        post.exprs.get(args[2]).map(|n| &n.kind),
                         Some(ExprKind::Atom {
-                            atom: Atom::Const(Literal::Real(v)),
+                            atom: Atom::Ref(vid),
                             dims,
-                        }) if dims.is_empty() && v.to_bits() == bits
-                    ))
-    );
+                        }) if *vid == pc.partial_var && dims.is_empty()
+                    )
+                    && args[3..]
+                        .iter()
+                        .zip(&one_minus_bits)
+                        .all(|(&e, &bits)| matches!(
+                            post.exprs.get(e).map(|n| &n.kind),
+                            Some(ExprKind::Atom {
+                                atom: Atom::Const(Literal::Real(v)),
+                                dims,
+                            }) if dims.is_empty() && v.to_bits() == bits
+                        ))
+        )
+    } else {
+        matches!(
+            post.exprs.get(init).map(|n| &n.kind),
+            Some(ExprKind::Call { kernel, args })
+                if kernel.0 == numenomics_model::PARTIAL_CENTER_FWD_KERNEL
+                    && args.len() == 3 + w.alpha_bits.len()
+                    && args[0] == pc.loc
+                    && args[1] == pc.scale
+                    && matches!(
+                        post.exprs.get(args[2]).map(|n| &n.kind),
+                        Some(ExprKind::Atom {
+                            atom: Atom::Ref(vid),
+                            dims,
+                        }) if *vid == pc.partial_var && dims.is_empty()
+                    )
+                    && args[3..]
+                        .iter()
+                        .zip(&w.alpha_bits)
+                        .all(|(&e, &bits)| matches!(
+                            post.exprs.get(e).map(|n| &n.kind),
+                            Some(ExprKind::Atom {
+                                atom: Atom::Const(Literal::Real(v)),
+                                dims,
+                            }) if dims.is_empty() && v.to_bits() == bits
+                        ))
+        )
+    };
     let recon_ok = matches!(
         &pc.rewrite.reconstruct.kind,
         KernelKind::Deterministic { bindings }
@@ -3023,6 +3070,7 @@ fn verify_dynamic_block_wrapper_matches_cert(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn verify_conjugate_wrapper_matches_cert(
     step_pre: &Density<Constrained>,
     conj: &NonGaussianConjugateElimination,
@@ -3066,6 +3114,7 @@ fn verify_conjugate_wrapper_matches_cert(
         || conj.prior_param2 != w.prior_param2
         || conj.marginal_factor_id != w.marginal_factor_id
         || conj.reconstruct_expr != w.reconstruct_expr
+        || conj.pruned_det_vars != w.pruned_det_vars
         || conj.obs_factors.len() != w.obs_factors.len()
     {
         return Err(CertError::InvalidConjugate(format!(
@@ -3087,14 +3136,30 @@ fn verify_conjugate_wrapper_matches_cert(
                     })?
                     .to_owned(),
             ),
-            ConjugateObsAccess::Shared { .. } | ConjugateObsAccess::DirectPlate => None,
+            ConjugateObsAccess::Shared { .. }
+            | ConjugateObsAccess::DirectPlate
+            | ConjugateObsAccess::UnitDesignCol { .. } => None,
+        };
+        let expected_design_name = match wo.access {
+            ConjugateObsAccess::UnitDesignCol { design_var, .. } => Some(
+                lookup_var_name(step_pre, design_var)
+                    .ok_or_else(|| {
+                        CertError::InvalidObsFactor("design_var missing from pre".into())
+                    })?
+                    .to_owned(),
+            ),
+            ConjugateObsAccess::Shared { .. }
+            | ConjugateObsAccess::DirectPlate
+            | ConjugateObsAccess::IndexedMap { .. } => None,
         };
         if o.factor_id != wo.factor_id
             || o.access != wo.access
             || o.obs_var != wo.obs_var
             || o.obs_var_name != obs_var_name
             || o.aux_expr != wo.aux_expr
+            || o.missing_mask != wo.missing_mask
             || o.index_map_name != expected_index_name
+            || o.design_var_name != expected_design_name
         {
             return Err(CertError::InvalidConjugate(format!(
                 "NonGaussianConjugateElimination obs factor {:?} diverges from certified witness",

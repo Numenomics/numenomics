@@ -1278,22 +1278,38 @@ impl HelmertZeroMeanWitness {
 /// (`NumenomicsPPL.partialCenter_hierarchical_sound`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartialCenterWitness {
-    /// Original centered hierarchical latent variable `theta[plate_dim]`.
+    /// Original centered (or non-centered `z`) hierarchical latent variable.
     pub centered_var: VarId,
-    /// Fresh partially centered latent variable `z[plate_dim]`.
+    /// Fresh partially centered latent variable `zeta`.
     pub partial_var: VarId,
-    /// Plate dimension over which `centered_var` is independent.
+    /// Plate dimension `G` over which `centered_var` is independent.
     pub plate_dim: DimId,
-    /// Factor ID of the original centered prior `theta[g] ~ normal(loc, scale)`.
+    /// Factor ID of the original prior (`theta[g] ~ normal(loc, scale)` or `z ~ normal(0, 1)`).
     pub prior_factor_id: FactorId,
     /// Factor ID of the replacement partial-centering prior potential in `post.factors`.
     pub partial_prior_factor_id: FactorId,
-    /// Location expression `mu` in `pre.exprs`.
+    /// Location expression `mu` in `pre.exprs` (`0.0` when `from_non_centered == true`).
     pub loc: ExprId,
     /// Scale expression `sigma` in `pre.exprs` (algebraically strictly positive).
     pub scale: ExprId,
     /// Bit-exact per-group centering exponents `alpha_g in [0, 1]` (length 1 for uniform or `G`).
     pub alpha_bits: Vec<u64>,
+    /// When `true`, `pre` starts from non-centered `z ~ normal(0, 1)` (with `r = scale * z`),
+    /// so `z[g] = scale^{-(1 - alpha_g)} * zeta[g]` with log-Jacobian `-sum_g (1 - alpha_g) ln(scale)`
+    /// and `r[g] = scale^{alpha_g} * zeta[g]`. When `false`, `pre` starts from centered
+    /// `theta ~ normal(loc, scale)`.
+    #[serde(default)]
+    pub from_non_centered: bool,
+    /// Optional leading unit dimension `M_1` (must equal `1` at bind time) for 2D `brms`
+    /// non-centered latents `z_1[M_1, N_1]`. Must be `None` when `from_non_centered == false`.
+    #[serde(default)]
+    pub unit_leading_dim: Option<DimId>,
+    /// Optional deterministic scaled random-effect variable `r_1_1 = scale * z` (or `scale * z[0]`)
+    /// in `pre.deterministic_vars` algebraically simplified in `post` to
+    /// `partial_center.fwd(0, scale, partial_var([0]), alpha...)`. Must be `None` when
+    /// `from_non_centered == false`.
+    #[serde(default)]
+    pub scaled_det_var: Option<VarId>,
 }
 
 impl PartialCenterWitness {
@@ -1306,6 +1322,21 @@ impl PartialCenterWitness {
         enc.write_u32(self.loc.0);
         enc.write_u32(self.scale.0);
         enc.write_slice(&self.alpha_bits, |e, &b| e.write_u64(b));
+        enc.write_tag(u8::from(self.from_non_centered));
+        match self.unit_leading_dim {
+            None => enc.write_tag(0),
+            Some(d) => {
+                enc.write_tag(1);
+                enc.write_u32(d.0);
+            }
+        }
+        match self.scaled_det_var {
+            None => enc.write_tag(0),
+            Some(v) => {
+                enc.write_tag(1);
+                enc.write_u32(v.0);
+            }
+        }
     }
 }
 
@@ -1527,6 +1558,17 @@ pub enum ConjugateObsAccess {
         /// Validated `Index(plate_dim)[obs_dim]` data variable.
         index_map_var: VarId,
     },
+    /// Single-column unit design projection `(zeros(N) +) X @ b` (or `X[i] @ b` / `b @ X[i]`)
+    /// where `plate_dim` (`K`) resolves to `1` and every entry of `Stage::Data` matrix
+    /// `design_var` equals `1.0` at bind time, so `(X @ b)[i] == b[0]` for all `i in obs_dim`.
+    UnitDesignCol {
+        /// Observation plate dimension `N`.
+        obs_dim: DimId,
+        /// Validated `Stage::Data` 2D design matrix variable `X`.
+        design_var: VarId,
+        /// `false` for `[obs_dim, plate_dim]`; `true` for transposed `[plate_dim, obs_dim]`.
+        transposed: bool,
+    },
 }
 
 impl ConjugateObsAccess {
@@ -1551,6 +1593,16 @@ impl ConjugateObsAccess {
                 enc.write_u32(obs_dim.0);
                 enc.write_u32(index_map_var.0);
             }
+            Self::UnitDesignCol {
+                obs_dim,
+                design_var,
+                transposed,
+            } => {
+                enc.write_tag(3);
+                enc.write_u32(obs_dim.0);
+                enc.write_u32(design_var.0);
+                enc.write_tag(u8::from(transposed));
+            }
         }
     }
 }
@@ -1558,7 +1610,7 @@ impl ConjugateObsAccess {
 /// One absorbed conjugate observation factor inside [`NonGaussianConjugateWitness`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConjugateObsWitness {
-    /// Factor ID of the unmodified `Observed` likelihood in `pre`.
+    /// Factor ID of the `Observed` likelihood in `pre`.
     pub factor_id: FactorId,
     /// Access pattern into the eliminated latent variable.
     pub access: ConjugateObsAccess,
@@ -1568,6 +1620,9 @@ pub struct ConjugateObsWitness {
     /// For `GammaPoisson`: optional non-negative exposure expression `e` (`None` denotes `1.0`).
     /// For `DirichletMultinomial`: `None`.
     pub aux_expr: Option<ExprId>,
+    /// Optional `Stage::Data` missingness indicator expression from `DistModifier::Mi`.
+    #[serde(default)]
+    pub missing_mask: Option<ExprId>,
 }
 
 impl ConjugateObsWitness {
@@ -1576,6 +1631,7 @@ impl ConjugateObsWitness {
         self.access.encode_canonical(enc);
         enc.write_u32(self.obs_var.0);
         encode_opt_expr(enc, self.aux_expr);
+        encode_opt_expr(enc, self.missing_mask);
     }
 }
 
@@ -1604,19 +1660,24 @@ pub struct NonGaussianConjugateWitness {
     pub marginal_factor_id: FactorId,
     /// Certified expression in `post.exprs` calling the conjugate reconstruction kernel.
     pub reconstruct_expr: ExprId,
+    /// Dead deterministic wrapper variables (e.g., `mu_2 = mu + X @ b`) pruned from
+    /// `post.deterministic_vars` because they referenced `eliminated_var` exclusively for
+    /// absorbed conjugate observations.
+    #[serde(default)]
+    pub pruned_det_vars: Vec<VarId>,
 }
 
 impl NonGaussianConjugateWitness {
-    /// Returns `true` iff this witness has strictly one observation factor with a 1-to-1
-    /// correspondence per independent latent coordinate (`Shared { obs_dim: None }` for a scalar
-    /// latent, or `DirectPlate` for a plated latent).
+    /// Returns `true` iff this witness has strictly one unmodified observation factor with a
+    /// 1-to-1 correspondence per independent latent coordinate (`Shared { obs_dim: None }` for a
+    /// scalar latent, or `DirectPlate` for a plated latent).
     ///
     /// Only 1-obs-per-coordinate Beta–Binomial matches `NumenomicsPPL.betaBinom_plate_fiberwise_sound`
     /// (`V010StructuralPasses.lean:487`) directly without multi-observation Binomial
     /// product-of-choose-constants aggregation.
     #[must_use]
     pub fn is_one_obs_per_latent(&self) -> bool {
-        if self.obs_factors.len() != 1 {
+        if self.obs_factors.len() != 1 || self.obs_factors[0].missing_mask.is_some() {
             return false;
         }
         matches!(
@@ -1724,6 +1785,7 @@ impl NonGaussianConjugateWitness {
         enc.write_slice(&self.obs_factors, |e, o| o.encode_canonical(e));
         enc.write_u32(self.marginal_factor_id.0);
         enc.write_u32(self.reconstruct_expr.0);
+        enc.write_slice(&self.pruned_det_vars, |e, v| e.write_u32(v.0));
     }
 }
 

@@ -9,11 +9,12 @@ use super::expr_walk::{
 use super::frame::{
     CertError, ExpectedDynamicCallArg, FrameDetVars, ensure_frame_preserved,
     ensure_fresh_factor_id, extract_raw_marginal_potential, find_factor,
+    verify_pruned_det_vars_no_leaks,
 };
 use crate::cert::{ConjugateFamily, ConjugateObsAccess, NonGaussianConjugateWitness, ObsIndexSpec};
 use numenomics_model::{
-    Atom, Constrained, Density, DimId, DistFamily, Dtype, ExprId, ExprKind, FactorId, FactorKind,
-    FactorRole, Literal, MapOp, Stage, Support, VarId,
+    Atom, Constrained, Density, DimId, DistFamily, DistModifier, Dtype, ExprId, ExprKind, FactorId,
+    FactorKind, FactorRole, Literal, MapOp, ReduceOp, Size, Stage, Support, VarId, VarKind,
 };
 use std::collections::BTreeSet;
 
@@ -24,7 +25,7 @@ pub(super) fn verify_non_gaussian_conjugate(
     w: &NonGaussianConjugateWitness,
 ) -> Result<(), CertError> {
     let invalid = |msg: String| CertError::InvalidConjugate(msg);
-    ensure_frame_preserved(pre, post, FrameDetVars::Unchanged, invalid)?;
+    ensure_frame_preserved(pre, post, FrameDetVars::Pruned(&w.pruned_det_vars), invalid)?;
     if w.obs_factors.is_empty() {
         return Err(invalid(
             "non-Gaussian conjugate witness requires at least one observation factor".into(),
@@ -126,15 +127,25 @@ pub(super) fn verify_non_gaussian_conjugate(
         }
     }
 
-    // 2. Verify no support bounds or deterministic initializers leak `eliminated_var`.
+    // 2. Verify no support bounds leak `eliminated_var`, and every deterministic initializer
+    //    referencing `eliminated_var` is explicitly listed in `w.pruned_det_vars` (and every
+    //    pruned deterministic variable genuinely references `eliminated_var`).
     if support_bounds_ref_var(pre, w.eliminated_var) {
         return Err(CertError::LeakedVariableReference(w.eliminated_var));
     }
+    let pruned_set: BTreeSet<VarId> = w.pruned_det_vars.iter().copied().collect();
     for dv in &pre.deterministic_vars {
-        if let Some(init) = dv.init
-            && expr_refs_var(pre, init, w.eliminated_var)
-        {
+        let refs_elim = dv
+            .init
+            .is_some_and(|init| expr_refs_var(pre, init, w.eliminated_var));
+        if refs_elim && !pruned_set.contains(&dv.id) {
             return Err(CertError::LeakedVariableReference(w.eliminated_var));
+        }
+        if !refs_elim && pruned_set.contains(&dv.id) {
+            return Err(invalid(format!(
+                "pruned deterministic var {:?} does not reference eliminated var {:?}",
+                dv.id, w.eliminated_var
+            )));
         }
     }
 
@@ -232,11 +243,6 @@ pub(super) fn verify_non_gaussian_conjugate(
         let factor = find_factor(&pre.factors, obs.factor_id).ok_or_else(|| {
             CertError::InvalidObsFactor("conjugate observation factor not found".into())
         })?;
-        if factor.modifier.is_some() {
-            return Err(CertError::InvalidObsFactor(
-                "conjugate observation factor must be unmodified".into(),
-            ));
-        }
         let obs_plate: Option<DimId> = match obs.access {
             ConjugateObsAccess::Shared { obs_dim } => {
                 if w.plate_dim.is_some() {
@@ -283,7 +289,72 @@ pub(super) fn verify_non_gaussian_conjugate(
                 }
                 Some(obs_dim)
             }
+            ConjugateObsAccess::UnitDesignCol {
+                obs_dim,
+                design_var,
+                transposed,
+            } => {
+                if !matches!(
+                    w.family,
+                    ConjugateFamily::BetaBinomial | ConjugateFamily::GammaPoisson
+                ) {
+                    return Err(CertError::InvalidObsFactor(
+                        "UnitDesignCol access is only valid for BetaBinomial and GammaPoisson"
+                            .into(),
+                    ));
+                }
+                let Some(pdim) = w.plate_dim else {
+                    return Err(CertError::InvalidObsFactor(
+                        "UnitDesignCol access requires plated conjugate latent".into(),
+                    ));
+                };
+                if pre
+                    .dims
+                    .iter()
+                    .find(|d| d.id == pdim)
+                    .is_some_and(|d| matches!(d.size, Size::Static(k) if k != 1))
+                {
+                    return Err(CertError::InvalidObsFactor(
+                        "UnitDesignCol requires plate_dim size 1".into(),
+                    ));
+                }
+                if !pre.dims.iter().any(|d| d.id == obs_dim) {
+                    return Err(CertError::InvalidObsFactor(
+                        "UnitDesignCol obs_dim not found in pre.dims".into(),
+                    ));
+                }
+                let expected_dims = if transposed {
+                    [pdim, obs_dim]
+                } else {
+                    [obs_dim, pdim]
+                };
+                if !is_strictly_data_2d_design(pre, design_var, expected_dims) {
+                    return Err(CertError::InvalidObsFactor(
+                        "UnitDesignCol requires Stage::Data Real 2D design matrix matching dims"
+                            .into(),
+                    ));
+                }
+                Some(obs_dim)
+            }
         };
+        match (obs.missing_mask, &factor.modifier) {
+            (None, None) => {}
+            (Some(mask_expr), Some(DistModifier::Mi { is_missing }))
+                if *is_missing == mask_expr =>
+            {
+                if !is_strictly_data_expr_in_plate(pre, mask_expr, obs_plate) {
+                    return Err(CertError::InvalidObsFactor(
+                        "conjugate missing_mask must be Stage::Data/Static scalar in obs plate"
+                            .into(),
+                    ));
+                }
+            }
+            _ => {
+                return Err(CertError::InvalidObsFactor(
+                    "conjugate observation modifier does not match witness missing_mask".into(),
+                ));
+            }
+        }
         let expected_obs_plates: Vec<DimId> = obs_plate.into_iter().collect();
         if factor.plates != expected_obs_plates {
             return Err(CertError::InvalidObsFactor(
@@ -329,6 +400,22 @@ pub(super) fn verify_non_gaussian_conjugate(
                         obs_dim,
                         index_map_var,
                     },
+                )
+            }),
+            ConjugateObsAccess::UnitDesignCol {
+                obs_dim,
+                design_var,
+                transposed,
+            } => w.plate_dim.is_some_and(|pdim| {
+                matches_unit_design_col_obs(
+                    pre,
+                    expr,
+                    w.eliminated_var,
+                    pdim,
+                    obs_dim,
+                    design_var,
+                    transposed,
+                    &pruned_set,
                 )
             }),
         };
@@ -484,8 +571,15 @@ pub(super) fn verify_non_gaussian_conjugate(
         if let ConjugateObsAccess::IndexedMap { index_map_var, .. } = obs.access {
             expected_args.push(ExpectedDynamicCallArg::ObsVarRef(index_map_var));
         }
+        if let ConjugateObsAccess::UnitDesignCol { design_var, .. } = obs.access {
+            expected_args.push(ExpectedDynamicCallArg::ObsVarRef(design_var));
+        }
+        if let Some(mask) = obs.missing_mask {
+            collect_expr_vars(pre, mask, &mut expected_scope);
+            expected_args.push(ExpectedDynamicCallArg::ExactExpr(mask));
+        }
     }
-    expected_scope.retain(|&vid| vid != w.eliminated_var);
+    expected_scope.retain(|&vid| vid != w.eliminated_var && !pruned_set.contains(&vid));
     let marg_expr = extract_raw_marginal_potential(marginal, expected_scope, "conjugate")?;
 
     let check_call = |expr_id: ExprId, expected_kernel: &str| {
@@ -521,7 +615,361 @@ pub(super) fn verify_non_gaussian_conjugate(
     {
         return Err(CertError::LeakedVariableReference(w.eliminated_var));
     }
+    verify_pruned_det_vars_no_leaks(post, &[w.eliminated_var], &w.pruned_det_vars)?;
     Ok(())
+}
+
+fn is_strictly_data_2d_design(
+    d: &Density<Constrained>,
+    vid: VarId,
+    expected_dims: [DimId; 2],
+) -> bool {
+    if let Some(dv) = d.data_vars.iter().find(|v| v.id == vid) {
+        return dv.kind == VarKind::Data
+            && dv.ty.dtype == Dtype::Real
+            && dv.ty.dims.as_slice() == expected_dims
+            && matches!(dv.ty.stage, Stage::Static | Stage::Data);
+    }
+    let Some(det) = d.deterministic_vars.iter().find(|v| v.id == vid) else {
+        return false;
+    };
+    det.kind == VarKind::Deterministic
+        && det.ty.dtype == Dtype::Real
+        && det.ty.dims.as_slice() == expected_dims
+        && matches!(det.ty.stage, Stage::Static | Stage::Data)
+        && det
+            .init
+            .is_some_and(|init| is_strictly_data_design_expr(d, init, &mut BTreeSet::new(), 0))
+}
+
+fn is_strictly_data_design_expr(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    visiting: &mut BTreeSet<VarId>,
+    depth: usize,
+) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    let Some(node) = d.exprs.get(expr) else {
+        return false;
+    };
+    match &node.kind {
+        ExprKind::Atom {
+            atom: Atom::Const(_) | Atom::Fill { .. },
+            ..
+        } => true,
+        ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            ..
+        } => {
+            if d.state_vars.iter().any(|v| v.id == *vid) {
+                return false;
+            }
+            if d.data_vars
+                .iter()
+                .any(|v| v.id == *vid && matches!(v.ty.stage, Stage::Static | Stage::Data))
+            {
+                return true;
+            }
+            if !visiting.insert(*vid) {
+                return false;
+            }
+            let ok = d
+                .deterministic_vars
+                .iter()
+                .find(|v| v.id == *vid && matches!(v.ty.stage, Stage::Static | Stage::Data))
+                .and_then(|v| v.init)
+                .is_some_and(|init| is_strictly_data_design_expr(d, init, visiting, depth + 1));
+            visiting.remove(vid);
+            ok
+        }
+        ExprKind::Map { args, .. } => args
+            .iter()
+            .all(|&a| is_strictly_data_design_expr(d, a, visiting, depth + 1)),
+        ExprKind::Gather { source, index, .. } => {
+            is_strictly_data_design_expr(d, *source, visiting, depth + 1)
+                && is_strictly_data_design_expr(d, *index, visiting, depth + 1)
+        }
+        ExprKind::Reduce { arg, .. } => is_strictly_data_design_expr(d, *arg, visiting, depth + 1),
+        ExprKind::Contract { inputs, .. } => inputs
+            .iter()
+            .all(|&(e, _)| is_strictly_data_design_expr(d, e, visiting, depth + 1)),
+        _ => false,
+    }
+}
+
+fn is_zero_expr_cert(d: &Density<Constrained>, expr: ExprId, depth: usize) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    let Some(node) = d.exprs.get(expr) else {
+        return false;
+    };
+    match &node.kind {
+        ExprKind::Atom {
+            atom:
+                Atom::Const(Literal::Real(v))
+                | Atom::Fill {
+                    value: Literal::Real(v),
+                },
+            ..
+        } => *v == 0.0,
+        ExprKind::Atom {
+            atom:
+                Atom::Const(Literal::Int(v))
+                | Atom::Fill {
+                    value: Literal::Int(v),
+                },
+            ..
+        } => *v == 0,
+        ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            ..
+        } => d
+            .deterministic_vars
+            .iter()
+            .find(|v| v.id == *vid)
+            .and_then(|v| v.init)
+            .is_some_and(|init| is_zero_expr_cert(d, init, depth + 1)),
+        ExprKind::Gather { source, .. } => is_zero_expr_cert(d, *source, depth + 1),
+        ExprKind::Map {
+            op: MapOp::Neg,
+            args,
+        } if args.len() == 1 => is_zero_expr_cert(d, args[0], depth + 1),
+        ExprKind::Map {
+            op: MapOp::Add | MapOp::Sub,
+            args,
+        } if args.len() == 2 => {
+            is_zero_expr_cert(d, args[0], depth + 1) && is_zero_expr_cert(d, args[1], depth + 1)
+        }
+        _ => false,
+    }
+}
+
+fn strip_zero_and_pruned_aliases(
+    d: &Density<Constrained>,
+    mut expr: ExprId,
+    pruned_set: &BTreeSet<VarId>,
+) -> ExprId {
+    for _ in 0..32 {
+        let Some(node) = d.exprs.get(expr) else {
+            break;
+        };
+        match &node.kind {
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                dims,
+            } if dims.is_empty() && pruned_set.contains(vid) => {
+                if let Some(init) = d
+                    .deterministic_vars
+                    .iter()
+                    .find(|v| v.id == *vid)
+                    .and_then(|v| v.init)
+                {
+                    expr = init;
+                    continue;
+                }
+                break;
+            }
+            ExprKind::Map {
+                op: MapOp::Add,
+                args,
+            } if args.len() == 2 => {
+                if is_zero_expr_cert(d, args[0], 0) {
+                    expr = args[1];
+                    continue;
+                }
+                if is_zero_expr_cert(d, args[1], 0) {
+                    expr = args[0];
+                    continue;
+                }
+                break;
+            }
+            ExprKind::Map {
+                op: MapOp::Sub,
+                args,
+            } if args.len() == 2 && is_zero_expr_cert(d, args[1], 0) => {
+                expr = args[0];
+            }
+            _ => break,
+        }
+    }
+    expr
+}
+
+fn is_transpose_of_var(d: &Density<Constrained>, expr: ExprId, vid: VarId) -> bool {
+    matches!(
+        d.exprs.get(expr).map(|n| &n.kind),
+        Some(ExprKind::Contract { inputs, output })
+            if inputs.len() == 1
+                && inputs[0].1.len() == 2
+                && output.len() == 2
+                && inputs[0].1[0] != inputs[0].1[1]
+                && output[0] == inputs[0].1[1]
+                && output[1] == inputs[0].1[0]
+                && is_direct_var_ref(d, inputs[0].0, vid)
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn matches_unit_design_col_vec(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    var_id: VarId,
+    pdim: DimId,
+    design_var: VarId,
+    transposed: bool,
+    pruned_set: &BTreeSet<VarId>,
+) -> bool {
+    let inner = strip_zero_and_pruned_aliases(d, expr, pruned_set);
+    let Some(node) = d.exprs.get(inner) else {
+        return false;
+    };
+    let is_x_std = |e: ExprId| {
+        if transposed {
+            is_transpose_of_var(d, e, design_var)
+        } else {
+            is_direct_var_ref(d, e, design_var)
+        }
+    };
+    let is_x_tr = |e: ExprId| transposed && is_direct_var_ref(d, e, design_var);
+    match &node.kind {
+        ExprKind::Contract { inputs, output } if inputs.len() == 2 && output.len() == 1 => {
+            let out_lbl = output[0];
+            let check = |(m_e, m_lbls): &(ExprId, Vec<u8>), (v_e, v_lbls): &(ExprId, Vec<u8>)| {
+                if !is_direct_var_ref(d, *v_e, var_id)
+                    || m_lbls.len() != 2
+                    || v_lbls.len() != 1
+                    || m_lbls[0] == m_lbls[1]
+                {
+                    return false;
+                }
+                if m_lbls[0] == out_lbl && m_lbls[1] == v_lbls[0] {
+                    return is_x_std(*m_e);
+                }
+                if m_lbls[0] == v_lbls[0] && m_lbls[1] == out_lbl {
+                    return is_x_tr(*m_e);
+                }
+                false
+            };
+            check(&inputs[0], &inputs[1]) || check(&inputs[1], &inputs[0])
+        }
+        ExprKind::Reduce {
+            op: ReduceOp::Sum,
+            dims,
+            arg,
+        } if dims.as_slice() == [pdim] => {
+            let Some(ExprKind::Map {
+                op: MapOp::Mul,
+                args,
+            }) = d.exprs.get(*arg).map(|n| &n.kind)
+            else {
+                return false;
+            };
+            if args.len() != 2 {
+                return false;
+            }
+            let check = |x_e: ExprId, v_e: ExprId| {
+                is_direct_var_ref(d, v_e, var_id) && (is_x_std(x_e) || is_x_tr(x_e))
+            };
+            check(args[0], args[1]) || check(args[1], args[0])
+        }
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn matches_unit_design_col_obs(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    var_id: VarId,
+    pdim: DimId,
+    obs_dim: DimId,
+    design_var: VarId,
+    transposed: bool,
+    pruned_set: &BTreeSet<VarId>,
+) -> bool {
+    let inner = strip_zero_and_pruned_aliases(d, expr, pruned_set);
+    let Some(node) = d.exprs.get(inner) else {
+        return false;
+    };
+    let is_obs_idx = |idx: ExprId| {
+        matches!(
+            d.exprs.get(idx).map(|n| &n.kind),
+            Some(ExprKind::Atom {
+                atom: Atom::PlateIndex(p),
+                ..
+            }) if *p == obs_dim
+        )
+    };
+    // Case A: `vec[i]` where `vec` is `(zeros +) X @ b`.
+    if let ExprKind::Gather {
+        source,
+        dim,
+        axis: 0,
+        index,
+    } = &node.kind
+        && *dim == obs_dim
+        && is_obs_idx(*index)
+        && matches_unit_design_col_vec(d, *source, var_id, pdim, design_var, transposed, pruned_set)
+    {
+        return true;
+    }
+    let is_design_row = |row_e: ExprId| -> bool {
+        let Some(ExprKind::Gather {
+            source,
+            dim,
+            axis,
+            index,
+        }) = d.exprs.get(row_e).map(|n| &n.kind)
+        else {
+            return false;
+        };
+        if *dim != obs_dim || !is_obs_idx(*index) {
+            return false;
+        }
+        if transposed {
+            (*axis == 0 && is_transpose_of_var(d, *source, design_var))
+                || (*axis == usize::from(pdim == obs_dim)
+                    && is_direct_var_ref(d, *source, design_var))
+        } else {
+            *axis == 0 && is_direct_var_ref(d, *source, design_var)
+        }
+    };
+    // Case B: `X[i] @ b` or `b @ X[i]` or `sum(X[i] * b, pdim)`.
+    match &node.kind {
+        ExprKind::Contract { inputs, output } if inputs.len() == 2 && output.is_empty() => {
+            let check = |(r_e, r_lbls): &(ExprId, Vec<u8>), (v_e, v_lbls): &(ExprId, Vec<u8>)| {
+                r_lbls.len() == 1
+                    && v_lbls.len() == 1
+                    && r_lbls[0] == v_lbls[0]
+                    && is_direct_var_ref(d, *v_e, var_id)
+                    && is_design_row(*r_e)
+            };
+            check(&inputs[0], &inputs[1]) || check(&inputs[1], &inputs[0])
+        }
+        ExprKind::Reduce {
+            op: ReduceOp::Sum,
+            dims,
+            arg,
+        } if dims.as_slice() == [pdim] => {
+            let Some(ExprKind::Map {
+                op: MapOp::Mul,
+                args,
+            }) = d.exprs.get(*arg).map(|n| &n.kind)
+            else {
+                return false;
+            };
+            if args.len() != 2 {
+                return false;
+            }
+            let check =
+                |r_e: ExprId, v_e: ExprId| is_direct_var_ref(d, v_e, var_id) && is_design_row(r_e);
+            check(args[0], args[1]) || check(args[1], args[0])
+        }
+        _ => false,
+    }
 }
 
 fn expr_const_f64_cert(d: &Density<Constrained>, expr: ExprId) -> Option<f64> {

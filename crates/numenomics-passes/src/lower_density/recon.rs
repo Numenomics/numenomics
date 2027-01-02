@@ -509,12 +509,48 @@ impl LowerCtx<'_> {
             let obs_plate = match obs.access {
                 ConjugateObsAccess::Shared { obs_dim } => obs_dim,
                 ConjugateObsAccess::DirectPlate => elim.plate_dim,
-                ConjugateObsAccess::IndexedMap { obs_dim, .. } => Some(obs_dim),
+                ConjugateObsAccess::IndexedMap { obs_dim, .. }
+                | ConjugateObsAccess::UnitDesignCol { obs_dim, .. } => Some(obs_dim),
             };
             let obs_count = match obs_plate {
                 None => 1,
                 Some(od) => self.dim_sizes[&od],
             };
+            if let ConjugateObsAccess::UnitDesignCol {
+                design_var,
+                transposed,
+                ..
+            } = obs.access
+            {
+                if group_count != 1 {
+                    return Err(format!(
+                        "conjugate UnitDesignCol `{}` requires plate_dim size 1, got {group_count}",
+                        elim.eliminated_name
+                    ));
+                }
+                let expected_shape = if transposed {
+                    [1usize, obs_count]
+                } else {
+                    [obs_count, 1usize]
+                };
+                let design_tensor = self.vars.get(&design_var).ok_or_else(|| {
+                    format!(
+                        "conjugate UnitDesignCol missing lowered design matrix `{design_var:?}`"
+                    )
+                })?;
+                if design_tensor.shape.as_slice() != expected_shape
+                    || design_tensor.data.len() != obs_count
+                    || !design_tensor.data.iter().all(|e| {
+                        e.as_const()
+                            .is_some_and(|v| v.is_finite() && v.to_bits() == 1.0_f64.to_bits())
+                    })
+                {
+                    return Err(format!(
+                        "conjugate UnitDesignCol `{}` requires constant 1.0 column of length {obs_count}",
+                        elim.eliminated_name
+                    ));
+                }
+            }
 
             let y_raw: Vec<f64> = if let Some(iv) = data.ints.get(&obs.obs_var_name) {
                 iv.iter().map(|&v| v as f64).collect()
@@ -575,8 +611,16 @@ impl LowerCtx<'_> {
                 if let Some(od) = obs_plate {
                     self.plate_indices.insert(od, i);
                 }
+                // Evaluate `| mi(mask)` FIRST and skip missing observations before reading
+                // `y_raw[i]` or auxiliary data (100% NaN-safe; matches RefInterpreter semantics).
+                if let Some(mask_expr) = obs.missing_mask
+                    && self.eval_static_missing_indicator(mask_expr)?
+                {
+                    continue;
+                }
                 let g = match &obs.access {
-                    ConjugateObsAccess::Shared { .. } => 0,
+                    ConjugateObsAccess::Shared { .. }
+                    | ConjugateObsAccess::UnitDesignCol { .. } => 0,
                     ConjugateObsAccess::DirectPlate => i,
                     ConjugateObsAccess::IndexedMap { .. } => idx_map.as_ref().unwrap()[i],
                 };

@@ -556,6 +556,9 @@ fn hostile_gate_p0_3_p0_4_p1_2_cert_verifier_tamper_controls() {
             loc: zero,
             scale: sigma_ref,
             alpha_bits: a_bits,
+            from_non_centered: false,
+            unit_leading_dim: None,
+            scaled_det_var: None,
         };
         let cert = RewriteCertificate::seal(
             RULE_PARTIAL_CENTER,

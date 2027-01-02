@@ -17,6 +17,7 @@ mod issue_241;
 mod issue_328;
 mod issue_332;
 mod issue_425;
+mod issue_426;
 mod pass4_conjugate_and_markov;
 mod pass4_multi_obs_masked;
 mod pass4_noncentered;
