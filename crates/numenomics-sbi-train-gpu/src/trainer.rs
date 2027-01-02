@@ -56,6 +56,9 @@ pub enum SupportBoundSpec {
 impl SupportBoundSpec {
     /// Exact `f64` forward support map `theta -> (u, log|det du/dtheta|)`.
     /// Returns `None` if `theta` lies strictly outside declared support (or non-finite).
+    /// When `clamp_interior` is `true`, values on closed interval boundaries (`theta == lo` or
+    /// `theta == hi`) are nudged slightly into the open interior for training/validation; strictly
+    /// out-of-support values (`theta < lo` or `theta > hi`) still return `None`.
     #[must_use]
     pub fn forward_f64(self, theta: f64, clamp_interior: bool) -> Option<(f64, f64)> {
         if !theta.is_finite() {
@@ -68,30 +71,51 @@ impl SupportBoundSpec {
                 if !(span > 0.0 && span.is_finite()) {
                     return None;
                 }
+                if theta < lo || theta > hi {
+                    return None;
+                }
                 let raw_p = (theta - lo) / span;
                 if !clamp_interior && (raw_p <= 0.0 || raw_p >= 1.0) {
                     return None;
                 }
-                let p = raw_p.clamp(1e-7, 1.0 - 1e-7);
+                let p = if clamp_interior {
+                    raw_p.clamp(1e-7, 1.0 - 1e-7)
+                } else {
+                    raw_p
+                };
                 let u = (p / (1.0 - p)).ln();
                 let ld = -span.ln() - p.ln() - (1.0 - p).ln();
                 Some((u, ld))
             }
             Self::Lower { lo } => {
+                if !lo.is_finite() || theta < lo {
+                    return None;
+                }
                 let diff = theta - lo;
                 if !clamp_interior && diff <= 0.0 {
                     return None;
                 }
-                let d = diff.max(1e-12);
+                let d = if clamp_interior {
+                    diff.max(1e-12)
+                } else {
+                    diff
+                };
                 let u = d.ln();
                 Some((u, -u))
             }
             Self::Upper { hi } => {
+                if !hi.is_finite() || theta > hi {
+                    return None;
+                }
                 let diff = hi - theta;
                 if !clamp_interior && diff <= 0.0 {
                     return None;
                 }
-                let d = diff.max(1e-12);
+                let d = if clamp_interior {
+                    diff.max(1e-12)
+                } else {
+                    diff
+                };
                 let u = d.ln();
                 Some((u, -u))
             }
@@ -99,6 +123,9 @@ impl SupportBoundSpec {
     }
 
     /// Exact `f64` inverse support map `u -> theta`.
+    /// Clamps unbounded exponentials to `[-700, 700]` (matching `ParamSupport`) and keeps
+    /// `Bounded` sigmoid outputs strictly interior so `forward_f64(inverse_f64(u), false)` remains
+    /// finite across extreme `u`.
     #[must_use]
     pub fn inverse_f64(self, u: f64) -> f64 {
         match self {
@@ -110,10 +137,11 @@ impl SupportBoundSpec {
                     let eu = u.exp();
                     eu / (1.0 + eu)
                 };
-                lo + (hi - lo) * sig
+                let sig_safe = sig.clamp(1e-12, 1.0 - 1e-12);
+                lo + (hi - lo) * sig_safe
             }
-            Self::Lower { lo } => lo + u.clamp(-40.0, 40.0).exp(),
-            Self::Upper { hi } => hi - u.clamp(-40.0, 40.0).exp(),
+            Self::Lower { lo } => lo + u.clamp(-700.0, 700.0).exp(),
+            Self::Upper { hi } => hi - u.clamp(-700.0, 700.0).exp(),
         }
     }
 }
@@ -274,8 +302,15 @@ pub struct ExportedDensePosterior {
 
 impl ExportedDensePosterior {
     /// Exact pure-Rust CPU `f64` normalized `log q(theta | y)`.
+    /// Returns `-inf` on invalid lengths, non-finite inputs, or out-of-support `theta`.
     #[must_use]
     pub fn log_prob_theta_f64(&self, theta: &[f64], y: &[f64]) -> f64 {
+        if theta.len() != self.param_dim
+            || y.len() != self.obs_dim
+            || !y.iter().all(|v| v.is_finite())
+        {
+            return f64::NEG_INFINITY;
+        }
         let Some((u, ld_sup)) = support_forward_vec(&self.bounds, theta, false) else {
             return f64::NEG_INFINITY;
         };
@@ -303,6 +338,20 @@ impl ExportedDensePosterior {
         n_draws: usize,
         rng: &mut Substream,
     ) -> Result<Vec<Vec<f64>>, SbiError> {
+        if y.len() != self.obs_dim {
+            return Err(SbiError::InvalidConfig {
+                detail: format!(
+                    "observation length mismatch in sample_theta_f64: expected {}, got {}",
+                    self.obs_dim,
+                    y.len()
+                ),
+            });
+        }
+        if !y.iter().all(|v| v.is_finite()) {
+            return Err(SbiError::NumericalFailure {
+                detail: "non-finite observation passed to sample_theta_f64".to_owned(),
+            });
+        }
         let x = self.scaler.transform_row(y);
         let cond = self.stage0.condition_standard_sbi(&x)?;
         let mut draws = Vec::with_capacity(n_draws);
@@ -343,6 +392,8 @@ pub struct HeldoutEvalMetrics {
     pub n_draws: usize,
     pub mean_heldout_log_q: f64,
     pub mean_energy_score: f64,
+    /// Mean pure-Rust CPU `f64` posterior inference wall time per observation (`log_prob_theta_f64`
+    /// + `sample_theta_f64` for `n_draws`, excluding post-hoc `energy_score` computation).
     pub cpu_infer_ms_per_obs: f64,
 }
 
@@ -399,8 +450,10 @@ fn energy_score(draws: &[Vec<f64>], truth: &[f64]) -> f64 {
     term1 - term2
 }
 
-/// Measure op-family VJP parity on `ad_dev` (both `rqs_forward_burn` and `shifted_softplus_arcsinh_burn`)
-/// against central finite-difference CPU `f64` derivatives.
+/// Measure op-family VJP parity on `ad_dev` covering:
+/// 1. `shifted_softplus_arcsinh_burn` (including `raw == 0`),
+/// 2. `rqs_forward_burn` w.r.t. BOTH input `x` AND spline `raw` parameters (`rqs_backward_1d`),
+/// 3. dense `Tensor::matmul` w.r.t. BOTH operands `A` and `B` (`C @ B^T` and `A^T @ C`).
 fn measure_op_vjp_parity(ad_dev: &Device) -> (Vec<f64>, Vec<f64>) {
     // 1) shifted_softplus_arcsinh_burn VJP at 8 points including 0.0
     let xs = [-4.0_f32, -1.5, -0.25, 0.0, 0.25, 1.5, 4.0, 8.0];
@@ -411,8 +464,8 @@ fn measure_op_vjp_parity(ad_dev: &Device) -> (Vec<f64>, Vec<f64>) {
     let g_map = y.sum().backward();
     let g_sp: Vec<f32> = t.grad(&g_map).unwrap().into_data().try_to_vec().unwrap();
 
-    let mut gpu_g = Vec::with_capacity(16);
-    let mut ref_g = Vec::with_capacity(16);
+    let mut gpu_g = Vec::with_capacity(128);
+    let mut ref_g = Vec::with_capacity(128);
     let sp_f64 = |raw: f64| {
         let z = raw.asinh() + f64::from(0.541_324_85_f32);
         let sp = if z > 0.0 {
@@ -430,41 +483,110 @@ fn measure_op_vjp_parity(ad_dev: &Device) -> (Vec<f64>, Vec<f64>) {
         ref_g.push(fd);
     }
 
-    // 2) rqs_forward_burn VJP at 4 interior points
+    // 2) rqs_forward_burn VJP w.r.t. BOTH `x` and `raw` spline parameters (`rqs_backward_1d`)
+    let mut rng = Substream::new(2027_0102, PhaseDomain::Pilot, 0x564A_504F, 0);
     let rqs_x = [-1.2_f32, -0.3, 0.4, 1.5];
     let n_bins = 6_usize;
     let p_dim = 3 * n_bins - 1;
-    let raw_p = vec![0.1_f32; 4 * p_dim];
+    let bound = 5.0_f32;
+    let raw_p: Vec<f32> = (0..(4 * p_dim))
+        .map(|_| (0.35 * rng.normal_f64()) as f32)
+        .collect();
     let tx = Tensor::<1>::from_floats(rqs_x.as_slice(), ad_dev)
         .reshape([2, 2])
         .require_grad();
-    let tr = Tensor::<1>::from_floats(raw_p.as_slice(), ad_dev).reshape([2, 2, p_dim]);
-    let (ry, rld) = rqs_forward_burn(tx.clone(), tr, n_bins, 5.0);
-    let g_rqs_map = (ry + rld).sum().backward();
-    let g_rqs: Vec<f32> = tx
+    let tr = Tensor::<1>::from_floats(raw_p.as_slice(), ad_dev)
+        .reshape([2, 2, p_dim])
+        .require_grad();
+    let (ry, rld) = rqs_forward_burn(tx.clone(), tr.clone(), n_bins, bound);
+    let g_rqs_map = (ry.mul_scalar(0.7) - rld.mul_scalar(1.3)).sum().backward();
+    let g_rqs_x: Vec<f32> = tx
         .grad(&g_rqs_map)
         .unwrap()
         .into_data()
         .try_to_vec()
         .unwrap();
-    let raw_f64 = vec![0.1_f64; p_dim];
-    for (&xv, &gv) in rqs_x.iter().zip(g_rqs.iter()) {
-        let x64 = f64::from(xv);
-        let (yp, ldp) = numenomics_sbi::rqs_ref::rqs_forward_1d(x64 + eps, &raw_f64, n_bins, 5.0);
-        let (ym, ldm) = numenomics_sbi::rqs_ref::rqs_forward_1d(x64 - eps, &raw_f64, n_bins, 5.0);
-        gpu_g.push(f64::from(gv));
-        ref_g.push(((yp + ldp) - (ym + ldm)) / (2.0 * eps));
+    let g_rqs_raw: Vec<f32> = tr
+        .grad(&g_rqs_map)
+        .unwrap()
+        .into_data()
+        .try_to_vec()
+        .unwrap();
+    let mut graw_ref = vec![0.0_f64; p_dim];
+    for idx in 0..4 {
+        let raw_f64: Vec<f64> = raw_p[idx * p_dim..(idx + 1) * p_dim]
+            .iter()
+            .map(|&v| f64::from(v))
+            .collect();
+        let gx_ref = numenomics_sbi::rqs_ref::rqs_backward_1d(
+            f64::from(rqs_x[idx]),
+            &raw_f64,
+            n_bins,
+            f64::from(bound),
+            0.7,
+            -1.3,
+            &mut graw_ref,
+        );
+        gpu_g.push(f64::from(g_rqs_x[idx]));
+        ref_g.push(gx_ref);
+        for k in 0..p_dim {
+            gpu_g.push(f64::from(g_rqs_raw[idx * p_dim + k]));
+            ref_g.push(graw_ref[k]);
+        }
     }
+
+    // 3) Dense matmul VJP w.r.t. BOTH `A` (`C @ B^T`) and `B` (`A^T @ C`)
+    let a_v: Vec<f32> = (0..16).map(|_| rng.normal_f64() as f32).collect();
+    let b_v: Vec<f32> = (0..16).map(|_| rng.normal_f64() as f32).collect();
+    let c_v: Vec<f32> = (0..16).map(|_| rng.normal_f64() as f32).collect();
+    let a_t = Tensor::<1>::from_floats(a_v.as_slice(), ad_dev)
+        .reshape([4, 4])
+        .require_grad();
+    let b_t = Tensor::<1>::from_floats(b_v.as_slice(), ad_dev)
+        .reshape([4, 4])
+        .require_grad();
+    let c_t = Tensor::<1>::from_floats(c_v.as_slice(), ad_dev).reshape([4, 4]);
+    let mm_grads = (a_t.clone().matmul(b_t.clone()) * c_t).sum().backward();
+    let ga: Vec<f32> = a_t
+        .grad(&mm_grads)
+        .unwrap()
+        .into_data()
+        .try_to_vec()
+        .unwrap();
+    let gb: Vec<f32> = b_t
+        .grad(&mm_grads)
+        .unwrap()
+        .into_data()
+        .try_to_vec()
+        .unwrap();
+    for i in 0..4 {
+        for k in 0..4 {
+            let mut ref_a = 0.0_f64;
+            let mut ref_b = 0.0_f64;
+            for j in 0..4 {
+                ref_a += f64::from(c_v[i * 4 + j]) * f64::from(b_v[k * 4 + j]);
+                ref_b += f64::from(a_v[j * 4 + i]) * f64::from(c_v[j * 4 + k]);
+            }
+            gpu_g.push(f64::from(ga[i * 4 + k]));
+            ref_g.push(ref_a);
+            gpu_g.push(f64::from(gb[i * 4 + k]));
+            ref_g.push(ref_b);
+        }
+    }
+
     (gpu_g, ref_g)
 }
 
-/// Measure full-batch input-gradient VJP parity on `ad_dev` vs central finite-difference CPU `f64`.
+/// Measure full-batch input-gradient AND model-parameter VJP parity on `ad_dev` vs central
+/// finite-difference CPU `f64`.
 fn measure_full_batch_vjp_parity(
     ad_dev: &Device,
     z_probe: &[Vec<f64>],
     x_probe: &[Vec<f64>],
     gpu_eval: impl Fn(Tensor<2>, Tensor<2>) -> Tensor<1>,
+    extract_param_grads: impl Fn(&burn::tensor::Gradients) -> Vec<f64>,
     cpu64_eval: impl Fn(&[f64], &[f64]) -> f64,
+    cpu64_param_fd: impl Fn(&[Vec<f64>], &[Vec<f64>]) -> Vec<f64>,
 ) -> (Vec<f64>, Vec<f64>) {
     let n = z_probe.len().min(4);
     let d = z_probe[0].len();
@@ -484,10 +606,17 @@ fn measure_full_batch_vjp_parity(
     let lp = gpu_eval(tz.clone(), tx);
     let grads = lp.sum().backward();
     let g_gpu: Vec<f32> = tz.grad(&grads).unwrap().into_data().try_to_vec().unwrap();
+    let g_param_gpu = extract_param_grads(&grads);
+    let g_param_ref = cpu64_param_fd(&z_probe[..n], &x_probe[..n]);
+    assert_eq!(
+        g_param_gpu.len(),
+        g_param_ref.len(),
+        "parameter VJP parity vector length mismatch"
+    );
 
     let eps = 1e-5_f64;
-    let mut out_gpu = Vec::with_capacity(n * d);
-    let mut out_ref = Vec::with_capacity(n * d);
+    let mut out_gpu = Vec::with_capacity(n * d + g_param_gpu.len());
+    let mut out_ref = Vec::with_capacity(n * d + g_param_ref.len());
     for i in 0..n {
         let mut zp = z_probe[i].clone();
         let mut zm = z_probe[i].clone();
@@ -502,6 +631,8 @@ fn measure_full_batch_vjp_parity(
             out_ref.push(fd);
         }
     }
+    out_gpu.extend_from_slice(&g_param_gpu);
+    out_ref.extend_from_slice(&g_param_ref);
     (out_gpu, out_ref)
 }
 
@@ -547,7 +678,84 @@ pub fn fit_and_export(
         });
     }
 
-    let plan = select_gpu_sbi_architecture(GpuSbiRoutingRequest {
+    if dataset.modality != GpuSbiObsModality::Dense {
+        return Err(SbiError::InvalidConfig {
+            detail: format!(
+                "fit_and_export currently supports GpuSbiObsModality::Dense only (got {:?})",
+                dataset.modality
+            ),
+        });
+    }
+    if opts.max_vram_mib < 256 {
+        return Err(SbiError::InvalidConfig {
+            detail: format!("max_vram_mib must be >= 256 MiB, got {}", opts.max_vram_mib),
+        });
+    }
+    for (row_idx, (th, y)) in dataset.thetas.iter().zip(dataset.ys.iter()).enumerate() {
+        if th.len() != dataset.param_dim {
+            return Err(SbiError::InvalidConfig {
+                detail: format!(
+                    "training theta length mismatch at row {row_idx}: expected {}, got {}",
+                    dataset.param_dim,
+                    th.len()
+                ),
+            });
+        }
+        if y.len() != dataset.obs_dim {
+            return Err(SbiError::InvalidConfig {
+                detail: format!(
+                    "training observation length mismatch at row {row_idx}: expected {}, got {}",
+                    dataset.obs_dim,
+                    y.len()
+                ),
+            });
+        }
+        if !y.iter().all(|v| v.is_finite()) {
+            return Err(SbiError::NumericalFailure {
+                detail: format!("non-finite training observation at row {row_idx}"),
+            });
+        }
+    }
+    match (&dataset.test_thetas, &dataset.test_ys) {
+        (Some(tt), Some(ty)) => {
+            if tt.len() != ty.len() {
+                return Err(SbiError::InvalidConfig {
+                    detail: format!(
+                        "held-out test array length mismatch: test_thetas={}, test_ys={}",
+                        tt.len(),
+                        ty.len()
+                    ),
+                });
+            }
+            for (row_idx, (th, y)) in tt.iter().zip(ty.iter()).enumerate() {
+                if th.len() != dataset.param_dim || y.len() != dataset.obs_dim {
+                    return Err(SbiError::InvalidConfig {
+                        detail: format!(
+                            "held-out test row {row_idx} dimension mismatch: theta={} (expected {}), y={} (expected {})",
+                            th.len(),
+                            dataset.param_dim,
+                            y.len(),
+                            dataset.obs_dim
+                        ),
+                    });
+                }
+                if !th.iter().all(|v| v.is_finite()) || !y.iter().all(|v| v.is_finite()) {
+                    return Err(SbiError::NumericalFailure {
+                        detail: format!("non-finite held-out test entry at row {row_idx}"),
+                    });
+                }
+            }
+        }
+        (None, None) => {}
+        _ => {
+            return Err(SbiError::InvalidConfig {
+                detail: "test_thetas and test_ys must either both be present or both be omitted"
+                    .to_owned(),
+            });
+        }
+    }
+
+    let mut plan = select_gpu_sbi_architecture(GpuSbiRoutingRequest {
         theta_dim: dataset.param_dim,
         n_sim: n_total,
         modality: dataset.modality,
@@ -635,6 +843,7 @@ pub fn fit_and_export(
     let ad_dev = device.clone().autodiff();
     let t_start = Instant::now();
     let bs = opts.batch_size.unwrap_or(plan.batch_size).min(n_tr).max(1);
+    plan.batch_size = bs;
     let steps_per_epoch = (n_tr / bs).max(1);
     let total_steps = opts.epochs.max(1) * steps_per_epoch;
 
@@ -689,7 +898,17 @@ pub fn fit_and_export(
                 cautious_weight_decay: true,
             };
             let mut flow = GmmCouplingFlow::new(&cfg, &ad_dev);
-            let mut optim = AdamWConfig::new().with_weight_decay(wd).init();
+            let mut optim = AdamWConfig::new()
+                .with_weight_decay(wd)
+                .with_cautious_weight_decay(true)
+                .init();
+            plan.ensemble_members = 1;
+            plan.flow = GpuSbiFlowPlan::BatchedRqsSpline {
+                num_members: 1,
+                depth,
+                hidden_width,
+                num_bins,
+            };
             let mut step_rng = Substream::new(opts.seed, PhaseDomain::Pilot, 0x5251_5342, 0);
             let mut order: Vec<usize> = (0..n_tr).collect();
 
@@ -791,12 +1010,66 @@ pub fn fit_and_export(
             let parity_ev = build_log_density_parity_evidence(&gpu_lp, &cpu32_lp, &cpu64_lp);
 
             let (op_g, op_r) = measure_op_vjp_parity(&ad_dev);
+            let n_l2_chk = snap.blocks[0].l2.bias.len().min(8);
+            let n_base_chk = snap.base_l1.bias.len().min(8);
             let (bat_g, bat_r) = measure_full_batch_vjp_parity(
                 &ad_dev,
                 &z_probe,
                 &x_probe,
                 |tz, tx| best_flow.log_prob_u(tz, tx),
+                |grads| {
+                    let mut out = Vec::with_capacity(n_l2_chk + n_base_chk);
+                    let g_l2 = best_flow
+                        .first_block_l2_bias_grad_f64(grads)
+                        .expect("missing blocks[0].l2.bias grad");
+                    let g_base = best_flow
+                        .base_l1_bias_grad_f64(grads)
+                        .expect("missing base.l1.bias grad");
+                    out.extend_from_slice(&g_l2[..n_l2_chk]);
+                    out.extend_from_slice(&g_base[..n_base_chk]);
+                    out
+                },
                 |z, x| snap.log_prob_u_f64(z, x),
+                |zs, xs| {
+                    let eps = 1e-5_f64;
+                    let mut out = Vec::with_capacity(n_l2_chk + n_base_chk);
+                    let mut s_mut = snap.clone();
+                    for k in 0..n_l2_chk {
+                        let orig = s_mut.blocks[0].l2.bias[k];
+                        s_mut.blocks[0].l2.bias[k] = orig + eps;
+                        let lp_p: f64 = zs
+                            .iter()
+                            .zip(xs.iter())
+                            .map(|(z, x)| s_mut.log_prob_u_f64(z, x))
+                            .sum();
+                        s_mut.blocks[0].l2.bias[k] = orig - eps;
+                        let lp_m: f64 = zs
+                            .iter()
+                            .zip(xs.iter())
+                            .map(|(z, x)| s_mut.log_prob_u_f64(z, x))
+                            .sum();
+                        s_mut.blocks[0].l2.bias[k] = orig;
+                        out.push((lp_p - lp_m) / (2.0 * eps));
+                    }
+                    for k in 0..n_base_chk {
+                        let orig = s_mut.base_l1.bias[k];
+                        s_mut.base_l1.bias[k] = orig + eps;
+                        let lp_p: f64 = zs
+                            .iter()
+                            .zip(xs.iter())
+                            .map(|(z, x)| s_mut.log_prob_u_f64(z, x))
+                            .sum();
+                        s_mut.base_l1.bias[k] = orig - eps;
+                        let lp_m: f64 = zs
+                            .iter()
+                            .zip(xs.iter())
+                            .map(|(z, x)| s_mut.log_prob_u_f64(z, x))
+                            .sum();
+                        s_mut.base_l1.bias[k] = orig;
+                        out.push((lp_p - lp_m) / (2.0 * eps));
+                    }
+                    out
+                },
             );
             let grad_rec = build_grad_parity_receipt(
                 opts.driver_build_id.clone(),
@@ -807,12 +1080,13 @@ pub fn fit_and_export(
                 5.0e-2,
             );
             let visits = snap.coupling_visits();
+            let req_depth = visits.len();
             let blobs = snap.to_named_tensor_blobs();
             (
                 GraphTopologyKind::GmmCouplingFlow,
                 ExportedFlowCore::GmmRqs(snap),
                 visits,
-                depth,
+                req_depth,
                 blobs,
                 vec![1.0],
                 epochs_done,
@@ -838,7 +1112,19 @@ pub fn fit_and_export(
                 seed: opts.seed,
             };
             let mut ens = BatchedDualCouplingEnsemble::new(&cfg, &ad_dev);
-            let mut optim = AdamWConfig::new().with_weight_decay(wd).init();
+            let mut optim = AdamWConfig::new()
+                .with_weight_decay(wd)
+                .with_cautious_weight_decay(true)
+                .init();
+            plan.ensemble_members = num_members;
+            plan.flow = GpuSbiFlowPlan::BatchedDualCoupling {
+                num_members,
+                depth,
+                hidden_width,
+                use_conformal_mobius: false,
+                use_low_rank_base: false,
+                low_rank_dim: 0,
+            };
             let mut step_rng = Substream::new(opts.seed, PhaseDomain::Pilot, 0x4443_454E, 0);
             let mut order: Vec<usize> = (0..n_tr).collect();
 
@@ -974,12 +1260,45 @@ pub fn fit_and_export(
             let parity_ev = build_log_density_parity_evidence(&gpu_lp, &cpu32_lp, &cpu64_lp);
 
             let (op_g, op_r) = measure_op_vjp_parity(&ad_dev);
+            let d_param = dataset.param_dim;
+            let n_act_chk = (num_members * d_param).min(8);
             let (bat_g, bat_r) = measure_full_batch_vjp_parity(
                 &ad_dev,
                 &z_probe,
                 &x_probe,
                 |tz, tx| best_ens.log_prob_stacked(tz, tx, &stack_w_f32),
+                |grads| {
+                    let g_act = best_ens
+                        .first_actnorm_bias_grad_f64(grads)
+                        .expect("missing acts[0].bias grad");
+                    g_act[..n_act_chk].to_vec()
+                },
                 |z, x| snap.log_prob_z_f64(z, x),
+                |zs, xs| {
+                    let eps = 1e-5_f64;
+                    let mut out = Vec::with_capacity(n_act_chk);
+                    let mut s_mut = snap.clone();
+                    for flat_idx in 0..n_act_chk {
+                        let mi = flat_idx / d_param;
+                        let j = flat_idx % d_param;
+                        let orig = s_mut.members[mi].blocks[0].act_bias[j];
+                        s_mut.members[mi].blocks[0].act_bias[j] = orig + eps;
+                        let lp_p: f64 = zs
+                            .iter()
+                            .zip(xs.iter())
+                            .map(|(z, x)| s_mut.log_prob_z_f64(z, x))
+                            .sum();
+                        s_mut.members[mi].blocks[0].act_bias[j] = orig - eps;
+                        let lp_m: f64 = zs
+                            .iter()
+                            .zip(xs.iter())
+                            .map(|(z, x)| s_mut.log_prob_z_f64(z, x))
+                            .sum();
+                        s_mut.members[mi].blocks[0].act_bias[j] = orig;
+                        out.push((lp_p - lp_m) / (2.0 * eps));
+                    }
+                    out
+                },
             );
             let grad_rec = build_grad_parity_receipt(
                 opts.driver_build_id.clone(),
@@ -990,12 +1309,13 @@ pub fn fit_and_export(
                 5.0e-2,
             );
             let visits = snap.coupling_visits();
+            let req_depth = visits.len();
             let blobs = snap.to_named_tensor_blobs();
             (
                 GraphTopologyKind::GmmCouplingFlow,
                 ExportedFlowCore::DualCouplingEnsemble(snap),
                 visits,
-                depth,
+                req_depth,
                 blobs,
                 stack_w,
                 epochs_done,
@@ -1042,15 +1362,17 @@ pub fn fit_and_export(
         detail: format!("failed to serialize ExportedDensePosterior config_json: {e}"),
     })?;
 
-    let (parity_median_nats, parity_p90_nats, parity_max_nats) = match &parity_ev {
-        numenomics_sbi::prism::artifact_v1::ParityEvidence::LogDensity {
-            median_nats,
-            p90_nats,
-            max_nats,
-            ..
-        } => (*median_nats, *p90_nats, *max_nats),
-        _ => (f64::NAN, f64::NAN, f64::NAN),
-    };
+    let (parity_median_nats, parity_p90_nats, parity_max_nats, parity_n_nonfinite) =
+        match &parity_ev {
+            numenomics_sbi::prism::artifact_v1::ParityEvidence::LogDensity {
+                median_nats,
+                p90_nats,
+                max_nats,
+                n_nonfinite,
+                ..
+            } => (*median_nats, *p90_nats, *max_nats, *n_nonfinite),
+            _ => (f64::NAN, f64::NAN, f64::NAN, usize::MAX),
+        };
     let grad_max_rel_err = grad_receipt.max_rel_err;
 
     let provenance = NumsbiProvenanceV1 {
@@ -1092,16 +1414,23 @@ pub fn fit_and_export(
                 && err.to_string().contains("NUMSBI_DISALLOWED_GPU_CONFIG");
             if is_cuda_022_gate {
                 // On burn 0.22.1 CUDA (sm_80+), silent TF32 matmul truncation (burn#6140) can push
-                // p90 slightly above 1e-3 nats; still require finite parity (<= 1e-2 median) and
-                // valid grad receipt while honestly marking `contract_verified = false`.
+                // p90 slightly above 1e-3 nats; still require zero non-finite probes, bounded
+                // median/p90 parity, and valid grad receipt while honestly marking
+                // `contract_verified = false`.
                 let grad_ok = numenomics_sbi::prism::artifact_v1::grad_receipt_admissible(
                     opts.backend,
                     &artifact.provenance.grad_receipt,
                 );
-                if !parity_median_nats.is_finite() || parity_median_nats > 1.0e-2 || !grad_ok {
+                if parity_n_nonfinite != 0
+                    || !parity_median_nats.is_finite()
+                    || parity_median_nats > 1.0e-2
+                    || !parity_p90_nats.is_finite()
+                    || parity_p90_nats > 2.5e-2
+                    || !grad_ok
+                {
                     return Err(SbiError::InvalidConfig {
                         detail: format!(
-                            "NUMSBI_DEV_CUDA_PARITY_FAILED: parity_median={parity_median_nats:.3e}, p90={parity_p90_nats:.3e}, grad_err={grad_max_rel_err:.3e}"
+                            "NUMSBI_DEV_CUDA_PARITY_FAILED: n_nonfinite={parity_n_nonfinite}, parity_median={parity_median_nats:.3e}, p90={parity_p90_nats:.3e}, grad_err={grad_max_rel_err:.3e}"
                         ),
                     });
                 }
@@ -1115,23 +1444,24 @@ pub fn fit_and_export(
     // 3) Pure-Rust CPU f64 reload roundtrip & optional held-out evaluation
     let reloaded = ExportedDensePosterior::from_numsbi_artifact(&artifact)?;
     let heldout = match (&dataset.test_thetas, &dataset.test_ys) {
-        (Some(tt), Some(ty)) if !tt.is_empty() && tt.len() == ty.len() => {
-            let t_eval = Instant::now();
+        (Some(tt), Some(ty)) if !tt.is_empty() => {
             let mut eval_rng = Substream::new(opts.seed, PhaseDomain::Pilot, 0x4556_414C, 0);
             let mut lq_sum = 0.0_f64;
             let mut es_sum = 0.0_f64;
+            let mut infer_elapsed_s = 0.0_f64;
             for i in 0..tt.len() {
+                let t_obs = Instant::now();
                 lq_sum += reloaded.log_prob_theta_f64(&tt[i], &ty[i]);
                 let draws = reloaded.sample_theta_f64(&ty[i], opts.eval_n_draws, &mut eval_rng)?;
+                infer_elapsed_s += t_obs.elapsed().as_secs_f64();
                 es_sum += energy_score(&draws, &tt[i]);
             }
-            let elapsed_ms = t_eval.elapsed().as_secs_f64() * 1000.0;
             Some(HeldoutEvalMetrics {
                 n_eval: tt.len(),
                 n_draws: opts.eval_n_draws,
                 mean_heldout_log_q: lq_sum / (tt.len() as f64),
                 mean_energy_score: es_sum / (tt.len() as f64),
-                cpu_infer_ms_per_obs: elapsed_ms / (tt.len() as f64),
+                cpu_infer_ms_per_obs: (infer_elapsed_s * 1000.0) / (tt.len() as f64),
             })
         }
         _ => None,
@@ -1220,8 +1550,9 @@ mod tests {
         let out = fit_and_export(&ds, &opts, &Device::default()).expect("fit_and_export 4D failed");
         assert!(matches!(
             out.report.plan.flow,
-            GpuSbiFlowPlan::BatchedRqsSpline { .. }
+            GpuSbiFlowPlan::BatchedRqsSpline { num_members: 1, .. }
         ));
+        assert_eq!(out.report.plan.ensemble_members, 1);
         assert!(out.report.parity_median_nats < 1e-2);
         assert!(out.report.grad_max_rel_err < 5e-2);
         if !cfg!(feature = "cuda") {
@@ -1236,6 +1567,14 @@ mod tests {
             &ds.test_ys.as_ref().unwrap()[0],
         );
         assert!(lp.is_finite(), "reloaded 4D log_q must be finite: {lp}");
+        // Malformed lengths return -inf / Err instead of panicking
+        assert_eq!(post.log_prob_theta_f64(&[0.0], &[0.0]), f64::NEG_INFINITY);
+        let mut bad_rng = Substream::new(1, PhaseDomain::Pilot, 0x4241_4459, 0);
+        assert!(post.sample_theta_f64(&[0.0], 4, &mut bad_rng).is_err());
+        assert!(
+            post.sample_theta_f64(&[f64::NAN; 6], 4, &mut bad_rng)
+                .is_err()
+        );
         assert!(
             out.report
                 .heldout
@@ -1261,8 +1600,20 @@ mod tests {
         let out = fit_and_export(&ds, &opts, &Device::default()).expect("fit_and_export 8D failed");
         assert!(matches!(
             out.report.plan.flow,
-            GpuSbiFlowPlan::BatchedDualCoupling { num_members: 2, .. }
+            GpuSbiFlowPlan::BatchedDualCoupling {
+                num_members: 2,
+                use_conformal_mobius: false,
+                use_low_rank_base: false,
+                low_rank_dim: 0,
+                ..
+            }
         ));
+        if let ArtifactPayloadV1::GraphIr(ir) = &out.artifact.payload {
+            assert_eq!(ir.required_inversion_depth, ir.coupling_visits.len());
+            assert_eq!(ir.required_inversion_depth, 12); // 2 * depth (depth = 6)
+        } else {
+            panic!("expected GraphIr payload");
+        }
         assert!(out.report.parity_median_nats < 1e-2);
         assert!(out.report.grad_max_rel_err < 5e-2);
         if !cfg!(feature = "cuda") {
@@ -1278,5 +1629,70 @@ mod tests {
         assert!(lp.is_finite(), "reloaded 8D log_q must be finite: {lp}");
         let held = out.report.heldout.as_ref().unwrap();
         assert!(held.mean_heldout_log_q.is_finite() && held.mean_energy_score.is_finite());
+    }
+
+    #[test]
+    fn trainer_rejects_non_dense_modality_out_of_support_and_malformed_inputs() {
+        let mut ds_seq = make_synthetic_dataset(4, 6, 100);
+        ds_seq.modality = GpuSbiObsModality::Sequence1D;
+        let opts = TrainOptions {
+            epochs: 2,
+            ..TrainOptions::default()
+        };
+        assert!(fit_and_export(&ds_seq, &opts, &Device::default()).is_err());
+
+        // Strictly out-of-support training theta must error even with clamp_interior=true
+        let mut ds_oob = make_synthetic_dataset(4, 6, 100);
+        ds_oob.bounds[0] = SupportBoundSpec::Bounded { lo: -1.0, hi: 1.0 };
+        ds_oob.thetas[0][0] = 2.5;
+        assert!(fit_and_export(&ds_oob, &opts, &Device::default()).is_err());
+
+        // Malformed test array length must error rather than silently drop
+        let mut ds_bad_test = make_synthetic_dataset(4, 6, 100);
+        ds_bad_test.test_ys.as_mut().unwrap().pop();
+        assert!(fit_and_export(&ds_bad_test, &opts, &Device::default()).is_err());
+
+        // Malformed observation row length must error rather than panic
+        let mut ds_bad_y = make_synthetic_dataset(4, 6, 100);
+        ds_bad_y.ys[0].pop();
+        assert!(fit_and_export(&ds_bad_y, &opts, &Device::default()).is_err());
+    }
+
+    #[test]
+    fn support_bounds_roundtrip_and_strict_out_of_support_rejection() {
+        let b = SupportBoundSpec::Bounded { lo: -2.0, hi: 5.0 };
+        assert!(b.forward_f64(-2.1, true).is_none());
+        assert!(b.forward_f64(5.1, true).is_none());
+        assert!(b.forward_f64(-2.0, false).is_none());
+        assert!(b.forward_f64(-2.0, true).is_some());
+        // Extreme u stays strictly interior so forward_f64(..., false) stays finite
+        for u in [-60.0_f64, -10.0, 0.0, 10.0, 60.0] {
+            let th = b.inverse_f64(u);
+            assert!(
+                th > -2.0 && th < 5.0,
+                "bounded inverse saturated at u={u}: {th}"
+            );
+            assert!(b.forward_f64(th, false).is_some());
+        }
+
+        let lo_b = SupportBoundSpec::Lower { lo: 0.0 };
+        assert!(lo_b.forward_f64(-1e-6, true).is_none());
+        assert!(lo_b.forward_f64(0.0, false).is_none());
+        assert!(lo_b.forward_f64(0.0, true).is_some());
+        for u in [-60.0_f64, 0.0, 60.0] {
+            let th = lo_b.inverse_f64(u);
+            let (u_rt, _) = lo_b.forward_f64(th, false).unwrap();
+            assert!((u_rt - u).abs() < 1e-10, "Lower roundtrip u={u} -> {u_rt}");
+        }
+
+        let hi_b = SupportBoundSpec::Upper { hi: 0.0 };
+        assert!(hi_b.forward_f64(1e-6, true).is_none());
+        assert!(hi_b.forward_f64(0.0, false).is_none());
+        assert!(hi_b.forward_f64(0.0, true).is_some());
+        for u in [-60.0_f64, 0.0, 60.0] {
+            let th = hi_b.inverse_f64(u);
+            let (u_rt, _) = hi_b.forward_f64(th, false).unwrap();
+            assert!((u_rt - u).abs() < 1e-10, "Upper roundtrip u={u} -> {u_rt}");
+        }
     }
 }

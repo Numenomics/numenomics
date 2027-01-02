@@ -679,6 +679,15 @@ impl BatchedDualCouplingEnsemble {
         lse.reshape([batch])
     }
 
+    /// Extract exact Burn autodiff gradient of `acts[0].bias` (`[M * D]`) from `grads`
+    /// for training-time parameter VJP parity verification (`GradParityReceipt`).
+    #[must_use]
+    pub fn first_actnorm_bias_grad_f64(&self, grads: &burn::tensor::Gradients) -> Option<Vec<f64>> {
+        let g = self.acts.first()?.bias.grad(grads)?;
+        let vals: Vec<f32> = g.into_data().try_to_vec().ok()?;
+        Some(vals.into_iter().map(f64::from).collect())
+    }
+
     /// Export backend-free CPU `f64` snapshot of all `M` ensemble members with simplex weights.
     #[must_use]
     pub fn to_cpu_snapshot(&self, stack_weights: Vec<f64>) -> CpuDualCouplingEnsembleSnapshot {

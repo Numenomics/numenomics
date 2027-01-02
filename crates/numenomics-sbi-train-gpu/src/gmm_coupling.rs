@@ -331,6 +331,27 @@ impl GmmCouplingFlow {
         self.log_prob_u(u, cond).neg().mean()
     }
 
+    /// Extract exact Burn autodiff gradient of `blocks[0].l2.bias` from `grads`
+    /// for training-time parameter VJP parity verification (`GradParityReceipt`).
+    #[must_use]
+    pub fn first_block_l2_bias_grad_f64(
+        &self,
+        grads: &burn::tensor::Gradients,
+    ) -> Option<Vec<f64>> {
+        let g = self.blocks.first()?.l2.bias.as_ref()?.grad(grads)?;
+        let vals: Vec<f32> = g.into_data().try_to_vec().ok()?;
+        Some(vals.into_iter().map(f64::from).collect())
+    }
+
+    /// Extract exact Burn autodiff gradient of `base.l1.bias` from `grads`
+    /// for training-time parameter VJP parity verification (`GradParityReceipt`).
+    #[must_use]
+    pub fn base_l1_bias_grad_f64(&self, grads: &burn::tensor::Gradients) -> Option<Vec<f64>> {
+        let g = self.base.l1.bias.as_ref()?.grad(grads)?;
+        let vals: Vec<f32> = g.into_data().try_to_vec().ok()?;
+        Some(vals.into_iter().map(f64::from).collect())
+    }
+
     /// Export plain backend-independent CPU `f64` weights for `.numsbi/v1` parity and deployment.
     pub fn export_cpu_snapshot(&self) -> CpuCouplingFlowSnapshot {
         let blocks = self
