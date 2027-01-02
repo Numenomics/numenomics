@@ -2,7 +2,7 @@
 //!
 //! Invoked offline in CI (0 ns sampling hot-path cost) to emit strict JSON corpora directly
 //! from the REAL production Rust implementations and validate them against
-//! `Numenomics/pudding@8c71b251326b3822e9315233c6a683b9f505a550`'s `plan_validator`:
+//! `Numenomics/pudding@94ba77b393bb810821c816291a5bcc0a0d4f026a`'s `plan_validator`:
 //!
 //! - `check-walnuts` (`walnuts-diff/v1`): `numenomics_kernels::walnuts`, `numenomics_algo::nuts`,
 //!   and `numenomics_cert::diffref` (>= 250 cases + negative controls)
@@ -31,8 +31,9 @@ use numenomics_cert::{
     GpKernelKind, HelmertCollapseInput, KroneckerGpInput, PartialCenteringInput, PlanBasinMode,
     PlanFitScheme, PlanNode, PlanNormTag, SAMPLER_GATES_DIFF_V1_SCHEMA, STRUCTURAL_DIFF_V1_SCHEMA,
     SamplerGateDiffBatch, SamplerGateDiffCase, SelectedKernel, StructuralDiffBatch,
-    StructuralDiffCase, ThinQrInput, WALNUTS_DIFF_V1_SCHEMA, WalnutsDiffBatch, WalnutsDiffCase,
-    WalnutsStepVerdict,
+    StructuralDiffCase, TargetEssExtensionMode, TargetEssGateInput, TargetEssReceiptTag,
+    TargetEssTopology, ThinQrInput, WALNUTS_DIFF_V1_SCHEMA, WalnutsDiffBatch, WalnutsDiffCase,
+    WalnutsStepVerdict, check_target_ess_gate, classify_target_ess_receipt_tag,
 };
 use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_kernels::walnuts::{
@@ -1679,6 +1680,311 @@ fn generate_sampler_gates(
         subcommand: "check-sampler-gates".to_owned(),
         coverage_tier: "production_backed".to_owned(),
         path: bad_rel.to_owned(),
+        expect_status: "REJECTED".to_owned(),
+        expect_code: Some("SAMPLER_GATE_DIFF_MISMATCH".to_owned()),
+        case_count: 2,
+    });
+
+    // v0.11.0 `target_ess` + `W = 4` lockstep production gate (`check_target_ess_gate`).
+    let base_w4 = TargetEssGateInput {
+        topology: TargetEssTopology::LockstepW4Mams,
+        extension_mode: TargetEssExtensionMode::DiscardAndDouble,
+        target_ess: 400,
+        topology_frozen_in_warmup: true,
+        metric_frozen_in_warmup: true,
+        no_mid_chunk_peeking: true,
+        n_min: 50,
+        n_max: 2000,
+        max_extensions: 4,
+        safety_x1000: 1250,
+        n_superchains: 2,
+        lanes_per_superchain: 4,
+        rhat_threshold_x1000: 1010,
+    };
+    let boundary_target_ess: Vec<(&str, TargetEssGateInput)> = vec![
+        ("w4_default_discard_and_double", base_w4),
+        (
+            "w4_independent_pilot",
+            TargetEssGateInput {
+                extension_mode: TargetEssExtensionMode::IndependentPilot,
+                ..base_w4
+            },
+        ),
+        (
+            "w4_bounded_geometric_max_ext_6",
+            TargetEssGateInput {
+                extension_mode: TargetEssExtensionMode::BoundedGeometric,
+                max_extensions: 6,
+                ..base_w4
+            },
+        ),
+        (
+            "single_chain_exact_min_boundaries",
+            TargetEssGateInput {
+                topology: TargetEssTopology::SingleChainPerCore,
+                extension_mode: TargetEssExtensionMode::DiscardAndDouble,
+                target_ess: 100,
+                n_min: 50,
+                n_max: 50,
+                max_extensions: 0,
+                safety_x1000: 1000,
+                n_superchains: 1,
+                lanes_per_superchain: 1,
+                rhat_threshold_x1000: 1001,
+                ..base_w4
+            },
+        ),
+        (
+            "gpu_many_chain_upper_rhat_boundary",
+            TargetEssGateInput {
+                topology: TargetEssTopology::GpuManyChain,
+                extension_mode: TargetEssExtensionMode::BoundedGeometric,
+                n_superchains: 1,
+                lanes_per_superchain: 64,
+                max_extensions: 6,
+                rhat_threshold_x1000: 1050,
+                ..base_w4
+            },
+        ),
+        (
+            "reject_target_ess_99",
+            TargetEssGateInput {
+                target_ess: 99,
+                ..base_w4
+            },
+        ),
+        (
+            "reject_unfrozen_topology",
+            TargetEssGateInput {
+                topology_frozen_in_warmup: false,
+                ..base_w4
+            },
+        ),
+        (
+            "reject_unfrozen_metric",
+            TargetEssGateInput {
+                metric_frozen_in_warmup: false,
+                ..base_w4
+            },
+        ),
+        (
+            "reject_mid_chunk_peeking",
+            TargetEssGateInput {
+                no_mid_chunk_peeking: false,
+                ..base_w4
+            },
+        ),
+        (
+            "reject_n_min_49",
+            TargetEssGateInput {
+                n_min: 49,
+                ..base_w4
+            },
+        ),
+        (
+            "reject_n_min_gt_n_max",
+            TargetEssGateInput {
+                n_min: 100,
+                n_max: 99,
+                ..base_w4
+            },
+        ),
+        (
+            "reject_max_extensions_7",
+            TargetEssGateInput {
+                max_extensions: 7,
+                ..base_w4
+            },
+        ),
+        (
+            "reject_safety_999",
+            TargetEssGateInput {
+                safety_x1000: 999,
+                ..base_w4
+            },
+        ),
+        (
+            "reject_w4_single_superchain",
+            TargetEssGateInput {
+                n_superchains: 1,
+                ..base_w4
+            },
+        ),
+        (
+            "reject_w4_wrong_lanes_2",
+            TargetEssGateInput {
+                lanes_per_superchain: 2,
+                ..base_w4
+            },
+        ),
+        (
+            "reject_single_chain_wrong_lanes_2",
+            TargetEssGateInput {
+                topology: TargetEssTopology::SingleChainPerCore,
+                n_superchains: 4,
+                lanes_per_superchain: 2,
+                ..base_w4
+            },
+        ),
+        (
+            "reject_single_chain_zero_superchains",
+            TargetEssGateInput {
+                topology: TargetEssTopology::SingleChainPerCore,
+                n_superchains: 0,
+                lanes_per_superchain: 1,
+                ..base_w4
+            },
+        ),
+        (
+            "reject_gpu_zero_lanes",
+            TargetEssGateInput {
+                topology: TargetEssTopology::GpuManyChain,
+                n_superchains: 2,
+                lanes_per_superchain: 0,
+                ..base_w4
+            },
+        ),
+        (
+            "reject_rhat_1000",
+            TargetEssGateInput {
+                rhat_threshold_x1000: 1000,
+                ..base_w4
+            },
+        ),
+        (
+            "reject_rhat_1051",
+            TargetEssGateInput {
+                rhat_threshold_x1000: 1051,
+                ..base_w4
+            },
+        ),
+    ];
+    let mut target_ess_cases: Vec<SamplerGateDiffCase> = boundary_target_ess
+        .into_iter()
+        .map(|(name, input)| input.to_diff_case(name))
+        .collect();
+    let topologies = [
+        TargetEssTopology::SingleChainPerCore,
+        TargetEssTopology::LockstepW4Mams,
+        TargetEssTopology::GpuManyChain,
+    ];
+    let modes = [
+        TargetEssExtensionMode::DiscardAndDouble,
+        TargetEssExtensionMode::IndependentPilot,
+        TargetEssExtensionMode::BoundedGeometric,
+    ];
+    for idx in 0..32_usize {
+        let topology = topologies[rng.next_usize(topologies.len())];
+        let extension_mode = modes[rng.next_usize(modes.len())];
+        let n_min = 45 + (rng.next_u64() % 30);
+        let n_max = n_min.saturating_sub(5) + (rng.next_u64() % 400);
+        let lanes_per_superchain = match topology {
+            TargetEssTopology::LockstepW4Mams => [2, 4, 4, 4, 8][rng.next_usize(5)],
+            TargetEssTopology::SingleChainPerCore => [1, 1, 1, 2][rng.next_usize(4)],
+            TargetEssTopology::GpuManyChain => [0, 1, 4, 16, 64][rng.next_usize(5)],
+        };
+        let input = TargetEssGateInput {
+            topology,
+            extension_mode,
+            target_ess: 80 + (rng.next_u64() % 600),
+            topology_frozen_in_warmup: (rng.next_u64() % 100) < 85,
+            metric_frozen_in_warmup: (rng.next_u64() % 100) < 85,
+            no_mid_chunk_peeking: (rng.next_u64() % 100) < 85,
+            n_min,
+            n_max,
+            max_extensions: rng.next_u64() % 9,
+            safety_x1000: 990 + (rng.next_u64() % 400),
+            n_superchains: rng.next_u64() % 6,
+            lanes_per_superchain,
+            rhat_threshold_x1000: 998 + (rng.next_u64() % 58),
+        };
+        let admitted = check_target_ess_gate(&input);
+        let tag = classify_target_ess_receipt_tag(input.extension_mode);
+        let case = input.to_diff_case(format!("target_ess_fuzz_{idx}"));
+        if let SamplerGateDiffCase::TargetEssGate {
+            expected_admitted,
+            expected_receipt_tag,
+            ..
+        } = &case
+        {
+            assert_eq!(*expected_admitted, admitted);
+            assert_eq!(*expected_receipt_tag, Some(tag));
+        }
+        target_ess_cases.push(case);
+    }
+
+    let te_count = target_ess_cases.len();
+    let te_rel = "sampler_gates/target_ess_production.json";
+    write_json(
+        &out_dir.join(te_rel),
+        &SamplerGateDiffBatch {
+            schema: SAMPLER_GATES_DIFF_V1_SCHEMA.to_owned(),
+            cases: target_ess_cases,
+        },
+    )?;
+    entries.push(ManifestEntry {
+        label: format!(
+            "sampler-gates [production_backed]: {te_count}-case v0.11.0 target_ess production gate batch"
+        ),
+        subcommand: "check-sampler-gates".to_owned(),
+        coverage_tier: "production_backed".to_owned(),
+        path: te_rel.to_owned(),
+        expect_status: "ACCEPTED".to_owned(),
+        expect_code: None,
+        case_count: te_count,
+    });
+
+    let bad_te_rel = "sampler_gates/target_ess_bad_drift.json";
+    write_json(
+        &out_dir.join(bad_te_rel),
+        &SamplerGateDiffBatch {
+            schema: SAMPLER_GATES_DIFF_V1_SCHEMA.to_owned(),
+            cases: vec![
+                SamplerGateDiffCase::TargetEssGate {
+                    name: "drift_target_ess_mid_chunk_peeking_claimed_true".to_owned(),
+                    topology: TargetEssTopology::LockstepW4Mams,
+                    extension_mode: TargetEssExtensionMode::DiscardAndDouble,
+                    target_ess: 400,
+                    topology_frozen_in_warmup: true,
+                    metric_frozen_in_warmup: true,
+                    no_mid_chunk_peeking: false,
+                    n_min: 50,
+                    n_max: 2000,
+                    max_extensions: 4,
+                    safety_x1000: 1250,
+                    n_superchains: 2,
+                    lanes_per_superchain: 4,
+                    rhat_threshold_x1000: 1010,
+                    expected_admitted: true,
+                    expected_receipt_tag: Some(TargetEssReceiptTag::ZeroBiasPrecommitted),
+                },
+                SamplerGateDiffCase::TargetEssGate {
+                    name: "drift_target_ess_bounded_geometric_tag_mismatch".to_owned(),
+                    topology: TargetEssTopology::GpuManyChain,
+                    extension_mode: TargetEssExtensionMode::BoundedGeometric,
+                    target_ess: 400,
+                    topology_frozen_in_warmup: true,
+                    metric_frozen_in_warmup: true,
+                    no_mid_chunk_peeking: true,
+                    n_min: 50,
+                    n_max: 2000,
+                    max_extensions: 4,
+                    safety_x1000: 1250,
+                    n_superchains: 2,
+                    lanes_per_superchain: 8,
+                    rhat_threshold_x1000: 1010,
+                    expected_admitted: true,
+                    expected_receipt_tag: Some(TargetEssReceiptTag::ZeroBiasPrecommitted),
+                },
+            ],
+        },
+    )?;
+    entries.push(ManifestEntry {
+        label: "sampler-gates [production_backed] negative control: target_ess peeking & receipt-tag drift"
+            .to_owned(),
+        subcommand: "check-sampler-gates".to_owned(),
+        coverage_tier: "production_backed".to_owned(),
+        path: bad_te_rel.to_owned(),
         expect_status: "REJECTED".to_owned(),
         expect_code: Some("SAMPLER_GATE_DIFF_MISMATCH".to_owned()),
         case_count: 2,

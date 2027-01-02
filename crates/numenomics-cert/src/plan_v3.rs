@@ -9,7 +9,7 @@ use numenomics_core::oracle::NormalizationProvenance;
 use serde::{Deserialize, Serialize};
 
 /// Exact `Numenomics/pudding` commit SHA pinned by this schema and CI gate.
-pub const PINNED_PUDDING_COMMIT: &str = "8c71b251326b3822e9315233c6a683b9f505a550";
+pub const PINNED_PUDDING_COMMIT: &str = "94ba77b393bb810821c816291a5bcc0a0d4f026a";
 
 /// Schema identifier accepted by `plan_validator check-plan` and `check-rewrite`.
 pub const INFERENCE_PLAN_V3_SCHEMA: &str = "inference-plan/v3";

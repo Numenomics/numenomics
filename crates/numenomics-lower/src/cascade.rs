@@ -1038,7 +1038,6 @@ fn run_mode_on_target<T: Target + Sync>(
             let total_draws = config.n_chains * config.n_draws;
             let t0 = Instant::now();
             let pf_cfg = PathfinderModeConfig {
-                n_paths: 4,
                 n_draws: total_draws,
                 seed: config.seed,
                 ..PathfinderModeConfig::default()

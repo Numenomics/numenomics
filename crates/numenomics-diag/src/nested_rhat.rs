@@ -133,10 +133,10 @@ fn validate_and_flatten(
     superchains: &[&[&[f64]]],
 ) -> Result<(Vec<f64>, usize, usize, usize), usize> {
     let k = superchains.len();
+    let m = superchains.first().map_or(0, |s| s.len());
     if k < 2 {
-        return Err(0);
+        return Err(m);
     }
-    let m = superchains[0].len();
     if m == 0 || superchains.iter().any(|s| s.len() != m) {
         return Err(m);
     }
@@ -424,5 +424,15 @@ mod tests {
             r_base.value,
             r_tiny.value
         );
+    }
+
+    #[test]
+    fn insufficient_superchains_preserves_lanes_per_superchain_metadata() {
+        let a = [1.0, 2.0, 3.0, 4.0];
+        let s0: [&[f64]; 4] = [&a, &a, &a, &a];
+        let res = nested_rhat(&[&s0]);
+        assert_eq!(res.status, RhatStatus::InsufficientDraws);
+        assert_eq!(res.n_superchains, 1);
+        assert_eq!(res.lanes_per_superchain, 4);
     }
 }

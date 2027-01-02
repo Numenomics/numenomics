@@ -33,6 +33,13 @@ use crate::nuts::{LowRankDiagMetric, PairedMetricAdapter, all_finite, metric_sca
 /// `|eta_prime| <= MAX_KICK_RAPIDITY` are always enforced symmetrically.
 const NEAR_POLE_COS_THRESHOLD: f64 = 0.999_999_999_999;
 
+/// Tolerance on perpendicular norm `‖u_⊥‖` for ULP-rounded exact poles (e.g. `u = [0.6, 0.8]` on
+/// `force = [3.0, 4.0]`), well below `sech(MAX_KICK_RAPIDITY = 16) ≈ 2.25e-7`.
+const POLE_PERP_TOL: f64 = 1e-12;
+
+/// Tolerance on `a_half` / `b_half` for ULP-rounded exact poles, well below `exp(-32) ≈ 1.3e-14`.
+const POLE_HALF_TOL: f64 = 1e-24;
+
 /// Warmup adaptation mode for lockstep `W = 4` MAMS.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LockstepWarmupMode {
@@ -207,20 +214,16 @@ fn isokinetic_kick_guarded(
         return f64::NAN;
     }
     let d_minus_1 = (dim - 1) as f64;
-    if a_half <= 0.0 || b_half <= 0.0 || perp_norm <= 0.0 {
-        let is_pos_pole = u
-            .iter()
-            .zip(unit_force.iter())
-            .all(|(&ui, &ei)| ui - ei == 0.0);
-        let is_neg_pole = !is_pos_pole
-            && u.iter()
-                .zip(unit_force.iter())
-                .all(|(&ui, &ei)| ui + ei == 0.0);
-        if is_pos_pole {
+    // Exact or floating-point-rounded poles (e.g. `u = [0.6, 0.8]` on `force = [3.0, 4.0]`,
+    // where `3.0 * (1.0 / 5.0) = 0.6000000000000001 != 0.6` bitwise): `POLE_PERP_TOL = 1e-12`
+    // and `POLE_HALF_TOL = 1e-24` catch ULP-level pole rounding (~1e-15 / ~1e-30) while keeping
+    // the `|eta| <= MAX_KICK_RAPIDITY = 16` guard intact (`b_half ~ 1.3e-14`, `perp_norm ~ 2.2e-7`).
+    if a_half <= POLE_HALF_TOL || b_half <= POLE_HALF_TOL || perp_norm <= POLE_PERP_TOL {
+        if cos_angle > 0.0 && b_half <= POLE_HALF_TOL {
             u.copy_from_slice(unit_force);
             return -d_minus_1 * delta;
         }
-        if is_neg_pole {
+        if cos_angle < 0.0 && a_half <= POLE_HALF_TOL {
             for (uj, &ej) in u.iter_mut().zip(unit_force.iter()) {
                 *uj = -ej;
             }
@@ -1009,14 +1012,6 @@ pub fn run_mams_lockstep4<E: Batch4GradEvaluator>(
     )
 }
 
-/// Run 4 Adjusted MAMS chains in lockstep (`W = 4` SIMD) with explicit [`LockstepWarmupMode`]
-/// (`Independent` per-lane warmup or `SharedSuperchain` pooled warmup for Margossian et al.
-/// 2024 nested-$\widehat{R}$).
-///
-/// During production, topology, metric(s), step size(s), and refresh rate(s) are strictly
-/// frozen and every transition preserves exact $K^{\otimes 4}$ product invariance.
-///
-/// # Errors
 /// Frozen superchain warmup state returned by [`run_mams_lockstep4_warmup`], ready to launch
 /// zero-warmup frozen production chunks via [`run_mams_lockstep4_frozen`].
 #[derive(Clone, Debug)]
@@ -1554,7 +1549,12 @@ pub fn run_mams_lockstep4_warmup<E: Batch4GradEvaluator>(
     })
 }
 
-/// Run 4 lockstep `W = 4` MAMS chains with explicit [`LockstepWarmupMode`].
+/// Run 4 Adjusted MAMS chains in lockstep (`W = 4` SIMD) with explicit [`LockstepWarmupMode`]
+/// (`Independent` per-lane warmup or `SharedSuperchain` pooled warmup for Margossian et al.
+/// 2024 nested-$\widehat{R}$).
+///
+/// During production, topology, metric(s), step size(s), and refresh rate(s) are strictly
+/// frozen and every transition preserves exact $K^{\otimes 4}$ product invariance.
 ///
 /// # Errors
 /// Returns [`OracleError`] on invalid configuration, `dim < 2`, dimension mismatch, or failed
@@ -2762,5 +2762,41 @@ mod tests {
                 "run_mams_lockstep4_frozen must reject duplicate chain_ids={dup_ids:?}"
             );
         }
+    }
+
+    #[test]
+    fn isokinetic_kick_guarded_handles_ulp_rounded_exact_pole() {
+        // P2-4 regression: `3.0 * (1.0 / 5.0) = 0.6000000000000001 != 0.6` bitwise.
+        // Positive pole `[0.6, 0.8]` on `force = [3.0, 4.0]` with `delta = 0.1` must return
+        // `log_jac = -(d - 1) * delta = -0.1` and `u' ≈ [0.6, 0.8]`, NOT `NaN`.
+        let force = [3.0_f64, 4.0_f64];
+        let force_sq = 25.0_f64;
+        let delta = 0.1_f64;
+        let eps = delta / 5.0; // (d - 1) = 1 -> delta = eps * force_norm
+
+        let mut u_pos = [0.6_f64, 0.8_f64];
+        let mut unit = [0.0_f64; 2];
+        let lj_pos =
+            isokinetic_kick_guarded(&mut u_pos, &force, &mut unit, force_sq, 5.0, eps, delta);
+        assert!(
+            lj_pos.is_finite(),
+            "positive ULP-rounded pole must not return NaN"
+        );
+        assert!(
+            (lj_pos - (-0.1)).abs() < 1e-12,
+            "expected -0.1, got {lj_pos}"
+        );
+        assert!((u_pos[0] - 0.6).abs() < 1e-12 && (u_pos[1] - 0.8).abs() < 1e-12);
+
+        // Negative pole `[-0.6, -0.8]` must return `+(d - 1) * delta = +0.1` and `u' ≈ [-0.6, -0.8]`.
+        let mut u_neg = [-0.6_f64, -0.8_f64];
+        let lj_neg =
+            isokinetic_kick_guarded(&mut u_neg, &force, &mut unit, force_sq, -5.0, eps, delta);
+        assert!(
+            lj_neg.is_finite(),
+            "negative ULP-rounded pole must not return NaN"
+        );
+        assert!((lj_neg - 0.1).abs() < 1e-12, "expected +0.1, got {lj_neg}");
+        assert!((u_neg[0] + 0.6).abs() < 1e-12 && (u_neg[1] + 0.8).abs() < 1e-12);
     }
 }
