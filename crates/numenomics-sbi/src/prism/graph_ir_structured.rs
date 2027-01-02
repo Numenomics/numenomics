@@ -2180,7 +2180,15 @@ impl ExportedStructuredPosterior {
                     detail: format!("non-finite entry in structured observation row {row_idx}"),
                 });
             }
-            scaled.push(self.scaler.transform_row(row));
+            let scaled_row = self.scaler.transform_row(row);
+            if !scaled_row.iter().all(|v| v.is_finite()) {
+                return Err(SbiError::NumericalFailure {
+                    detail: format!(
+                        "NUMSBI_NUMERICAL_FAILURE: non-finite scaled entry in structured observation row {row_idx}"
+                    ),
+                });
+            }
+            scaled.push(scaled_row);
         }
         let ctx = self.encoder.forward_f64(&scaled);
         if !ctx.iter().all(|v| v.is_finite()) {
@@ -2191,33 +2199,48 @@ impl ExportedStructuredPosterior {
         Ok(ctx)
     }
 
-    /// Fail-closed CPU `f64` normalized `log q(theta | obs_rows)` distinguishing strict
-    /// out-of-support points (`Ok(-inf)`) from support saturation (`NUMSBI_SUPPORT_SATURATION`)
-    /// and numerical/config failures (`Err(...)`).
+    /// Evaluate fail-closed CPU `f64` normalized `log q(theta | ctx)` using a pre-encoded
+    /// structured conditioning vector `ctx` (from [`Self::encode_structured_f64`]) on an already
+    /// validated posterior snapshot.
+    ///
+    /// Use this in batch `log_prob` loops to avoid re-validating weights and re-running the
+    /// structured encoder for every query point.
     ///
     /// # Errors
-    /// Returns [`SbiError`] on invalid snapshot, wrong dimensions, non-finite inputs, support
-    /// saturation on an in-support query, or non-finite intermediate density values.
-    pub fn log_prob_structured_checked_f64(
+    /// Returns [`SbiError`] on dimension mismatch, non-finite inputs, support saturation on an
+    /// in-support query, or non-finite intermediate density values.
+    pub fn log_prob_with_ctx_checked_f64(
         &self,
         theta: &[f64],
-        obs_rows: &[Vec<f64>],
+        ctx: &[f64],
     ) -> Result<f64, SbiError> {
-        self.validate()?;
         if theta.len() != self.param_dim {
             return Err(SbiError::DimensionMismatch {
                 expected: self.param_dim,
                 actual: theta.len(),
             });
         }
+        let expected_ctx = self.encoder.embed_dim();
+        if ctx.len() != expected_ctx {
+            return Err(SbiError::DimensionMismatch {
+                expected: expected_ctx,
+                actual: ctx.len(),
+            });
+        }
         if !theta.iter().all(|v| v.is_finite()) {
             return Err(SbiError::NumericalFailure {
                 detail:
-                    "NUMSBI_NUMERICAL_FAILURE: non-finite theta in log_prob_structured_checked_f64"
+                    "NUMSBI_NUMERICAL_FAILURE: non-finite theta in log_prob_with_ctx_checked_f64"
                         .to_owned(),
             });
         }
-        let ctx = self.encode_structured_f64(obs_rows)?;
+        if !ctx.iter().all(|v| v.is_finite()) {
+            return Err(SbiError::NumericalFailure {
+                detail:
+                    "NUMSBI_NUMERICAL_FAILURE: non-finite ctx in log_prob_with_ctx_checked_f64"
+                        .to_owned(),
+            });
+        }
         if !self.is_in_strict_support(theta) {
             return Ok(f64::NEG_INFINITY);
         }
@@ -2246,10 +2269,10 @@ impl ExportedStructuredPosterior {
             });
         }
         let lp_z = match &self.flow {
-            ExportedFlowCore::GmmRqs(snap) => snap.log_prob_u_f64(&z, &ctx),
-            ExportedFlowCore::GmmRqsEnsemble(ens) => ens.log_prob_u_f64(&z, &ctx),
+            ExportedFlowCore::GmmRqs(snap) => snap.log_prob_u_f64(&z, ctx),
+            ExportedFlowCore::GmmRqsEnsemble(ens) => ens.log_prob_u_f64(&z, ctx),
             ExportedFlowCore::DualCouplingEnsemble(snap) => {
-                snap.log_prob_z_checked_f64(&z, &ctx)?
+                snap.log_prob_z_checked_f64(&z, ctx)?
             }
         };
         let total = lp_z + ld_stage0 + ld_sup;
@@ -2261,6 +2284,23 @@ impl ExportedStructuredPosterior {
             });
         }
         Ok(total)
+    }
+
+    /// Fail-closed CPU `f64` normalized `log q(theta | obs_rows)` distinguishing strict
+    /// out-of-support points (`Ok(-inf)`) from support saturation (`NUMSBI_SUPPORT_SATURATION`)
+    /// and numerical/config failures (`Err(...)`).
+    ///
+    /// # Errors
+    /// Returns [`SbiError`] on invalid snapshot, wrong dimensions, non-finite inputs, support
+    /// saturation on an in-support query, or non-finite intermediate density values.
+    pub fn log_prob_structured_checked_f64(
+        &self,
+        theta: &[f64],
+        obs_rows: &[Vec<f64>],
+    ) -> Result<f64, SbiError> {
+        self.validate()?;
+        let ctx = self.encode_structured_f64(obs_rows)?;
+        self.log_prob_with_ctx_checked_f64(theta, &ctx)
     }
 
     /// Exact pure-Rust CPU `f64` normalized `log q(theta | obs_rows)` for `ExchangeableSet` / `Sequence1D`.
@@ -2752,9 +2792,26 @@ mod tests {
             .log_prob_structured_checked_f64(&[0.4, -0.2], &obs_a)
             .unwrap();
         assert!(lp_seq.is_finite());
+        let ctx_seq = loaded_seq.encode_structured_f64(&obs_a).unwrap();
+        let lp_seq_cached = loaded_seq
+            .log_prob_with_ctx_checked_f64(&[0.4, -0.2], &ctx_seq)
+            .unwrap();
+        assert_eq!(lp_seq.to_bits(), lp_seq_cached.to_bits());
         let seq_draws = loaded_seq
             .sample_structured_f64(&obs_a, 6, &mut rng)
             .unwrap();
         assert_eq!(seq_draws.len(), 6);
+
+        // Scaled observation overflow (tiny scaler scale -> +/-inf) must fail closed, never silently mask to zeros
+        let mut tiny_scale_post = loaded_seq.clone();
+        tiny_scale_post.scaler.scale = vec![1e-308, 1.0];
+        let overflow_err = tiny_scale_post
+            .encode_structured_f64(&[vec![1e20, 0.1]])
+            .unwrap_err();
+        assert!(
+            overflow_err
+                .to_string()
+                .contains("NUMSBI_NUMERICAL_FAILURE")
+        );
     }
 }

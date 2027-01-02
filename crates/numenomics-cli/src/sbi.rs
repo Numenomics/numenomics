@@ -2006,11 +2006,15 @@ fn cmd_log_prob(args: &SbiLogProbArgs) -> Result<String, String> {
                 .check_no_support_saturation(&flat_thetas, n_q)
                 .map_err(|e| e.to_string())?;
 
+            let ctx = posterior
+                .encode_structured_f64(&obs_rows)
+                .map_err(|e| format!("GraphIr structured encode failed: {e}"))?;
+
             let mut lps = Vec::with_capacity(n_q);
             for i in 0..n_q {
                 let th = &flat_thetas[i * d..(i + 1) * d];
                 let lp = posterior
-                    .log_prob_structured_checked_f64(th, &obs_rows)
+                    .log_prob_with_ctx_checked_f64(th, &ctx)
                     .map_err(|e| format!("GraphIr structured log_prob failed at query {i}: {e}"))?;
                 lps.push(lp);
             }
