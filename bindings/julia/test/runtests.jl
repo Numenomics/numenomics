@@ -1522,3 +1522,5 @@ end
         end
     end
 end
+
+include("test_sbi.jl")

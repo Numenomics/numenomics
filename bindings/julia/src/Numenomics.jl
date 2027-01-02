@@ -80,7 +80,18 @@ export NumenomicsOracleHandle,
        from_turing,
        to_chains,
        draws,
-       diagnostics
+       diagnostics,
+       # Pure-Rust SBI (`.numsbi/v1`) API
+       NumenomicsPrismHandle,
+       sbi_verify,
+       sbi_fit,
+       sbi_to_numsbi,
+       sbi_load,
+       sbi_sample,
+       sbi_log_prob,
+       sbi_prior_shift,
+       sbi_diagnose,
+       sbi_compare
 
 # ============================================================================
 # Library Discovery
@@ -936,5 +947,6 @@ end
 
 include("ppl.jl")
 include("tabular.jl")
+include("sbi.jl")
 
 end # module Numenomics

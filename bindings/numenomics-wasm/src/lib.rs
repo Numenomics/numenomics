@@ -25,6 +25,7 @@ use wasm_bindgen::prelude::*;
 
 pub mod export;
 pub mod ppl;
+pub mod sbi;
 pub mod tabular;
 
 #[derive(Serialize)]
