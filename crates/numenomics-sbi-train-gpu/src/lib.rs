@@ -54,6 +54,7 @@ pub mod rqs;
 pub mod set_transformer;
 pub mod spectral_seq;
 pub mod stage0_transport;
+pub mod tarflow;
 pub mod trainer;
 pub(crate) mod trainer_structured;
 pub mod uhfm;
@@ -61,7 +62,8 @@ pub mod uhfm;
 pub use ar_simformer::{ArSimformerConfig, ArSimformerTokenAttn};
 pub use arch_router::{
     DEFAULT_PORTABLE_MAX_VRAM_MIB, GpuSbiArchitecturePlan, GpuSbiEncoderPlan, GpuSbiFlowPlan,
-    GpuSbiObsModality, GpuSbiRoutingRequest, RQS_SPLINE_MAX_DIM, select_gpu_sbi_architecture,
+    GpuSbiObsModality, GpuSbiRoutingRequest, RQS_SPLINE_MAX_DIM, TARFLOW_MIN_DIM,
+    select_gpu_sbi_architecture,
 };
 pub use batched_ensemble::{
     BatchedDualCouplingConfig, BatchedDualCouplingEnsemble, CpuCompactMlpMember,
@@ -113,11 +115,15 @@ pub use stage0_transport::{
     SchurConditionalBurnExt, SchurConditionalTransform, Stage0MarginalTransport,
     Stage0RidgeTransport, Stage0SchurTransport, Stage0TransportConfig,
 };
+pub use tarflow::{
+    CpuTarFlowBlockSnapshot, CpuTarFlowLayerSnapshot, CpuTarFlowLinear, CpuTarFlowSnapshot,
+    TarFlowCausalTransformer, TarFlowConfig, default_tarflow_patch_dim,
+};
 pub use trainer::{
     CpuRqsEnsembleF32Ext, CpuRqsEnsembleSnapshot, ExportedDensePosterior,
     ExportedDensePosteriorExt, ExportedFlowCore, ExportedPosterior, ExportedStage0,
-    ExportedStructuredEncoder, ExportedStructuredPosterior, FitExportOutput, FitExportReport,
-    HeldoutEvalMetrics, SupportBoundSpec, TrainDataset, TrainOptions, default_driver_build_id,
-    default_gpu_arch, default_train_backend, fit_and_export,
+    ExportedStructuredEncoder, ExportedStructuredPosterior, ExportedTarFlowPosterior,
+    FitExportOutput, FitExportReport, HeldoutEvalMetrics, SupportBoundSpec, TrainDataset,
+    TrainOptions, default_driver_build_id, default_gpu_arch, default_train_backend, fit_and_export,
 };
 pub use uhfm::{UhfmConfig, UhfmFlowMap, UhfmPredictionKind, semigroup_warmup_weight};
