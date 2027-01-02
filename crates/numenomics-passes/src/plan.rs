@@ -2614,6 +2614,7 @@ fn verify_thin_qr_wrapper_matches_cert(
         || qr.design_name != design_name
         || qr.obs_dim != w.obs_dim
         || qr.pred_dim != w.pred_dim
+        || qr.transposed != w.transposed
         || qr.q_ast_expr != w.q_ast_expr
         || qr.r_ast_inv_expr != w.r_ast_inv_expr
         || qr.jacobian_factor_id != w.jacobian_factor_id

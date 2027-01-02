@@ -163,7 +163,8 @@ pub struct ThinQrCandidate {
     pub beta_var: VarId,
     /// Name of `beta_var`.
     pub beta_name: String,
-    /// `Stage::Data` design matrix `X: real[obs_dim, pred_dim]`.
+    /// `Stage::Data` design matrix (`data_vars` or parameter-free `deterministic_vars`),
+    /// shaped `[obs_dim, pred_dim]` when `!transposed` or `[pred_dim, obs_dim]` when `transposed`.
     pub design_var: VarId,
     /// Name of `design_var`.
     pub design_name: String,
@@ -171,7 +172,10 @@ pub struct ThinQrCandidate {
     pub obs_dim: DimId,
     /// Predictor dimension `P`.
     pub pred_dim: DimId,
-    /// All linear-predictor expression IDs matching `X @ beta` or `dot(X[i], beta)`.
+    /// `true` iff `design_var` has shape `[pred_dim, obs_dim]` (transposed column-major layout,
+    /// e.g. centered `brms` `Xc` bindings built via `scan_all`).
+    pub transposed: bool,
+    /// All linear-predictor expression IDs matching `X_eff @ beta` or `dot(X_eff[i], beta)`.
     pub sites: Vec<ExprId>,
     /// Span of `beta_var`.
     pub span: SourceSpan,
@@ -188,17 +192,19 @@ pub struct ThinQrRewrite {
     pub theta_name: String,
     /// Fresh orthogonalized parameter ID (`theta`).
     pub theta_var: VarId,
-    /// Design matrix data variable name (`X`).
+    /// Design matrix variable name (`X` or `Xc`).
     pub design_name: String,
-    /// Design matrix data variable ID.
+    /// Design matrix variable ID (`data_vars` or parameter-free `deterministic_vars`).
     pub design_var: VarId,
     /// Observation row dimension `N`.
     pub obs_dim: DimId,
     /// Predictor column dimension `P`.
     pub pred_dim: DimId,
-    /// `thin_qr.q_ast(X)` expression in `post.exprs`.
+    /// `true` iff `design_var` is stored transposed as `[pred_dim, obs_dim]`.
+    pub transposed: bool,
+    /// `thin_qr.q_ast(X_eff)` expression in `post.exprs`.
     pub q_ast_expr: ExprId,
-    /// `thin_qr.r_ast_inv(X)` expression in `post.exprs`.
+    /// `thin_qr.r_ast_inv(X_eff)` expression in `post.exprs`.
     pub r_ast_inv_expr: ExprId,
     /// Fresh Jacobian potential factor ID in `post.factors`.
     pub jacobian_factor_id: FactorId,
@@ -482,10 +488,399 @@ pub fn thin_qr_reconstruct_beta(r_ast_inv: &[f64], p: usize, theta: &[f64]) -> V
     beta
 }
 
-/// Discovers structural Thin-QR candidates `(beta, X)` in `pre`.
+/// Returns `true` iff `expr` represents the effective `N x P` design matrix for `(design_var, transposed)`:
+/// `Atom::Ref(design_var)` when `!transposed`, or `transpose(Atom::Ref(design_var))` when `transposed`.
+pub(crate) fn is_thin_qr_design_mat_expr(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    design_var: VarId,
+    transposed: bool,
+) -> bool {
+    let is_ref = |e: ExprId| {
+        matches!(
+            d.exprs.get(e).map(|n| &n.kind),
+            Some(ExprKind::Atom {
+                atom: Atom::Ref(id),
+                dims,
+            }) if *id == design_var && dims.is_empty()
+        )
+    };
+    if transposed {
+        matches!(
+            d.exprs.get(expr).map(|n| &n.kind),
+            Some(ExprKind::Contract { inputs, output })
+                if inputs.len() == 1
+                    && inputs[0].1.len() == 2
+                    && output.len() == 2
+                    && inputs[0].1[0] != inputs[0].1[1]
+                    && output[0] == inputs[0].1[1]
+                    && output[1] == inputs[0].1[0]
+                    && is_ref(inputs[0].0)
+        )
+    } else {
+        is_ref(expr)
+    }
+}
+
+/// Transitively verifies that `vid` in `d` is either a `Stage::Data | Stage::Static` input
+/// variable in `d.data_vars` or a parameter-free `Stage::Data | Stage::Static` deterministic
+/// variable in `d.deterministic_vars` (zero `state_vars`, zero `_rng`, zero free `PlateIndex`,
+/// acyclic).
+#[must_use]
+pub fn is_strictly_data_design_var(d: &Density<Constrained>, vid: VarId) -> bool {
+    if let Some(dv) = d.data_vars.iter().find(|v| v.id == vid) {
+        return dv.kind == VarKind::Data
+            && matches!(dv.ty.stage, Stage::Static | Stage::Data)
+            && !d.deterministic_vars.iter().any(|v| v.id == vid)
+            && !d.state_vars.iter().any(|v| v.id == vid);
+    }
+    is_strictly_data_det_var(d, vid)
+}
+
+#[allow(clippy::too_many_lines)]
+fn is_strictly_data_det_var(d: &Density<Constrained>, root_var: VarId) -> bool {
+    fn check_det_var(
+        d: &Density<Constrained>,
+        vid: VarId,
+        active_dets: &mut Vec<VarId>,
+        verified_dets: &mut BTreeSet<VarId>,
+    ) -> bool {
+        if verified_dets.contains(&vid) {
+            return true;
+        }
+        if active_dets.contains(&vid) {
+            return false;
+        }
+        if d.state_vars.iter().any(|v| v.id == vid) || d.data_vars.iter().any(|v| v.id == vid) {
+            return false;
+        }
+        let Some(dv) = d.deterministic_vars.iter().find(|v| v.id == vid) else {
+            return false;
+        };
+        if dv.kind != VarKind::Deterministic || !matches!(dv.ty.stage, Stage::Static | Stage::Data)
+        {
+            return false;
+        }
+        let Some(init) = dv.init else {
+            return false;
+        };
+        active_dets.push(vid);
+        let mut bound_plates = Vec::new();
+        let mut bound_vars = Vec::new();
+        let mut seen_exprs = BTreeSet::new();
+        let ok = check_expr(
+            d,
+            init,
+            &mut bound_plates,
+            &mut bound_vars,
+            active_dets,
+            verified_dets,
+            &mut seen_exprs,
+        );
+        active_dets.pop();
+        if ok {
+            verified_dets.insert(vid);
+        }
+        ok
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn check_expr(
+        d: &Density<Constrained>,
+        expr: ExprId,
+        bound_plates: &mut Vec<DimId>,
+        bound_vars: &mut Vec<VarId>,
+        active_dets: &mut Vec<VarId>,
+        verified_dets: &mut BTreeSet<VarId>,
+        seen_exprs: &mut BTreeSet<ExprId>,
+    ) -> bool {
+        if bound_plates.is_empty() && bound_vars.is_empty() && !seen_exprs.insert(expr) {
+            return true;
+        }
+        let Some(node) = d.exprs.get(expr) else {
+            return false;
+        };
+        match &node.kind {
+            ExprKind::Atom {
+                atom: Atom::Const(_) | Atom::Fill { .. },
+                ..
+            } => true,
+            ExprKind::Atom {
+                atom: Atom::PlateIndex(dim),
+                ..
+            } => bound_plates.contains(dim),
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            } => {
+                if bound_vars.contains(vid) {
+                    return true;
+                }
+                if d.state_vars.iter().any(|v| v.id == *vid) {
+                    return false;
+                }
+                if let Some(dv) = d.data_vars.iter().find(|v| v.id == *vid) {
+                    return dv.kind == VarKind::Data
+                        && matches!(dv.ty.stage, Stage::Static | Stage::Data);
+                }
+                check_det_var(d, *vid, active_dets, verified_dets)
+            }
+            ExprKind::Map { args, .. } => args.iter().all(|&a| {
+                check_expr(
+                    d,
+                    a,
+                    bound_plates,
+                    bound_vars,
+                    active_dets,
+                    verified_dets,
+                    seen_exprs,
+                )
+            }),
+            ExprKind::Reduce { dims, arg, .. } => {
+                let prev = bound_plates.len();
+                bound_plates.extend_from_slice(dims);
+                let mut inner_seen = BTreeSet::new();
+                let ok = check_expr(
+                    d,
+                    *arg,
+                    bound_plates,
+                    bound_vars,
+                    active_dets,
+                    verified_dets,
+                    &mut inner_seen,
+                );
+                bound_plates.truncate(prev);
+                ok
+            }
+            ExprKind::Gather { source, index, .. } => {
+                check_expr(
+                    d,
+                    *source,
+                    bound_plates,
+                    bound_vars,
+                    active_dets,
+                    verified_dets,
+                    seen_exprs,
+                ) && check_expr(
+                    d,
+                    *index,
+                    bound_plates,
+                    bound_vars,
+                    active_dets,
+                    verified_dets,
+                    seen_exprs,
+                )
+            }
+            ExprKind::Contract { inputs, .. } => inputs.iter().all(|&(e, _)| {
+                check_expr(
+                    d,
+                    e,
+                    bound_plates,
+                    bound_vars,
+                    active_dets,
+                    verified_dets,
+                    seen_exprs,
+                )
+            }),
+            ExprKind::Scan {
+                seq_dim,
+                init,
+                carry_var,
+                body,
+                ..
+            } => {
+                if !check_expr(
+                    d,
+                    *init,
+                    bound_plates,
+                    bound_vars,
+                    active_dets,
+                    verified_dets,
+                    seen_exprs,
+                ) {
+                    return false;
+                }
+                bound_plates.push(*seq_dim);
+                bound_vars.push(*carry_var);
+                let mut inner_seen = BTreeSet::new();
+                let ok = check_expr(
+                    d,
+                    *body,
+                    bound_plates,
+                    bound_vars,
+                    active_dets,
+                    verified_dets,
+                    &mut inner_seen,
+                );
+                bound_vars.pop();
+                bound_plates.pop();
+                ok
+            }
+            ExprKind::Call { kernel, args } => {
+                if kernel.0.ends_with("_rng") {
+                    return false;
+                }
+                if !args.iter().all(|&a| {
+                    check_expr(
+                        d,
+                        a,
+                        bound_plates,
+                        bound_vars,
+                        active_dets,
+                        verified_dets,
+                        seen_exprs,
+                    )
+                }) {
+                    return false;
+                }
+                if let Some((_, ode_id)) = numenomics_model::parse_user_ode_kernel(&kernel.0) {
+                    let Some(ode) = d.user_ode(ode_id) else {
+                        return false;
+                    };
+                    let mut ode_plates = Vec::new();
+                    let mut ode_vars = vec![ode.time_var, ode.state_var];
+                    let mut ode_seen = BTreeSet::new();
+                    if !check_expr(
+                        d,
+                        ode.rhs,
+                        &mut ode_plates,
+                        &mut ode_vars,
+                        active_dets,
+                        verified_dets,
+                        &mut ode_seen,
+                    ) {
+                        return false;
+                    }
+                }
+                if let Some(alg_id) = numenomics_model::parse_user_algebra_kernel(&kernel.0) {
+                    let Some(alg) = d.user_algebra(alg_id) else {
+                        return false;
+                    };
+                    let mut alg_plates = Vec::new();
+                    let mut alg_vars = vec![alg.state_var];
+                    let mut alg_seen = BTreeSet::new();
+                    if !check_expr(
+                        d,
+                        alg.residual,
+                        &mut alg_plates,
+                        &mut alg_vars,
+                        active_dets,
+                        verified_dets,
+                        &mut alg_seen,
+                    ) {
+                        return false;
+                    }
+                }
+                true
+            }
+            ExprKind::LinOp(lo) => {
+                let mut exprs = Vec::new();
+                lo.collect_exprs(&mut exprs);
+                exprs.into_iter().all(|e| {
+                    check_expr(
+                        d,
+                        e,
+                        bound_plates,
+                        bound_vars,
+                        active_dets,
+                        verified_dets,
+                        seen_exprs,
+                    )
+                })
+            }
+        }
+    }
+
+    let mut active_dets = Vec::new();
+    let mut verified_dets = BTreeSet::new();
+    check_det_var(d, root_var, &mut active_dets, &mut verified_dets)
+}
+
+/// Evaluates the effective `N x P` row-major `f64` design matrix for `(design_var, transposed)`
+/// against concrete `data`.
+///
+/// Supports both direct `VarKind::Data` matrices and parameter-free `Stage::Data` deterministic
+/// bindings (such as centered `brms` `Xc = scan_all ...`), transposing `[P, N]` matrices into
+/// row-major `[N, P]` when `transposed == true`.
+///
+/// # Errors
+/// Returns an error string if dimensions or data bindings are missing, shapes do not match
+/// `(obs_dim, pred_dim)`, or concrete evaluation of a deterministic design matrix fails.
+pub fn eval_thin_qr_design_matrix(
+    pre: &Density<Constrained>,
+    design_var: VarId,
+    obs_dim: DimId,
+    pred_dim: DimId,
+    transposed: bool,
+    data: &BoundData,
+) -> Result<Vec<f64>, String> {
+    let n = resolve_dim_for_qr(pre, obs_dim, data)?;
+    let p = resolve_dim_for_qr(pre, pred_dim, data)?;
+    let expected_dims = if transposed {
+        [pred_dim, obs_dim]
+    } else {
+        [obs_dim, pred_dim]
+    };
+    let expected_shape = if transposed { [p, n] } else { [n, p] };
+
+    let raw = if let Some(dv) = pre.data_vars.iter().find(|v| v.id == design_var) {
+        if dv.ty.dims.as_slice() != expected_dims {
+            return Err(format!(
+                "data design `{}` dims {:?} do not match expected {:?}",
+                dv.name, dv.ty.dims, expected_dims
+            ));
+        }
+        let vals = if let Some(rv) = data.reals.get(&dv.name) {
+            rv.clone()
+        } else if let Some(iv) = data.ints.get(&dv.name) {
+            #[allow(clippy::cast_precision_loss)]
+            {
+                iv.iter().map(|&v| v as f64).collect()
+            }
+        } else {
+            return Err(format!("data `{}` not bound", dv.name));
+        };
+        if vals.len() != n.saturating_mul(p) {
+            return Err(format!(
+                "data `{}` len {} != expected {}",
+                dv.name,
+                vals.len(),
+                n.saturating_mul(p)
+            ));
+        }
+        vals
+    } else if pre.deterministic_vars.iter().any(|v| v.id == design_var) {
+        let mat = crate::lower_density::eval_data_stage_var_matrix(pre, design_var, data)?;
+        if mat.dims.as_slice() != expected_dims || mat.shape.as_slice() != expected_shape {
+            return Err(format!(
+                "deterministic design {design_var:?} has dims {:?} / shape {:?}, expected {expected_dims:?} / {expected_shape:?}",
+                mat.dims, mat.shape
+            ));
+        }
+        mat.values
+    } else {
+        return Err(format!("design variable {design_var:?} not found"));
+    };
+
+    if !transposed {
+        return Ok(raw);
+    }
+    let mut out = vec![0.0_f64; n * p];
+    for j in 0..p {
+        for i in 0..n {
+            out[i * p + j] = raw[j * n + i];
+        }
+    }
+    Ok(out)
+}
+
+/// Discovers structural Thin-QR candidates `(beta, X)` in `pre` (supporting both direct
+/// `VarKind::Data` inputs and parameter-free `Stage::Data` deterministic bindings, in either
+/// standard `[N, P]` or transposed `[P, N]` orientation).
 #[must_use]
 pub fn analyze_thin_qr(pre: &Density<Constrained>) -> Vec<ThinQrCandidate> {
     let mut out = Vec::new();
+    let reachable = collect_reachable_exprs(pre);
     for beta in &pre.state_vars {
         if beta.kind != VarKind::Param
             || beta.ty.dtype != Dtype::Real
@@ -499,16 +894,16 @@ pub fn analyze_thin_qr(pre: &Density<Constrained>) -> Vec<ThinQrCandidate> {
         }
         let pred_dim = beta.ty.dims[0];
 
-        // Collect all `X @ beta` or `dot(X[i], beta)` sites grouped by `design_var`.
-        let mut by_design: BTreeMap<VarId, (DimId, Vec<ExprId>)> = BTreeMap::new();
+        // Collect all `X_eff @ beta` or `dot(X_eff[i], beta)` sites grouped by `(design_var, transposed)`.
+        let mut by_design: BTreeMap<(VarId, bool), (DimId, Vec<ExprId>)> = BTreeMap::new();
         for (idx, node) in pre.exprs.nodes().iter().enumerate() {
             #[allow(clippy::cast_possible_truncation)]
             let eid = ExprId(idx as u32);
-            if let Some((design_var, obs_dim)) =
+            if let Some((design_var, obs_dim, transposed)) =
                 match_design_beta_site(pre, &node.kind, beta.id, pred_dim)
             {
                 let entry = by_design
-                    .entry(design_var)
+                    .entry((design_var, transposed))
                     .or_insert_with(|| (obs_dim, Vec::new()));
                 if !entry.1.contains(&eid) {
                     entry.1.push(eid);
@@ -517,13 +912,17 @@ pub fn analyze_thin_qr(pre: &Density<Constrained>) -> Vec<ThinQrCandidate> {
         }
 
         // Keep only sites reachable from active factors or deterministic vars.
-        let reachable = collect_reachable_exprs(pre);
-        for (design_var, (obs_dim, mut sites)) in by_design {
+        for ((design_var, transposed), (obs_dim, mut sites)) in by_design {
             sites.retain(|e| reachable.contains(e));
             if sites.is_empty() {
                 continue;
             }
-            let Some(design_decl) = pre.data_vars.iter().find(|v| v.id == design_var) else {
+            let Some(design_decl) = pre
+                .data_vars
+                .iter()
+                .chain(&pre.deterministic_vars)
+                .find(|v| v.id == design_var)
+            else {
                 continue;
             };
             out.push(ThinQrCandidate {
@@ -533,6 +932,7 @@ pub fn analyze_thin_qr(pre: &Density<Constrained>) -> Vec<ThinQrCandidate> {
                 design_name: design_decl.name.clone(),
                 obs_dim,
                 pred_dim,
+                transposed,
                 sites,
                 span: beta.span,
             });
@@ -591,23 +991,28 @@ pub fn thin_qr_one_with_data(
                 continue;
             }
         };
-        let Some(x_vals) = data.reals.get(&cand.design_name) else {
-            decisions_out.push(decline_decision(
-                &cand,
-                DecisionStatus::Skipped,
-                &ThinQrDeclineReason::MissingData {
-                    detail: format!("data `{}` not bound", cand.design_name),
-                },
-            ));
-            continue;
+        let x_vals = match eval_thin_qr_design_matrix(
+            pre,
+            cand.design_var,
+            cand.obs_dim,
+            cand.pred_dim,
+            cand.transposed,
+            data,
+        ) {
+            Ok(vals) => vals,
+            Err(detail) => {
+                decisions_out.push(decline_decision(
+                    &cand,
+                    DecisionStatus::Skipped,
+                    &ThinQrDeclineReason::MissingData { detail },
+                ));
+                continue;
+            }
         };
-        let data_only_design = pre
-            .data_vars
-            .iter()
-            .any(|v| v.id == cand.design_var && matches!(v.ty.stage, Stage::Data | Stage::Static));
+        let data_only_design = is_strictly_data_design_var(pre, cand.design_var);
         let linear_predictor_only =
             !cand.sites.is_empty() && !support_bounds_use_var(pre, cand.beta_var);
-        let report_res = stan_scaled_thin_qr(x_vals, n, p, cfg);
+        let report_res = stan_scaled_thin_qr(&x_vals, n, p, cfg);
         let r_nonsingular = report_res.is_ok();
         if !check_thin_qr_production_gate(&numenomics_cert::ThinQrInput {
             n_obs: n,
@@ -907,24 +1312,35 @@ fn build_certified_thin_qr(
         },
         span,
     );
+    let design_mat_expr = if cand.transposed {
+        post.exprs.push(
+            ExprKind::Contract {
+                inputs: vec![(design_ref, vec![0, 1])],
+                output: vec![1, 0],
+            },
+            span,
+        )
+    } else {
+        design_ref
+    };
     let q_ast_expr = post.exprs.push(
         ExprKind::Call {
             kernel: KernelId::new(THIN_QR_Q_AST_KERNEL),
-            args: vec![design_ref],
+            args: vec![design_mat_expr],
         },
         span,
     );
     let r_ast_inv_expr = post.exprs.push(
         ExprKind::Call {
             kernel: KernelId::new(THIN_QR_R_AST_INV_KERNEL),
-            args: vec![design_ref],
+            args: vec![design_mat_expr],
         },
         span,
     );
     let log_jac_expr = post.exprs.push(
         ExprKind::Call {
             kernel: KernelId::new(THIN_QR_LOG_ABS_DET_INV_KERNEL),
-            args: vec![design_ref],
+            args: vec![design_mat_expr],
         },
         span,
     );
@@ -993,6 +1409,7 @@ fn build_certified_thin_qr(
         design_var: cand.design_var,
         obs_dim: cand.obs_dim,
         pred_dim: cand.pred_dim,
+        transposed: cand.transposed,
         q_ast_expr,
         r_ast_inv_expr,
         jacobian_factor_id: next_factor_id,
@@ -1049,6 +1466,7 @@ fn build_certified_thin_qr(
         design_var: cand.design_var,
         obs_dim: cand.obs_dim,
         pred_dim: cand.pred_dim,
+        transposed: cand.transposed,
         q_ast_expr,
         r_ast_inv_expr,
         jacobian_factor_id: next_factor_id,
@@ -1064,7 +1482,7 @@ fn match_design_beta_site(
     kind: &ExprKind,
     beta_var: VarId,
     pred_dim: DimId,
-) -> Option<(VarId, DimId)> {
+) -> Option<(VarId, DimId, bool)> {
     let is_beta = |e: ExprId| {
         matches!(
             d.exprs.get(e).map(|n| &n.kind),
@@ -1074,40 +1492,97 @@ fn match_design_beta_site(
             }) if *v == beta_var && dims.is_empty()
         )
     };
-    let check_design_var = |vid: VarId| -> Option<(VarId, DimId)> {
-        let dv = d.data_vars.iter().find(|v| v.id == vid)?;
-        if dv.ty.dtype == Dtype::Real
-            && matches!(dv.ty.stage, Stage::Static | Stage::Data)
-            && dv.ty.dims.len() == 2
-            && dv.ty.dims[1] == pred_dim
-        {
-            Some((vid, dv.ty.dims[0]))
+    let lookup_design_dims = |vid: VarId| -> Option<[DimId; 2]> {
+        if !is_strictly_data_design_var(d, vid) {
+            return None;
+        }
+        let dv = d
+            .data_vars
+            .iter()
+            .chain(&d.deterministic_vars)
+            .find(|v| v.id == vid)?;
+        if dv.ty.dtype == Dtype::Real && dv.ty.dims.len() == 2 {
+            Some([dv.ty.dims[0], dv.ty.dims[1]])
         } else {
             None
         }
     };
-    let match_design_ref = |e: ExprId| -> Option<(VarId, DimId)> {
-        match d.exprs.get(e).map(|n| &n.kind) {
-            Some(ExprKind::Atom {
-                atom: Atom::Ref(vid),
-                dims,
-            }) if dims.is_empty() => check_design_var(*vid),
-            _ => None,
+    let match_standard_ref = |e: ExprId| -> Option<(VarId, DimId, bool)> {
+        let Some(ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            dims,
+        }) = d.exprs.get(e).map(|n| &n.kind)
+        else {
+            return None;
+        };
+        if !dims.is_empty() {
+            return None;
+        }
+        let [d0, d1] = lookup_design_dims(*vid)?;
+        (d1 == pred_dim).then_some((*vid, d0, false))
+    };
+    let match_transposed_ref = |e: ExprId| -> Option<(VarId, DimId, bool)> {
+        let Some(ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            dims,
+        }) = d.exprs.get(e).map(|n| &n.kind)
+        else {
+            return None;
+        };
+        if !dims.is_empty() {
+            return None;
+        }
+        let [d0, d1] = lookup_design_dims(*vid)?;
+        (d0 == pred_dim).then_some((*vid, d1, true))
+    };
+    let match_transpose_of_transposed = |e: ExprId| -> Option<(VarId, DimId, bool)> {
+        let Some(ExprKind::Contract { inputs, output }) = d.exprs.get(e).map(|n| &n.kind) else {
+            return None;
+        };
+        if inputs.len() == 1
+            && inputs[0].1.len() == 2
+            && output.len() == 2
+            && inputs[0].1[0] != inputs[0].1[1]
+            && output[0] == inputs[0].1[1]
+            && output[1] == inputs[0].1[0]
+        {
+            match_transposed_ref(inputs[0].0)
+        } else {
+            None
         }
     };
-    let match_design_row = |e: ExprId| -> Option<(VarId, DimId)> {
-        match d.exprs.get(e).map(|n| &n.kind) {
-            Some(ExprKind::Gather {
-                source,
-                dim,
-                axis: 0,
-                index,
-            }) => {
-                let (dv, obs_dim) = match_design_ref(*source)?;
-                (*dim == obs_dim && is_scalar_gather_index(d, *index, 0)).then_some((dv, obs_dim))
-            }
-            _ => None,
+    let match_design_row = |e: ExprId| -> Option<(VarId, DimId, bool)> {
+        let Some(ExprKind::Gather {
+            source,
+            dim,
+            axis,
+            index,
+        }) = d.exprs.get(e).map(|n| &n.kind)
+        else {
+            return None;
+        };
+        if !is_scalar_gather_index(d, *index, 0) {
+            return None;
         }
+        if *axis == 0
+            && let Some((dv, obs_dim, false)) = match_standard_ref(*source)
+            && *dim == obs_dim
+        {
+            return Some((dv, obs_dim, false));
+        }
+        if let Some((dv, obs_dim, true)) = match_transposed_ref(*source)
+            && *dim == obs_dim
+            && *axis == usize::from(pred_dim == obs_dim)
+        {
+            return Some((dv, obs_dim, true));
+        }
+        if *axis == 0
+            && let Some((dv, obs_dim, true)) = match_transpose_of_transposed(*source)
+            && *dim == obs_dim
+        {
+            return Some((dv, obs_dim, true));
+        }
+        None
     };
 
     match kind {
@@ -1119,13 +1594,18 @@ fn match_design_beta_site(
                     if !is_beta(*v_e)
                         || m_lbls.len() != 2
                         || v_lbls.len() != 1
-                        || m_lbls[0] != out_lbl
-                        || m_lbls[1] != v_lbls[0]
                         || m_lbls[0] == m_lbls[1]
                     {
                         return None;
                     }
-                    match_design_ref(*m_e)
+                    if m_lbls[0] == out_lbl && m_lbls[1] == v_lbls[0] {
+                        return match_standard_ref(*m_e)
+                            .or_else(|| match_transpose_of_transposed(*m_e));
+                    }
+                    if m_lbls[0] == v_lbls[0] && m_lbls[1] == out_lbl {
+                        return match_transposed_ref(*m_e);
+                    }
+                    None
                 };
                 return check(&inputs[0], &inputs[1]).or_else(|| check(&inputs[1], &inputs[0]));
             }
@@ -1147,8 +1627,8 @@ fn match_design_beta_site(
             None
         }
         // Elementwise sum-product forms:
-        // - `sum(X * beta, P)` / `sum(beta * X, P)` -> `Q_ast @ theta`
-        // - `sum(X[i] * beta)` / `sum(beta * X[i])` -> `dot(Q_ast[i], theta)`
+        // - `sum(X_eff * beta, P)` / `sum(beta * X_eff, P)` -> `Q_ast @ theta`
+        // - `sum(X_eff[i] * beta)` / `sum(beta * X_eff[i])` -> `dot(Q_ast[i], theta)`
         ExprKind::Reduce {
             op: ReduceOp::Sum,
             dims,
@@ -1164,11 +1644,19 @@ fn match_design_beta_site(
             if args.len() != 2 {
                 return None;
             }
-            let check = |x_e: ExprId, v_e: ExprId| -> Option<(VarId, DimId)> {
+            let check = |x_e: ExprId, v_e: ExprId| -> Option<(VarId, DimId, bool)> {
                 if !is_beta(v_e) {
                     return None;
                 }
-                match_design_ref(x_e).or_else(|| match_design_row(x_e))
+                match_standard_ref(x_e)
+                    .or_else(|| {
+                        match_transposed_ref(x_e).filter(|&(_, obs_dim, _)| obs_dim != pred_dim)
+                    })
+                    .or_else(|| {
+                        match_transpose_of_transposed(x_e)
+                            .filter(|&(_, obs_dim, _)| obs_dim != pred_dim)
+                    })
+                    .or_else(|| match_design_row(x_e))
             };
             check(args[0], args[1]).or_else(|| check(args[1], args[0]))
         }

@@ -895,7 +895,6 @@ impl<'a> LowerCtx<'a> {
 
         Ok(Self {
             density,
-            model,
             dim_sizes,
             builder: NativeDensityBuilder::over_reals(total_u_dim),
             vars,
@@ -911,6 +910,126 @@ impl<'a> LowerCtx<'a> {
             asserted_pos_finite: BTreeSet::new(),
             enable_batched_mv_normal: true,
             enable_check_elision: true,
+            row_products: BTreeMap::new(),
+            thin_qr_cache: BTreeMap::new(),
+            always_outside_support: false,
+        })
+    }
+
+    /// Lightweight `Stage::Data`-only context that binds only the requested subset of
+    /// `density.data_vars` (used for compile-time evaluation of parameter-free deterministic
+    /// design matrices without touching unrelated/masked observed response arrays).
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn new_data_only(
+        density: &'a Density<numenomics_model::Constrained>,
+        dim_sizes: &'a BTreeMap<DimId, usize>,
+        data: &BoundData,
+        needed_data_vars: &BTreeSet<VarId>,
+    ) -> Result<Self, String> {
+        let mut vars = BTreeMap::new();
+        let mut positive_data_vars = BTreeSet::new();
+
+        for dv in &density.data_vars {
+            if !needed_data_vars.contains(&dv.id) {
+                continue;
+            }
+            let shape: Vec<usize> = dv.ty.dims.iter().map(|d| dim_sizes[d]).collect();
+            let expected_len: usize = shape
+                .iter()
+                .product::<usize>()
+                .max(usize::from(shape.is_empty()));
+            match dv.ty.dtype {
+                Dtype::Index(target_dim) => {
+                    let raw = data
+                        .ints
+                        .get(&dv.name)
+                        .ok_or_else(|| format!("missing index data `{}`", dv.name))?;
+                    if raw.len() != expected_len {
+                        return Err(format!(
+                            "index data `{}` len {} != expected {expected_len}",
+                            dv.name,
+                            raw.len()
+                        ));
+                    }
+                    let limit = dim_sizes[&target_dim];
+                    for &idx in raw {
+                        #[allow(clippy::cast_possible_wrap)]
+                        if idx < 0 || idx >= limit as i64 {
+                            return Err(format!(
+                                "IndexMap `{}` entry {idx} out of bounds for dim size {limit}",
+                                dv.name
+                            ));
+                        }
+                    }
+                    #[allow(clippy::cast_precision_loss)]
+                    let exprs: Vec<Expr> = raw.iter().map(|&v| Expr::c(v as f64)).collect();
+                    vars.insert(dv.id, SymTensor::from_vec(dv.ty.dims.clone(), shape, exprs));
+                }
+                Dtype::Int | Dtype::Bool => {
+                    let raw = data
+                        .ints
+                        .get(&dv.name)
+                        .ok_or_else(|| format!("missing int data `{}`", dv.name))?;
+                    if raw.len() != expected_len {
+                        return Err(format!(
+                            "int data `{}` len {} != expected {expected_len}",
+                            dv.name,
+                            raw.len()
+                        ));
+                    }
+                    if dv.ty.dtype == Dtype::Int && !raw.is_empty() && raw.iter().all(|&v| v > 0) {
+                        positive_data_vars.insert(dv.id);
+                    }
+                    #[allow(clippy::cast_precision_loss)]
+                    let exprs: Vec<Expr> = raw.iter().map(|&v| Expr::c(v as f64)).collect();
+                    vars.insert(dv.id, SymTensor::from_vec(dv.ty.dims.clone(), shape, exprs));
+                }
+                Dtype::Real => {
+                    let converted;
+                    let raw = if let Some(rv) = data.reals.get(&dv.name) {
+                        rv
+                    } else if let Some(iv) = data.ints.get(&dv.name) {
+                        #[allow(clippy::cast_precision_loss)]
+                        {
+                            converted = iv.iter().map(|&v| v as f64).collect::<Vec<_>>();
+                            &converted
+                        }
+                    } else {
+                        return Err(format!("missing real data `{}`", dv.name));
+                    };
+                    if raw.len() != expected_len {
+                        return Err(format!(
+                            "real data `{}` len {} != expected {expected_len}",
+                            dv.name,
+                            raw.len()
+                        ));
+                    }
+                    if !raw.is_empty() && raw.iter().all(|v| v.is_finite() && *v > 0.0) {
+                        positive_data_vars.insert(dv.id);
+                    }
+                    let exprs: Vec<Expr> = raw.iter().copied().map(Expr::c).collect();
+                    vars.insert(dv.id, SymTensor::from_vec(dv.ty.dims.clone(), shape, exprs));
+                }
+            }
+        }
+
+        Ok(Self {
+            density,
+            dim_sizes,
+            builder: NativeDensityBuilder::over_reals(0),
+            vars,
+            expr_overrides: BTreeMap::new(),
+            plate_indices: BTreeMap::new(),
+            slice_dims: BTreeMap::new(),
+            presliced_dims: BTreeMap::new(),
+            unit_u_tensors: BTreeMap::new(),
+            positive_data_vars,
+            has_mi_nonfinite_data: false,
+            unconstrained: false,
+            unconditional_factor: false,
+            asserted_pos_finite: BTreeSet::new(),
+            enable_batched_mv_normal: false,
+            enable_check_elision: false,
             row_products: BTreeMap::new(),
             thin_qr_cache: BTreeMap::new(),
             always_outside_support: false,
@@ -1091,7 +1210,12 @@ impl<'a> LowerCtx<'a> {
             };
             if kernel.0 != THIN_QR_R_AST_INV_KERNEL
                 || args.len() != 1
-                || !matches!(self.density.exprs.get(args[0]).map(|e| &e.kind), Some(ExprKind::Atom { atom: Atom::Ref(id), .. }) if *id == qr.design_var)
+                || !crate::thin_qr::is_thin_qr_design_mat_expr(
+                    self.density,
+                    args[0],
+                    qr.design_var,
+                    qr.transposed,
+                )
             {
                 return Err("inconsistent thin-QR inverse design".into());
             }

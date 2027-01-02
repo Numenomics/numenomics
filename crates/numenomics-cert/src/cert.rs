@@ -1154,19 +1154,25 @@ pub struct ThinQrWitness {
     pub beta_var: VarId,
     /// Fresh orthogonalized parameter vector `theta: real[pred_dim]` (`theta = R_ast beta`).
     pub theta_var: VarId,
-    /// `Stage::Data` design matrix `X: real[obs_dim, pred_dim]`.
+    /// `Stage::Data` design matrix variable (`data_vars` or parameter-free `deterministic_vars`),
+    /// shaped `[obs_dim, pred_dim]` when `!transposed` or `[pred_dim, obs_dim]` when `transposed`.
     pub design_var: VarId,
     /// Observation row dimension `N` (`N >= 2`).
     pub obs_dim: DimId,
     /// Predictor column dimension `P` (`P >= 2`, `N >= P`).
     pub pred_dim: DimId,
-    /// Certified expression `thin_qr.q_ast(X)` in `post.exprs`.
+    /// `true` iff `design_var` is stored transposed as `[pred_dim, obs_dim]` (e.g. centered
+    /// `brms` `Xc` matrices built column-by-column via `scan_all`), so the effective `N x P`
+    /// design matrix is `transpose(design_var)`.
+    #[serde(default)]
+    pub transposed: bool,
+    /// Certified expression `thin_qr.q_ast(X_eff)` in `post.exprs`.
     pub q_ast_expr: ExprId,
-    /// Certified expression `thin_qr.r_ast_inv(X)` in `post.exprs`.
+    /// Certified expression `thin_qr.r_ast_inv(X_eff)` in `post.exprs`.
     pub r_ast_inv_expr: ExprId,
-    /// Fresh Jacobian potential factor ID `Potential(thin_qr.log_abs_det_inv(X))` in `post.factors`.
+    /// Fresh Jacobian potential factor ID `Potential(thin_qr.log_abs_det_inv(X_eff))` in `post.factors`.
     pub jacobian_factor_id: FactorId,
-    /// Rewritten linear-predictor `(pre_expr, post_expr)` pairs (`X @ beta -> Q_ast @ theta`).
+    /// Rewritten linear-predictor `(pre_expr, post_expr)` pairs (`X_eff @ beta -> Q_ast @ theta`).
     pub rewritten_sites: Vec<(ExprId, ExprId)>,
 }
 
@@ -1177,6 +1183,7 @@ impl ThinQrWitness {
         enc.write_u32(self.design_var.0);
         enc.write_u32(self.obs_dim.0);
         enc.write_u32(self.pred_dim.0);
+        enc.write_tag(u8::from(self.transposed));
         enc.write_u32(self.q_ast_expr.0);
         enc.write_u32(self.r_ast_inv_expr.0);
         enc.write_u32(self.jacobian_factor_id.0);

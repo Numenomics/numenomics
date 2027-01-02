@@ -895,6 +895,289 @@ pub(crate) fn eval_static_data_mask_over_plate(
     Ok(out)
 }
 
+/// Concrete evaluated `Stage::Data` 2D matrix tensor.
+pub(crate) struct EvaluatedDataMatrix {
+    pub(crate) dims: Vec<DimId>,
+    pub(crate) shape: Vec<usize>,
+    pub(crate) values: Vec<f64>,
+}
+
+/// Evaluates a strictly `Stage::Data` deterministic 2D variable `target_var` in `density`
+/// concretely against `data`, binding only the transitive `data_vars` and dimensions it
+/// depends on.
+///
+/// # Errors
+/// Returns an error if any required dimension or data variable is missing, if a cycle or
+/// parameter dependency is encountered, or if any resulting entry is non-constant.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn eval_data_stage_var_matrix(
+    density: &Density<numenomics_model::Constrained>,
+    target_var: VarId,
+    data: &BoundData,
+) -> Result<EvaluatedDataMatrix, String> {
+    fn collect_expr_refs_and_dims(
+        density: &Density<numenomics_model::Constrained>,
+        expr: ExprId,
+        bound_vars: &mut Vec<VarId>,
+        refs: &mut Vec<VarId>,
+        needed_dims: &mut BTreeSet<DimId>,
+    ) {
+        let Some(node) = density.exprs.get(expr) else {
+            return;
+        };
+        match &node.kind {
+            ExprKind::Atom { atom, dims } => {
+                needed_dims.extend(dims.iter().copied());
+                match atom {
+                    Atom::Ref(vid) => {
+                        if !bound_vars.contains(vid) {
+                            refs.push(*vid);
+                        }
+                    }
+                    Atom::PlateIndex(d) => {
+                        needed_dims.insert(*d);
+                    }
+                    Atom::Const(_) | Atom::Fill { .. } => {}
+                }
+            }
+            ExprKind::Map { op, args } => {
+                if let numenomics_model::MapOp::Expand(d) = op {
+                    needed_dims.insert(*d);
+                }
+                for &a in args {
+                    collect_expr_refs_and_dims(density, a, bound_vars, refs, needed_dims);
+                }
+            }
+            ExprKind::Call { kernel, args } => {
+                for &a in args {
+                    collect_expr_refs_and_dims(density, a, bound_vars, refs, needed_dims);
+                }
+                if let Some((_, ode_id)) = numenomics_model::parse_user_ode_kernel(&kernel.0)
+                    && let Some(ode) = density.user_ode(ode_id)
+                {
+                    needed_dims.insert(ode.state_dim);
+                    let prev = bound_vars.len();
+                    bound_vars.push(ode.time_var);
+                    bound_vars.push(ode.state_var);
+                    collect_expr_refs_and_dims(density, ode.rhs, bound_vars, refs, needed_dims);
+                    bound_vars.truncate(prev);
+                }
+                if let Some(alg_id) = numenomics_model::parse_user_algebra_kernel(&kernel.0)
+                    && let Some(alg) = density.user_algebra(alg_id)
+                {
+                    needed_dims.insert(alg.state_dim);
+                    bound_vars.push(alg.state_var);
+                    collect_expr_refs_and_dims(
+                        density,
+                        alg.residual,
+                        bound_vars,
+                        refs,
+                        needed_dims,
+                    );
+                    bound_vars.pop();
+                }
+            }
+            ExprKind::Reduce { dims, arg, .. } => {
+                needed_dims.extend(dims.iter().copied());
+                collect_expr_refs_and_dims(density, *arg, bound_vars, refs, needed_dims);
+            }
+            ExprKind::Gather {
+                source, dim, index, ..
+            } => {
+                needed_dims.insert(*dim);
+                collect_expr_refs_and_dims(density, *source, bound_vars, refs, needed_dims);
+                collect_expr_refs_and_dims(density, *index, bound_vars, refs, needed_dims);
+            }
+            ExprKind::Contract { inputs, .. } => {
+                for &(e, _) in inputs {
+                    collect_expr_refs_and_dims(density, e, bound_vars, refs, needed_dims);
+                }
+            }
+            ExprKind::Scan {
+                seq_dim,
+                init,
+                carry_var,
+                body,
+                ..
+            } => {
+                needed_dims.insert(*seq_dim);
+                collect_expr_refs_and_dims(density, *init, bound_vars, refs, needed_dims);
+                bound_vars.push(*carry_var);
+                collect_expr_refs_and_dims(density, *body, bound_vars, refs, needed_dims);
+                bound_vars.pop();
+            }
+            ExprKind::LinOp(lo) => {
+                let mut child = Vec::new();
+                lo.collect_exprs(&mut child);
+                for c in child {
+                    collect_expr_refs_and_dims(density, c, bound_vars, refs, needed_dims);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dfs_det(
+        density: &Density<numenomics_model::Constrained>,
+        vid: VarId,
+        det_by_id: &BTreeMap<VarId, usize>,
+        data_ids: &BTreeSet<VarId>,
+        state_ids: &BTreeSet<VarId>,
+        active: &mut BTreeSet<VarId>,
+        done: &mut BTreeSet<VarId>,
+        det_order: &mut Vec<usize>,
+        needed_data: &mut BTreeSet<VarId>,
+        needed_dims: &mut BTreeSet<DimId>,
+    ) -> Result<(), String> {
+        if done.contains(&vid) {
+            return Ok(());
+        }
+        if !active.insert(vid) {
+            return Err("cyclic deterministic variable dependency".into());
+        }
+        let Some(&idx) = det_by_id.get(&vid) else {
+            return Err(format!("unknown deterministic var {vid:?}"));
+        };
+        let dv = &density.deterministic_vars[idx];
+        needed_dims.extend(dv.ty.dims.iter().copied());
+        let Some(init) = dv.init else {
+            return Err(format!("deterministic var `{}` missing init", dv.name));
+        };
+        let mut bound_vars = Vec::new();
+        let mut refs = Vec::new();
+        collect_expr_refs_and_dims(density, init, &mut bound_vars, &mut refs, needed_dims);
+        for r in refs {
+            if state_ids.contains(&r) {
+                return Err(format!(
+                    "deterministic var `{}` depends on state variable {r:?}",
+                    dv.name
+                ));
+            }
+            if data_ids.contains(&r) {
+                needed_data.insert(r);
+            } else if det_by_id.contains_key(&r) {
+                dfs_det(
+                    density,
+                    r,
+                    det_by_id,
+                    data_ids,
+                    state_ids,
+                    active,
+                    done,
+                    det_order,
+                    needed_data,
+                    needed_dims,
+                )?;
+            } else {
+                return Err(format!(
+                    "deterministic var `{}` references unresolved var {r:?}",
+                    dv.name
+                ));
+            }
+        }
+        active.remove(&vid);
+        done.insert(vid);
+        det_order.push(idx);
+        Ok(())
+    }
+
+    let det_by_id: BTreeMap<VarId, usize> = density
+        .deterministic_vars
+        .iter()
+        .enumerate()
+        .map(|(idx, dv)| (dv.id, idx))
+        .collect();
+    let data_ids: BTreeSet<VarId> = density.data_vars.iter().map(|v| v.id).collect();
+    let state_ids: BTreeSet<VarId> = density.state_vars.iter().map(|v| v.id).collect();
+
+    let mut active = BTreeSet::new();
+    let mut done = BTreeSet::new();
+    let mut det_order = Vec::new();
+    let mut needed_data = BTreeSet::new();
+    let mut needed_dims = BTreeSet::new();
+    dfs_det(
+        density,
+        target_var,
+        &det_by_id,
+        &data_ids,
+        &state_ids,
+        &mut active,
+        &mut done,
+        &mut det_order,
+        &mut needed_data,
+        &mut needed_dims,
+    )?;
+
+    for dv in &density.data_vars {
+        if needed_data.contains(&dv.id) {
+            needed_dims.extend(dv.ty.dims.iter().copied());
+            if let numenomics_model::Dtype::Index(target_dim) = dv.ty.dtype {
+                needed_dims.insert(target_dim);
+            }
+        }
+    }
+
+    let mut dim_sizes = BTreeMap::new();
+    for d in &density.dims {
+        match &d.size {
+            numenomics_model::Size::Static(n) => {
+                dim_sizes.insert(d.id, *n);
+            }
+            numenomics_model::Size::Dynamic(name) => {
+                if let Some(&n) = data
+                    .dim_sizes
+                    .get(name)
+                    .or_else(|| data.dim_sizes.get(&d.name))
+                {
+                    dim_sizes.insert(d.id, n);
+                } else if needed_dims.contains(&d.id) {
+                    return Err(format!("dynamic dim `{}` not bound", d.name));
+                }
+            }
+        }
+    }
+    for d in &needed_dims {
+        if !dim_sizes.contains_key(d) {
+            return Err(format!("unknown dim {d:?}"));
+        }
+    }
+
+    let mut ctx = LowerCtx::new_data_only(density, &dim_sizes, data, &needed_data)?;
+    for idx in det_order {
+        let dv = &density.deterministic_vars[idx];
+        let init = dv
+            .init
+            .ok_or_else(|| format!("deterministic var `{}` missing init", dv.name))?;
+        let tensor = ctx.lower_expr(init)?;
+        ctx.vars.insert(dv.id, tensor);
+    }
+
+    let mat = ctx
+        .vars
+        .get(&target_var)
+        .ok_or_else(|| format!("missing evaluated design matrix {target_var:?}"))?;
+    if mat.dims.len() != 2 {
+        return Err(format!(
+            "design matrix must be 2D, got shape {:?}",
+            mat.shape
+        ));
+    }
+    let vals: Vec<f64> = mat
+        .data
+        .iter()
+        .map(|e| {
+            e.as_const().ok_or_else(|| {
+                "design matrix expression did not fold to constant f64 values".to_owned()
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(EvaluatedDataMatrix {
+        dims: mat.dims.clone(),
+        shape: mat.shape.clone(),
+        values: vals,
+    })
+}
+
 /// Compiles a pure-Rust [`EmitsEvaluator`] for deterministic `model.emits` (and, when
 /// `include_stan_tp` is `true`, scalar/1D non-SPD `deterministic_vars` matching Stan
 /// `transformed parameters`) given full original constrained continuous parameters.
@@ -1057,7 +1340,6 @@ impl WitnessAccum {
 #[allow(clippy::struct_excessive_bools)]
 struct LowerCtx<'a> {
     density: &'a Density<numenomics_model::Constrained>,
-    model: &'a Model,
     dim_sizes: &'a BTreeMap<DimId, usize>,
     builder: NativeDensityBuilder,
     vars: BTreeMap<VarId, SymTensor>,

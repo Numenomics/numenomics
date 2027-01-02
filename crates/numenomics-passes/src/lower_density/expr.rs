@@ -884,25 +884,27 @@ impl LowerCtx<'_> {
         let [feature] = beta.dims.as_slice() else {
             return Ok(());
         };
-        let (n, p) = (self.dim_sizes[dim], self.dim_sizes[feature]);
-        if dim == feature
+        let feature = *feature;
+        let (n, p) = (self.dim_sizes[dim], self.dim_sizes[&feature]);
+        if *dim == feature
             || n.saturating_mul(p) < MIN_MATMUL_WORK
             || !self.density.state_vars.iter().any(|v| v.id == *vid)
             || !beta.data.iter().all(|e| matches!(e, Expr::Slot(_)))
         {
             return Ok(());
         }
-        let Some(cols) = self.design_columns(*source, *dim, *feature) else {
+        let beta_data = beta.data.clone();
+        let Some(cols) = self.design_columns(*source, *dim, feature) else {
             return Ok(());
         };
-        let values = self.builder.const_mat_mul(n, p, cols, 1, &beta.data)?;
+        let values = self.builder.const_mat_mul(n, p, cols, 1, &beta_data)?;
         self.row_products.insert(id, (*dim, values));
         Ok(())
     }
 
     /// Return a finite, column-major design only for static operands.
     pub(super) fn design_columns(
-        &self,
+        &mut self,
         source: ExprId,
         obs: DimId,
         feature: DimId,
@@ -918,11 +920,14 @@ impl LowerCtx<'_> {
             }
             columns
         };
-        match &self.density.exprs.get(source)?.kind {
+        let kind = self.density.exprs.get(source)?.kind.clone();
+        match &kind {
             ExprKind::Call { kernel, args }
                 if kernel.0 == THIN_QR_Q_AST_KERNEL && args.len() == 1 =>
             {
-                let (dims, _, report) = self.thin_qr_cache.get(&args[0])?;
+                let (dims, _, report) = self
+                    .get_or_compute_thin_qr(args[0], THIN_QR_Q_AST_KERNEL)
+                    .ok()?;
                 (dims == &[obs, feature]).then(|| to_columns(&report.q_ast))
             }
             ExprKind::Atom {

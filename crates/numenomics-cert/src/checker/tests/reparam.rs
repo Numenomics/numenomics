@@ -1073,6 +1073,7 @@ fn verify_thin_qr_rejects_tampered_theta_stage_or_init() {
         design_var: x_v,
         obs_dim: n_dim,
         pred_dim: p_dim,
+        transposed: false,
         q_ast_expr: q_ast_e,
         r_ast_inv_expr: r_ast_inv_e,
         jacobian_factor_id: FactorId(2),
@@ -1104,6 +1105,585 @@ fn verify_thin_qr_rejects_tampered_theta_stage_or_init() {
     assert!(
         verify_certificate(&pre, &bad_init, &seal(&bad_init)).is_err(),
         "verify_thin_qr MUST reject theta with non-None init"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines, clippy::similar_names)]
+fn verify_thin_qr_deterministic_stage_data_xc_and_fail_closed_tamper_controls() {
+    use numenomics_model::{KernelId, ScanOutput, Size, Ty, VarDecl};
+
+    let sp = SourceSpan::SYNTHETIC;
+    let mut model = Model::new("thin_qr_det_xc", None, sp);
+    let n_dim = model.add_dim("N", Size::Static(6), DimKind::Set, sp);
+    let k_dim = model.add_dim("K", Size::Static(3), DimKind::Seq, sp);
+    let kc_dim = model.add_dim("Kc", Size::Static(2), DimKind::Seq, sp);
+
+    let x_v = model.add_var(
+        "X",
+        VarKind::Data,
+        Ty {
+            dtype: Dtype::Real,
+            dims: vec![n_dim, k_dim],
+            support: Support::Real,
+            stage: Stage::Data,
+        },
+        None,
+        sp,
+    );
+    let y_v = model.add_var(
+        "Y",
+        VarKind::Data,
+        Ty {
+            dtype: Dtype::Real,
+            dims: vec![n_dim],
+            support: Support::Real,
+            stage: Stage::Data,
+        },
+        None,
+        sp,
+    );
+    let b_v = model.add_var(
+        "b",
+        VarKind::Param,
+        Ty {
+            dtype: Dtype::Real,
+            dims: vec![kc_dim],
+            support: Support::Real,
+            stage: Stage::Param,
+        },
+        None,
+        sp,
+    );
+    let alpha_v = model.add_var(
+        "Intercept",
+        VarKind::Param,
+        Ty {
+            dtype: Dtype::Real,
+            dims: vec![],
+            support: Support::Real,
+            stage: Stage::Param,
+        },
+        None,
+        sp,
+    );
+    let carry_m = VarId(40);
+    let carry_xc = VarId(41);
+
+    let zero_e = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Real(0.0)),
+            dims: vec![],
+        },
+        sp,
+    );
+    let one_e = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Real(1.0)),
+            dims: vec![],
+        },
+        sp,
+    );
+    let one_i = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Int(1)),
+            dims: vec![],
+        },
+        sp,
+    );
+    let zeros_n = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Fill {
+                value: Literal::Real(0.0),
+            },
+            dims: vec![n_dim],
+        },
+        sp,
+    );
+    let x_ref = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(x_v),
+            dims: vec![],
+        },
+        sp,
+    );
+    let x_t = model.exprs.push(
+        ExprKind::Contract {
+            inputs: vec![(x_ref, vec![0, 1])],
+            output: vec![1, 0],
+        },
+        sp,
+    );
+    let kc_idx = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::PlateIndex(kc_dim),
+            dims: vec![],
+        },
+        sp,
+    );
+    let kc_plus_1 = model.exprs.push(
+        ExprKind::Map {
+            op: MapOp::Add,
+            args: vec![kc_idx, one_i],
+        },
+        sp,
+    );
+    let col_k = model.exprs.push(
+        ExprKind::Gather {
+            source: x_t,
+            dim: k_dim,
+            axis: 0,
+            index: kc_plus_1,
+        },
+        sp,
+    );
+    let col_mean = model.exprs.push(
+        ExprKind::Reduce {
+            op: ReduceOp::Mean,
+            dims: vec![n_dim],
+            arg: col_k,
+        },
+        sp,
+    );
+    let means_scan = model.exprs.push(
+        ExprKind::Scan {
+            seq_dim: kc_dim,
+            init: zero_e,
+            carry_var: carry_m,
+            body: col_mean,
+            output: ScanOutput::All,
+        },
+        sp,
+    );
+    let means_v = model.add_var(
+        "means_X",
+        VarKind::Deterministic,
+        Ty {
+            dtype: Dtype::Real,
+            dims: vec![kc_dim],
+            support: Support::Real,
+            stage: Stage::Data,
+        },
+        Some(means_scan),
+        sp,
+    );
+    let means_ref = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(means_v),
+            dims: vec![],
+        },
+        sp,
+    );
+    let means_k = model.exprs.push(
+        ExprKind::Gather {
+            source: means_ref,
+            dim: kc_dim,
+            axis: 0,
+            index: kc_idx,
+        },
+        sp,
+    );
+    let centered_col = model.exprs.push(
+        ExprKind::Map {
+            op: MapOp::Sub,
+            args: vec![col_k, means_k],
+        },
+        sp,
+    );
+    let xc_scan = model.exprs.push(
+        ExprKind::Scan {
+            seq_dim: kc_dim,
+            init: zeros_n,
+            carry_var: carry_xc,
+            body: centered_col,
+            output: ScanOutput::All,
+        },
+        sp,
+    );
+    let xc_v = model.add_var(
+        "Xc",
+        VarKind::Deterministic,
+        Ty {
+            dtype: Dtype::Real,
+            dims: vec![kc_dim, n_dim],
+            support: Support::Real,
+            stage: Stage::Data,
+        },
+        Some(xc_scan),
+        sp,
+    );
+
+    let xc_ref = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(xc_v),
+            dims: vec![],
+        },
+        sp,
+    );
+    let b_ref = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(b_v),
+            dims: vec![],
+        },
+        sp,
+    );
+    let alpha_ref = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(alpha_v),
+            dims: vec![],
+        },
+        sp,
+    );
+    let y_ref = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(y_v),
+            dims: vec![],
+        },
+        sp,
+    );
+    let n_idx = model.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::PlateIndex(n_dim),
+            dims: vec![],
+        },
+        sp,
+    );
+    let y_i = model.exprs.push(
+        ExprKind::Gather {
+            source: y_ref,
+            dim: n_dim,
+            axis: 0,
+            index: n_idx,
+        },
+        sp,
+    );
+    let xc_i = model.exprs.push(
+        ExprKind::Gather {
+            source: xc_ref,
+            dim: n_dim,
+            axis: 0,
+            index: n_idx,
+        },
+        sp,
+    );
+    let b_dot_xc_i = model.exprs.push(
+        ExprKind::Contract {
+            inputs: vec![(b_ref, vec![0]), (xc_i, vec![0])],
+            output: vec![],
+        },
+        sp,
+    );
+    let mu_i = model.exprs.push(
+        ExprKind::Map {
+            op: MapOp::Add,
+            args: vec![alpha_ref, b_dot_xc_i],
+        },
+        sp,
+    );
+    model.factors = vec![
+        Factor {
+            id: FactorId(0),
+            plates: vec![],
+            kind: FactorKind::Dist {
+                value: b_ref,
+                family: DistFamily::Normal,
+                args: vec![zero_e, one_e],
+                role: FactorRole::Latent,
+            },
+            modifier: None,
+            span: sp,
+        },
+        Factor {
+            id: FactorId(1),
+            plates: vec![],
+            kind: FactorKind::Dist {
+                value: alpha_ref,
+                family: DistFamily::Normal,
+                args: vec![zero_e, one_e],
+                role: FactorRole::Latent,
+            },
+            modifier: None,
+            span: sp,
+        },
+        Factor {
+            id: FactorId(2),
+            plates: vec![n_dim],
+            kind: FactorKind::Dist {
+                value: y_i,
+                family: DistFamily::Normal,
+                args: vec![mu_i, one_e],
+                role: FactorRole::Observed,
+            },
+            modifier: None,
+            span: sp,
+        },
+    ];
+
+    let pre = model.to_constrained_density();
+    let theta_v = VarId(99);
+    let build_post_and_witness =
+        |base_pre: &Density<Constrained>, transposed_flag: bool, use_transpose_in_kernels: bool| {
+            let mut post = base_pre.clone();
+            post.state_vars[0] = VarDecl {
+                id: theta_v,
+                name: "b_theta".into(),
+                kind: VarKind::Param,
+                ty: Ty {
+                    dtype: Dtype::Real,
+                    dims: vec![kc_dim],
+                    support: Support::Real,
+                    stage: Stage::Param,
+                },
+                init: None,
+                span: sp,
+            };
+            let xc_mat = if use_transpose_in_kernels {
+                post.exprs.push(
+                    ExprKind::Contract {
+                        inputs: vec![(xc_ref, vec![0, 1])],
+                        output: vec![1, 0],
+                    },
+                    sp,
+                )
+            } else {
+                xc_ref
+            };
+            let q_ast_e = post.exprs.push(
+                ExprKind::Call {
+                    kernel: KernelId::new(THIN_QR_Q_AST_KERNEL),
+                    args: vec![xc_mat],
+                },
+                sp,
+            );
+            let r_ast_inv_e = post.exprs.push(
+                ExprKind::Call {
+                    kernel: KernelId::new(THIN_QR_R_AST_INV_KERNEL),
+                    args: vec![xc_mat],
+                },
+                sp,
+            );
+            let jac_e = post.exprs.push(
+                ExprKind::Call {
+                    kernel: KernelId::new(THIN_QR_LOG_ABS_DET_INV_KERNEL),
+                    args: vec![xc_mat],
+                },
+                sp,
+            );
+            let theta_e = post.exprs.push(
+                ExprKind::Atom {
+                    atom: Atom::Ref(theta_v),
+                    dims: vec![],
+                },
+                sp,
+            );
+            let q_row = post.exprs.push(
+                ExprKind::Gather {
+                    source: q_ast_e,
+                    dim: n_dim,
+                    axis: 0,
+                    index: n_idx,
+                },
+                sp,
+            );
+            let q_dot_theta = post.exprs.push(
+                ExprKind::Contract {
+                    inputs: vec![(q_row, vec![0]), (theta_e, vec![0])],
+                    output: vec![],
+                },
+                sp,
+            );
+            let new_mu_i = post.exprs.push(
+                ExprKind::Map {
+                    op: MapOp::Add,
+                    args: vec![alpha_ref, q_dot_theta],
+                },
+                sp,
+            );
+            let b_init = post.exprs.push(
+                ExprKind::Contract {
+                    inputs: vec![(r_ast_inv_e, vec![0, 1]), (theta_e, vec![1])],
+                    output: vec![0],
+                },
+                sp,
+            );
+            post.deterministic_vars.push(VarDecl {
+                id: b_v,
+                name: "b".into(),
+                kind: VarKind::Deterministic,
+                ty: Ty {
+                    dtype: Dtype::Real,
+                    dims: vec![kc_dim],
+                    support: Support::Real,
+                    stage: Stage::Param,
+                },
+                init: Some(b_init),
+                span: sp,
+            });
+            post.factors[2].kind = FactorKind::Dist {
+                value: y_i,
+                family: DistFamily::Normal,
+                args: vec![new_mu_i, one_e],
+                role: FactorRole::Observed,
+            };
+            post.factors.push(Factor {
+                id: FactorId(3),
+                plates: vec![],
+                kind: FactorKind::Potential {
+                    expr: jac_e,
+                    scope: vec![xc_v],
+                    role: PotentialRole::Raw,
+                },
+                modifier: None,
+                span: sp,
+            });
+            let w = ThinQrWitness {
+                beta_var: b_v,
+                theta_var: theta_v,
+                design_var: xc_v,
+                obs_dim: n_dim,
+                pred_dim: kc_dim,
+                transposed: transposed_flag,
+                q_ast_expr: q_ast_e,
+                r_ast_inv_expr: r_ast_inv_e,
+                jacobian_factor_id: FactorId(3),
+                rewritten_sites: vec![(b_dot_xc_i, q_dot_theta)],
+            };
+            let cert = RewriteCertificate::seal(
+                RULE_THIN_QR,
+                THEOREM_THIN_QR,
+                base_pre.model_hash,
+                base_pre.content_hash(),
+                post.content_hash(),
+                CertWitness::ThinQr(w),
+            );
+            (post, cert)
+        };
+
+    // 1. Valid transposed Stage::Data deterministic `Xc` passes TCB verification!
+    let (valid_post, valid_cert) = build_post_and_witness(&pre, true, true);
+    verify_certificate(&pre, &valid_post, &valid_cert)
+        .expect("valid Stage::Data deterministic transposed Xc must verify");
+
+    // 2. Digest commits to `transposed` flag.
+    let (_, unt_cert) = build_post_and_witness(&pre, false, true);
+    assert_ne!(
+        valid_cert.digest, unt_cert.digest,
+        "ThinQrWitness.transposed must be committed in certificate digest"
+    );
+
+    // 3. Mismatched `transposed: false` or omitted transpose in kernels MUST be rejected!
+    let (bad_flag_post, bad_flag_cert) = build_post_and_witness(&pre, false, false);
+    assert!(
+        verify_certificate(&pre, &bad_flag_post, &bad_flag_cert).is_err(),
+        "verify_thin_qr MUST reject transposed=false for [Kc, N] design_var"
+    );
+    let (bad_kern_post, bad_kern_cert) = build_post_and_witness(&pre, true, false);
+    assert!(
+        verify_certificate(&pre, &bad_kern_post, &bad_kern_cert).is_err(),
+        "verify_thin_qr MUST reject thin_qr.*(Xc) without transpose when transposed=true"
+    );
+
+    // 4. Transitive parameter dependency (forging `means_X` to reference `Intercept` while lying
+    //    that both `means_X` and `Xc` have `Stage::Data`) MUST be rejected fail-closed!
+    let mut param_dep_pre = pre.clone();
+    let bad_col_mean = param_dep_pre.exprs.push(
+        ExprKind::Map {
+            op: MapOp::Add,
+            args: vec![col_mean, alpha_ref],
+        },
+        sp,
+    );
+    let bad_means_scan = param_dep_pre.exprs.push(
+        ExprKind::Scan {
+            seq_dim: kc_dim,
+            init: zero_e,
+            carry_var: carry_m,
+            body: bad_col_mean,
+            output: ScanOutput::All,
+        },
+        sp,
+    );
+    param_dep_pre.deterministic_vars[0].init = Some(bad_means_scan);
+    let (param_dep_post, param_dep_cert) = build_post_and_witness(&param_dep_pre, true, true);
+    assert!(
+        verify_certificate(&param_dep_pre, &param_dep_post, &param_dep_cert).is_err(),
+        "verify_thin_qr MUST reject deterministic Xc transitively depending on Param `Intercept`"
+    );
+
+    // 5. Direct `_rng` draw inside `Xc` initializer (forged `Stage::Data`) MUST be rejected!
+    let mut rng_pre = pre.clone();
+    let bad_rng = rng_pre.exprs.push(
+        ExprKind::Call {
+            kernel: KernelId::new("normal_rng"),
+            args: vec![zero_e, one_e],
+        },
+        sp,
+    );
+    let bad_rng_col = rng_pre.exprs.push(
+        ExprKind::Map {
+            op: MapOp::Add,
+            args: vec![centered_col, bad_rng],
+        },
+        sp,
+    );
+    let bad_rng_scan = rng_pre.exprs.push(
+        ExprKind::Scan {
+            seq_dim: kc_dim,
+            init: zeros_n,
+            carry_var: carry_xc,
+            body: bad_rng_col,
+            output: ScanOutput::All,
+        },
+        sp,
+    );
+    rng_pre.deterministic_vars[1].init = Some(bad_rng_scan);
+    let (rng_post, rng_cert) = build_post_and_witness(&rng_pre, true, true);
+    assert!(
+        verify_certificate(&rng_pre, &rng_post, &rng_cert).is_err(),
+        "verify_thin_qr MUST reject deterministic Xc calling an `_rng` kernel"
+    );
+
+    // 6. Unbound free `PlateIndex` inside `Xc` initializer MUST be rejected!
+    let mut free_plate_pre = pre.clone();
+    let bad_fp_col = free_plate_pre.exprs.push(
+        ExprKind::Map {
+            op: MapOp::Add,
+            args: vec![centered_col, n_idx],
+        },
+        sp,
+    );
+    let bad_fp_scan = free_plate_pre.exprs.push(
+        ExprKind::Scan {
+            seq_dim: kc_dim,
+            init: zeros_n,
+            carry_var: carry_xc,
+            body: bad_fp_col,
+            output: ScanOutput::All,
+        },
+        sp,
+    );
+    free_plate_pre.deterministic_vars[1].init = Some(bad_fp_scan);
+    let (fp_post, fp_cert) = build_post_and_witness(&free_plate_pre, true, true);
+    assert!(
+        verify_certificate(&free_plate_pre, &fp_post, &fp_cert).is_err(),
+        "verify_thin_qr MUST reject deterministic Xc containing unbound PlateIndex"
+    );
+
+    // 7. Cyclic deterministic dependency (`means_X` references `Xc`) MUST be rejected!
+    let mut cyc_pre = pre.clone();
+    let cyc_expr = cyc_pre.exprs.push(
+        ExprKind::Reduce {
+            op: ReduceOp::Mean,
+            dims: vec![n_dim],
+            arg: xc_ref,
+        },
+        sp,
+    );
+    cyc_pre.deterministic_vars[0].init = Some(cyc_expr);
+    let (cyc_post, cyc_cert) = build_post_and_witness(&cyc_pre, true, true);
+    assert!(
+        verify_certificate(&cyc_pre, &cyc_post, &cyc_cert).is_err(),
+        "verify_thin_qr MUST reject cyclic deterministic design_var"
     );
 }
 

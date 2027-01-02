@@ -687,7 +687,8 @@ fn differential_audit_values(
                 params.discrete.insert(var.name.clone(), vec![0; len]);
             }
         }
-        let non_center_log_jacobian = apply_non_centerings(plan, &data, &probe, &mut params)?;
+        let non_center_log_jacobian =
+            apply_non_centerings(plan, &data, bound, &probe, &mut params)?;
         let paths = plan
             .hmm_marginals
             .iter()
@@ -1441,6 +1442,7 @@ fn build_post_eval_model(plan: &CompiledPlan, emits: Vec<EmitDecl>) -> Model {
 fn apply_non_centerings(
     plan: &CompiledPlan,
     data: &DataEnv,
+    bound: &BoundData,
     probe: &ThetaProbe,
     params: &mut ParamEnv,
 ) -> Result<f64, String> {
@@ -1464,10 +1466,6 @@ fn apply_non_centerings(
         let theta = probe
             .value(plan, qr.theta_var)
             .ok_or_else(|| format!("no state for `{}`", qr.theta_name))?;
-        let x_vals = data
-            .reals
-            .get(&qr.design_name)
-            .ok_or_else(|| format!("missing design matrix `{}` in audit", qr.design_name))?;
         let resolve_dim = |dim_id: numenomics_model::DimId| -> Result<usize, String> {
             let d = plan
                 .model
@@ -1485,8 +1483,17 @@ fn apply_non_centerings(
         };
         let n = resolve_dim(qr.obs_dim)?;
         let p = resolve_dim(qr.pred_dim)?;
+        let x_vals = numenomics_passes::eval_thin_qr_design_matrix(
+            &plan.pre_density,
+            qr.design_var,
+            qr.obs_dim,
+            qr.pred_dim,
+            qr.transposed,
+            bound,
+        )
+        .map_err(|e| format!("missing design matrix `{}` in audit: {e}", qr.design_name))?;
         let report = numenomics_passes::stan_scaled_thin_qr(
-            x_vals,
+            &x_vals,
             n,
             p,
             numenomics_passes::ThinQrConfig {

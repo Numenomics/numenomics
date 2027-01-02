@@ -118,6 +118,7 @@ pub use runtime::{
 };
 pub use thin_qr::{
     ThinQrCandidate, ThinQrConfig, ThinQrDeclineReason, ThinQrDesignReport, ThinQrRewrite,
-    analyze_thin_qr, check_thin_qr_production_gate, invert_upper_triangular, stan_scaled_thin_qr,
+    analyze_thin_qr, check_thin_qr_production_gate, eval_thin_qr_design_matrix,
+    invert_upper_triangular, is_strictly_data_design_var, stan_scaled_thin_qr,
     thin_qr_one_with_data, thin_qr_reconstruct_beta,
 };
