@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import UserDict
 import json
 import math
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -186,6 +187,30 @@ class TestNumenomicsSbi(unittest.TestCase):
                 ],
                 np.array([0.0, 0.0]),
             )
+
+
+class TestNumenomicsSbiPathLoading(unittest.TestCase):
+    def test_relative_numsbi_and_existing_filenames_round_trip(self) -> None:
+        payload = '{"schema":"numsbi/v1"}'
+        prev_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                os.chdir(tmp)
+                # Missing relative .numsbi returns structured NUMSBI_IO_ERROR
+                raw_missing, err_missing = sbi._load_artifact_text("missing_model.numsbi")
+                self.assertIsNone(raw_missing)
+                self.assertIsNotNone(err_missing)
+                assert err_missing is not None
+                self.assertEqual(err_missing["errors"][0]["code"], "NUMSBI_IO_ERROR")
+
+                # Existing relative .numsbi and arbitrary-extension files both load cleanly
+                for fname in ("model.numsbi", "artifact_no_ext"):
+                    Path(fname).write_text(payload, encoding="utf-8")
+                    raw_ok, err_ok = sbi._load_artifact_text(fname)
+                    self.assertIsNone(err_ok)
+                    self.assertEqual(raw_ok, payload)
+            finally:
+                os.chdir(prev_cwd)
 
 
 if __name__ == "__main__":
