@@ -968,6 +968,49 @@ impl LocalTape {
         self.push(TNode::Un(op, a))
     }
 
+    /// Copy the reachable subgraph rooted at `root` from `other` into `self` with full
+    /// structural CSE deduplication (preserving DAG sharing without building intermediate
+    /// `Arc<Expr>` trees).
+    pub fn push_subtape(&mut self, other: &Self, root: u32) -> u32 {
+        match other.nodes[root as usize] {
+            TNode::Const(x) => return self.push(TNode::Const(x)),
+            TNode::Slot(s) => return self.push(TNode::Slot(s)),
+            TNode::Hole => return self.push(TNode::Hole),
+            TNode::Un(..) | TNode::Bin(..) => {}
+        }
+        let n = root as usize + 1;
+        let mut need = vec![false; n];
+        need[root as usize] = true;
+        for i in (0..n).rev() {
+            if !need[i] {
+                continue;
+            }
+            match other.nodes[i] {
+                TNode::Un(_, a) => need[a as usize] = true,
+                TNode::Bin(_, a, b) => {
+                    need[a as usize] = true;
+                    need[b as usize] = true;
+                }
+                TNode::Const(_) | TNode::Slot(_) | TNode::Hole => {}
+            }
+        }
+        let mut map = vec![0u32; n];
+        for i in 0..n {
+            if !need[i] {
+                continue;
+            }
+            let mapped = match other.nodes[i] {
+                TNode::Const(x) => TNode::Const(x),
+                TNode::Slot(s) => TNode::Slot(s),
+                TNode::Hole => TNode::Hole,
+                TNode::Un(op, a) => TNode::Un(op, map[a as usize]),
+                TNode::Bin(op, a, b) => TNode::Bin(op, map[a as usize], map[b as usize]),
+            };
+            map[i] = self.push(mapped);
+        }
+        map[root as usize]
+    }
+
     /// `true` if node `id` is a literal constant.
     pub(crate) fn is_const(&self, id: u32) -> bool {
         matches!(self.nodes[id as usize], TNode::Const(_))
@@ -1015,10 +1058,50 @@ impl LocalTape {
         Ok(vals)
     }
 
-    /// Reverse-mode adjoint propagation: given primal values `vals` from [`LocalTape::eval`]
-    /// and mutable node adjoints `adj` (length `self.len()`), propagates adjoints backward
-    /// and accumulates slot gradients into `slot_grad`.
-    pub fn reverse_grad(&self, vals: &[f64], adj: &mut [f64], slot_grad: &mut [f64]) {
+    /// Evaluate every node in `f64` into a caller-reused buffer `vals` (zero heap allocations
+    /// once `vals.capacity() >= self.len()`).
+    ///
+    /// # Errors
+    /// Returns [`IrError::InvalidGraph`] if the tape contains an unbound [`TNode::Hole`].
+    pub fn eval_f64_into(&self, src: &dyn SlotSource<f64>, vals: &mut Vec<f64>) -> IrResult<()> {
+        let n = self.nodes.len();
+        vals.clear();
+        vals.resize(n, 0.0);
+        for (i, node) in self.nodes.iter().enumerate() {
+            vals[i] = match *node {
+                TNode::Const(x) => x,
+                TNode::Slot(s) => src.slot(s),
+                TNode::Hole => {
+                    return Err(IrError::InvalidGraph("unbound hole in tape".into()));
+                }
+                TNode::Bin(BinOp::Add, a, b) => vals[a as usize] + vals[b as usize],
+                TNode::Bin(BinOp::Sub, a, b) => vals[a as usize] - vals[b as usize],
+                TNode::Bin(BinOp::Mul, a, b) => vals[a as usize] * vals[b as usize],
+                TNode::Bin(BinOp::Div, a, b) => vals[a as usize] / vals[b as usize],
+                TNode::Un(UnOp::Neg, a) => -vals[a as usize],
+                TNode::Un(UnOp::Square, a) => {
+                    let x = vals[a as usize];
+                    x * x
+                }
+                TNode::Un(UnOp::Sqrt, a) => vals[a as usize].sqrt(),
+                TNode::Un(UnOp::Exp, a) => vals[a as usize].exp(),
+                TNode::Un(UnOp::Ln, a) => vals[a as usize].ln(),
+                TNode::Un(UnOp::Recip, a) => vals[a as usize].recip(),
+                TNode::Un(op, a) => apply_un(op, &vals[a as usize]),
+                TNode::Bin(op, a, b) => apply_bin(op, vals[a as usize], vals[b as usize]),
+            };
+        }
+        Ok(())
+    }
+
+    /// Zero-allocation reverse-mode adjoint propagation with a custom slot-gradient callback.
+    #[inline]
+    pub fn reverse_grad_with(
+        &self,
+        vals: &[f64],
+        adj: &mut [f64],
+        mut add_slot: impl FnMut(usize, f64),
+    ) {
         for (i, n) in self.nodes.iter().enumerate().rev() {
             let g = adj[i];
             if g == 0.0 {
@@ -1026,14 +1109,18 @@ impl LocalTape {
             }
             match *n {
                 TNode::Const(_) | TNode::Hole => {}
-                TNode::Slot(s) => {
-                    slot_grad[s] += g;
+                TNode::Slot(s) => add_slot(s, g),
+                TNode::Bin(BinOp::Add, a, b) => {
+                    adj[a as usize] += g;
+                    adj[b as usize] += g;
                 }
-                TNode::Un(op, a) => {
-                    let va = vals[a as usize];
-                    let vi = vals[i];
-                    let d = un_derivative(op, va, vi);
-                    adj[a as usize] += g * d;
+                TNode::Bin(BinOp::Sub, a, b) => {
+                    adj[a as usize] += g;
+                    adj[b as usize] -= g;
+                }
+                TNode::Bin(BinOp::Mul, a, b) => {
+                    adj[a as usize] += g * vals[b as usize];
+                    adj[b as usize] += g * vals[a as usize];
                 }
                 TNode::Bin(BinOp::Div, a, b) => {
                     // Scale `g` by `1 / vb` before multiplying by `vals[i] = va / vb` so tiny
@@ -1041,6 +1128,26 @@ impl LocalTape {
                     let t = g / vals[b as usize];
                     adj[a as usize] += t;
                     adj[b as usize] -= t * vals[i];
+                }
+                TNode::Un(UnOp::Neg, a) => adj[a as usize] -= g,
+                TNode::Un(UnOp::Exp, a) => adj[a as usize] += g * vals[i],
+                TNode::Un(UnOp::Square, a) => adj[a as usize] += g * (2.0 * vals[a as usize]),
+                TNode::Un(UnOp::Sqrt, a) => {
+                    let vi = vals[i];
+                    if vi != 0.0 {
+                        adj[a as usize] += g * (0.5 / vi);
+                    }
+                }
+                TNode::Un(UnOp::Ln, a) => adj[a as usize] += g / vals[a as usize],
+                TNode::Un(UnOp::Recip, a) => {
+                    let vi = vals[i];
+                    adj[a as usize] -= g * (vi * vi);
+                }
+                TNode::Un(op, a) => {
+                    let va = vals[a as usize];
+                    let vi = vals[i];
+                    let d = un_derivative(op, va, vi);
+                    adj[a as usize] += g * d;
                 }
                 TNode::Bin(op, a, b) => {
                     let va = vals[a as usize];
@@ -1051,6 +1158,25 @@ impl LocalTape {
                 }
             }
         }
+    }
+
+    /// Zero-allocation reverse-mode adjoint propagation into `slot_grad`: given primal values
+    /// `vals` from [`LocalTape::eval_f64_into`] and mutable node adjoints `adj` (length
+    /// `>= self.len()`), propagates adjoints backward and accumulates slot gradients directly
+    /// into `slot_grad`.
+    #[inline]
+    pub fn reverse_grad_into(&self, vals: &[f64], adj: &mut [f64], slot_grad: &mut [f64]) {
+        self.reverse_grad_with(vals, adj, |s, g| {
+            slot_grad[s] += g;
+        });
+    }
+
+    /// Reverse-mode adjoint propagation: given primal values `vals` from [`LocalTape::eval`]
+    /// and mutable node adjoints `adj` (length `self.len()`), propagates adjoints backward
+    /// and accumulates slot gradients into `slot_grad`.
+    #[inline]
+    pub fn reverse_grad(&self, vals: &[f64], adj: &mut [f64], slot_grad: &mut [f64]) {
+        self.reverse_grad_into(vals, adj, slot_grad);
     }
 
     /// Rewrite slot references: `map(s)` returns `Some(new_slot)` or `None` to replace the

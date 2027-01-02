@@ -12,7 +12,7 @@ use crate::scalar::Real;
 use super::arrowhead_dynamic::{DynamicBlockArrowhead, try_build_dynamic_block_arrowhead};
 use super::arrowhead_hoisted::{BlockArrowhead, try_build_block_arrowhead};
 use super::assemble::{GaussianMarginalSpec, MemberForm, ScalarFamily};
-use super::hoist::{FastEval, FastSlotGrads, extract_hoisted_form};
+use super::hoist::{FastEval, FastSlotGrads, MAX_ARROWHEAD_BLOCK, extract_hoisted_form};
 use super::multigroup::{HoistedMultiGroup, build_multigroup};
 use super::spectral_2group::{SpectralTwoGroup, try_build_spectral};
 
@@ -42,20 +42,24 @@ impl CompiledFastPath {
     }
 
     pub(crate) fn compile(spec: &GaussianMarginalSpec) -> Option<Self> {
-        if let Some(form) = extract_hoisted_form(spec) {
+        if let Some(mut form) = extract_hoisted_form(spec) {
             let any_coord_scales = form.groups.iter().any(|g| !g.coord_scales.is_empty());
+            let any_rank1 = form.groups.iter().any(|g| g.rank1.is_some());
             // Priority:
             // 1. Spectral 2-Group when K == 2 (and d <= 256, constant design).
             // 2. Block-Arrowhead Schur when leaf blocks b_j <= 8 and hub H <= 16 (constant design).
-            // 3. Pre-Hoisted Multi-Group (constant design or per-coord parameter-scaled).
+            // 3. Pre-Hoisted Multi-Group (constant design, packed Rank1Batch, or per-coord scaled).
             if !any_coord_scales {
                 if form.groups.len() == 2
                     && form.dim <= 256
+                    && (!any_rank1 || form.materialize_rank1_for_legacy(form.dim))
                     && let Some(sp) = try_build_spectral(&form)
                 {
                     return Some(Self(CompiledFastPathInner::SpectralTwoGroup(Box::new(sp))));
                 }
-                if let Some(ba) = try_build_block_arrowhead(&form) {
+                if (!any_rank1 || form.materialize_rank1_for_legacy(MAX_ARROWHEAD_BLOCK))
+                    && let Some(ba) = try_build_block_arrowhead(&form)
+                {
                     return Some(Self(CompiledFastPathInner::BlockArrowhead(ba)));
                 }
             }
@@ -123,6 +127,7 @@ impl CompiledFastPath {
     /// [`Self::eval_val_grad_into`]).
     pub(crate) fn eval_val_f64(&self, src: &dyn SlotSource<f64>) -> IrResult<FastEval<f64>> {
         match &self.0 {
+            CompiledFastPathInner::MultiGroup(mg) => mg.eval_val_f64(src),
             CompiledFastPathInner::DynamicBlockArrowhead(dba) => dba.eval_val_f64(src),
             _ => self.eval_generic(src),
         }
