@@ -330,12 +330,6 @@ impl Emitter {
         {
             return Ok(());
         }
-        if let Some(start_val) = literal_int_index(start).filter(|&v| v >= 2)
-            && self.loops.is_empty()
-            && self.try_shifted_build_loop(var, start_val, end, body, line)?
-        {
-            return Ok(());
-        }
         if is_one(start) && self.loops.is_empty() {
             if self.try_outer_plate_recurrence_loop(var, end, body, line)? {
                 return Ok(());
@@ -343,6 +337,12 @@ impl Emitter {
             if self.try_recurrence_init_loop(var, end, body, line, rest)? {
                 return Ok(());
             }
+        }
+        if let Some(start_val) = literal_int_index(start).filter(|&v| v >= 1)
+            && self.loops.is_empty()
+            && self.try_container_build_loop(var, start_val, end, body, line)?
+        {
+            return Ok(());
         }
         if !is_one(start) {
             return refuse(

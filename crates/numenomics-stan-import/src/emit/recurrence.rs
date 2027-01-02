@@ -6,6 +6,7 @@ use super::syntax::{
 };
 use super::{Block, Emitter, Res, check_name};
 use crate::ast::{StanBinOp, StanDecl, StanExpr, StanIndex, StanStmt};
+use crate::dims::LinearForm;
 use crate::expr::{BinOp, Dim, Expr, Node, Plate, Ty, VarKind};
 use crate::range::{Need, Range};
 use crate::refusal::{Refusal, refuse};
@@ -14,11 +15,113 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 impl Emitter {
-    /// Lowers a shifted `for (i in c:K)` (`c >= 2`) container-build loop where every
-    /// statement writes `[..., i - (c - 1)]` (such as `brms`'s `transformed data` centering:
-    /// `for (i in 2:K) { means_X[i - 1] = mean(X[, i]); Xc[, i - 1] = X[, i] - means_X[i - 1]; }`).
+    fn normalize_dim_form(&self, form: &LinearForm) -> Option<LinearForm> {
+        let mut norm = form.clone();
+        for _ in 0..=self.inferred_dim_eqs.len() {
+            let mut changed = false;
+            for (lhs, rhs) in &self.inferred_dim_eqs {
+                if norm.mentions(lhs) {
+                    norm = norm.substitute(lhs, rhs)?;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        Some(norm)
+    }
+
+    fn infer_data_dim_constraint(
+        &mut self,
+        target_dim: &Dim,
+        expected_len_form: &LinearForm,
+        end: &StanExpr,
+        shift: i64,
+        line: usize,
+    ) -> Res<()> {
+        let at = |r: Refusal| r.at(line);
+        let Some(norm_expected) = self.normalize_dim_form(expected_len_form) else {
+            return refuse(
+                format!("conflicting data dimension constraint on {target_dim}"),
+                "inferred dimension constraints overflowed",
+            )
+            .map_err(at);
+        };
+        if let Some(existing) = self.inferred_dim_eqs.get(target_dim) {
+            let Some(norm_existing) = self.normalize_dim_form(existing) else {
+                return refuse(
+                    format!("conflicting data dimension constraint on {target_dim}"),
+                    "inferred dimension constraints overflowed",
+                )
+                .map_err(at);
+            };
+            if norm_existing == norm_expected {
+                return Ok(());
+            }
+            return refuse(
+                format!("conflicting data dimension constraint on {target_dim}"),
+                format!(
+                    "`{target_dim}` was already constrained to `{}` and cannot also equal `{}`",
+                    existing.describe(),
+                    expected_len_form.describe(),
+                ),
+            )
+            .map_err(at);
+        }
+        if norm_expected == LinearForm::variable(target_dim) {
+            return Ok(());
+        }
+        if norm_expected.mentions(target_dim) {
+            return refuse(
+                format!("conflicting data dimension constraint on {target_dim}"),
+                format!(
+                    "cannot constrain `{target_dim}` to `{}` given existing dimension constraints",
+                    expected_len_form.describe(),
+                ),
+            )
+            .map_err(at);
+        }
+        if norm_expected.as_constant().is_some_and(|c| c <= 0) {
+            return refuse(
+                format!("impossible data dimension constraint on {target_dim}"),
+                format!(
+                    "`.num` dimensions must be positive, so `{target_dim}` cannot equal `{}`",
+                    expected_len_form.describe(),
+                ),
+            )
+            .map_err(at);
+        }
+        let end_expr = self.scope.expr(end, line)?;
+        let lhs_expr = if shift == 0 {
+            Expr::dim_size(target_dim.clone())
+        } else {
+            Expr::bin(
+                BinOp::Add,
+                Expr::dim_size(target_dim.clone()),
+                Expr::int(shift),
+            )
+            .map_err(at)?
+        };
+        let valid = Expr::bin(BinOp::Eq, lhs_expr, end_expr).map_err(at)?;
+        let indicator =
+            Expr::map("select", vec![valid, Expr::real(1.0), Expr::real(0.0)]).map_err(at)?;
+        let guard = self.constant_potential(Expr::map1("log", indicator), line)?;
+        self.leaves.push(guard);
+        self.inferred_dim_eqs
+            .insert(target_dim.clone(), expected_len_form.clone());
+        self.warnings.push(format!(
+            "Line {line}: inferred data dimension constraint `{target_dim} == {}`; bind `{target_dim}` accordingly.",
+            expected_len_form.describe()
+        ));
+        Ok(())
+    }
+
+    /// Lowers a `for (i in c:K)` (`c >= 1`) container-build loop where every
+    /// statement writes `[..., i - (c - 1)]` (or `[..., i]` when `c == 1`), such as
+    /// `brms`'s `transformed data` centering loops (`for (i in 2:K)` and `for (i in 1:K)`).
     #[allow(clippy::too_many_lines)]
-    pub(super) fn try_shifted_build_loop(
+    pub(super) fn try_container_build_loop(
         &mut self,
         var: &str,
         start_val: i64,
@@ -26,7 +129,7 @@ impl Emitter {
         body: &[StanStmt],
         line: usize,
     ) -> Res<bool> {
-        struct ShiftedEntry<'a> {
+        struct BuildEntry<'a> {
             name: &'a str,
             axis: usize,
             value: &'a StanExpr,
@@ -34,28 +137,30 @@ impl Emitter {
             ty: Ty,
             decl: Box<StanDecl>,
         }
-        if body.is_empty() || start_val < 2 {
+        if body.is_empty() || start_val < 1 {
             return Ok(false);
         }
         let shift = start_val - 1;
         let Some(end_form) = self.scope.dims.form_of(end) else {
             return Ok(false);
         };
-        let Some(expected_len_form) =
-            end_form.add_scaled(&crate::dims::LinearForm::constant(shift), -1)
-        else {
+        let Some(expected_len_form) = end_form.add_scaled(&LinearForm::constant(shift), -1) else {
             return Ok(false);
         };
-        let is_var_minus_shift = |expr: &StanExpr| -> bool {
-            matches!(
-                strip_parens(expr),
-                StanExpr::Binary {
-                    op: StanBinOp::Sub,
-                    lhs,
-                    rhs,
-                } if matches!(strip_parens(lhs), StanExpr::Ident(id) if id == var)
-                    && literal_int_index(rhs) == Some(shift)
-            )
+        let matches_loop_index = |expr: &StanExpr| -> bool {
+            if shift == 0 {
+                matches!(strip_parens(expr), StanExpr::Ident(id) if id == var)
+            } else {
+                matches!(
+                    strip_parens(expr),
+                    StanExpr::Binary {
+                        op: StanBinOp::Sub,
+                        lhs,
+                        rhs,
+                    } if matches!(strip_parens(lhs), StanExpr::Ident(id) if id == var)
+                        && literal_int_index(rhs) == Some(shift)
+                )
+            }
         };
         let mut entries = Vec::with_capacity(body.len());
         let mut seen = BTreeSet::new();
@@ -84,7 +189,7 @@ impl Emitter {
             let mut matched_axis = None;
             for (ax, idx) in indices.iter().enumerate() {
                 match idx {
-                    StanIndex::At(e) if is_var_minus_shift(e) => {
+                    StanIndex::At(e) if matches_loop_index(e) => {
                         if matched_axis.is_some() {
                             return Ok(false);
                         }
@@ -105,7 +210,7 @@ impl Emitter {
             } else {
                 common_dim = Some(axis_dim);
             }
-            entries.push(ShiftedEntry {
+            entries.push(BuildEntry {
                 name: target.as_str(),
                 axis,
                 value,
@@ -120,80 +225,38 @@ impl Emitter {
         let Some(target_form) = self.scope.dims.dim_form(&target_dim) else {
             return Ok(false);
         };
-        if target_form != expected_len_form {
-            // brms can supply Kc as an independent data dimension. Stan's
-            // shifted writes cover the uninitialized target exactly iff
-            // Kc + shift == K. Check the contract even for prior-only fits.
-            let StanExpr::Ident(source_dim) = strip_parens(end) else {
-                return Ok(false);
-            };
-            // Only admit the paired mean/centered-column construction.
-            // A standalone shifted vector still requires a static proof.
-            let [means, centered] = entries.as_slice() else {
-                return Ok(false);
-            };
-            let column = |e: &StanExpr| match strip_parens(e) {
-                StanExpr::Index { base, indices }
-                    if matches!(indices.as_slice(),
-                        [StanIndex::All, StanIndex::At(StanExpr::Ident(i))] if i == var) =>
-                {
-                    if let StanExpr::Ident(x) = strip_parens(base) {
-                        Some(x.clone())
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            };
-            let StanExpr::Call { name, args } = strip_parens(means.value) else {
-                return Ok(false);
-            };
-            let StanExpr::Binary {
-                op: StanBinOp::Sub,
-                lhs,
-                rhs,
-            } = strip_parens(centered.value)
-            else {
-                return Ok(false);
-            };
-            let StanExpr::Index { base, indices } = strip_parens(rhs) else {
-                return Ok(false);
-            };
-            if shift != 1
-                || means.ty.rank() != 1
-                || centered.axis != 1
-                || name != "mean"
-                || args.len() != 1
-                || column(lhs).is_none()
-                || column(lhs) != column(&args[0])
-                || !matches!(strip_parens(base), StanExpr::Ident(v) if v == means.name)
-                || !matches!(indices.as_slice(), [StanIndex::At(i)] if is_var_minus_shift(i))
-                || self.block != Block::TransformedData
+        // For unshifted `for (i in 1:K)` loops where target dim already matches `K`
+        // and no 2D slice assignment (`StanIndex::All`) is used, let standard `for_loop`
+        // handle it so lazy `Node::Comp` element substitution is preserved.
+        let has_slice_assign = entries.iter().any(|e| e.ty.rank() == 2);
+        if shift == 0
+            && target_form == expected_len_form
+            && !(self.block == Block::TransformedData && has_slice_assign)
+        {
+            return Ok(false);
+        }
+        if target_form == expected_len_form {
+            self.check_recurrence_loop_var(var, line)?;
+        } else {
+            if self.block != Block::TransformedData
                 || !self.if_guards.is_empty()
-                || !self.scope.dims.is_data_dim(source_dim)
                 || !self.scope.dims.is_data_dim(&target_dim)
-                || source_dim == &target_dim
             {
                 return Ok(false);
             }
-            let at = |r: Refusal| r.at(line);
-            let extent = Expr::bin(
-                BinOp::Add,
-                Expr::dim_size(target_dim.clone()),
-                Expr::int(shift),
-            )
-            .map_err(at)?;
-            let valid =
-                Expr::bin(BinOp::Eq, extent, Expr::dim_size(source_dim.clone())).map_err(at)?;
-            let indicator =
-                Expr::map("select", vec![valid, Expr::real(1.0), Expr::real(0.0)]).map_err(at)?;
-            let guard = self.constant_potential(Expr::map1("log", indicator), line)?;
-            self.leaves.push(guard);
-            self.warnings.push(format!(
-                "Line {line}: bind `{target_dim}` to `{source_dim} - {shift}` for the shifted loop."
-            ));
+            if expected_len_form.mentions(&target_dim) {
+                return refuse(
+                    format!("mismatched loop dimension for {target_dim}"),
+                    format!(
+                        "loop length `{}` cannot equal `{target_dim}`",
+                        expected_len_form.describe(),
+                    ),
+                )
+                .map_err(|r| r.at(line));
+            }
+            self.check_recurrence_loop_var(var, line)?;
+            self.infer_data_dim_constraint(&target_dim, &expected_len_form, end, shift, line)?;
         }
-        self.check_recurrence_loop_var(var, line)?;
 
         let mut shifted_var = format!("{var}_0");
         while self.idents.contains(&shifted_var) || self.globals.contains(&shifted_var) {
@@ -204,12 +267,18 @@ impl Emitter {
             var: shifted_var,
             dim: target_dim,
         };
-        let shifted_idx =
-            Expr::bin(BinOp::Add, Expr::plate(&plate), Expr::int(shift)).map_err(|r| r.at(line))?;
+        let loop_idx = if shift == 0 && target_form == expected_len_form {
+            Expr::plate(&plate)
+        } else {
+            // Keep `+ 0` when `shift == 0` with an inferred distinct data dim so
+            // cross-dim indexing prints `i_0 + 0` (`Dtype::Int`) rather than `i_0`
+            // (`Index(target_dim)`).
+            Expr::bin(BinOp::Add, Expr::plate(&plate), Expr::int(shift)).map_err(|r| r.at(line))?
+        };
         let shadowed = self
             .scope
             .names
-            .insert(var.to_owned(), Name::Value(shifted_idx));
+            .insert(var.to_owned(), Name::Value(loop_idx));
 
         for entry in entries {
             let at = |r: Refusal| r.at(entry.line);

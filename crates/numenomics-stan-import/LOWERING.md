@@ -218,12 +218,17 @@ forms emit the exact `-k * d_lccdf(0 | ...)` normalizer.
   declarative `.num` `scatter(Y, Jmi, Ymi)` (preserving exact `O(N)` reverse-mode
   gradients w.r.t. `Ymi` and zero sensitivity to dummy observed entries at `Jmi`),
   and whole-container additive updates (`mu += ...`) lower via SSA versioning.
-- Shifted container-build loops (`for (i in 2:K) { means_X[i - 1] = mean(X[, i]); Xc[, i - 1] = X[, i] - means_X[i - 1]; }`)
-  lower via `scan_all` + `transpose(X)`. When brms supplies the centered
-  width `Kc` as separate data, the importer recognizes the paired mean and
-  centered-column assignments in unconditional transformed data. It emits
-  a data-only guard for `Kc + 1 == K` and reports the binding in a warning.
-  Other shifted loops still require a statically established length.
+- Shifted and unshifted container-build loops (`for (i in start:K)` with `start >= 1`,
+  such as `brms`'s `for (i in 2:K) { means_X[i - 1] = mean(X[, i]); Xc[, i - 1] = X[, i] - means_X[i - 1]; }`
+  and ordinal `for (i in 1:K) { means_X[i] = mean(X[, i]); Xc[, i] = X[, i] - means_X[i]; }`)
+  lower via `scan_all` + `transpose(X)`. When a `transformed data` loop outside
+  conditionals writes exclusively to containers declared over an independent `data`
+  integer dimension `D_target` (`!= K`), the importer checks global consistency
+  against any previously inferred dimension constraints (failing closed on conflicts),
+  emits a data-only guard (`D_target + (start - 1) == K` or `D_target == K`), and
+  reports the inferred constraint in a warning. Loops in `transformed parameters` or
+  `model`, or targeting static/derived dimensions, still require a statically
+  established length.
 
 ## 6b. Threaded brms normal GLMs
 

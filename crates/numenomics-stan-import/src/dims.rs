@@ -46,6 +46,19 @@ impl LinearForm {
         self.terms.is_empty().then_some(self.constant)
     }
 
+    pub(crate) fn mentions(&self, name: &str) -> bool {
+        self.terms.contains_key(name)
+    }
+
+    pub(crate) fn substitute(&self, var: &str, replacement: &Self) -> Option<Self> {
+        let Some(&coef) = self.terms.get(var) else {
+            return Some(self.clone());
+        };
+        let mut out = self.clone();
+        out.terms.remove(var);
+        out.add_scaled(replacement, coef)
+    }
+
     fn as_variable(&self) -> Option<&str> {
         match (self.constant, self.terms.iter().next(), self.terms.len()) {
             (0, Some((name, 1)), 1) => Some(name),
@@ -81,9 +94,12 @@ impl LinearForm {
     }
 
     /// Stan-like text for diagnostics (`N_obs + N_mis`).
-    fn describe(&self) -> String {
-        self.identifier()
-            .replace("_plus_", " + ")
+    pub(crate) fn describe(&self) -> String {
+        let id = self.identifier();
+        if id.is_empty() {
+            return "0".to_owned();
+        }
+        id.replace("_plus_", " + ")
             .replace("_minus_", " - ")
             .replace("_times_", " * ")
     }
