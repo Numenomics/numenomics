@@ -2,10 +2,12 @@ use super::syntax::{is_one, is_zero};
 use super::{Density, Emitter, Frame, Leaf, LeafKind, Modifier, Res, Support, collect_names};
 use crate::StanImportError;
 use crate::ast::{StanBaseType, StanDecl, StanExpr, StanNum};
-use crate::expr::{Dim, Expr, Node, Plate, Scalar, Shape, Ty};
+use crate::dims::{DimAtom, LinearForm};
+use crate::expr::{BinOp, Dim, Expr, Node, Plate, Scalar, Shape, Ty};
 use crate::order::topological;
-use crate::refusal::refuse;
+use crate::refusal::{Refusal, refuse};
 use crate::render::{BoundLocal, Renderer};
+use crate::translate::Name;
 use numenomics_model::DistFamily;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -71,6 +73,101 @@ impl Emitter {
             .retain(|leaf| !is_binding(leaf) || leaf.defines().is_some_and(|n| live.contains(n)));
     }
 
+    /// Emits a zero-parameter runtime equality guard
+    /// `potential() += log(select(sum(ones(D)) == rhs, 1, 0))` for each used
+    /// dimension whose linear form mentions a constant-indexed 1D integer data
+    /// array (such as `knots_1[1]` or `Jmo[1]`).
+    fn emit_indexed_dim_guards(&mut self) -> Res<()> {
+        let guarded = self.scope.dims.indexed_guard_entries(&self.facts.dims);
+        let mut guards = Vec::with_capacity(guarded.len());
+        for (dim_name, form) in guarded {
+            let rhs = self.linear_form_expr(&form)?;
+            let valid = Expr::bin(BinOp::Eq, Expr::dim_size(dim_name), rhs).map_err(|r| r.at(1))?;
+            let indicator = Expr::map("select", vec![valid, Expr::real(1.0), Expr::real(0.0)])
+                .map_err(|r| r.at(1))?;
+            let guard_expr = Expr::map1("log", indicator);
+            self.facts.check(&guard_expr).map_err(|r| r.at(1))?;
+            guards.push(self.leaf(Vec::new(), LeafKind::Potential(guard_expr), 1));
+        }
+        if !guards.is_empty() {
+            self.leaves.splice(0..0, guards);
+        }
+        Ok(())
+    }
+
+    fn linear_form_expr(&self, form: &LinearForm) -> Res<Expr> {
+        let at = |r: Refusal| r.at(1);
+        let mut acc: Option<Expr> = None;
+        let combine = |acc: Option<Expr>, negative: bool, term: Expr| -> Result<Expr, Refusal> {
+            match (acc, negative) {
+                (None, false) => Ok(term),
+                (None, true) => Ok(Expr::neg(term)),
+                (Some(prev), false) => Expr::bin(BinOp::Add, prev, term),
+                (Some(prev), true) => Expr::bin(BinOp::Sub, prev, term),
+            }
+        };
+        for sign in [1_i64, -1_i64] {
+            for (atom, coef) in form.terms().filter(|(_, c)| c.signum() == sign) {
+                let base_expr = match atom {
+                    DimAtom::Var(name) => match self.scope.names.get(name) {
+                        Some(Name::Value(val)) => val.clone(),
+                        Some(Name::Refused(err)) => return Err(err.clone()),
+                        _ => {
+                            return refuse(
+                                format!("missing integer data `{name}`"),
+                                "size expression references an unavailable data variable",
+                            )
+                            .map_err(at);
+                        }
+                    },
+                    DimAtom::Indexed { array, index } => {
+                        let arr_expr = match self.scope.names.get(array) {
+                            Some(Name::Value(val)) => val.clone(),
+                            Some(Name::Refused(err)) => return Err(err.clone()),
+                            _ => {
+                                return refuse(
+                                    format!("missing integer data array `{array}`"),
+                                    "indexed size references an unavailable data array",
+                                )
+                                .map_err(at);
+                            }
+                        };
+                        let Ok(idx_i64) = i64::try_from(*index) else {
+                            return refuse(
+                                format!("indexed size `{array}[{index}]`"),
+                                "index exceeds integer range",
+                            )
+                            .map_err(at);
+                        };
+                        arr_expr.at(0, Expr::int(idx_i64)).map_err(at)?
+                    }
+                };
+                let Some(mag) = coef.checked_abs() else {
+                    return refuse(
+                        "size expression overflow",
+                        "size coefficient overflowed i64",
+                    )
+                    .map_err(at);
+                };
+                let term = if mag == 1 {
+                    base_expr
+                } else {
+                    Expr::bin(BinOp::Mul, Expr::int(mag), base_expr).map_err(at)?
+                };
+                acc = Some(combine(acc, sign < 0, term).map_err(at)?);
+            }
+        }
+        let c = form.constant_term();
+        if c != 0 {
+            let Some(mag) = c.checked_abs() else {
+                return refuse("size expression overflow", "size constant overflowed i64")
+                    .map_err(at);
+            };
+            acc = Some(combine(acc, c < 0, Expr::int(mag)).map_err(at)?);
+        }
+        Ok(acc.unwrap_or_else(|| Expr::int(0)))
+    }
+
     pub(super) fn print(
         mut self,
         data: &[(String, StanDecl, Ty)],
@@ -81,14 +178,15 @@ impl Emitter {
         self.warnings
             .extend(std::mem::take(&mut self.scope.warnings));
         self.drop_unused_bindings(emits);
+        // A statement need not mention the dimension it is repeated over.
+        for frame in self.leaves.iter().flat_map(|l| &l.frames) {
+            self.facts.dims.insert(frame.plate.dim.clone());
+        }
+        self.emit_indexed_dim_guards()?;
         for (name, err) in std::mem::take(&mut self.omitted) {
             self.warnings.push(format!(
                 "`{name}` is omitted; the density does not use it ({err})."
             ));
-        }
-        // A statement need not mention the dimension it is repeated over.
-        for frame in self.leaves.iter().flat_map(|l| &l.frames) {
-            self.facts.dims.insert(frame.plate.dim.clone());
         }
         let mut index_types = self.facts.index_of.clone();
         for (name, dim) in &self.category_dims {

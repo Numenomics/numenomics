@@ -375,3 +375,173 @@ fn sbc_json_runs_prior_and_rejects_primed_with_posterior() {
     .unwrap_err();
     assert!(matches!(err, WorkflowError::InvalidInput(_)));
 }
+
+#[test]
+fn brms_422_unmodified_json_spline_infers_knots_dim_and_guards() {
+    use numenomics_model::Posterior;
+    use numenomics_passes::{
+        CompileOptions, ReducedPosterior, ReducedScratch, compile_plan_for_data,
+    };
+
+    let spline_stan = r"
+data {
+  int<lower=1> N;
+  vector[N] Y;
+  int Ks;
+  matrix[N, Ks] Xs;
+  int nb_1;
+  array[nb_1] int knots_1;
+  matrix[N, knots_1[1]] Zs_1_1;
+  int prior_only;
+}
+parameters {
+  real Intercept;
+  vector[Ks] bs;
+  vector[knots_1[1]] zs_1_1;
+  vector<lower=0>[nb_1] sds_1;
+  real<lower=0> sigma;
+}
+transformed parameters {
+  vector[knots_1[1]] s_1_1 = sds_1[1] * zs_1_1;
+}
+model {
+  if (!prior_only) {
+    vector[N] mu = Intercept + Xs * bs + Zs_1_1 * s_1_1;
+    target += normal_lpdf(Y | mu, sigma);
+  }
+  target += std_normal_lpdf(zs_1_1);
+  target += student_t_lpdf(Intercept | 3, 0, 2.5);
+  target += student_t_lpdf(sds_1 | 3, 0, 2.5) - 1 * student_t_lccdf(0 | 3, 0, 2.5);
+  target += student_t_lpdf(sigma | 3, 0, 2.5) - 1 * student_t_lccdf(0 | 3, 0, 2.5);
+}
+";
+    let imported =
+        numenomics_stan_import::import_stan(spline_stan, "brms_spline", None).expect("import");
+
+    // Unmodified brms JSON (no synthetic `knots_1_1` key).
+    let unmodified_json = r#"{
+      "N": 5, "Y": [1.4, -0.3, 2.2, 0.8, -1.1], "Ks": 1,
+      "Xs": [[-1.0], [-0.5], [0.0], [0.5], [1.0]], "nb_1": 1, "knots_1": [4],
+      "Zs_1_1": [[0.2,-0.4,0.7,0.1],[-0.3,0.5,0.2,-0.6],[0.8,0.1,-0.2,0.4],[-0.5,-0.1,0.6,0.3],[0.4,0.7,-0.5,-0.2]],
+      "prior_only": 0
+    }"#;
+    let bound = parse_bound_data(unmodified_json, &imported.model).expect("parse spline JSON");
+    assert_eq!(bound.dim_sizes.get("knots_1_1"), Some(&4));
+
+    let plan = compile_plan_for_data(&imported.model, CompileOptions::default(), Some(&bound))
+        .expect("compile_plan_for_data");
+    let post = ReducedPosterior::bind(plan, &bound).expect("ReducedPosterior::bind");
+    let q = vec![0.1_f64; post.layout().total_dim];
+    let mut grad = vec![0.0; q.len()];
+    let mut scratch = ReducedScratch::default();
+    let Outcome::Finite(lp) = post.eval_value_grad(&q, &mut grad, &mut scratch) else {
+        panic!("expected finite log-density");
+    };
+    assert!(lp.is_finite());
+    let h = 1e-6;
+    for j in 0..q.len() {
+        let (mut qp, mut qm) = (q.clone(), q.clone());
+        qp[j] += h;
+        qm[j] -= h;
+        let (Outcome::Finite(lp_p), Outcome::Finite(lp_m)) = (
+            post.eval_value(&qp, &mut scratch),
+            post.eval_value(&qm, &mut scratch),
+        ) else {
+            panic!("FD eval failed");
+        };
+        let fd = (lp_p - lp_m) / (2.0 * h);
+        assert!((grad[j] - fd).abs() < 1e-5 * (1.0 + fd.abs()));
+    }
+
+    // Flat 1D row-major `Zs_1_1` also infers `knots_1_1 = 4` when `N` is known.
+    let flat_json = r#"{
+      "N": 5, "Y": [1.4, -0.3, 2.2, 0.8, -1.1], "Ks": 1, "Xs": [-1.0,-0.5,0.0,0.5,1.0],
+      "nb_1": 1, "knots_1": [4],
+      "Zs_1_1": [0.2,-0.4,0.7,0.1,-0.3,0.5,0.2,-0.6,0.8,0.1,-0.2,0.4,-0.5,-0.1,0.6,0.3,0.4,0.7,-0.5,-0.2],
+      "prior_only": 0
+    }"#;
+    let bound_flat = parse_bound_data(flat_json, &imported.model).expect("parse flat JSON");
+    assert_eq!(bound_flat.dim_sizes.get("knots_1_1"), Some(&4));
+
+    // Inconsistent unmodified JSON (`knots_1: [3]` vs `Zs_1_1` width 4) MUST reject.
+    let mismatched_json = unmodified_json.replace("\"knots_1\": [4]", "\"knots_1\": [3]");
+    let bad_bound = parse_bound_data(&mismatched_json, &imported.model).expect("parse bad JSON");
+    let bad_plan =
+        compile_plan_for_data(&imported.model, CompileOptions::default(), Some(&bad_bound))
+            .expect("compile bad");
+    if let Ok(bad_post) = ReducedPosterior::bind(bad_plan, &bad_bound) {
+        let bad_out = bad_post.eval_value(&q, &mut scratch);
+        assert!(!matches!(bad_out, Outcome::Finite(v) if v.is_finite()));
+    }
+}
+
+#[test]
+fn brms_422_unmodified_json_monotonic_infers_jmo_dim_and_guards() {
+    use numenomics_model::Posterior;
+    use numenomics_passes::{
+        CompileOptions, ReducedPosterior, ReducedScratch, compile_plan_for_data,
+    };
+
+    let mono_stan = r"
+data {
+  int<lower=1> N;
+  vector[N] Y;
+  int<lower=1> Imo;
+  array[Imo] int<lower=1> Jmo;
+  array[N] int<lower=1> Xmo_1;
+  vector[Jmo[1]] con_simo_1;
+}
+parameters {
+  real Intercept;
+  simplex[Jmo[1]] simo_1;
+  real bsp;
+  real<lower=0> sigma;
+}
+transformed parameters {
+  vector[Jmo[1]] csum = cumulative_sum(simo_1);
+}
+model {
+  simo_1 ~ dirichlet(con_simo_1);
+  Intercept ~ normal(0, 5);
+  bsp ~ normal(0, 2);
+  sigma ~ exponential(1);
+  for (n in 1:N) {
+    Y[n] ~ normal(Intercept + bsp * csum[Xmo_1[n]], sigma);
+  }
+}
+";
+    let mono_imp =
+        numenomics_stan_import::import_stan(mono_stan, "brms_mono", None).expect("import mono");
+    let mono_json = r#"{
+      "N": 4, "Y": [0.5, 1.2, 2.0, 1.1], "Imo": 1, "Jmo": [3],
+      "Xmo_1": [0, 1, 2, 1], "con_simo_1": [1.0, 1.0, 1.0]
+    }"#;
+    let mono_bound = parse_bound_data(mono_json, &mono_imp.model).expect("parse mono JSON");
+    assert_eq!(mono_bound.dim_sizes.get("Jmo_1"), Some(&3));
+    let mono_plan = compile_plan_for_data(
+        &mono_imp.model,
+        CompileOptions::default(),
+        Some(&mono_bound),
+    )
+    .expect("compile mono");
+    let mono_post = ReducedPosterior::bind(mono_plan, &mono_bound).expect("bind mono");
+    let mq = vec![0.15_f64; mono_post.layout().total_dim];
+    let mut scratch = ReducedScratch::default();
+    assert!(matches!(
+        mono_post.eval_value(&mq, &mut scratch),
+        Outcome::Finite(v) if v.is_finite()
+    ));
+
+    let bad_mono_json = mono_json.replace("\"Jmo\": [3]", "\"Jmo\": [2]");
+    let bad_mono_bound = parse_bound_data(&bad_mono_json, &mono_imp.model).expect("parse bad mono");
+    let bad_mono_plan = compile_plan_for_data(
+        &mono_imp.model,
+        CompileOptions::default(),
+        Some(&bad_mono_bound),
+    )
+    .expect("compile bad mono");
+    if let Ok(bad_mono_post) = ReducedPosterior::bind(bad_mono_plan, &bad_mono_bound) {
+        let bad_mono_out = bad_mono_post.eval_value(&mq, &mut scratch);
+        assert!(!matches!(bad_mono_out, Outcome::Finite(v) if v.is_finite()));
+    }
+}
