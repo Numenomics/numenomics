@@ -12,7 +12,7 @@ from pathlib import Path
 
 import numpy as np
 
-from numenomics import Prism, compare_models, ppl, sbi, verify_artifact
+from numenomics import Prism, compare_models, escalate, ppl, sbi, verify_artifact, verify_policy
 
 
 def _has_sbi_backend() -> bool:
@@ -211,6 +211,160 @@ class TestNumenomicsSbiPathLoading(unittest.TestCase):
                     self.assertEqual(raw_ok, payload)
             finally:
                 os.chdir(prev_cwd)
+
+
+class TestNumenomicsSbiPolicyAndEscalation(unittest.TestCase):
+    def setUp(self) -> None:
+        native = sbi._native_sbi()
+        if native is not None and hasattr(native, "sbi_verify_policy_json"):
+            return
+        try:
+            help_out = ppl._run_cli(["sbi", "--help"])
+            if "verify-policy" in help_out and "escalate" in help_out:
+                return
+        except RuntimeError:
+            pass
+        self.skipTest(
+            "neither compiled `_numenomics` policy symbols nor `numenomics sbi verify-policy/escalate` CLI found"
+        )
+
+    def test_verify_policy_non_fm_and_error_receipts(self) -> None:
+        # Accepted normalized AR Riemann-Bar + Lomax policy
+        good_ar = {
+            "schema": "sbi-policy/v1",
+            "kind": "non_fm",
+            "method": "ar_riemann_bar_lomax",
+            "claimed_capability": "normalized_posterior",
+            "base_head_normalized": True,
+            "psis_gate_enabled": False,
+            "base_kl_nats_x100": 0,
+            "max_hybrid_kl_nats_x100": 200,
+            "target_is_multimodal_bayesian": True,
+        }
+        rec = verify_policy(good_ar, raise_on_reject=True)
+        self.assertEqual(rec["status"], "ACCEPTED")
+        self.assertEqual(rec["kind"], "non_fm")
+
+        # File round-trip (relative path + Path)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "policy.json"
+            p.write_text(json.dumps(good_ar), encoding="utf-8")
+            self.assertEqual(verify_policy(p)["status"], "ACCEPTED")
+            self.assertEqual(verify_policy(str(p))["status"], "ACCEPTED")
+            missing = Path(td) / "does_not_exist.json"
+            miss_rec = verify_policy(missing)
+            self.assertEqual(miss_rec["status"], "REJECTED")
+            self.assertEqual(miss_rec["errors"][0]["code"], "POLICY_IO_ERROR")
+
+        # Distinct Lean sampler-only error codes
+        for method, expected_code in (
+            ("conditional_mean_flow", "NONFM_CMF_MUST_BE_SAMPLER"),
+            ("compositional_score_smc", "NONFM_CSM_MUST_BE_SAMPLER"),
+            ("raw_eqm_non_unit_schedule", "NONFM_EQM_MUST_BE_SAMPLER"),
+        ):
+            bad = dict(good_ar, method=method, base_head_normalized=False, target_is_multimodal_bayesian=False)
+            bad_rec = verify_policy(bad)
+            self.assertEqual(bad_rec["status"], "REJECTED")
+            self.assertEqual(bad_rec["errors"][0]["code"], expected_code)
+            with self.assertRaisesRegex(ValueError, expected_code):
+                verify_policy(bad, raise_on_reject=True)
+
+        # Malformed JSON, non-object JSON, invalid kind, unknown field, and invalid schema fail closed
+        self.assertEqual(verify_policy("{not json")["errors"][0]["code"], "POLICY_INVALID_JSON")
+        self.assertEqual(verify_policy("[]")["errors"][0]["code"], "POLICY_INVALID_KIND")
+        self.assertEqual(verify_policy({"schema": "sbi-policy/v1"})["errors"][0]["code"], "POLICY_INVALID_KIND")
+        self.assertEqual(
+            verify_policy(dict(good_ar, unknown_extra=1))["errors"][0]["code"],
+            "POLICY_DESERIALIZE_ERROR",
+        )
+        self.assertEqual(
+            verify_policy(dict(good_ar, schema="sbi-policy/v999"))["errors"][0]["code"],
+            "POLICY_INVALID_SCHEMA",
+        )
+
+    def test_escalate_three_tiers_and_policy_parity(self) -> None:
+        # Tier 1: in-distribution amortized accept
+        p1 = escalate(ood_rejected=False, has_explicit_likelihood=True, psis_k_hat=0.30)
+        self.assertEqual(p1["schema"], "sbi-policy/v1")
+        self.assertEqual(p1["kind"], "escalation")
+        self.assertEqual(p1["route"], "accept_amortized")
+        self.assertEqual(verify_policy(p1, raise_on_reject=True)["status"], "ACCEPTED")
+
+        # Tier 1.5: moderate PSIS k-hat -> psis_reweight
+        p15 = escalate(ood_rejected=False, has_explicit_likelihood=True, psis_k_hat=0.60)
+        self.assertEqual(p15["route"], "psis_reweight")
+        self.assertEqual(verify_policy(p15, raise_on_reject=True)["status"], "ACCEPTED")
+
+        # Tier 2: explicit likelihood + high PSIS k-hat -> escalate_mcmc_smc
+        p2 = escalate(
+            ood_rejected=False,
+            has_explicit_likelihood=True,
+            psis_k_hat=0.85,
+            target_is_heavy_tailed=True,
+            base_is_heavy_tailed=True,
+        )
+        self.assertEqual(p2["route"], "escalate_mcmc_smc")
+        self.assertEqual(verify_policy(p2, raise_on_reject=True)["status"], "ACCEPTED")
+
+        # Tier 2 via require_exact_asymptotics=True even at low PSIS k-hat
+        p2_exact = escalate(
+            ood_rejected=False,
+            has_explicit_likelihood=True,
+            psis_k_hat=0.20,
+            require_exact_asymptotics=True,
+        )
+        self.assertEqual(p2_exact["route"], "escalate_mcmc_smc")
+        self.assertEqual(verify_policy(p2_exact, raise_on_reject=True)["status"], "ACCEPTED")
+
+        # Tier 3: implicit simulator OOD -> tsnpe_defensive_round
+        p3 = escalate(
+            ood_rejected=True,
+            has_explicit_likelihood=False,
+            tsnpe_defensive_beta=0.15,
+        )
+        self.assertEqual(p3["route"], "tsnpe_defensive_round")
+        self.assertEqual(verify_policy(p3, raise_on_reject=True)["status"], "ACCEPTED")
+
+        # Fail closed on invalid inputs & Tier-2/Tier-3 guard violations
+        with self.assertRaises(ValueError):
+            escalate(ood_rejected=False, has_explicit_likelihood=True, psis_k_hat=math.nan)
+        with self.assertRaises(ValueError):
+            escalate(ood_rejected=1, has_explicit_likelihood=True)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            escalate(ood_rejected=False, has_explicit_likelihood=True, psis_k_hat=True)  # type: ignore[arg-type]
+        for bad_kwargs in (
+            # Defensive beta out of (0, 1]
+            {"ood_rejected": True, "has_explicit_likelihood": False, "tsnpe_defensive_beta": 0.0},
+            {"ood_rejected": True, "has_explicit_likelihood": False, "tsnpe_defensive_beta": 1.5},
+            # Unfrozen transport before MCMC sampling
+            {
+                "ood_rejected": False,
+                "has_explicit_likelihood": True,
+                "psis_k_hat": 0.85,
+                "transport_frozen_before_sampling": False,
+            },
+            # Light-tailed base on heavy-tailed target (Lipschitz barrier violation)
+            {
+                "ood_rejected": False,
+                "has_explicit_likelihood": True,
+                "psis_k_hat": 0.85,
+                "target_is_heavy_tailed": True,
+                "base_is_heavy_tailed": False,
+            },
+            # Bridge proposal not cross-fitted
+            {
+                "ood_rejected": False,
+                "has_explicit_likelihood": True,
+                "psis_k_hat": 0.85,
+                "bridge_cross_fitted": False,
+            },
+        ):
+            with self.assertRaises(ValueError):
+                escalate(**bad_kwargs)
+        # Non-finite float inside mapping returns structured POLICY_INVALID_JSON receipt
+        nan_rec = verify_policy({"schema": "sbi-policy/v1", "kind": "non_fm", "x": math.nan})
+        self.assertEqual(nan_rec["status"], "REJECTED")
+        self.assertEqual(nan_rec["errors"][0]["code"], "POLICY_INVALID_JSON")
 
 
 if __name__ == "__main__":

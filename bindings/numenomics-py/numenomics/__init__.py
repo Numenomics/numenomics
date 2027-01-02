@@ -94,7 +94,7 @@ from .ppl import (
     zeros,
 )
 from . import sbi
-from .sbi import Prism, compare_models, verify_artifact
+from .sbi import Prism, compare_models, escalate, verify_artifact, verify_policy
 from .tabular import TabularDataResult, is_tabular, prepare_tabular_data
 
 __all__ = [
@@ -147,6 +147,7 @@ __all__ = [
     "compare_models",
     "diag",
     "dot",
+    "escalate",
     "exp",
     "export_num",
     "from_numpyro",
@@ -171,6 +172,7 @@ __all__ = [
     "tanh",
     "to_arviz",
     "verify_artifact",
+    "verify_policy",
     "zeros",
 ]
 
@@ -244,4 +246,12 @@ try:
     ]
 except ImportError:
     # Allow pure-Python model construction + export_num() without a built wheel.
+    pass
+
+try:
+    from ._numenomics import sbi_escalate_json, sbi_verify_policy_json
+
+    __all__ += ["sbi_escalate_json", "sbi_verify_policy_json"]
+except ImportError:
+    # Keep existing native exports intact if a stale compiled extension lacks policy symbols.
     pass

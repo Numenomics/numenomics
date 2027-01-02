@@ -571,8 +571,153 @@ def compare_models(
     return res
 
 
+def _rejected_policy_receipt(code: str, message: str) -> dict[str, Any]:
+    return {
+        "status": "REJECTED",
+        "schema": None,
+        "kind": None,
+        "errors": [{"code": code, "message": message}],
+    }
+
+
+def _load_policy_text(
+    policy: str | Path | Mapping[str, Any],
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Return `(raw_json, None)` or `(None, structured_rejected_receipt)` consistently across backends."""
+    if isinstance(policy, Path):
+        try:
+            return policy.read_text(encoding="utf-8"), None
+        except OSError as exc:
+            return None, _rejected_policy_receipt(
+                "POLICY_IO_ERROR", f"failed to read policy `{policy}`: {exc}"
+            )
+    if isinstance(policy, Mapping):
+        try:
+            return json.dumps(_to_json_array(policy), allow_nan=False), None
+        except (TypeError, ValueError) as exc:
+            return None, _rejected_policy_receipt(
+                "POLICY_INVALID_JSON", f"non-JSON-serializable policy mapping: {exc}"
+            )
+    if isinstance(policy, str):
+        if _looks_like_file_path(policy):
+            p = Path(policy)
+            try:
+                return p.read_text(encoding="utf-8"), None
+            except OSError as exc:
+                return None, _rejected_policy_receipt(
+                    "POLICY_IO_ERROR", f"failed to read policy `{policy}`: {exc}"
+                )
+        return policy, None
+    raise TypeError(
+        f"expected path, JSON string, or mapping for policy, got {type(policy).__name__}"
+    )
+
+
+def verify_policy(
+    policy: str | Path | Mapping[str, Any], *, raise_on_reject: bool = False
+) -> dict[str, Any]:
+    """Verify an `sbi-policy/v1` (`non_fm` or `escalation`) descriptor offline.
+
+    Accepts a file path, raw JSON string, or Mapping, returning a structured receipt
+    (`status: "ACCEPTED" | "REJECTED"`, `schema`, `kind`, `errors: [{code, message}]`)
+    symmetric with `numenomics sbi verify-policy --json` and `plan_validator check-sbi-policy`.
+    """
+    raw_json, io_rejection = _load_policy_text(policy)
+    if io_rejection is not None:
+        receipt = io_rejection
+    else:
+        assert raw_json is not None
+        native = _native_sbi()
+        if native is not None and hasattr(native, "sbi_verify_policy_json"):
+            receipt = json.loads(native.sbi_verify_policy_json(raw_json))
+        else:
+            with tempfile.TemporaryDirectory(prefix="numenomics_sbi_") as td:
+                pol_path = Path(td) / "policy.json"
+                pol_path.write_text(raw_json, encoding="utf-8")
+                receipt = _run_sbi_cli(
+                    ["verify-policy", str(pol_path), "--json"], allow_nonzero_json=True
+                )
+
+    if raise_on_reject and receipt.get("status") != "ACCEPTED":
+        errs = receipt.get("errors") or []
+        detail = "; ".join(f"[{e.get('code')}] {e.get('message')}" for e in errs) or str(receipt)
+        raise ValueError(f"policy failed `sbi-policy/v1` verification: {detail}")
+    return receipt
+
+
+def escalate(
+    *,
+    ood_rejected: bool,
+    has_explicit_likelihood: bool,
+    psis_k_hat: float | None = None,
+    transport_frozen_before_sampling: bool = True,
+    target_is_heavy_tailed: bool = False,
+    base_is_heavy_tailed: bool = False,
+    bridge_cross_fitted: bool = True,
+    tsnpe_defensive_beta: float = 0.10,
+    require_exact_asymptotics: bool = False,
+) -> dict[str, Any]:
+    """Compute a verified 3-tier `sbi-policy/v1` (`kind == "escalation"`) routing policy.
+
+    Routes cleanly between `accept_amortized`, `psis_reweight`, `escalate_mcmc_smc`,
+    and `tsnpe_defensive_round`, enforcing identical fail-closed guards to
+    `numenomics sbi escalate --json` and `SbiEscalationRef`.
+    """
+    for name, val in (
+        ("ood_rejected", ood_rejected),
+        ("has_explicit_likelihood", has_explicit_likelihood),
+        ("transport_frozen_before_sampling", transport_frozen_before_sampling),
+        ("target_is_heavy_tailed", target_is_heavy_tailed),
+        ("base_is_heavy_tailed", base_is_heavy_tailed),
+        ("bridge_cross_fitted", bridge_cross_fitted),
+        ("require_exact_asymptotics", require_exact_asymptotics),
+    ):
+        if not isinstance(val, bool):
+            raise ValueError(f"field `{name}` must be a bool, got {type(val).__name__}")
+
+    if psis_k_hat is not None:
+        if isinstance(psis_k_hat, bool):
+            raise ValueError("field `psis_k_hat` must be a float, not bool")
+        psis_val = float(psis_k_hat)
+        if not math.isfinite(psis_val):
+            raise ValueError(f"field `psis_k_hat` must be finite, got {psis_k_hat!r}")
+    else:
+        psis_val = None
+
+    if isinstance(tsnpe_defensive_beta, bool):
+        raise ValueError("field `tsnpe_defensive_beta` must be a float, not bool")
+    beta_val = float(tsnpe_defensive_beta)
+    if not math.isfinite(beta_val):
+        raise ValueError(
+            f"field `tsnpe_defensive_beta` must be finite, got {tsnpe_defensive_beta!r}"
+        )
+
+    req = {
+        "ood_rejected": ood_rejected,
+        "psis_k_hat": psis_val,
+        "has_explicit_likelihood": has_explicit_likelihood,
+        "transport_frozen_before_sampling": transport_frozen_before_sampling,
+        "target_is_heavy_tailed": target_is_heavy_tailed,
+        "base_is_heavy_tailed": base_is_heavy_tailed,
+        "bridge_cross_fitted": bridge_cross_fitted,
+        "tsnpe_defensive_beta": beta_val,
+        "require_exact_asymptotics": require_exact_asymptotics,
+    }
+    req_json = json.dumps(req, allow_nan=False)
+    native = _native_sbi()
+    if native is not None and hasattr(native, "sbi_escalate_json"):
+        return json.loads(native.sbi_escalate_json(req_json))
+
+    with tempfile.TemporaryDirectory(prefix="numenomics_sbi_") as td:
+        in_path = Path(td) / "escalate.json"
+        in_path.write_text(req_json, encoding="utf-8")
+        return _run_sbi_cli(["escalate", "--input", str(in_path), "--json"])
+
+
 __all__ = [
     "Prism",
     "compare_models",
+    "escalate",
     "verify_artifact",
+    "verify_policy",
 ]
