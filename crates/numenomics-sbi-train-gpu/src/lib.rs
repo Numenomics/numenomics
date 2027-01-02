@@ -25,6 +25,7 @@
 //!   isotropic RMS observation standardizer, unbounded `shifted_softplus(arcsinh)` scale, and
 //!   inner-val log-score stacking (`NormalizedPosterior`).
 //! - [`ar_simformer`]: Causal Parameter-Token Self-Attention 1D Gaussian Mixture Flow (`NormalizedPosterior`).
+//! - [`arch_router`]: Hardware-neutral `D`-threshold & modality GPU SBI architecture router (`NormalizedPosterior`, `<= 8 GB` VRAM).
 //! - [`ema`]: Post-hoc `EDM2` power-law EMA (`gamma_1 = 16.9721986`, `gamma_2 = 5.2537650`).
 //! - [`optimizers`]: Parameter-group-routed GPU optimizer building blocks (single & shape-batched
 //!   `Muon`, `C-AdamW`, `SODA`, guarded `Val_inner` L-BFGS).
@@ -32,6 +33,7 @@
 //! - [`parity`]: `ParityEvidence` and `GradParityReceipt` builders aligned with `SbiGpuArtifactRef.lean`.
 
 pub mod ar_simformer;
+pub mod arch_router;
 pub mod batched_ensemble;
 pub mod conformal_mobius;
 pub mod ema;
@@ -53,9 +55,13 @@ pub mod stage0_transport;
 pub mod uhfm;
 
 pub use ar_simformer::{ArSimformerConfig, ArSimformerTokenAttn};
+pub use arch_router::{
+    DEFAULT_PORTABLE_MAX_VRAM_MIB, GpuSbiArchitecturePlan, GpuSbiEncoderPlan, GpuSbiFlowPlan,
+    GpuSbiObsModality, GpuSbiRoutingRequest, RQS_SPLINE_MAX_DIM, select_gpu_sbi_architecture,
+};
 pub use batched_ensemble::{
     BatchedDualCouplingConfig, BatchedDualCouplingEnsemble, IsotropicRmsScaler,
-    fit_log_score_stacking_weights_f64, shifted_softplus_arcsinh_burn,
+    fit_log_score_stacking_weights_f64, scale_shared_context_grad, shifted_softplus_arcsinh_burn,
 };
 pub use conformal_mobius::{
     ConformalMobiusConfig, ConformalMobiusLayer, conformal_mobius_forward_burn,

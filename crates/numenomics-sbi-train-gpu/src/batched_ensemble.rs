@@ -145,6 +145,25 @@ pub fn shifted_softplus_arcsinh_burn<const D: usize>(raw: Tensor<D>) -> Tensor<D
     softplus(z, 1.0).clamp_min(1e-5)
 }
 
+/// Straight-through `1/M` gradient scaling for a shared observation encoder context `[B, D_ctx]`
+/// feeding an `M`-member batched `bmm` flow ensemble whose training loss sums per-member NLLs
+/// (`-sum_m mean_b log_prob_m`).
+///
+/// Uses `detached + (ctx - detached) * (1 / M)` so finite forward outputs are bit-identical to
+/// `ctx` for every `M >= 1` (including non-power-of-two `M` and subnormal values), while backward
+/// gradients flowing into the shared encoder are multiplied by `1 / M` so both the shared encoder
+/// and each flow member update at exact `1.0x` gradient scale.
+#[must_use]
+pub fn scale_shared_context_grad(ctx: Tensor<2>, m_members: usize) -> Tensor<2> {
+    assert!(m_members >= 1, "m_members must be >= 1");
+    if m_members == 1 {
+        return ctx;
+    }
+    let scale = 1.0_f32 / (m_members as f32);
+    let detached = ctx.clone().detach();
+    detached.clone() + (ctx - detached).mul_scalar(scale)
+}
+
 /// Exact convex EM log-score stacking over inner validation log-densities `[M][N_val]`.
 ///
 /// Applies a `1e-4` floor before final simplex renormalization (so all weights are strictly
@@ -893,5 +912,75 @@ mod tests {
                 "zero-weight member leaked: stacked={a}, direct={b}"
             );
         }
+    }
+
+    #[test]
+    fn scale_shared_context_grad_preserves_forward_and_scales_backward_by_inv_m() {
+        let dev = Device::default().autodiff();
+        // Includes exact 1-ulp counterexample for M=3 (0x3f800001) and subnormal for M=2
+        let vals = [
+            f32::from_bits(0x3f80_0001),
+            f32::from_bits(0x0047_1111), // odd subnormal f32 (fails x*0.5+x*0.5 bit-identity)
+            0.7,
+            2.3,
+            -0.5,
+            1.1,
+        ];
+        let w =
+            Tensor::<1>::from_floats([1.5_f32, -0.8, 2.0, 0.3, 1.1, -1.7], &dev).reshape([2, 3]);
+
+        for m in [1_usize, 2, 3, 4] {
+            let x_raw = Tensor::<1>::from_floats(vals.as_slice(), &dev)
+                .reshape([2, 3])
+                .require_grad();
+            let x_scaled = Tensor::<1>::from_floats(vals.as_slice(), &dev)
+                .reshape([2, 3])
+                .require_grad();
+
+            let y_raw = x_raw.clone();
+            let y_scaled = scale_shared_context_grad(x_scaled.clone(), m);
+
+            let f_raw: Vec<f32> = y_raw.clone().into_data().try_to_vec().unwrap();
+            let f_scaled: Vec<f32> = y_scaled.clone().into_data().try_to_vec().unwrap();
+            for (idx, (&a, &b)) in f_raw.iter().zip(f_scaled.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "forward value at idx={idx} for M={m} must be bit-identical: raw={a:?} ({:#x}), scaled={b:?} ({:#x})",
+                    a.to_bits(),
+                    b.to_bits()
+                );
+            }
+
+            let g_raw_map = (y_raw * w.clone()).sum().backward();
+            let g_scaled_map = (y_scaled * w.clone()).sum().backward();
+            let g_raw: Vec<f32> = x_raw
+                .grad(&g_raw_map)
+                .unwrap()
+                .into_data()
+                .try_to_vec()
+                .unwrap();
+            let g_scaled: Vec<f32> = x_scaled
+                .grad(&g_scaled_map)
+                .unwrap()
+                .into_data()
+                .try_to_vec()
+                .unwrap();
+            let inv_m = 1.0_f32 / (m as f32);
+            for (idx, (&a, &b)) in g_raw.iter().zip(g_scaled.iter()).enumerate() {
+                assert!(
+                    (b - inv_m * a).abs() < 1e-6,
+                    "grad[{idx}] for M={m} expected exact 1/{m} scaling: raw={a}, scaled={b}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "m_members must be >= 1")]
+    fn scale_shared_context_grad_rejects_zero_members() {
+        let dev = Device::default();
+        let x = Tensor::<2>::zeros([2, 3], &dev);
+        let _ = scale_shared_context_grad(x, 0);
     }
 }
