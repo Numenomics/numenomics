@@ -354,8 +354,8 @@ const COMMANDS: &[CommandHelp] = &[
     },
     CommandHelp {
         name: "sbi",
-        about: "Simulation-based inference (`fit`, `verify`, `sample`, `log-prob`, `compare`, `diagnose`)",
-        synopsis: "<fit|verify|sample|log-prob|compare|diagnose> [--data <path.json>] [--artifact <model.numsbi.json>] [--obs <obs.json>] [--theta <theta.json>] [--out <path>] [--schema <dense|set|nested-set|sequence>] [--draws <N>] [--prior-shift <ratios.json>] [--alpha-ood <A>] [--epochs <N>] [--hidden <N>] [--batch-size <N>] [--model-id <id>] [--artifact-id <id>] [--simulator-version <ver>] [--seed <S>] [--json]",
+        about: "Simulation-based inference (`fit`, `verify`, `sample`, `log-prob`, `compare`, `diagnose`, `verify-policy`, `escalate`)",
+        synopsis: "<fit|verify|sample|log-prob|compare|diagnose|verify-policy|escalate> [--data <path.json>] [--artifact <model.numsbi.json>] [--policy <policy.json>] [--input <inputs.json>] [--obs <obs.json>] [--theta <theta.json>] [--out <path>] [--schema <dense|set|nested-set|sequence>] [--draws <N>] [--prior-shift <ratios.json>] [--alpha-ood <A>] [--epochs <N>] [--hidden <N>] [--batch-size <N>] [--model-id <id>] [--artifact-id <id>] [--simulator-version <ver>] [--seed <S>] [--json]",
         options: &[
             (
                 "--data <path.json>",
@@ -364,6 +364,14 @@ const COMMANDS: &[CommandHelp] = &[
             (
                 "--artifact <path>",
                 "Path to a `.numsbi/v1` artifact (also accepted positionally)",
+            ),
+            (
+                "--policy <path>",
+                "Path to an `sbi-policy/v1` descriptor for `sbi verify-policy` (also positional)",
+            ),
+            (
+                "--input <path>",
+                "Path to escalation inputs JSON for `sbi escalate` (also positional)",
             ),
             ("--obs <obs.json>", "Observed dataset `y` JSON file"),
             (
