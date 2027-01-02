@@ -170,22 +170,27 @@ def verify_artifact(
 
 
 class Prism:
-    """Verified pure-Rust `.numsbi/v1` Prism amortized posterior artifact."""
+    """Verified pure-Rust `.numsbi/v1` Prism or dense `GraphIr` amortized posterior artifact."""
 
     def __init__(self, artifact_json: str, *, _verified: bool = False) -> None:
         self._artifact_json = artifact_json
         if not _verified:
             receipt = verify_artifact(artifact_json, raise_on_reject=True)
-            if receipt.get("payload_kind") != "Prism":
+            if receipt.get("payload_kind") not in ("Prism", "GraphIr"):
                 raise ValueError(
-                    f"NUMSBI_UNSUPPORTED_PAYLOAD: Prism requires payload_kind == 'Prism', "
+                    f"NUMSBI_UNSUPPORTED_PAYLOAD: Prism requires payload_kind in ('Prism', 'GraphIr'), "
                     f"got {receipt.get('payload_kind')!r}"
                 )
         self._doc: dict[str, Any] = json.loads(artifact_json)
-        if "Prism" not in self._doc.get("payload", {}):
+        payload = self._doc.get("payload", {})
+        if not isinstance(payload, dict) or ("Prism" not in payload and "GraphIr" not in payload):
             raise ValueError(
-                "NUMSBI_UNSUPPORTED_PAYLOAD: Prism requires a `Prism` payload"
+                "NUMSBI_UNSUPPORTED_PAYLOAD: Prism requires a `Prism` or dense `GraphIr` payload"
             )
+        if "GraphIr" in payload:
+            # Eagerly decode & validate dense GraphIr runtime snapshot so unsupported/tampered
+            # GraphIr payloads fail closed at load time (matching FFI/WASM/R).
+            self.diagnose()
 
     @property
     def provenance(self) -> dict[str, Any]:
