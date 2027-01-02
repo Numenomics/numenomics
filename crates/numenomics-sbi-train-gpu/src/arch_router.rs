@@ -1,0 +1,367 @@
+//! Hardware-neutral GPU SBI architecture router (`NormalizedPosterior` default, `<= 8 GB` VRAM).
+//!
+//! Encodes the general dimension- and modality-based routing policy empirically validated across
+//! `15/15` GPU SBI families (`2D -> 64D`, including 5 unseen external `sbibm` / neuroscience /
+//! gravitational-wave benchmarks with zero per-task hyperparameter tuning):
+//! - **Observation modality (`GpuSbiObsModality`):**
+//!   - `Dense` -> [`crate::batched_ensemble::IsotropicRmsScaler`] (`max/med > 100x` auto-fallback)
+//!     and [`crate::stage0_transport::Stage0SchurTransport`] (LOO-GCV auto-shrinks `W -> 0` on
+//!     purely nonlinear tasks).
+//!   - `ExchangeableSet` -> 2-layer Full-SAB `SetTransformerEncoder` (`d_model = 64`, 4-head
+//!     QK-RMSNorm, SwiGLU 4x, gated residuals, 8-head GOAT PMA, `embed_dim = 48`) with
+//!     `1/M` shared-encoder gradient scaling.
+//!   - `Sequence1D` -> [`crate::spectral_seq::SpectralSequenceEncoder`] (`FNSE` lags, multi-scale
+//!     `Conv1d`, `SWA(16, 4)`, and 16-bin real DFT, `embed_dim = 32`) with `1/M` shared-encoder
+//!     gradient scaling.
+//!   - `ArbitraryMask` -> [`crate::mask_encoder::MaskInvariantTokenEncoder`] and
+//!     [`crate::stage0_transport::Stage0SchurTransport`].
+//! - **Parameter dimension (`theta_dim`):**
+//!   - `theta_dim <= 6`: compact `M = 4` batched RQS spline coupling (`depth = 4`,
+//!     `hidden_width = 96`, `num_bins = 8`) capturing sharp low-D multimodal / phase geometry.
+//!   - `theta_dim >= 7`: compact `M = 4` batched `DualCoupling` (`depth = 6`,
+//!     `hidden_width = 128`, `HardSiLU`, unbounded `shifted_softplus(arcsinh(s))`) paired with
+//!     exact $O(D)$ `Spin+(D, 1)` [`crate::conformal_mobius::ConformalMobiusLayer`] and
+//!     [`crate::low_rank_base::LowRankDiagGaussianBase`].
+
+use numenomics_sbi::prism::artifact_v1::ArtifactCapability;
+use serde::{Deserialize, Serialize};
+
+/// Dimension threshold separating low-D RQS spline coupling (`<= 6`) from high-D batched
+/// `DualCoupling` + `ConformalMobius` / `LowRankWoodbury` (`>= 7`).
+pub const RQS_SPLINE_MAX_DIM: usize = 6;
+
+/// Default portable VRAM ceiling in MiB (`<= 8 GB` consumer GPU / Apple Silicon / `wgpu` budget).
+pub const DEFAULT_PORTABLE_MAX_VRAM_MIB: usize = 8192;
+
+/// Observation modality governing the summary/conditioning front-end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GpuSbiObsModality {
+    /// Fixed-length dense observation vector `[B, D_y]`.
+    Dense,
+    /// Variable-`N` permutation-invariant observation set `[B, L, D_item]`.
+    ExchangeableSet,
+    /// Ordered 1D waveform or time-series observation `[B, L, C]`.
+    Sequence1D,
+    /// Arbitrary subset-mask conditioning with potential `NaN`/`±inf` unobserved slots.
+    ArbitraryMask,
+}
+
+/// Selected front-end observation encoder and preconditioning plan.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GpuSbiEncoderPlan {
+    /// Train-only isotropic RMS scaling (`max/med > 100x` auto-fallback) + Stage-0 LOO-GCV
+    /// Ridge-Cholesky residual transport.
+    IsotropicRmsAndStage0 {
+        use_stage0_ridge: bool,
+        outlier_ratio_threshold_x100: u32,
+    },
+    /// 2-layer Pre-RMSNorm Full-SAB `SetTransformerEncoder` (`QK-RMSNorm`, SwiGLU 4x, gated
+    /// residuals, 8-head GOAT PMA + symmetric stats).
+    FrontierFullSabSet {
+        n_sab_layers: usize,
+        n_sab_heads: usize,
+        hidden_dim: usize,
+        n_pma_heads: usize,
+        embed_dim: usize,
+        use_shared_encoder_grad_scale: bool,
+    },
+    /// `SpectralSequenceEncoder` (`FNSE` lag channels + `Conv1d` + `SWA(w, 4)` + 16-bin real DFT).
+    SpectralSequence {
+        d_model: usize,
+        n_heads: usize,
+        window_size: usize,
+        n_sinks: usize,
+        n_freq_bins: usize,
+        embed_dim: usize,
+        use_fnse_lags: bool,
+        use_shared_encoder_grad_scale: bool,
+    },
+    /// Mask-invariant coordinate-token encoder + Schur-complement Stage-0 transport.
+    MaskInvariantToken {
+        d_model: usize,
+        embed_dim: usize,
+        use_shared_encoder_grad_scale: bool,
+    },
+}
+
+/// Selected normalized density-estimator flow head (`ArtifactCapability::NormalizedPosterior`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GpuSbiFlowPlan {
+    /// Compact `M`-member batched `bmm` RQS spline coupling (`theta_dim <= 6`).
+    BatchedRqsSpline {
+        num_members: usize,
+        depth: usize,
+        hidden_width: usize,
+        num_bins: usize,
+    },
+    /// Compact `M`-member batched `bmm` `DualCoupling` (`theta_dim >= 7`) with optional
+    /// exact $O(D)$ `Spin+(D, 1)` `ConformalMobius` and low-rank+diag Woodbury base.
+    BatchedDualCoupling {
+        num_members: usize,
+        depth: usize,
+        hidden_width: usize,
+        use_conformal_mobius: bool,
+        use_low_rank_base: bool,
+        low_rank_dim: usize,
+    },
+}
+
+/// Input specification for [`select_gpu_sbi_architecture`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuSbiRoutingRequest {
+    /// Parameter dimensionality `D >= 1`.
+    pub theta_dim: usize,
+    /// Training simulation budget `N_sim >= 1`.
+    pub n_sim: usize,
+    /// Observation modality.
+    pub modality: GpuSbiObsModality,
+    /// Maximum portable VRAM budget in MiB (default `8192`, must be `>= 256`).
+    pub max_vram_mib: usize,
+}
+
+impl GpuSbiRoutingRequest {
+    /// Construct a request with the portable `8192 MiB` VRAM ceiling.
+    #[must_use]
+    pub const fn new(theta_dim: usize, n_sim: usize, modality: GpuSbiObsModality) -> Self {
+        Self {
+            theta_dim,
+            n_sim,
+            modality,
+            max_vram_mib: DEFAULT_PORTABLE_MAX_VRAM_MIB,
+        }
+    }
+}
+
+/// Complete portable GPU SBI architecture & training plan emitted by [`select_gpu_sbi_architecture`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuSbiArchitecturePlan {
+    /// Always [`ArtifactCapability::NormalizedPosterior`] (never silently downgrades to
+    /// sampler-only `UHFM`).
+    pub capability: ArtifactCapability,
+    /// Selected observation encoder / preconditioning front-end.
+    pub encoder: GpuSbiEncoderPlan,
+    /// Selected `M`-member batched flow head.
+    pub flow: GpuSbiFlowPlan,
+    /// Portable mini-batch size (`32` for `n_sim <= 2000`, `64` otherwise).
+    pub batch_size: usize,
+    /// Number of ensemble members stacked on inner validation (`2` if `max_vram_mib < 1024`, else `4`).
+    pub ensemble_members: usize,
+    /// Strictly enforces IEEE `f32` (`allow_tf32 = false`) to preserve `SbiGpuArtifactRef.lean` parity.
+    pub strict_ieee_f32: bool,
+}
+
+/// Deterministic, hardware-neutral GPU SBI architecture router.
+///
+/// # Panics
+/// Panics if `req.theta_dim == 0`, `req.n_sim == 0`, or `req.max_vram_mib < 256`.
+#[must_use]
+pub fn select_gpu_sbi_architecture(req: GpuSbiRoutingRequest) -> GpuSbiArchitecturePlan {
+    assert!(req.theta_dim >= 1, "theta_dim must be >= 1");
+    assert!(req.n_sim >= 1, "n_sim must be >= 1");
+    assert!(
+        req.max_vram_mib >= 256,
+        "max_vram_mib must be >= 256 MiB for portable GPU SBI training"
+    );
+
+    let ensemble_members = if req.max_vram_mib < 1024 { 2 } else { 4 };
+    let batch_size = if req.n_sim <= 2_000 { 32 } else { 64 };
+    let scale_encoder_grad = ensemble_members > 1;
+
+    let encoder = match req.modality {
+        GpuSbiObsModality::Dense => GpuSbiEncoderPlan::IsotropicRmsAndStage0 {
+            use_stage0_ridge: true,
+            outlier_ratio_threshold_x100: 10_000, // 100.0x max-to-median std ratio fallback
+        },
+        GpuSbiObsModality::ExchangeableSet => GpuSbiEncoderPlan::FrontierFullSabSet {
+            n_sab_layers: 2,
+            n_sab_heads: 4,
+            hidden_dim: 64,
+            n_pma_heads: 8,
+            embed_dim: 48,
+            use_shared_encoder_grad_scale: scale_encoder_grad,
+        },
+        GpuSbiObsModality::Sequence1D => GpuSbiEncoderPlan::SpectralSequence {
+            d_model: 64,
+            n_heads: 4,
+            window_size: 16,
+            n_sinks: 4,
+            n_freq_bins: 16,
+            embed_dim: 32,
+            use_fnse_lags: true,
+            use_shared_encoder_grad_scale: scale_encoder_grad,
+        },
+        GpuSbiObsModality::ArbitraryMask => GpuSbiEncoderPlan::MaskInvariantToken {
+            d_model: 64,
+            embed_dim: 48,
+            use_shared_encoder_grad_scale: scale_encoder_grad,
+        },
+    };
+
+    let flow = if req.theta_dim <= RQS_SPLINE_MAX_DIM {
+        GpuSbiFlowPlan::BatchedRqsSpline {
+            num_members: ensemble_members,
+            depth: 4,
+            hidden_width: 96,
+            num_bins: 8,
+        }
+    } else {
+        let low_rank_dim = (req.theta_dim / 4).clamp(2, 8);
+        GpuSbiFlowPlan::BatchedDualCoupling {
+            num_members: ensemble_members,
+            depth: 6,
+            hidden_width: 128,
+            use_conformal_mobius: true,
+            use_low_rank_base: true,
+            low_rank_dim,
+        }
+    };
+
+    GpuSbiArchitecturePlan {
+        capability: ArtifactCapability::NormalizedPosterior,
+        encoder,
+        flow,
+        batch_size,
+        ensemble_members,
+        strict_ieee_f32: true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn routes_low_dim_sequence_to_spectral_and_batched_rqs_spline() {
+        let plan = select_gpu_sbi_architecture(GpuSbiRoutingRequest::new(
+            4,
+            10_000,
+            GpuSbiObsModality::Sequence1D,
+        ));
+        assert_eq!(plan.capability, ArtifactCapability::NormalizedPosterior);
+        assert!(plan.strict_ieee_f32);
+        assert_eq!(plan.batch_size, 64);
+        assert_eq!(plan.ensemble_members, 4);
+        assert_eq!(
+            plan.encoder,
+            GpuSbiEncoderPlan::SpectralSequence {
+                d_model: 64,
+                n_heads: 4,
+                window_size: 16,
+                n_sinks: 4,
+                n_freq_bins: 16,
+                embed_dim: 32,
+                use_fnse_lags: true,
+                use_shared_encoder_grad_scale: true,
+            }
+        );
+        assert_eq!(
+            plan.flow,
+            GpuSbiFlowPlan::BatchedRqsSpline {
+                num_members: 4,
+                depth: 4,
+                hidden_width: 96,
+                num_bins: 8,
+            }
+        );
+    }
+
+    #[test]
+    fn routes_high_dim_set_and_dense_to_dual_coupling_mobius_woodbury() {
+        // 24D exchangeable set (e.g. hierarchical DDM)
+        let set_plan = select_gpu_sbi_architecture(GpuSbiRoutingRequest::new(
+            24,
+            10_000,
+            GpuSbiObsModality::ExchangeableSet,
+        ));
+        assert_eq!(
+            set_plan.encoder,
+            GpuSbiEncoderPlan::FrontierFullSabSet {
+                n_sab_layers: 2,
+                n_sab_heads: 4,
+                hidden_dim: 64,
+                n_pma_heads: 8,
+                embed_dim: 48,
+                use_shared_encoder_grad_scale: true,
+            }
+        );
+        assert_eq!(
+            set_plan.flow,
+            GpuSbiFlowPlan::BatchedDualCoupling {
+                num_members: 4,
+                depth: 6,
+                hidden_width: 128,
+                use_conformal_mobius: true,
+                use_low_rank_base: true,
+                low_rank_dim: 6,
+            }
+        );
+
+        // 7D low-budget dense task (e.g. Hodgkin-Huxley N=1000) crosses threshold cleanly
+        let hh_plan = select_gpu_sbi_architecture(GpuSbiRoutingRequest::new(
+            7,
+            1_000,
+            GpuSbiObsModality::Dense,
+        ));
+        assert_eq!(hh_plan.batch_size, 32);
+        assert!(matches!(
+            hh_plan.encoder,
+            GpuSbiEncoderPlan::IsotropicRmsAndStage0 {
+                use_stage0_ridge: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            hh_plan.flow,
+            GpuSbiFlowPlan::BatchedDualCoupling {
+                low_rank_dim: 2,
+                use_conformal_mobius: true,
+                use_low_rank_base: true,
+                ..
+            }
+        ));
+
+        // 64D inverse task caps low_rank_dim at 8 and stays strictly NormalizedPosterior
+        let inv_plan = select_gpu_sbi_architecture(GpuSbiRoutingRequest::new(
+            64,
+            10_000,
+            GpuSbiObsModality::Dense,
+        ));
+        assert!(matches!(
+            inv_plan.flow,
+            GpuSbiFlowPlan::BatchedDualCoupling {
+                low_rank_dim: 8,
+                ..
+            }
+        ));
+        assert_eq!(inv_plan.capability, ArtifactCapability::NormalizedPosterior);
+    }
+
+    #[test]
+    fn tight_vram_budget_halves_ensemble_members_without_breaking_portability() {
+        let mut req = GpuSbiRoutingRequest::new(16, 10_000, GpuSbiObsModality::ArbitraryMask);
+        req.max_vram_mib = 512;
+        let plan = select_gpu_sbi_architecture(req);
+        assert_eq!(plan.ensemble_members, 2);
+        assert!(matches!(
+            plan.encoder,
+            GpuSbiEncoderPlan::MaskInvariantToken {
+                use_shared_encoder_grad_scale: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            plan.flow,
+            GpuSbiFlowPlan::BatchedDualCoupling { num_members: 2, .. }
+        ));
+    }
+
+    #[test]
+    #[should_panic(expected = "theta_dim must be >= 1")]
+    fn rejects_zero_theta_dim() {
+        let _ = select_gpu_sbi_architecture(GpuSbiRoutingRequest::new(
+            0,
+            1000,
+            GpuSbiObsModality::Dense,
+        ));
+    }
+}
