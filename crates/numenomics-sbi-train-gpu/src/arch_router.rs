@@ -26,9 +26,15 @@
 use numenomics_sbi::prism::artifact_v1::ArtifactCapability;
 use serde::{Deserialize, Serialize};
 
+use crate::tarflow::default_tarflow_patch_dim;
+
 /// Dimension threshold separating low-D RQS spline coupling (`<= 6`) from high-D batched
-/// `DualCoupling` + `ConformalMobius` / `LowRankWoodbury` (`>= 7`).
+/// `DualCoupling` + `ConformalMobius` / `LowRankWoodbury` (`7..127`).
 pub const RQS_SPLINE_MAX_DIM: usize = 6;
+
+/// Dimension threshold above which dense tasks route to [`GpuSbiFlowPlan::TarFlowCausal`]
+/// (patch-causal Transformer normalizing flow) when a clean patch divisor exists.
+pub const TARFLOW_MIN_DIM: usize = 128;
 
 /// Default portable VRAM ceiling in MiB (`<= 8 GB` consumer GPU / Apple Silicon / `wgpu` budget).
 pub const DEFAULT_PORTABLE_MAX_VRAM_MIB: usize = 8192;
@@ -97,7 +103,7 @@ pub enum GpuSbiFlowPlan {
         hidden_width: usize,
         num_bins: usize,
     },
-    /// Compact `M`-member batched `bmm` `DualCoupling` (`theta_dim >= 7`) with optional
+    /// Compact `M`-member batched `bmm` `DualCoupling` (`7 <= theta_dim < 128`) with optional
     /// exact $O(D)$ `Spin+(D, 1)` `ConformalMobius` and low-rank+diag Woodbury base.
     BatchedDualCoupling {
         num_members: usize,
@@ -106,6 +112,15 @@ pub enum GpuSbiFlowPlan {
         use_conformal_mobius: bool,
         use_low_rank_base: bool,
         low_rank_dim: usize,
+    },
+    /// Patch-causal autoregressive normalizing-flow Transformer (`TarFlow` / `STARFlow`) for
+    /// high-dimensional (`theta_dim >= 128`) dense/hierarchical/PDE tasks.
+    TarFlowCausal {
+        patch_dim: usize,
+        d_model: usize,
+        n_heads: usize,
+        n_blocks: usize,
+        n_layers: usize,
     },
 }
 
@@ -207,6 +222,27 @@ pub fn select_gpu_sbi_architecture(req: GpuSbiRoutingRequest) -> GpuSbiArchitect
             hidden_width: 96,
             num_bins: 8,
         }
+    } else if req.modality == GpuSbiObsModality::Dense && req.theta_dim >= TARFLOW_MIN_DIM {
+        if let Some(patch_dim) = default_tarflow_patch_dim(req.theta_dim) {
+            let d_model = if req.theta_dim > 256 { 160 } else { 128 };
+            GpuSbiFlowPlan::TarFlowCausal {
+                patch_dim,
+                d_model,
+                n_heads: 4,
+                n_blocks: 4,
+                n_layers: 2,
+            }
+        } else {
+            let low_rank_dim = (req.theta_dim / 4).clamp(2, 8);
+            GpuSbiFlowPlan::BatchedDualCoupling {
+                num_members: ensemble_members,
+                depth: 6,
+                hidden_width: 128,
+                use_conformal_mobius: true,
+                use_low_rank_base: true,
+                low_rank_dim,
+            }
+        }
     } else {
         let low_rank_dim = (req.theta_dim / 4).clamp(2, 8);
         GpuSbiFlowPlan::BatchedDualCoupling {
@@ -219,12 +255,18 @@ pub fn select_gpu_sbi_architecture(req: GpuSbiRoutingRequest) -> GpuSbiArchitect
         }
     };
 
+    let eff_members = if matches!(flow, GpuSbiFlowPlan::TarFlowCausal { .. }) {
+        1
+    } else {
+        ensemble_members
+    };
+
     GpuSbiArchitecturePlan {
         capability: ArtifactCapability::NormalizedPosterior,
         encoder,
         flow,
         batch_size,
-        ensemble_members,
+        ensemble_members: eff_members,
         strict_ieee_f32: true,
     }
 }
@@ -390,6 +432,40 @@ mod tests {
             req.max_vram_mib = vram;
             let p = select_gpu_sbi_architecture(req);
             assert_eq!(p.ensemble_members, expected_m);
+        }
+
+        // High-D boundary: D = 127 stays DualCoupling; D = 128/256/512 Dense routes to TarFlowCausal
+        let p127 = select_gpu_sbi_architecture(GpuSbiRoutingRequest::new(
+            127,
+            10_000,
+            GpuSbiObsModality::Dense,
+        ));
+        assert!(matches!(
+            p127.flow,
+            GpuSbiFlowPlan::BatchedDualCoupling { .. }
+        ));
+        for (d, exp_p, exp_dm) in [
+            (128_usize, 8_usize, 128_usize),
+            (256, 8, 128),
+            (512, 16, 160),
+        ] {
+            let p = select_gpu_sbi_architecture(GpuSbiRoutingRequest::new(
+                d,
+                10_000,
+                GpuSbiObsModality::Dense,
+            ));
+            assert_eq!(
+                p.flow,
+                GpuSbiFlowPlan::TarFlowCausal {
+                    patch_dim: exp_p,
+                    d_model: exp_dm,
+                    n_heads: 4,
+                    n_blocks: 4,
+                    n_layers: 2,
+                }
+            );
+            assert_eq!(p.ensemble_members, 1);
+            assert_eq!(p.capability, ArtifactCapability::NormalizedPosterior);
         }
     }
 

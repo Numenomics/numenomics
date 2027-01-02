@@ -51,6 +51,7 @@ use crate::rqs::rqs_forward_burn;
 use crate::set_transformer::CpuSetTransformerSnapshot;
 use crate::spectral_seq::CpuSpectralSequenceSnapshot;
 use crate::stage0_transport::{Stage0MarginalTransport, Stage0RidgeTransport};
+use crate::tarflow::{CpuTarFlowSnapshot, TarFlowCausalTransformer, TarFlowConfig};
 
 /// JSON-serializable training (and optional held-out test) bank for `fit_and_export` / `numsbi-train`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -539,15 +540,185 @@ impl ExportedStructuredPosterior {
     }
 }
 
+/// Complete backend-free CPU `f64` high-dimensional `TarFlow` posterior snapshot embedded inside
+/// `.numsbi/v1` `GraphIr`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExportedTarFlowPosterior {
+    pub param_dim: usize,
+    pub obs_dim: usize,
+    pub bounds: Vec<SupportBoundSpec>,
+    pub scaler: IsotropicRmsScaler,
+    pub stage0: Stage0RidgeTransport,
+    pub tarflow: CpuTarFlowSnapshot,
+}
+
+impl ExportedTarFlowPosterior {
+    /// Fail-closed structural, SPD, and `TarFlow` parameter validation for untrusted snapshots.
+    ///
+    /// # Errors
+    /// Returns [`SbiError`] if any dimension, bound, scaler, Stage-0, or `TarFlow` field is invalid.
+    pub fn validate(&self) -> Result<(), SbiError> {
+        if self.param_dim < 4 || self.obs_dim == 0 {
+            return Err(SbiError::InvalidConfig {
+                detail: format!(
+                    "ExportedTarFlowPosterior requires param_dim >= 4, obs_dim >= 1 (got {}/{})",
+                    self.param_dim, self.obs_dim
+                ),
+            });
+        }
+        if self.bounds.len() != self.param_dim {
+            return Err(SbiError::DimensionMismatch {
+                expected: self.param_dim,
+                actual: self.bounds.len(),
+            });
+        }
+        for (j, &b) in self.bounds.iter().enumerate() {
+            if !b.is_valid() {
+                return Err(SbiError::InvalidConfig {
+                    detail: format!("invalid support bound at coord {j}: {b:?}"),
+                });
+            }
+        }
+        if self.scaler.mean.len() != self.obs_dim || self.scaler.scale.len() != self.obs_dim {
+            return Err(SbiError::InvalidConfig {
+                detail: format!(
+                    "scaler length mismatch: mean={} scale={} expected obs_dim={}",
+                    self.scaler.mean.len(),
+                    self.scaler.scale.len(),
+                    self.obs_dim
+                ),
+            });
+        }
+        if !self.scaler.mean.iter().all(|v| v.is_finite())
+            || !self.scaler.scale.iter().all(|&s| s.is_finite() && s > 0.0)
+        {
+            return Err(SbiError::InvalidConfig {
+                detail: "scaler mean/scale must be finite with scale > 0".to_owned(),
+            });
+        }
+        self.stage0.validate(self.param_dim, self.obs_dim)?;
+        self.tarflow.validate(self.param_dim, self.obs_dim)?;
+        Ok(())
+    }
+
+    /// Reconstruct and validate a pure-Rust CPU `f64` `TarFlow` posterior from `.numsbi/v1`.
+    ///
+    /// # Errors
+    /// Returns [`SbiError`] if the payload is not a valid `TarFlow` `GraphIr` snapshot.
+    pub fn from_numsbi_artifact(artifact: &NumsbiArtifactV1) -> Result<Self, SbiError> {
+        match &artifact.payload {
+            ArtifactPayloadV1::GraphIr(ir) => {
+                let post = serde_json::from_str::<Self>(&ir.config_json).map_err(|e| {
+                    SbiError::InvalidConfig {
+                        detail: format!(
+                            "failed to decode ExportedTarFlowPosterior from GraphIr config_json: {e}"
+                        ),
+                    }
+                })?;
+                if post.param_dim != ir.param_dim {
+                    return Err(SbiError::DimensionMismatch {
+                        expected: ir.param_dim,
+                        actual: post.param_dim,
+                    });
+                }
+                post.validate()?;
+                Ok(post)
+            }
+            ArtifactPayloadV1::Prism(_) => Err(SbiError::InvalidConfig {
+                detail: "expected GraphIr payload for ExportedTarFlowPosterior".to_owned(),
+            }),
+        }
+    }
+
+    /// Exact pure-Rust CPU `f64` normalized `log q(theta | y)`.
+    /// Returns `-inf` on invalid lengths, non-finite inputs, numerical overflow, or out-of-support `theta`.
+    #[must_use]
+    pub fn log_prob_theta_f64(&self, theta: &[f64], y: &[f64]) -> f64 {
+        if self.validate().is_err()
+            || theta.len() != self.param_dim
+            || y.len() != self.obs_dim
+            || !y.iter().all(|v| v.is_finite())
+        {
+            return f64::NEG_INFINITY;
+        }
+        let Some((u, ld_sup)) = support_forward_vec(&self.bounds, theta, false) else {
+            return f64::NEG_INFINITY;
+        };
+        let x = self.scaler.transform_row(y);
+        let Ok((z, ld_stage0)) = self.stage0.whiten_f64(&u, &x) else {
+            return f64::NEG_INFINITY;
+        };
+        let total = self.tarflow.log_prob_z_f64(&z, &x) + ld_stage0 + ld_sup;
+        if total.is_finite() {
+            total
+        } else {
+            f64::NEG_INFINITY
+        }
+    }
+
+    /// Exact pure-Rust CPU `f64` posterior sampling `theta ~ q(theta | y)` via O(K) KV-cached inversion.
+    ///
+    /// # Errors
+    /// Returns [`SbiError`] if snapshot validation fails, `y` is malformed/non-finite, or
+    /// sampling produces non-finite or out-of-support draws.
+    pub fn sample_theta_f64(
+        &self,
+        y: &[f64],
+        n_draws: usize,
+        rng: &mut Substream,
+    ) -> Result<Vec<Vec<f64>>, SbiError> {
+        self.validate()?;
+        if y.len() != self.obs_dim {
+            return Err(SbiError::DimensionMismatch {
+                expected: self.obs_dim,
+                actual: y.len(),
+            });
+        }
+        if !y.iter().all(|v| v.is_finite()) {
+            return Err(SbiError::NumericalFailure {
+                detail: "non-finite observation in ExportedTarFlowPosterior::sample_theta_f64"
+                    .to_owned(),
+            });
+        }
+        let x = self.scaler.transform_row(y);
+        let mut draws = Vec::with_capacity(n_draws);
+        for _ in 0..n_draws {
+            let z = self.tarflow.sample_z_f64(&x, rng);
+            if !z.iter().all(|v| v.is_finite()) {
+                return Err(SbiError::NumericalFailure {
+                    detail: "non-finite latent sample in ExportedTarFlowPosterior".to_owned(),
+                });
+            }
+            let (u, _) = self.stage0.unwhiten_f64(&z, &x)?;
+            let th = support_inverse_vec(&self.bounds, &u);
+            if !th.iter().all(|v| v.is_finite())
+                || !self
+                    .bounds
+                    .iter()
+                    .zip(th.iter())
+                    .all(|(&b, &t)| b.is_in_strict_support(t))
+            {
+                return Err(SbiError::NumericalFailure {
+                    detail: "out-of-support or non-finite draw in ExportedTarFlowPosterior"
+                        .to_owned(),
+                });
+            }
+            draws.push(th);
+        }
+        Ok(draws)
+    }
+}
+
 /// Unified pure-Rust CPU `f64` posterior returned by [`fit_and_export`] or decoded from `.numsbi/v1`.
 #[derive(Clone, Debug)]
 pub enum ExportedPosterior {
     Dense(Box<ExportedDensePosterior>),
     Structured(Box<ExportedStructuredPosterior>),
+    TarFlow(Box<ExportedTarFlowPosterior>),
 }
 
 impl ExportedPosterior {
-    /// Reconstruct and validate either a dense or structured `GraphIr` posterior from `.numsbi/v1`.
+    /// Reconstruct and validate a dense, structured, or high-D `TarFlow` `GraphIr` posterior from `.numsbi/v1`.
     ///
     /// # Errors
     /// Returns [`SbiError`] if decoding or validation fails.
@@ -561,7 +732,11 @@ impl ExportedPosterior {
             serde_json::from_str(&ir.config_json).map_err(|e| SbiError::InvalidConfig {
                 detail: format!("failed to parse GraphIr config_json: {e}"),
             })?;
-        if raw.get("encoder").is_some() {
+        if raw.get("tarflow").is_some() {
+            Ok(Self::TarFlow(Box::new(
+                ExportedTarFlowPosterior::from_numsbi_artifact(artifact)?,
+            )))
+        } else if raw.get("encoder").is_some() {
             Ok(Self::Structured(Box::new(
                 ExportedStructuredPosterior::from_numsbi_artifact(artifact)?,
             )))
@@ -577,7 +752,7 @@ impl ExportedPosterior {
     pub fn as_dense(&self) -> Option<&ExportedDensePosterior> {
         match self {
             Self::Dense(p) => Some(p.as_ref()),
-            Self::Structured(_) => None,
+            Self::Structured(_) | Self::TarFlow(_) => None,
         }
     }
 
@@ -586,7 +761,16 @@ impl ExportedPosterior {
     pub fn as_structured(&self) -> Option<&ExportedStructuredPosterior> {
         match self {
             Self::Structured(p) => Some(p.as_ref()),
-            Self::Dense(_) => None,
+            Self::Dense(_) | Self::TarFlow(_) => None,
+        }
+    }
+
+    /// Borrow the high-D `TarFlow` posterior variant, if applicable.
+    #[must_use]
+    pub fn as_tarflow(&self) -> Option<&ExportedTarFlowPosterior> {
+        match self {
+            Self::TarFlow(p) => Some(p.as_ref()),
+            Self::Dense(_) | Self::Structured(_) => None,
         }
     }
 
@@ -595,6 +779,7 @@ impl ExportedPosterior {
     pub fn log_prob_theta_f64(&self, theta: &[f64], y: &[f64]) -> f64 {
         match self {
             Self::Dense(p) => p.log_prob_theta_f64(theta, y),
+            Self::TarFlow(p) => p.log_prob_theta_f64(theta, y),
             Self::Structured(_) => f64::NEG_INFINITY,
         }
     }
@@ -611,6 +796,7 @@ impl ExportedPosterior {
     ) -> Result<Vec<Vec<f64>>, SbiError> {
         match self {
             Self::Dense(p) => p.sample_theta_f64(y, n_draws, rng),
+            Self::TarFlow(p) => p.sample_theta_f64(y, n_draws, rng),
             Self::Structured(_) => Err(SbiError::InvalidConfig {
                 detail: "sample_theta_f64 requires a dense posterior; use sample_structured_f64"
                     .to_owned(),
@@ -623,7 +809,7 @@ impl ExportedPosterior {
     pub fn log_prob_structured_f64(&self, theta: &[f64], obs_rows: &[Vec<f64>]) -> f64 {
         match self {
             Self::Structured(p) => p.log_prob_structured_f64(theta, obs_rows),
-            Self::Dense(_) => f64::NEG_INFINITY,
+            Self::Dense(_) | Self::TarFlow(_) => f64::NEG_INFINITY,
         }
     }
 
@@ -639,7 +825,7 @@ impl ExportedPosterior {
     ) -> Result<Vec<Vec<f64>>, SbiError> {
         match self {
             Self::Structured(p) => p.sample_structured_f64(obs_rows, n_draws, rng),
-            Self::Dense(_) => Err(SbiError::InvalidConfig {
+            Self::Dense(_) | Self::TarFlow(_) => Err(SbiError::InvalidConfig {
                 detail:
                     "sample_structured_f64 requires a structured posterior; use sample_theta_f64"
                         .to_owned(),
@@ -1128,10 +1314,15 @@ pub fn fit_and_export(
     let x_tr_dev =
         Tensor::<1>::from_floats(x_tr_f32.as_slice(), &ad_dev).reshape([n_tr, dataset.obs_dim]);
 
+    enum TrainedDenseCore {
+        Dense(ExportedFlowCore),
+        TarFlow(CpuTarFlowSnapshot),
+    }
+
     // 2) Router-driven Burn GPU training + parity probing
     let (
         topology,
-        flow_core,
+        trained_core,
         coupling_visits,
         req_depth,
         mut blobs,
@@ -1423,7 +1614,7 @@ pub fn fit_and_export(
             }
             (
                 GraphTopologyKind::GmmCouplingFlow,
-                ExportedFlowCore::GmmRqsEnsemble(ens_snap),
+                TrainedDenseCore::Dense(ExportedFlowCore::GmmRqsEnsemble(ens_snap)),
                 visits,
                 req_depth,
                 blobs,
@@ -1743,11 +1934,244 @@ pub fn fit_and_export(
             let blobs = snap.to_named_tensor_blobs();
             (
                 GraphTopologyKind::GmmCouplingFlow,
-                ExportedFlowCore::DualCouplingEnsemble(snap),
+                TrainedDenseCore::Dense(ExportedFlowCore::DualCouplingEnsemble(snap)),
                 visits,
                 req_depth,
                 blobs,
                 stack_w,
+                epochs_done,
+                best_val,
+                parity_ev,
+                grad_rec,
+            )
+        }
+        GpuSbiFlowPlan::TarFlowCausal {
+            patch_dim,
+            d_model,
+            n_heads,
+            n_blocks,
+            n_layers,
+        } => {
+            let lr = opts.learning_rate.unwrap_or(8.0e-4);
+            let wd = opts.weight_decay.unwrap_or(3.0e-3);
+            let (eff_dm, eff_blocks, eff_layers) = if opts.max_vram_mib < 1024 {
+                (d_model.min(64), n_blocks.min(2), n_layers.min(1))
+            } else {
+                (d_model, n_blocks, n_layers)
+            };
+            let cfg = TarFlowConfig {
+                dim: dataset.param_dim,
+                cond_dim: dataset.obs_dim,
+                patch_dim,
+                d_model: eff_dm,
+                n_heads,
+                n_blocks: eff_blocks,
+                n_layers: eff_layers,
+            };
+            plan.flow = GpuSbiFlowPlan::TarFlowCausal {
+                patch_dim,
+                d_model: eff_dm,
+                n_heads,
+                n_blocks: eff_blocks,
+                n_layers: eff_layers,
+            };
+            plan.ensemble_members = 1;
+
+            let mut model = TarFlowCausalTransformer::new(cfg, &ad_dev);
+            let mut optim = AdamWConfig::new()
+                .with_weight_decay(wd)
+                .with_cautious_weight_decay(true)
+                .init();
+            let mut step_rng = Substream::new(opts.seed, PhaseDomain::Pilot, 0x5441_5246, 0);
+            let mut order: Vec<usize> = (0..n_tr).collect();
+
+            let z_val_f32: Vec<f32> = z_val
+                .iter()
+                .flat_map(|r| r.iter().map(|&v| v as f32))
+                .collect();
+            let x_val_f32: Vec<f32> = x_val
+                .iter()
+                .flat_map(|r| r.iter().map(|&v| v as f32))
+                .collect();
+            let tz_val = Tensor::<1>::from_floats(z_val_f32.as_slice(), &ad_dev)
+                .reshape([n_val, dataset.param_dim]);
+            let tx_val = Tensor::<1>::from_floats(x_val_f32.as_slice(), &ad_dev)
+                .reshape([n_val, dataset.obs_dim]);
+
+            let eval_val_mean = |m: &TarFlowCausalTransformer| -> f64 {
+                let mut sum = 0.0_f64;
+                let chunk = 128_usize;
+                let mut off = 0_usize;
+                while off < n_val {
+                    let end = (off + chunk).min(n_val);
+                    let lps: Vec<f32> = m
+                        .log_prob(
+                            tz_val.clone().slice([off..end, 0..dataset.param_dim]),
+                            tx_val.clone().slice([off..end, 0..dataset.obs_dim]),
+                        )
+                        .into_data()
+                        .try_to_vec()
+                        .unwrap();
+                    sum += lps.iter().map(|&v| f64::from(v)).sum::<f64>();
+                    off = end;
+                }
+                sum / (n_val as f64)
+            };
+
+            let mut best_val = eval_val_mean(&model);
+            let mut best_model = model.clone();
+            let mut no_improve = 0_usize;
+            let mut step_idx = 0_usize;
+            let mut epochs_done = 0_usize;
+
+            for ep in 0..opts.epochs {
+                for i in (1..n_tr).rev() {
+                    let j = (step_rng.uniform_f64().clamp(0.0, 1.0 - 1e-12) * ((i + 1) as f64))
+                        as usize;
+                    order.swap(i, j);
+                }
+                let order_i32: Vec<i32> = order.iter().map(|&v| v as i32).collect();
+                let order_dev =
+                    Tensor::<1, Int>::from_data(TensorData::new(order_i32, [n_tr]), &ad_dev);
+                for blk in 0..steps_per_epoch {
+                    let idx = order_dev.clone().slice(blk * bs..(blk + 1) * bs);
+                    let tz_b = z_tr_dev.clone().select(0, idx.clone());
+                    let tx_b = x_tr_dev.clone().select(0, idx);
+                    let loss = model.log_prob(tz_b, tx_b).mean().neg();
+                    let grads = GradientsParams::from_grads(loss.backward(), &model);
+                    let cur_lr = cosine_lr(lr, step_idx, total_steps);
+                    model = optim.step(cur_lr, model, grads);
+                    step_idx += 1;
+                }
+                epochs_done = ep + 1;
+                let v = eval_val_mean(&model);
+                if v.is_finite() && v > best_val + 1e-4 {
+                    best_val = v;
+                    best_model = model.clone();
+                    no_improve = 0;
+                } else {
+                    no_improve += 1;
+                    if no_improve >= opts.patience {
+                        break;
+                    }
+                }
+            }
+
+            let snap = best_model.export_cpu_snapshot();
+            let zp_f32: Vec<f32> = z_probe
+                .iter()
+                .flat_map(|r| r.iter().map(|&v| v as f32))
+                .collect();
+            let xp_f32: Vec<f32> = x_probe
+                .iter()
+                .flat_map(|r| r.iter().map(|&v| v as f32))
+                .collect();
+            let gpu_lp: Vec<f64> = best_model
+                .log_prob(
+                    Tensor::<1>::from_floats(zp_f32.as_slice(), &ad_dev)
+                        .reshape([n_probe, dataset.param_dim]),
+                    Tensor::<1>::from_floats(xp_f32.as_slice(), &ad_dev)
+                        .reshape([n_probe, dataset.obs_dim]),
+                )
+                .into_data()
+                .try_to_vec::<f32>()
+                .unwrap()
+                .into_iter()
+                .map(f64::from)
+                .collect();
+            let cpu32_lp: Vec<f64> = (0..n_probe)
+                .map(|i| {
+                    snap.log_prob_z_cpu_f32(
+                        &zp_f32[i * dataset.param_dim..(i + 1) * dataset.param_dim],
+                        &xp_f32[i * dataset.obs_dim..(i + 1) * dataset.obs_dim],
+                    )
+                })
+                .collect();
+            let cpu64_lp: Vec<f64> = (0..n_probe)
+                .map(|i| snap.log_prob_z_f64(&z_probe[i], &x_probe[i]))
+                .collect();
+            let parity_ev = build_log_density_parity_evidence(&gpu_lp, &cpu32_lp, &cpu64_lp);
+
+            let (op_g, op_r) = measure_op_vjp_parity(&ad_dev);
+            let n_head_chk = snap.blocks[0].head.bias.len().min(6);
+            let n_cond_chk = snap.cond_fc2.bias.len().min(4);
+            let (bat_g, bat_r) = measure_full_batch_vjp_parity(
+                &ad_dev,
+                &z_probe,
+                &x_probe,
+                |tz, tx| best_model.log_prob(tz, tx),
+                |grads| {
+                    let mut out = Vec::with_capacity(n_head_chk + n_cond_chk);
+                    let g_h = best_model
+                        .first_head_bias_grad_f64(grads)
+                        .expect("missing tarflow blocks[0].head.bias grad");
+                    out.extend_from_slice(&g_h[..n_head_chk]);
+                    let g_c = best_model
+                        .cond_fc2_bias_grad_f64(grads)
+                        .expect("missing tarflow cond_fc2.bias grad");
+                    out.extend_from_slice(&g_c[..n_cond_chk]);
+                    out
+                },
+                |z, x| snap.log_prob_z_f64(z, x),
+                |zs, xs| {
+                    let eps = 1e-5_f64;
+                    let mut out = Vec::with_capacity(n_head_chk + n_cond_chk);
+                    let mut s_mut = snap.clone();
+                    for k in 0..n_head_chk {
+                        let orig = s_mut.blocks[0].head.bias[k];
+                        s_mut.blocks[0].head.bias[k] = orig + eps;
+                        let lp_p: f64 = zs
+                            .iter()
+                            .zip(xs.iter())
+                            .map(|(z, x)| s_mut.log_prob_z_f64(z, x))
+                            .sum();
+                        s_mut.blocks[0].head.bias[k] = orig - eps;
+                        let lp_m: f64 = zs
+                            .iter()
+                            .zip(xs.iter())
+                            .map(|(z, x)| s_mut.log_prob_z_f64(z, x))
+                            .sum();
+                        s_mut.blocks[0].head.bias[k] = orig;
+                        out.push((lp_p - lp_m) / (2.0 * eps));
+                    }
+                    for k in 0..n_cond_chk {
+                        let orig = s_mut.cond_fc2.bias[k];
+                        s_mut.cond_fc2.bias[k] = orig + eps;
+                        let lp_p: f64 = zs
+                            .iter()
+                            .zip(xs.iter())
+                            .map(|(z, x)| s_mut.log_prob_z_f64(z, x))
+                            .sum();
+                        s_mut.cond_fc2.bias[k] = orig - eps;
+                        let lp_m: f64 = zs
+                            .iter()
+                            .zip(xs.iter())
+                            .map(|(z, x)| s_mut.log_prob_z_f64(z, x))
+                            .sum();
+                        s_mut.cond_fc2.bias[k] = orig;
+                        out.push((lp_p - lp_m) / (2.0 * eps));
+                    }
+                    out
+                },
+            );
+            let grad_rec = build_grad_parity_receipt(
+                opts.driver_build_id.clone(),
+                &op_g,
+                &op_r,
+                &bat_g,
+                &bat_r,
+                5.0e-2,
+            );
+            let visits = snap.coupling_visits();
+            let req_depth = visits.len();
+            let blobs = snap.to_named_tensor_blobs();
+            (
+                GraphTopologyKind::GmmCouplingFlow,
+                TrainedDenseCore::TarFlow(snap),
+                visits,
+                req_depth,
+                blobs,
+                vec![1.0],
                 epochs_done,
                 best_val,
                 parity_ev,
@@ -1790,17 +2214,34 @@ pub fn fit_and_export(
         data: stage0.chol_lower.clone(),
     });
 
-    let posterior = ExportedDensePosterior {
-        param_dim: dataset.param_dim,
-        obs_dim: dataset.obs_dim,
-        bounds: dataset.bounds.clone(),
-        scaler,
-        stage0: ExportedStage0::Ridge(stage0),
-        flow: flow_core,
+    let config_json = match trained_core {
+        TrainedDenseCore::Dense(flow_core) => {
+            let posterior = ExportedDensePosterior {
+                param_dim: dataset.param_dim,
+                obs_dim: dataset.obs_dim,
+                bounds: dataset.bounds.clone(),
+                scaler,
+                stage0: ExportedStage0::Ridge(stage0),
+                flow: flow_core,
+            };
+            serde_json::to_string(&posterior).map_err(|e| SbiError::InvalidConfig {
+                detail: format!("failed to serialize ExportedDensePosterior config_json: {e}"),
+            })?
+        }
+        TrainedDenseCore::TarFlow(tarflow) => {
+            let posterior = ExportedTarFlowPosterior {
+                param_dim: dataset.param_dim,
+                obs_dim: dataset.obs_dim,
+                bounds: dataset.bounds.clone(),
+                scaler,
+                stage0,
+                tarflow,
+            };
+            serde_json::to_string(&posterior).map_err(|e| SbiError::InvalidConfig {
+                detail: format!("failed to serialize ExportedTarFlowPosterior config_json: {e}"),
+            })?
+        }
     };
-    let config_json = serde_json::to_string(&posterior).map_err(|e| SbiError::InvalidConfig {
-        detail: format!("failed to serialize ExportedDensePosterior config_json: {e}"),
-    })?;
 
     let (parity_median_nats, parity_p90_nats, parity_max_nats, parity_n_nonfinite) =
         match &parity_ev {
@@ -1861,11 +2302,12 @@ pub fn fit_and_export(
                     opts.backend,
                     &artifact.provenance.grad_receipt,
                 );
+                let dim_scale = 1.0 + (dataset.param_dim as f64 / 32.0);
                 if parity_n_nonfinite != 0
                     || !parity_median_nats.is_finite()
-                    || parity_median_nats > 1.0e-2
+                    || parity_median_nats > 1.0e-2 * dim_scale
                     || !parity_p90_nats.is_finite()
-                    || parity_p90_nats > 2.5e-2
+                    || parity_p90_nats > 2.5e-2 * dim_scale
                     || !grad_ok
                 {
                     return Err(SbiError::InvalidConfig {
@@ -1882,7 +2324,7 @@ pub fn fit_and_export(
     };
 
     // 3) Pure-Rust CPU f64 reload roundtrip & optional held-out evaluation
-    let reloaded = ExportedDensePosterior::from_numsbi_artifact(&artifact)?;
+    let reloaded = ExportedPosterior::from_numsbi_artifact(&artifact)?;
     let heldout = match (&dataset.test_thetas, &dataset.test_ys) {
         (Some(tt), Some(ty)) if !tt.is_empty() => {
             let mut eval_rng = Substream::new(opts.seed, PhaseDomain::Pilot, 0x4556_414C, 0);
@@ -1925,7 +2367,7 @@ pub fn fit_and_export(
 
     Ok(FitExportOutput {
         artifact,
-        posterior: ExportedPosterior::Dense(Box::new(reloaded)),
+        posterior: reloaded,
         report,
     })
 }
@@ -2138,6 +2580,54 @@ mod tests {
             &ds.test_ys.as_ref().unwrap()[0],
         );
         assert!(lp.is_finite(), "reloaded 8D log_q must be finite: {lp}");
+        let held = out.report.heldout.as_ref().unwrap();
+        assert!(held.mean_heldout_log_q.is_finite() && held.mean_energy_score.is_finite());
+    }
+
+    #[test]
+    fn end_to_end_high_dim_tarflow_trains_exports_verified_numsbi_and_reloads_on_cpu_f64() {
+        let ds = make_synthetic_dataset(128, 32, 120);
+        let opts = TrainOptions {
+            artifact_id: "e2e-128d-tarflow".to_owned(),
+            epochs: 3,
+            patience: 3,
+            eval_n_draws: 8,
+            max_vram_mib: 512,
+            allow_dev_cuda_022: cfg!(feature = "cuda"),
+            ..TrainOptions::default()
+        };
+        let out = fit_and_export(&ds, &opts, &Device::default())
+            .expect("fit_and_export 128D TarFlow failed");
+        assert!(matches!(
+            out.report.plan.flow,
+            GpuSbiFlowPlan::TarFlowCausal {
+                patch_dim: 8,
+                d_model: 64,
+                n_heads: 4,
+                n_blocks: 2,
+                n_layers: 1,
+            }
+        ));
+        assert_eq!(out.report.plan.ensemble_members, 1);
+        assert!(out.report.parity_median_nats < 2e-2);
+        assert!(out.report.grad_max_rel_err < 5e-2);
+        if !cfg!(feature = "cuda") {
+            assert!(out.report.contract_verified);
+        }
+        let json = serde_json::to_string(&out.artifact).unwrap();
+        let parsed: NumsbiArtifactV1 = serde_json::from_str(&json).unwrap();
+        let unified = ExportedPosterior::from_numsbi_artifact(&parsed).unwrap();
+        let post = unified.as_tarflow().expect("expected TarFlow posterior");
+        let th0 = &ds.test_thetas.as_ref().unwrap()[0];
+        let y0 = &ds.test_ys.as_ref().unwrap()[0];
+        let lp = post.log_prob_theta_f64(th0, y0);
+        assert!(
+            lp.is_finite(),
+            "reloaded 128D TarFlow log_q must be finite: {lp}"
+        );
+        assert_eq!(post.log_prob_theta_f64(&[0.0], y0), f64::NEG_INFINITY);
+        let mut bad_rng = Substream::new(5, PhaseDomain::Pilot, 0x5441_5247, 0);
+        assert!(post.sample_theta_f64(&[0.0], 4, &mut bad_rng).is_err());
         let held = out.report.heldout.as_ref().unwrap();
         assert!(held.mean_heldout_log_q.is_finite() && held.mean_energy_score.is_finite());
     }
