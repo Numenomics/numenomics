@@ -32,30 +32,29 @@ pub use tabular_io::{
 
 use atomic_write::write_atomic;
 use numenomics_cert::{
-    AssumedEntry, AssumptionLedger, LedgerStatus, RECEIPT_SCHEMA_VERSION, RULE_FP_STABILIZE,
-    RULE_HELMERT_COLLAPSE, RULE_HELMERT_ZERO_MEAN, RULE_HMM_MARGINAL, RULE_KRONECKER_GP_MARGINAL,
-    RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV, RULE_LOGQUAD_MULTI_OBS_BLOCK_DIAG,
-    RULE_LOGQUAD_NC_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG_MV, RULE_NON_CENTER,
-    RULE_PARTIAL_CENTER, RULE_THIN_QR, VerificationReceipt,
+    AssumedEntry, AssumptionLedger, LedgerStatus, RECEIPT_SCHEMA_VERSION, VerificationReceipt,
 };
+pub use numenomics_lower::workflow::plan_to_mermaid;
+use numenomics_lower::workflow::{
+    WorkflowError, collect_plan_decisions, import_stan_output, laplace_model, loo_compare_summary,
+    model_check_summary_json, normalized_explain_text_for_dims, optimize_model,
+    parse_primed_bounds_value, pathfinder_model, sample_model_fit,
+};
+pub(crate) use numenomics_lower::workflow::{bound_to_ref_data, short_hex};
 use numenomics_lower::{
     AUDIT_TOL, DEFAULT_POWER_SCALE_ALPHA, EngineMeta, InferenceMode, LooResult, NumFit,
     OutputContract, PplLaplaceOptions, PplOptimizeOptions, PplPathfinderOptions, PredictKind,
     SampleConfig, SampleOptions, SbcConfig, SbcMode, TabularTable, TargetEssConfig,
-    TargetEssExtensionMode, TargetEssTopologyPreference, attach_emits, audit_plan,
-    bind_tabular_to_predict_data, compute_loo, laplace_posterior, loo_compare, max_discrepancy,
-    normalize_explain_dim_header, optimize_posterior, parse_bound_data_str, parse_bound_data_value,
-    parse_loo_result_value, parse_named_loos_value, pathfinder_posterior, power_scale_sensitivity,
-    predict_with_kind, replay_plan_certificates, sample_reduced_posterior_with_options,
-    stacking_weights, try_count_reduced_coords, try_count_state_coords, with_charts,
+    TargetEssExtensionMode, TargetEssTopologyPreference, audit_plan, bind_tabular_to_predict_data,
+    compute_loo, max_discrepancy, parse_bound_data_str, parse_bound_data_value,
+    parse_loo_result_value, parse_named_loos_value, power_scale_sensitivity, predict_with_kind,
+    replay_plan_certificates, try_count_reduced_coords, try_count_state_coords, with_charts,
 };
-use numenomics_model::{DecisionStatus, FileId, Model, VarKind, check_model};
+use numenomics_model::{FileId, Model, VarKind, check_model};
 use numenomics_passes::{
     AblatablePass, AblatedPasses, BoundData, CompileOptions, CompiledPlan, PlanCache,
     ReducedPosterior, compile_plan, compile_plan_for_data, compile_plan_with_data,
 };
-use numenomics_ref::DataEnv;
-use numenomics_stan_import::import_stan;
 use numenomics_syntax::{
     CompileError, ModuleRegistry, compile_source, format_source, lower_file, parse_file,
 };
@@ -614,14 +613,6 @@ pub fn load_json_value_data(val: &Value, model: &Model) -> Result<BoundData, Str
     parse_bound_data_value(val, model)
 }
 
-pub(crate) fn bound_to_ref_data(bound: &BoundData) -> DataEnv {
-    DataEnv {
-        dim_sizes: bound.dim_sizes.clone(),
-        reals: bound.reals.clone(),
-        ints: bound.ints.clone(),
-    }
-}
-
 fn read_source(path: &Path) -> Result<String, String> {
     fs::read_to_string(path)
         .map_err(|e| format!("failed to read source file `{}`: {e}", path.display()))
@@ -687,39 +678,6 @@ fn check_all_models_in_source(
     } else {
         Err(errors)
     }
-}
-
-fn model_check_summary_json(model: &Model) -> Value {
-    let hash = model.content_hash().to_hex();
-    let param_count = model
-        .vars
-        .iter()
-        .filter(|v| v.kind == VarKind::Param)
-        .count();
-    let data_count = model
-        .vars
-        .iter()
-        .filter(|v| v.kind == VarKind::Data)
-        .count();
-    let det_count = model
-        .vars
-        .iter()
-        .filter(|v| v.kind == VarKind::Deterministic)
-        .count();
-    let dim_names: Vec<&str> = model.dims.iter().map(|d| d.name.as_str()).collect();
-    json!({
-        "ok": true,
-        "model": model.name,
-        "module": model.module,
-        "hash": hash,
-        "model_hash": hash,
-        "dims": dim_names,
-        "data_vars": data_count,
-        "params": param_count,
-        "deterministics": det_count,
-        "factors": model.factors.len(),
-        "emits": model.emits.len(),
-    })
 }
 
 pub(crate) fn check_source_json(
@@ -1171,296 +1129,6 @@ fn should_skip_dir(name: &str) -> bool {
     name.starts_with('.') || matches!(name, "target" | "node_modules")
 }
 
-/// Renders a `lang.foundation`-style Mermaid `flowchart LR` graph for `plan`.
-#[must_use]
-#[allow(clippy::too_many_lines)]
-pub fn plan_to_mermaid(plan: &CompiledPlan, dim_sizes: &BTreeMap<String, usize>) -> String {
-    let orig_dim = try_count_state_coords(&plan.pre_density.state_vars, &plan.model, dim_sizes);
-    let reduced_dim = try_count_reduced_coords(plan, dim_sizes);
-
-    let mut out = String::from("flowchart LR\n");
-    let model_label = escape_mermaid_label(&plan.model.name);
-    let orig_coords = orig_dim.map_or_else(|| "symbolic".to_owned(), |n| n.to_string());
-    let _ = writeln!(out, "  Model[\"{model_label} ({orig_coords} coords)\"]");
-
-    let mut prev = String::from("Model");
-    let mut step = 0usize;
-
-    for fp in &plan.fp_stabilizations {
-        step += 1;
-        let id = format!("P1_{step}");
-        let target = escape_mermaid_label(&format!("{} expr(s)", fp.sites_rewritten));
-        let theorem = escape_mermaid_label(&fp.certificate.theorem);
-        let digest_hex = fp.certificate.digest.to_hex();
-        let short_digest = short_hex(&digest_hex);
-        let _ = writeln!(
-            out,
-            "  {id}[\"Pass 1: FP Stabilize {target}<br/>{theorem} ({short_digest})\"]"
-        );
-        let _ = writeln!(out, "  {prev} --> {id}");
-        prev = id;
-    }
-
-    for hmm in &plan.hmm_marginals {
-        step += 1;
-        let id = format!("P3_{step}");
-        let target = escape_mermaid_label(&hmm.discrete_name);
-        let theorem = escape_mermaid_label(&hmm.certificate.theorem);
-        let digest_hex = hmm.certificate.digest.to_hex();
-        let short_digest = short_hex(&digest_hex);
-        let _ = writeln!(
-            out,
-            "  {id}[\"Pass 3: HMM Forward {target}<br/>{theorem} ({short_digest})\"]"
-        );
-        let _ = writeln!(out, "  {prev} --> {id}");
-        prev = id;
-    }
-
-    for elim in &plan.eliminations {
-        step += 1;
-        let id = format!("P4_{step}");
-        let target = escape_mermaid_label(&elim.eliminated_name);
-        let theorem = escape_mermaid_label(&elim.certificate.theorem);
-        let digest_hex = elim.certificate.digest.to_hex();
-        let short_digest = short_hex(&digest_hex);
-        let _ = writeln!(
-            out,
-            "  {id}[\"Pass 4: LogQuad 1D {target}<br/>{theorem} ({short_digest})\"]"
-        );
-        let _ = writeln!(out, "  {prev} --> {id}");
-        prev = id;
-    }
-
-    for elim in &plan.multi_obs_eliminations {
-        step += 1;
-        let id = format!("P4MO_{step}");
-        let target = escape_mermaid_label(&elim.eliminated_name);
-        let n_obs = elim.obs_factors.len();
-        let theorem = escape_mermaid_label(&elim.certificate.theorem);
-        let digest_hex = elim.certificate.digest.to_hex();
-        let short_digest = short_hex(&digest_hex);
-        let _ = writeln!(
-            out,
-            "  {id}[\"Pass 4: LogQuad MultiObs({n_obs}) {target}<br/>{theorem} ({short_digest})\"]"
-        );
-        let _ = writeln!(out, "  {prev} --> {id}");
-        prev = id;
-    }
-
-    for mv in &plan.mv_eliminations {
-        step += 1;
-        let id = format!("P4MV_{step}");
-        let target = escape_mermaid_label(&mv.eliminated_name);
-        let feature_dim = escape_mermaid_label(&mv.feature_dim_name);
-        let theorem = escape_mermaid_label(&mv.certificate.theorem);
-        let digest_hex = mv.certificate.digest.to_hex();
-        let short_digest = short_hex(&digest_hex);
-        let _ = writeln!(
-            out,
-            "  {id}[\"Pass 4: BlockDiag({feature_dim}) {target}<br/>{theorem} ({short_digest})\"]"
-        );
-        let _ = writeln!(out, "  {prev} --> {id}");
-        prev = id;
-    }
-
-    for nc_mv in &plan.nc_mv_eliminations {
-        step += 1;
-        let id = format!("P4NCMV_{step}");
-        let names = nc_mv
-            .terms
-            .iter()
-            .map(|t| t.eliminated_name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let target = escape_mermaid_label(&names);
-        let k = nc_mv.terms.len();
-        let theorem = escape_mermaid_label(&nc_mv.certificate.theorem);
-        let digest_hex = nc_mv.certificate.digest.to_hex();
-        let short_digest = short_hex(&digest_hex);
-        let _ = writeln!(
-            out,
-            "  {id}[\"Pass 4: NonCentered BlockDiag({k}) [{target}]<br/>{theorem} ({short_digest})\"]"
-        );
-        let _ = writeln!(out, "  {prev} --> {id}");
-        prev = id;
-    }
-
-    for gp in &plan.dense_gp_eliminations {
-        step += 1;
-        let id = format!("P4GP_{step}");
-        let target = escape_mermaid_label(&gp.eliminated_name);
-        let theorem = escape_mermaid_label(&gp.certificate.theorem);
-        let digest_hex = gp.certificate.digest.to_hex();
-        let short_digest = short_hex(&digest_hex);
-        let _ = writeln!(
-            out,
-            "  {id}[\"Pass 4: DenseGP {target}<br/>{theorem} ({short_digest})\"]"
-        );
-        let _ = writeln!(out, "  {prev} --> {id}");
-        prev = id;
-    }
-
-    for kgp in &plan.kronecker_gp_eliminations {
-        step += 1;
-        let id = format!("P4KGP_{step}");
-        let target = escape_mermaid_label(
-            kgp.eliminated_name
-                .as_deref()
-                .unwrap_or(kgp.obs_var_name.as_str()),
-        );
-        let theorem = escape_mermaid_label(&kgp.certificate.theorem);
-        let digest_hex = kgp.certificate.digest.to_hex();
-        let short_digest = short_hex(&digest_hex);
-        let _ = writeln!(
-            out,
-            "  {id}[\"Pass 4: KroneckerGP {target}<br/>{theorem} ({short_digest})\"]"
-        );
-        let _ = writeln!(out, "  {prev} --> {id}");
-        prev = id;
-    }
-
-    for db in &plan.dynamic_block_eliminations {
-        step += 1;
-        let id = format!("P4DB_{step}");
-        let names = db
-            .vars
-            .iter()
-            .map(|v| v.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let target = escape_mermaid_label(&names);
-        let theorem = escape_mermaid_label(&db.certificate.theorem);
-        let digest_hex = db.certificate.digest.to_hex();
-        let short_digest = short_hex(&digest_hex);
-        let _ = writeln!(
-            out,
-            "  {id}[\"Pass 4: DynamicBlock [{target}]<br/>{theorem} ({short_digest})\"]"
-        );
-        let _ = writeln!(out, "  {prev} --> {id}");
-        prev = id;
-    }
-
-    for conj in &plan.conjugate_eliminations {
-        step += 1;
-        let id = format!("P4CONJ_{step}");
-        let target = escape_mermaid_label(&conj.eliminated_name);
-        let theorem = escape_mermaid_label(&conj.certificate.theorem);
-        let digest_hex = conj.certificate.digest.to_hex();
-        let short_digest = short_hex(&digest_hex);
-        let _ = writeln!(
-            out,
-            "  {id}[\"Pass 4: Conjugate {target}<br/>{theorem} ({short_digest})\"]"
-        );
-        let _ = writeln!(out, "  {prev} --> {id}");
-        prev = id;
-    }
-
-    for qr in &plan.thin_qr_rewrites {
-        step += 1;
-        let id = format!("P5QR_{step}");
-        let target = escape_mermaid_label(&qr.beta_name);
-        let theorem = escape_mermaid_label(&qr.certificate.theorem);
-        let digest_hex = qr.certificate.digest.to_hex();
-        let short_digest = short_hex(&digest_hex);
-        let _ = writeln!(
-            out,
-            "  {id}[\"Pass 5: ThinQR {target}<br/>{theorem} ({short_digest})\"]"
-        );
-        let _ = writeln!(out, "  {prev} --> {id}");
-        prev = id;
-    }
-
-    for hc in &plan.helmert_collapses {
-        step += 1;
-        let id = format!("P5HC_{step}");
-        let target = escape_mermaid_label(&format!("{}+{}", hc.intercept_name, hc.group_name));
-        let theorem = escape_mermaid_label(&hc.certificate.theorem);
-        let digest_hex = hc.certificate.digest.to_hex();
-        let short_digest = short_hex(&digest_hex);
-        let _ = writeln!(
-            out,
-            "  {id}[\"Pass 5: HelmertCollapse {target}<br/>{theorem} ({short_digest})\"]"
-        );
-        let _ = writeln!(out, "  {prev} --> {id}");
-        prev = id;
-    }
-
-    for hz in &plan.helmert_zero_means {
-        step += 1;
-        let id = format!("P5HZM_{step}");
-        let target = escape_mermaid_label(&hz.group_name);
-        let theorem = escape_mermaid_label(&hz.certificate.theorem);
-        let digest_hex = hz.certificate.digest.to_hex();
-        let short_digest = short_hex(&digest_hex);
-        let _ = writeln!(
-            out,
-            "  {id}[\"Pass 5: HelmertZeroMean {target}<br/>{theorem} ({short_digest})\"]"
-        );
-        let _ = writeln!(out, "  {prev} --> {id}");
-        prev = id;
-    }
-
-    for pc in &plan.partial_centerings {
-        step += 1;
-        let id = format!("P5PC_{step}");
-        let target = escape_mermaid_label(&pc.centered_name);
-        let theorem = escape_mermaid_label(&pc.certificate.theorem);
-        let digest_hex = pc.certificate.digest.to_hex();
-        let short_digest = short_hex(&digest_hex);
-        let _ = writeln!(
-            out,
-            "  {id}[\"Pass 5: PartialCenter {target}<br/>{theorem} ({short_digest})\"]"
-        );
-        let _ = writeln!(out, "  {prev} --> {id}");
-        prev = id;
-    }
-
-    for nc in &plan.non_centerings {
-        step += 1;
-        let id = format!("P5_{step}");
-        let target = escape_mermaid_label(&nc.centered_name);
-        let theorem = escape_mermaid_label(&nc.certificate.theorem);
-        let digest_hex = nc.certificate.digest.to_hex();
-        let short_digest = short_hex(&digest_hex);
-        let _ = writeln!(
-            out,
-            "  {id}[\"Pass 5: NonCenter {target}<br/>{theorem} ({short_digest})\"]"
-        );
-        let _ = writeln!(out, "  {prev} --> {id}");
-        prev = id;
-    }
-
-    if !plan.bijectors.is_empty() {
-        step += 1;
-        let id = format!("P6_{step}");
-        let _ = writeln!(
-            out,
-            "  {id}[\"Pass 6: Bijectors ({} transforms)\"]",
-            plan.bijectors.len()
-        );
-        let _ = writeln!(out, "  {prev} --> {id}");
-        prev = id;
-    }
-
-    let reduced_coords = reduced_dim.map_or_else(|| "symbolic".to_owned(), |n| n.to_string());
-    let _ = writeln!(
-        out,
-        "  Reduced[\"ReducedPosterior ({reduced_coords} coords)\"]"
-    );
-    let _ = writeln!(out, "  Recon[\"Reconstruction Kernel K(q, seed)\"]");
-    let _ = writeln!(out, "  {prev} --> Reduced");
-    let _ = writeln!(out, "  Reduced --> Recon");
-    out
-}
-
-fn escape_mermaid_label(raw: &str) -> String {
-    raw.replace('"', "'").replace(['\n', '\r'], " ")
-}
-
-pub(crate) fn short_hex(hex: &str) -> &str {
-    if hex.len() > 8 { &hex[..8] } else { hex }
-}
-
 pub(crate) fn explain_model_json(
     plans: &mut PlanCache,
     model: &Model,
@@ -1502,11 +1170,10 @@ pub(crate) fn explain_model_json_with_ablated(
     let (certs, _) = replay_plan_certificates(&plan)?;
     let orig_dim = try_count_state_coords(&plan.pre_density.state_vars, &plan.model, dim_sizes);
     let reduced_dim = try_count_reduced_coords(&plan, dim_sizes);
-    let explain_text =
-        normalize_explain_dim_header(&plan.explain(dim_sizes), orig_dim, reduced_dim);
+    let explain_text = normalized_explain_text_for_dims(&plan, dim_sizes);
     let mermaid = plan_to_mermaid(&plan, dim_sizes);
     let hash = plan.model_hash.to_hex();
-    let decisions = collect_explain_decisions(&plan);
+    let decisions = collect_plan_decisions(&plan);
 
     let fp_stabilizations: Vec<Value> = plan
         .fp_stabilizations
@@ -1594,100 +1261,6 @@ pub(crate) fn explain_model_json_with_ablated(
         );
     }
     Ok((plan, explain_text, doc))
-}
-
-fn collect_explain_decisions(plan: &CompiledPlan) -> Vec<Value> {
-    let mut fp_iter = plan.fp_stabilizations.iter();
-    let mut hmm_iter = plan.hmm_marginals.iter();
-    let mut elim_iter = plan.eliminations.iter();
-    let mut multi_obs_iter = plan.multi_obs_eliminations.iter();
-    let mut mv_iter = plan.mv_eliminations.iter();
-    let mut nc_mv_iter = plan.nc_mv_eliminations.iter();
-    let mut gp_iter = plan.dense_gp_eliminations.iter();
-    let mut kgp_iter = plan.kronecker_gp_eliminations.iter();
-    let mut db_iter = plan.dynamic_block_eliminations.iter();
-    let mut conj_iter = plan.conjugate_eliminations.iter();
-    let mut qr_iter = plan.thin_qr_rewrites.iter();
-    let mut hc_iter = plan.helmert_collapses.iter();
-    let mut hz_iter = plan.helmert_zero_means.iter();
-    let mut pc_iter = plan.partial_centerings.iter();
-    let mut nc_iter = plan.non_centerings.iter();
-    plan.decisions
-        .iter()
-        .map(|d| {
-            let status = match d.status {
-                DecisionStatus::Fired => "fired",
-                DecisionStatus::Refused => "refused",
-                DecisionStatus::Skipped => "skipped",
-            };
-            let rule_str = d.rule.to_string();
-            let cert_digest = if d.status == DecisionStatus::Fired {
-                match (d.pass, rule_str.as_str()) {
-                    (1, RULE_FP_STABILIZE) => {
-                        fp_iter.next().map(|item| item.certificate.digest.to_hex())
-                    }
-                    (3, RULE_HMM_MARGINAL) => {
-                        hmm_iter.next().map(|item| item.certificate.digest.to_hex())
-                    }
-                    (4, RULE_LOGQUAD_BLOCK_DIAG | RULE_LOGQUAD_NC_BLOCK_DIAG) => elim_iter
-                        .next()
-                        .map(|item| item.certificate.digest.to_hex()),
-                    (4, RULE_LOGQUAD_MULTI_OBS_BLOCK_DIAG) => multi_obs_iter
-                        .next()
-                        .map(|item| item.certificate.digest.to_hex()),
-                    (4, RULE_LOGQUAD_BLOCK_DIAG_MV) => {
-                        mv_iter.next().map(|item| item.certificate.digest.to_hex())
-                    }
-                    (4, RULE_LOGQUAD_NC_BLOCK_DIAG_MV) => nc_mv_iter
-                        .next()
-                        .map(|item| item.certificate.digest.to_hex()),
-                    (4, numenomics_passes::RULE_DENSE_GP_MARGINAL) => {
-                        gp_iter.next().map(|item| item.certificate.digest.to_hex())
-                    }
-                    (4, RULE_KRONECKER_GP_MARGINAL) => {
-                        kgp_iter.next().map(|item| item.certificate.digest.to_hex())
-                    }
-                    (4, numenomics_passes::RULE_DYNAMIC_BLOCK_MARGINAL) => {
-                        db_iter.next().map(|item| item.certificate.digest.to_hex())
-                    }
-                    (
-                        4,
-                        numenomics_passes::RULE_CONJUGATE_BETA_BINOMIAL
-                        | numenomics_passes::RULE_CONJUGATE_GAMMA_POISSON
-                        | numenomics_passes::RULE_CONJUGATE_DIRICHLET_MULTINOMIAL,
-                    ) => conj_iter
-                        .next()
-                        .map(|item| item.certificate.digest.to_hex()),
-                    (5, RULE_THIN_QR) => {
-                        qr_iter.next().map(|item| item.certificate.digest.to_hex())
-                    }
-                    (5, RULE_HELMERT_COLLAPSE) => {
-                        hc_iter.next().map(|item| item.certificate.digest.to_hex())
-                    }
-                    (5, RULE_HELMERT_ZERO_MEAN) => {
-                        hz_iter.next().map(|item| item.certificate.digest.to_hex())
-                    }
-                    (5, RULE_PARTIAL_CENTER) => {
-                        pc_iter.next().map(|item| item.certificate.digest.to_hex())
-                    }
-                    (5, RULE_NON_CENTER) => {
-                        nc_iter.next().map(|item| item.certificate.digest.to_hex())
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            json!({
-                "pass": d.pass,
-                "rule": rule_str,
-                "status": status,
-                "reason": d.reason,
-                "predicted_cost": d.predicted_cost,
-                "certificate_digest": cert_digest,
-            })
-        })
-        .collect()
 }
 
 fn cmd_explain(args: &ExplainArgs) -> Result<String, String> {
@@ -1854,107 +1427,76 @@ fn sample_model_json_with_sample_options(
     ),
     String,
 > {
-    let t0 = Instant::now();
-    let plan =
-        compile_plan_for_data(model, compile_opts, Some(bound)).map_err(|e| e.to_string())?;
-    let model_hash_hex = plan.model_hash.to_hex();
-    let orig_dim =
-        try_count_state_coords(&plan.pre_density.state_vars, &plan.model, &bound.dim_sizes);
-    let reduced_dim = try_count_reduced_coords(&plan, &bound.dim_sizes);
-    let explain_text =
-        normalize_explain_dim_header(&plan.explain(&bound.dim_sizes), orig_dim, reduced_dim);
-    let certs_verified = count_verified_certificates(&plan)?;
-    let posterior = ReducedPosterior::bind(plan, bound)?;
-    let local_compile_us = t0.elapsed().as_micros();
-
-    let (mut output, meta) =
-        sample_reduced_posterior_with_options(&posterior, Some(bound), sample_opts, &model.name)?;
-    let base_cfg = sample_opts.to_sample_config();
-    let effective_cfg = meta.effective_sample_config(&base_cfg);
-    let emit_warnings = attach_emits(model, bound, &effective_cfg, &mut output)?;
-    let compile_us = if output.compile_us > 0 {
-        output.compile_us
-    } else {
-        local_compile_us
-    };
-    let compile_us_u64 = u64::try_from(compile_us).unwrap_or(u64::MAX);
-    let sample_ms_u64 = u64::try_from(output.sample_ms).unwrap_or(u64::MAX);
-    let num_fit = NumFit::from_sample_result(
-        &model.name,
-        &model_hash_hex,
-        num_source,
-        bound.dim_sizes.clone(),
-        explain_text,
-        certs_verified,
-        &effective_cfg,
-        &output,
-    )?
-    .with_engine_meta(&meta);
+    let run = sample_model_fit(model, num_source, bound, sample_opts, compile_opts)
+        .map_err(WorkflowError::into_message)?;
+    let compile_us_u64 = u64::try_from(run.compile_us).unwrap_or(u64::MAX);
+    let sample_ms_u64 = u64::try_from(run.output.sample_ms).unwrap_or(u64::MAX);
     let mut doc = json!({
         "ok": true,
         "model": model.name,
-        "model_hash": model_hash_hex,
-        "engine": meta.engine,
-        "route": meta.route,
-        "reduced_dim": output.reduced_dim,
-        "full_dim": output.full_dim,
-        "certificates_verified": certs_verified,
-        "n_chains": effective_cfg.n_chains,
-        "total_draws": output.total_draws,
-        "divergences": output.divergences,
+        "model_hash": run.model_hash,
+        "engine": run.meta.engine,
+        "route": run.meta.route,
+        "reduced_dim": run.output.reduced_dim,
+        "full_dim": run.output.full_dim,
+        "certificates_verified": run.certificates_verified,
+        "n_chains": run.effective_cfg.n_chains,
+        "total_draws": run.output.total_draws,
+        "divergences": run.output.divergences,
         "compile_us": compile_us_u64,
         "sample_ms": sample_ms_u64,
-        "summaries": num_fit.summaries,
+        "summaries": run.fit.summaries,
     });
-    if let Some(ref receipt) = meta.target_ess_receipt {
+    if let Some(ref receipt) = run.meta.target_ess_receipt {
         doc["target_ess_receipt"] = json!(receipt);
     }
-    if let Some(n_evals) = meta.n_evals {
+    if let Some(n_evals) = run.meta.n_evals {
         doc["n_evals"] = json!(n_evals);
     }
-    if let Some(warmup_draws) = meta.warmup_draws {
+    if let Some(warmup_draws) = run.meta.warmup_draws {
         doc["warmup_draws"] = json!(warmup_draws);
     }
-    if let Some(warmup_evals) = meta.warmup_evals {
+    if let Some(warmup_evals) = run.meta.warmup_evals {
         doc["warmup_evals"] = json!(warmup_evals);
     }
-    if let Some(k) = meta.pareto_k {
+    if let Some(k) = run.meta.pareto_k {
         doc["pareto_k"] = json!(k);
     }
-    if let Some(elbo) = meta.elbo {
+    if let Some(elbo) = run.meta.elbo {
         doc["elbo"] = json!(elbo);
     }
-    if let Some(ldc) = meta.log_det_cov {
+    if let Some(ldc) = run.meta.log_det_cov {
         doc["log_det_cov"] = json!(ldc);
     }
-    if let Some(lz) = meta.laplace_log_z {
+    if let Some(lz) = run.meta.laplace_log_z {
         doc["laplace_log_z"] = json!(lz);
     }
-    if let Some(lpm) = meta.log_density_mode {
+    if let Some(lpm) = run.meta.log_density_mode {
         doc["log_density_mode"] = json!(lpm);
     }
-    if let Some(gn) = meta.grad_norm {
+    if let Some(gn) = run.meta.grad_norm {
         doc["grad_norm"] = json!(gn);
     }
-    if let Some(conv) = meta.converged {
+    if let Some(conv) = run.meta.converged {
         doc["converged"] = json!(conv);
     }
-    if let Some(ref hm) = meta.hessian_method {
+    if let Some(ref hm) = run.meta.hessian_method {
         doc["hessian_method"] = json!(hm);
     }
-    if let Some(hr) = meta.hessian_regularized {
+    if let Some(hr) = run.meta.hessian_regularized {
         doc["hessian_regularized"] = json!(hr);
     }
-    if !emit_warnings.is_empty() {
-        doc["emit_warnings"] = json!(emit_warnings);
+    if !run.emit_warnings.is_empty() {
+        doc["emit_warnings"] = json!(run.emit_warnings);
     }
-    Ok((model_hash_hex, output, compile_us, doc, num_fit, meta))
-}
-
-/// Replays every certificate of `plan` and returns their number. A failed replay is an error:
-/// a count of `0` would read as "no rewrites" and let the unsound plan be sampled.
-fn count_verified_certificates(plan: &CompiledPlan) -> Result<usize, String> {
-    replay_plan_certificates(plan).map(|(replayed, _)| replayed.len())
+    Ok((
+        run.model_hash,
+        run.output,
+        run.compile_us,
+        doc,
+        run.fit,
+        run.meta,
+    ))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2103,17 +1645,13 @@ fn cmd_optimize(args: &OptimizeArgs) -> Result<String, String> {
         &args.file.display().to_string(),
     )?;
     let bound = load_json_data(&args.data, &model)?;
-    let plan = compile_plan_for_data(&model, CompileOptions::default(), Some(&bound))
-        .map_err(|e| e.to_string())?;
-    let certs_verified = count_verified_certificates(&plan)?;
-    let posterior = ReducedPosterior::bind(plan, &bound)?;
     let opts = PplOptimizeOptions {
         jacobian: args.jacobian,
         max_iters: args.max_iters,
         grad_tol: args.grad_tol,
         seed: args.seed,
     };
-    let res = optimize_posterior(&model, &posterior, &bound, certs_verified, &opts)?;
+    let res = optimize_model(&model, &bound, &opts).map_err(WorkflowError::into_message)?;
     if args.json {
         let mut doc =
             serde_json::to_value(&res).map_err(|e| format!("JSON serialization failed: {e}"))?;
@@ -2170,30 +1708,15 @@ fn cmd_laplace(args: &LaplaceArgs) -> Result<String, String> {
     )?;
     let loaded = load_model_data_with_encodings(&args.data, &model)?;
     let bound = loaded.bound;
-    let plan = compile_plan_for_data(&model, CompileOptions::default(), Some(&bound))
-        .map_err(|e| e.to_string())?;
-    let orig_dim =
-        try_count_state_coords(&plan.pre_density.state_vars, &plan.model, &bound.dim_sizes);
-    let reduced_dim = try_count_reduced_coords(&plan, &bound.dim_sizes);
-    let explain_text =
-        normalize_explain_dim_header(&plan.explain(&bound.dim_sizes), orig_dim, reduced_dim);
-    let certs_verified = count_verified_certificates(&plan)?;
-    let posterior = ReducedPosterior::bind(plan, &bound)?;
     let opts = PplLaplaceOptions {
         n_draws: args.draws,
         seed: args.seed,
         max_iters: args.max_iters,
         grad_tol: args.grad_tol,
     };
-    let (num_fit, meta, emit_warnings) = laplace_posterior(
-        &model,
-        &raw_src,
-        &posterior,
-        &bound,
-        explain_text,
-        certs_verified,
-        &opts,
-    )?;
+    let (num_fit, meta, emit_warnings) =
+        laplace_model(&model, &raw_src, &bound, &opts).map_err(WorkflowError::into_message)?;
+    let certs_verified = num_fit.certificates_verified;
     let num_fit = num_fit.with_tabular_encodings(loaded.group_encodings, loaded.dim_encodings);
     let mut doc = json!({
         "ok": true,
@@ -2273,15 +1796,6 @@ fn cmd_pathfinder(args: &PathfinderArgs) -> Result<String, String> {
     )?;
     let loaded = load_model_data_with_encodings(&args.data, &model)?;
     let bound = loaded.bound;
-    let plan = compile_plan_for_data(&model, CompileOptions::default(), Some(&bound))
-        .map_err(|e| e.to_string())?;
-    let orig_dim =
-        try_count_state_coords(&plan.pre_density.state_vars, &plan.model, &bound.dim_sizes);
-    let reduced_dim = try_count_reduced_coords(&plan, &bound.dim_sizes);
-    let explain_text =
-        normalize_explain_dim_header(&plan.explain(&bound.dim_sizes), orig_dim, reduced_dim);
-    let certs_verified = count_verified_certificates(&plan)?;
-    let posterior = ReducedPosterior::bind(plan, &bound)?;
     let opts = PplPathfinderOptions {
         n_paths: args.paths,
         n_draws: args.draws,
@@ -2289,15 +1803,9 @@ fn cmd_pathfinder(args: &PathfinderArgs) -> Result<String, String> {
         max_evals_per_path: args.max_evals_per_path,
         seed: args.seed,
     };
-    let (num_fit, meta, emit_warnings) = pathfinder_posterior(
-        &model,
-        &raw_src,
-        &posterior,
-        &bound,
-        explain_text,
-        certs_verified,
-        &opts,
-    )?;
+    let (num_fit, meta, emit_warnings) =
+        pathfinder_model(&model, &raw_src, &bound, &opts).map_err(WorkflowError::into_message)?;
+    let certs_verified = num_fit.certificates_verified;
     let num_fit = num_fit.with_tabular_encodings(loaded.group_encodings, loaded.dim_encodings);
     let mut doc = json!({
         "ok": true,
@@ -2714,18 +2222,7 @@ pub(crate) fn format_loo_compare(
             return Err(format!("duplicate model name `{name}` in LOO comparison"));
         }
     }
-    let compare_refs: Vec<(&str, &LooResult)> = named_loos
-        .iter()
-        .map(|(name, res)| (name.as_str(), res))
-        .collect();
-    let loo_refs: Vec<&LooResult> = named_loos.iter().map(|(_, res)| res).collect();
-    let comparison = loo_compare(&compare_refs)?;
-    let weights = stacking_weights(&loo_refs)?;
-    let weight_map: BTreeMap<String, f64> = named_loos
-        .iter()
-        .zip(weights)
-        .map(|((name, _), w)| (name.clone(), w))
-        .collect();
+    let (comparison, weight_map) = loo_compare_summary(named_loos)?;
     let n_obs = named_loos.first().map_or(0, |(_, res)| res.n_obs);
 
     let mut text = String::new();
@@ -2845,28 +2342,7 @@ pub(crate) fn parse_primed_bounds(
     doc: &Value,
     field: &str,
 ) -> Result<BTreeMap<String, (f64, f64)>, String> {
-    let entries = doc
-        .as_object()
-        .ok_or_else(|| format!("`{field}` must be a JSON object mapping param -> [lo, hi]"))?;
-    entries
-        .iter()
-        .map(|(param, entry)| {
-            let pair = entry.as_array().map(Vec::as_slice);
-            match pair {
-                Some([lo, hi]) => match (lo.as_f64(), hi.as_f64()) {
-                    (Some(lo), Some(hi)) if lo.is_finite() && hi.is_finite() && lo < hi => {
-                        Ok((param.clone(), (lo, hi)))
-                    }
-                    _ => Err(format!(
-                        "`{field}` bounds of `{param}` must be finite with lo < hi, got {entry}"
-                    )),
-                },
-                _ => Err(format!(
-                    "`{field}` bounds of `{param}` must be a 2-element array [lo, hi], got {entry}"
-                )),
-            }
-        })
-        .collect()
+    parse_primed_bounds_value(doc, field, false)
 }
 
 fn cmd_import_stan(args: &ImportStanArgs) -> Result<String, String> {
@@ -2924,14 +2400,14 @@ pub(crate) fn import_stan_json(
     model: &str,
     module: Option<&str>,
 ) -> Result<Value, String> {
-    let imported = import_stan(source, model, module).map_err(|e| e.to_string())?;
-    let hash = imported.model.content_hash().to_hex();
+    let imported =
+        import_stan_output(source, model, module).map_err(WorkflowError::into_message)?;
     Ok(json!({
         "ok": true,
-        "model": imported.model.name,
-        "module": imported.model.module,
-        "hash": hash,
-        "model_hash": hash,
+        "model": imported.model_name,
+        "module": imported.module,
+        "hash": imported.model_hash,
+        "model_hash": imported.model_hash,
         "num_source": imported.num_source,
         "evidence": imported.evidence,
         "warnings": imported.warnings,
@@ -4357,9 +3833,9 @@ model schools[School, Obs](school: index[School][Obs], y: real[Obs]) {
     fn failed_certificate_replay_is_an_error_not_a_zero_count() {
         let model = compile_source(SCHOOLS_NUM, &ModuleRegistry::new(), None).expect("compile");
         let mut plan = compile_plan(&model, CompileOptions::default()).expect("plan");
-        assert_eq!(count_verified_certificates(&plan), Ok(1));
+        assert_eq!(replay_plan_certificates(&plan).map(|(r, _)| r.len()), Ok(1));
         plan.eliminations[0].certificate.digest.0[0] ^= 1;
-        let err = count_verified_certificates(&plan).expect_err("tampered certificate");
+        let err = replay_plan_certificates(&plan).expect_err("tampered certificate");
         assert!(err.contains("digest mismatch"), "{err}");
     }
 
@@ -4401,7 +3877,10 @@ model schools[School, Obs](school: index[School][Obs], y: real[Obs]) {
             .iter()
             .find(|v| v["kind"] == "proven")
             .expect("expected kind=proven line");
-        assert_eq!(proven_line["rule"], RULE_LOGQUAD_BLOCK_DIAG);
+        assert_eq!(
+            proven_line["rule"],
+            numenomics_cert::RULE_LOGQUAD_BLOCK_DIAG
+        );
         assert_eq!(
             proven_line["pre_hash"].as_str().expect("pre_hash").len(),
             64

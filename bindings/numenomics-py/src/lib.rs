@@ -11,10 +11,8 @@
 //! NumPy views backed by a per-view owned `Arc<[f64]>` `PyCapsule` (never aliasing shared Rust
 //! memory through a writable NumPy array).
 
-use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::Arc;
-use std::time::Instant;
 
 use numenomics_core::golden::{
     CorrelatedGaussian, NealsFunnel, Rosenbrock2D, StandardNormal, StudentT,
@@ -31,25 +29,17 @@ use numenomics_engine::{
     run_coalescence_parallel, run_importance_defensive, run_jet_sheaf_fd_fallback,
     run_jet_sheaf_local, run_nuts_local_with_config, run_nuts_parallel,
 };
-use numenomics_lower::fit::parse_json_tensor_f64;
+use numenomics_lower::workflow::{
+    WorkflowError, audit_json, build_target_ess_config, check_json, explain_json,
+    format_source_str, import_stan_binding_json, laplace_json, log_density_eval,
+    log_likelihood_json, loo_compare_json, loo_json, optimize_json, pathfinder_json, predict_json,
+    priorsense_json, sample_json, sbc_json,
+};
 use numenomics_lower::{
-    DEFAULT_POWER_SCALE_ALPHA, InferenceMode, LooResult, NumFit, PointwiseLogLik,
-    PosteriorSbcConfig, PplLaplaceOptions, PplOptimizeOptions, PplPathfinderOptions, PredictData,
-    PredictKind, SampleConfig, SampleOptions, SbcConfig, SbcMode, TargetEssConfig,
-    TargetEssExtensionMode, TargetEssTopologyPreference, attach_emits, audit_plan, compute_loo,
-    laplace_posterior, loo_compare, normalize_explain_dim_header, optimize_posterior,
-    parse_bound_data_str, parse_named_loos_str, pathfinder_posterior, power_scale_sensitivity,
-    predict_with_kind, replay_plan_certificates, run_posterior_sbc, run_sbc,
-    sample_reduced_posterior_with_options, stacking_weights, try_count_reduced_coords,
-    try_count_state_coords,
+    DEFAULT_POWER_SCALE_ALPHA, InferenceMode, PplLaplaceOptions, PplOptimizeOptions,
+    PplPathfinderOptions, SampleConfig, SampleOptions,
 };
-use numenomics_model::{DecisionStatus, FactorKind, FactorRole, Model, Outcome, VarKind};
-use numenomics_passes::{
-    BoundData, CompileOptions, CompiledPlan, ReducedPosterior, compile_plan_for_data,
-};
-use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
-use numenomics_stan_import::import_stan as stan_import_to_num;
-use numenomics_syntax::{CompileError, ModuleRegistry, compile_source, format_source};
+use numenomics_model::Outcome;
 use numpy::npyffi::{
     NPY_ARRAY_F_CONTIGUOUS, NPY_ARRAY_WRITEABLE, NPY_TYPES, NpyTypes, PY_ARRAY_API, PyArrayObject,
     get_type_object, npy_intp,
@@ -58,7 +48,7 @@ use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyDict};
-use serde_json::{Value, json};
+use serde_json::json;
 
 mod sbi_py;
 
@@ -598,90 +588,27 @@ fn run_stan_nuts<'py>(
 }
 
 // ---------------------------------------------------------------------------
-// PPL native bindings (`.num` check/fmt/explain/sample/audit, Stan import, `.numfit` predict)
+// PPL native bindings (thin PyO3 adapter over `numenomics_lower::workflow`)
 // ---------------------------------------------------------------------------
 
-fn ppl_parse_bound_data(data_json: &str, model: &Model) -> Result<BoundData, String> {
-    parse_bound_data_str(data_json, model)
-}
-
-fn ppl_compile_error_json(err: &CompileError) -> Value {
-    let (stage, diagnostics) = match err {
-        CompileError::Parse(e) => (
-            "parse",
-            vec![json!({ "kind": "ParseError", "message": e.to_string() })],
-        ),
-        CompileError::Lower(e) => (
-            "lower",
-            vec![json!({ "kind": "LowerError", "message": e.to_string() })],
-        ),
-        CompileError::Check(errs) => {
-            let diags = errs
-                .iter()
-                .map(|e| {
-                    let mut entry = json!({
-                        "kind": e.kind.to_string(),
-                        "span": e.span.to_string(),
-                        "message": e.message,
-                    });
-                    if let (Some(cx_raw), Some(obj)) =
-                        (&e.counterexample_json, entry.as_object_mut())
-                        && let Ok(cx_val) = serde_json::from_str::<Value>(cx_raw)
-                        && let Some(cx_obj) = cx_val.as_object()
-                    {
-                        for (k, v) in cx_obj {
-                            if k != "status" {
-                                obj.insert(k.clone(), v.clone());
-                            }
-                        }
-                    }
-                    entry
-                })
-                .collect();
-            ("check", diags)
-        }
-    };
-    json!({ "ok": false, "stage": stage, "diagnostics": diagnostics })
+fn map_py_err(err: WorkflowError) -> PyErr {
+    match err {
+        WorkflowError::InvalidInput(msg) => PyValueError::new_err(msg),
+        WorkflowError::Runtime(msg) => PyRuntimeError::new_err(msg),
+    }
 }
 
 /// Parse, lower, and Pass-0 check a `.num` source string, returning JSON.
 #[pyfunction]
 #[pyo3(signature = (source, model=None))]
 fn ppl_check(source: &str, model: Option<&str>) -> PyResult<String> {
-    let doc = match compile_source(source, &ModuleRegistry::new(), model) {
-        Ok(m) => {
-            let hash = m.content_hash().to_hex();
-            let param_count = m.vars.iter().filter(|v| v.kind == VarKind::Param).count();
-            let data_count = m.vars.iter().filter(|v| v.kind == VarKind::Data).count();
-            let det_count = m
-                .vars
-                .iter()
-                .filter(|v| v.kind == VarKind::Deterministic)
-                .count();
-            let dims: Vec<&str> = m.dims.iter().map(|d| d.name.as_str()).collect();
-            json!({
-                "ok": true,
-                "model": m.name,
-                "module": m.module,
-                "hash": hash,
-                "model_hash": hash,
-                "dims": dims,
-                "data_vars": data_count,
-                "params": param_count,
-                "deterministics": det_count,
-                "factors": m.factors.len(),
-                "emits": m.emits.len(),
-            })
-        }
-        Err(err) => ppl_compile_error_json(&err),
-    };
-    serde_json::to_string(&doc).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    check_json(source, model).map_err(map_py_err)
 }
 
 /// Canonically format a `.num` source string.
 #[pyfunction]
 fn ppl_format(source: &str) -> PyResult<String> {
-    format_source(source).map_err(|e| PyValueError::new_err(e.to_string()))
+    format_source_str(source).map_err(map_py_err)
 }
 
 /// Compile a `.num` model and return its RFC `explain()` report as JSON.
@@ -693,84 +620,7 @@ fn ppl_explain(
     model: Option<&str>,
     optimize: u8,
 ) -> PyResult<String> {
-    let m = compile_source(source, &ModuleRegistry::new(), model)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let bound = if data_json.trim().is_empty() {
-        BoundData::new()
-    } else {
-        ppl_parse_bound_data(data_json, &m).map_err(PyValueError::new_err)?
-    };
-    let dim_sizes = &bound.dim_sizes;
-    let t0 = Instant::now();
-    let plan = compile_plan_for_data(
-        &m,
-        CompileOptions {
-            optimize,
-            certified: true,
-            ..CompileOptions::default()
-        },
-        Some(&bound),
-    )
-    .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let compile_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
-    let (certs, _) = replay_plan_certificates(&plan).map_err(PyRuntimeError::new_err)?;
-    let orig_dim = try_count_state_coords(&plan.pre_density.state_vars, &plan.model, dim_sizes);
-    let reduced_dim = try_count_reduced_coords(&plan, dim_sizes);
-    let explain_text =
-        normalize_explain_dim_header(&plan.explain(dim_sizes), orig_dim, reduced_dim);
-    let mut cert_digests: BTreeMap<(u8, String), VecDeque<String>> = BTreeMap::new();
-    for step in plan.certificate_steps() {
-        cert_digests
-            .entry((step.pass, step.certificate.rule_id.clone()))
-            .or_default()
-            .push_back(step.certificate.digest.to_hex());
-    }
-    let decisions: Vec<Value> = plan
-        .decisions
-        .iter()
-        .map(|d| {
-            let status = match d.status {
-                DecisionStatus::Fired => "fired",
-                DecisionStatus::Refused => "refused",
-                DecisionStatus::Skipped => "skipped",
-            };
-            let rule_str = d.rule.to_string();
-            let cert_digest = if d.status == DecisionStatus::Fired {
-                cert_digests
-                    .get_mut(&(d.pass, rule_str.clone()))
-                    .and_then(VecDeque::pop_front)
-            } else {
-                None
-            };
-            json!({
-                "pass": d.pass,
-                "rule": rule_str,
-                "status": status,
-                "reason": d.reason,
-                "predicted_cost": d.predicted_cost,
-                "certificate_digest": cert_digest,
-            })
-        })
-        .collect();
-    let doc = json!({
-        "model": m.name,
-        "optimize": optimize,
-        "model_hash": plan.model_hash.to_hex(),
-        "orig_dim": orig_dim,
-        "reduced_dim": reduced_dim,
-        "compile_us": compile_us,
-        "certificates_verified": certs.len(),
-        "explain": explain_text,
-        "decisions": decisions,
-    });
-    serde_json::to_string(&doc).map_err(|e| PyRuntimeError::new_err(e.to_string()))
-}
-
-fn ppl_normalized_explain_text(plan: &CompiledPlan, bound: &BoundData) -> String {
-    let orig_dim =
-        try_count_state_coords(&plan.pre_density.state_vars, &plan.model, &bound.dim_sizes);
-    let reduced_dim = try_count_reduced_coords(plan, &bound.dim_sizes);
-    normalize_explain_dim_header(&plan.explain(&bound.dim_sizes), orig_dim, reduced_dim)
+    explain_json(source, data_json, model, optimize).map_err(map_py_err)
 }
 
 /// Compile, certify, and sample/approximate a `.num` model (`mode = "cascade"` [default],
@@ -797,69 +647,18 @@ fn ppl_sample(
     topology: Option<&str>,
 ) -> PyResult<String> {
     let inf_mode = InferenceMode::parse(mode).map_err(PyValueError::new_err)?;
-    let parsed_te_mode = target_ess_mode
-        .map(TargetEssExtensionMode::parse_flexible)
-        .transpose()
+    let target_ess_config = build_target_ess_config(target_ess, target_ess_mode, topology)
         .map_err(PyValueError::new_err)?;
-    let parsed_topo = topology
-        .map(TargetEssTopologyPreference::parse_flexible)
-        .transpose()
-        .map_err(PyValueError::new_err)?;
-    let target_ess_config =
-        if target_ess.is_some() || parsed_te_mode.is_some() || parsed_topo.is_some() {
-            let mut te = TargetEssConfig::with_target_ess(target_ess.unwrap_or(400));
-            if let Some(m) = parsed_te_mode {
-                te.extension_mode = m;
-            }
-            if let Some(t) = parsed_topo {
-                te.topology = t;
-            }
-            te.validate().map_err(PyValueError::new_err)?;
-            Some(te)
-        } else {
-            None
-        };
-    py.detach(|| {
-        let canonical = format_source(source).map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let m = compile_source(&canonical, &ModuleRegistry::new(), model)
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let bound = ppl_parse_bound_data(data_json, &m).map_err(PyValueError::new_err)?;
-        let plan = compile_plan_for_data(&m, CompileOptions::default(), Some(&bound))
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let (certs, _) = replay_plan_certificates(&plan).map_err(PyRuntimeError::new_err)?;
-        let explain_text = ppl_normalized_explain_text(&plan, &bound);
-        let model_hash = plan.model_hash.to_hex();
-        let dim_sizes = bound.dim_sizes.clone();
-        let posterior = ReducedPosterior::bind(plan, &bound).map_err(PyValueError::new_err)?;
-        let sample_opts = SampleOptions {
-            n_chains: chains,
-            n_warmup: warmup,
-            n_draws: draws,
-            seed,
-            mode: inf_mode,
-            target_ess,
-            target_ess_config,
-        };
-        let (mut output, meta) =
-            sample_reduced_posterior_with_options(&posterior, Some(&bound), &sample_opts, &m.name)
-                .map_err(PyRuntimeError::new_err)?;
-        let base_cfg = sample_opts.to_sample_config();
-        let effective_cfg = meta.effective_sample_config(&base_cfg);
-        attach_emits(&m, &bound, &effective_cfg, &mut output).map_err(PyRuntimeError::new_err)?;
-        let fit = NumFit::from_sample_result(
-            m.name,
-            model_hash,
-            canonical,
-            dim_sizes,
-            explain_text,
-            certs.len(),
-            &effective_cfg,
-            &output,
-        )
-        .map_err(PyRuntimeError::new_err)?
-        .with_engine_meta(&meta);
-        fit.to_json_string().map_err(PyRuntimeError::new_err)
-    })
+    let sample_opts = SampleOptions {
+        n_chains: chains,
+        n_warmup: warmup,
+        n_draws: draws,
+        seed,
+        mode: inf_mode,
+        target_ess,
+        target_ess_config,
+    };
+    py.detach(|| sample_json(source, data_json, model, &sample_opts).map_err(map_py_err))
 }
 
 /// Compute an L-BFGS MAP (`jacobian=True`) or constrained penalized-MLE (`jacobian=False`)
@@ -877,25 +676,13 @@ fn ppl_optimize(
     grad_tol: f64,
     seed: u64,
 ) -> PyResult<String> {
-    py.detach(|| {
-        let canonical = format_source(source).map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let m = compile_source(&canonical, &ModuleRegistry::new(), model)
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let bound = ppl_parse_bound_data(data_json, &m).map_err(PyValueError::new_err)?;
-        let plan = compile_plan_for_data(&m, CompileOptions::default(), Some(&bound))
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let (certs, _) = replay_plan_certificates(&plan).map_err(PyRuntimeError::new_err)?;
-        let posterior = ReducedPosterior::bind(plan, &bound).map_err(PyValueError::new_err)?;
-        let opts = PplOptimizeOptions {
-            jacobian,
-            max_iters,
-            grad_tol,
-            seed,
-        };
-        let res = optimize_posterior(&m, &posterior, &bound, certs.len(), &opts)
-            .map_err(PyRuntimeError::new_err)?;
-        serde_json::to_string(&res).map_err(|e| PyRuntimeError::new_err(e.to_string()))
-    })
+    let opts = PplOptimizeOptions {
+        jacobian,
+        max_iters,
+        grad_tol,
+        seed,
+    };
+    py.detach(|| optimize_json(source, data_json, model, &opts).map_err(map_py_err))
 }
 
 /// Compute a Laplace Gaussian approximation at the MAP mode (unconditionally including the
@@ -913,34 +700,13 @@ fn ppl_laplace(
     grad_tol: f64,
     seed: u64,
 ) -> PyResult<String> {
-    py.detach(|| {
-        let canonical = format_source(source).map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let m = compile_source(&canonical, &ModuleRegistry::new(), model)
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let bound = ppl_parse_bound_data(data_json, &m).map_err(PyValueError::new_err)?;
-        let plan = compile_plan_for_data(&m, CompileOptions::default(), Some(&bound))
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let (certs, _) = replay_plan_certificates(&plan).map_err(PyRuntimeError::new_err)?;
-        let explain_text = ppl_normalized_explain_text(&plan, &bound);
-        let posterior = ReducedPosterior::bind(plan, &bound).map_err(PyValueError::new_err)?;
-        let opts = PplLaplaceOptions {
-            n_draws: draws,
-            seed,
-            max_iters,
-            grad_tol,
-        };
-        let (fit, _, _) = laplace_posterior(
-            &m,
-            &canonical,
-            &posterior,
-            &bound,
-            explain_text,
-            certs.len(),
-            &opts,
-        )
-        .map_err(PyRuntimeError::new_err)?;
-        fit.to_json_string().map_err(PyRuntimeError::new_err)
-    })
+    let opts = PplLaplaceOptions {
+        n_draws: draws,
+        seed,
+        max_iters,
+        grad_tol,
+    };
+    py.detach(|| laplace_json(source, data_json, model, &opts).map_err(map_py_err))
 }
 
 /// Run multi-path Pathfinder with PSIS resampling, returning a `numfit/v1` JSON artifact.
@@ -958,75 +724,14 @@ fn ppl_pathfinder(
     max_evals_per_path: usize,
     seed: u64,
 ) -> PyResult<String> {
-    py.detach(|| {
-        let canonical = format_source(source).map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let m = compile_source(&canonical, &ModuleRegistry::new(), model)
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let bound = ppl_parse_bound_data(data_json, &m).map_err(PyValueError::new_err)?;
-        let plan = compile_plan_for_data(&m, CompileOptions::default(), Some(&bound))
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let (certs, _) = replay_plan_certificates(&plan).map_err(PyRuntimeError::new_err)?;
-        let explain_text = ppl_normalized_explain_text(&plan, &bound);
-        let posterior = ReducedPosterior::bind(plan, &bound).map_err(PyValueError::new_err)?;
-        let opts = PplPathfinderOptions {
-            n_paths: paths,
-            n_draws: draws,
-            draws_per_path,
-            max_evals_per_path,
-            seed,
-        };
-        let (fit, _, _) = pathfinder_posterior(
-            &m,
-            &canonical,
-            &posterior,
-            &bound,
-            explain_text,
-            certs.len(),
-            &opts,
-        )
-        .map_err(PyRuntimeError::new_err)?;
-        fit.to_json_string().map_err(PyRuntimeError::new_err)
-    })
-}
-
-fn ppl_parse_primed_bounds(json: &str) -> Result<BTreeMap<String, (f64, f64)>, String> {
-    let mut bounds = BTreeMap::new();
-    let trimmed = json.trim();
-    if trimmed.is_empty() || trimmed == "null" {
-        return Ok(bounds);
-    }
-    let val: Value =
-        serde_json::from_str(trimmed).map_err(|e| format!("invalid primed_bounds JSON: {e}"))?;
-    if val.is_null() {
-        return Ok(bounds);
-    }
-    let obj = val.as_object().ok_or_else(|| {
-        "primed_bounds JSON must be an object mapping param -> [lo, hi]".to_owned()
-    })?;
-    for (param, entry) in obj {
-        let arr = entry
-            .as_array()
-            .ok_or_else(|| format!("primed_bounds.{param} must be a 2-element array [lo, hi]"))?;
-        if arr.len() != 2 {
-            return Err(format!(
-                "primed_bounds.{param} must have exactly 2 elements [lo, hi], got {}",
-                arr.len()
-            ));
-        }
-        let lo = arr[0]
-            .as_f64()
-            .ok_or_else(|| format!("primed_bounds.{param}[0] must be a finite number"))?;
-        let hi = arr[1]
-            .as_f64()
-            .ok_or_else(|| format!("primed_bounds.{param}[1] must be a finite number"))?;
-        if !(lo.is_finite() && hi.is_finite() && lo <= hi) {
-            return Err(format!(
-                "primed_bounds.{param} must be finite with lo <= hi, got [{lo}, {hi}]"
-            ));
-        }
-        bounds.insert(param.clone(), (lo, hi));
-    }
-    Ok(bounds)
+    let opts = PplPathfinderOptions {
+        n_paths: paths,
+        n_draws: draws,
+        draws_per_path,
+        max_evals_per_path,
+        seed,
+    };
+    py.detach(|| pathfinder_json(source, data_json, model, &opts).map_err(map_py_err))
 }
 
 /// Run Simulation-Based Calibration (Talts / Säilynoja / Modrák + Primed-Prior & Posterior SBC).
@@ -1046,55 +751,24 @@ fn ppl_sbc(
     primed_bounds_json: Option<&str>,
     mode: &str,
 ) -> PyResult<String> {
-    let sbc_mode = if mode.eq_ignore_ascii_case("prior") {
-        SbcMode::Prior
-    } else if mode.eq_ignore_ascii_case("posterior") {
-        SbcMode::Posterior
-    } else {
-        return Err(PyValueError::new_err(format!(
-            "invalid SBC mode `{mode}`; expected \"prior\" or \"posterior\""
-        )));
+    let sample = SampleConfig {
+        n_chains: chains,
+        n_warmup: warmup,
+        n_draws: draws,
+        seed,
     };
     py.detach(|| {
-        let m = compile_source(source, &ModuleRegistry::new(), model)
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let bound = ppl_parse_bound_data(data_json, &m).map_err(PyValueError::new_err)?;
-        let primed_bounds = match primed_bounds_json {
-            Some(raw) => ppl_parse_primed_bounds(raw).map_err(PyValueError::new_err)?,
-            None => BTreeMap::new(),
-        };
-        let sample = SampleConfig {
-            n_chains: chains,
-            n_warmup: warmup,
-            n_draws: draws,
-            seed,
-        };
-        let report = match sbc_mode {
-            SbcMode::Prior => {
-                let cfg = SbcConfig {
-                    n_sims: sims,
-                    sample,
-                    primed_bounds,
-                    ..SbcConfig::default()
-                };
-                run_sbc(&m, &bound, &cfg).map_err(PyRuntimeError::new_err)?
-            }
-            SbcMode::Posterior => {
-                if !primed_bounds.is_empty() {
-                    return Err(PyValueError::new_err(
-                        "primed_bounds is only supported in prior SBC mode (mode=\"prior\")",
-                    ));
-                }
-                let post_cfg = PosteriorSbcConfig {
-                    n_sims: sims,
-                    baseline_sample: sample.clone(),
-                    refit_sample: sample,
-                    ..PosteriorSbcConfig::default()
-                };
-                run_posterior_sbc(&m, &bound, &post_cfg).map_err(PyRuntimeError::new_err)?
-            }
-        };
-        serde_json::to_string(&report).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+        sbc_json(
+            source,
+            data_json,
+            model,
+            sims,
+            sample,
+            primed_bounds_json,
+            mode,
+            true,
+        )
+        .map_err(map_py_err)
     })
 }
 
@@ -1107,15 +781,7 @@ fn ppl_audit(
     data_json: &str,
     model: Option<&str>,
 ) -> PyResult<String> {
-    py.detach(|| {
-        let m = compile_source(source, &ModuleRegistry::new(), model)
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let bound = ppl_parse_bound_data(data_json, &m).map_err(PyValueError::new_err)?;
-        let plan = compile_plan_for_data(&m, CompileOptions::default(), Some(&bound))
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let report = audit_plan(&plan, &bound).map_err(PyRuntimeError::new_err)?;
-        serde_json::to_string(&report).map_err(|e| PyRuntimeError::new_err(e.to_string()))
-    })
+    py.detach(|| audit_json(source, data_json, model).map_err(map_py_err))
 }
 
 /// Translate supported Stan / `brms` `.stan` code into canonical `.num` and IR metadata JSON.
@@ -1126,17 +792,7 @@ fn ppl_import_stan(
     module_name: Option<&str>,
     model_name: Option<&str>,
 ) -> PyResult<String> {
-    let imported = stan_import_to_num(stan_source, model_name.unwrap_or("stan_model"), module_name)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let doc = json!({
-        "model_name": imported.model.name,
-        "module": imported.model.module,
-        "model_hash": imported.model.content_hash().to_hex(),
-        "num_source": imported.num_source,
-        "warnings": imported.warnings,
-        "evidence": "assumed:stan-import",
-    });
-    serde_json::to_string(&doc).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    import_stan_binding_json(stan_source, module_name, model_name).map_err(map_py_err)
 }
 
 /// Run out-of-sample posterior prediction (`linpred`, `epred`, or `predict`) from a `numfit/v1` artifact.
@@ -1150,127 +806,28 @@ fn ppl_predict(
     seed: u64,
     kind: &str,
 ) -> PyResult<String> {
-    let pred_kind = PredictKind::parse(kind).map_err(PyValueError::new_err)?;
     py.detach(|| {
-        let fit = NumFit::from_json_str(fit_json).map_err(PyValueError::new_err)?;
-        let m = compile_source(
-            &fit.num_source,
-            &ModuleRegistry::new(),
-            Some(&fit.model_name),
-        )
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let mut newdata =
-            PredictData::from_json_str(newdata_json, &m).map_err(PyValueError::new_err)?;
-        newdata.allow_new_levels = allow_new_levels;
-        let pred =
-            predict_with_kind(&fit, &newdata, pred_kind, seed).map_err(PyRuntimeError::new_err)?;
-        serde_json::to_string(&pred).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+        predict_json(fit_json, newdata_json, Some(allow_new_levels), seed, kind).map_err(map_py_err)
     })
-}
-
-fn ppl_parse_named_loos(named_loos_json: &str) -> Result<Vec<(String, LooResult)>, String> {
-    parse_named_loos_str(named_loos_json)
 }
 
 /// Compute PSIS-LOO-CV and WAIC diagnostics from a serialized `numfit/v1` artifact and data JSON.
 #[pyfunction]
 fn ppl_loo(py: Python<'_>, fit_json: &str, data_json: &str) -> PyResult<String> {
-    py.detach(|| {
-        let fit = NumFit::from_json_str(fit_json).map_err(PyValueError::new_err)?;
-        let m = compile_source(
-            &fit.num_source,
-            &ModuleRegistry::new(),
-            Some(&fit.model_name),
-        )
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let bound = ppl_parse_bound_data(data_json, &m).map_err(PyValueError::new_err)?;
-        let res = compute_loo(&fit, &bound).map_err(PyRuntimeError::new_err)?;
-        serde_json::to_string(&res).map_err(|e| PyRuntimeError::new_err(e.to_string()))
-    })
+    py.detach(|| loo_json(fit_json, data_json).map_err(map_py_err))
 }
 
 /// Compare multiple PSIS-LOO results and compute Yao et al. (2018) Bayesian stacking weights.
 #[pyfunction]
 fn ppl_loo_compare(py: Python<'_>, named_loos_json: &str) -> PyResult<String> {
-    py.detach(|| {
-        let named = ppl_parse_named_loos(named_loos_json).map_err(PyValueError::new_err)?;
-        let compare_refs: Vec<(&str, &LooResult)> = named
-            .iter()
-            .map(|(name, res)| (name.as_str(), res))
-            .collect();
-        let loo_refs: Vec<&LooResult> = named.iter().map(|(_, res)| res).collect();
-        let comparison = loo_compare(&compare_refs).map_err(PyValueError::new_err)?;
-        let weights = stacking_weights(&loo_refs).map_err(PyValueError::new_err)?;
-        let weight_map: BTreeMap<String, f64> = named
-            .iter()
-            .zip(weights)
-            .map(|((name, _), w)| (name.clone(), w))
-            .collect();
-        let doc = json!({
-            "comparison": comparison,
-            "stacking_weights": weight_map,
-        });
-        serde_json::to_string(&doc).map_err(|e| PyRuntimeError::new_err(e.to_string()))
-    })
+    py.detach(|| loo_compare_json(named_loos_json).map_err(map_py_err))
 }
 
 /// Compute Kallioinen et al. (2024) `priorsense` power-scaling sensitivity diagnostics.
 #[pyfunction]
 #[pyo3(signature = (fit_json, data_json, alpha=DEFAULT_POWER_SCALE_ALPHA))]
 fn ppl_priorsense(py: Python<'_>, fit_json: &str, data_json: &str, alpha: f64) -> PyResult<String> {
-    if !alpha.is_finite() || alpha <= 1.0 {
-        return Err(PyValueError::new_err(format!(
-            "power-scaling exponent `alpha` must be finite and > 1.0, got {alpha}"
-        )));
-    }
-    py.detach(|| {
-        let fit = NumFit::from_json_str(fit_json).map_err(PyValueError::new_err)?;
-        let m = compile_source(
-            &fit.num_source,
-            &ModuleRegistry::new(),
-            Some(&fit.model_name),
-        )
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let bound = ppl_parse_bound_data(data_json, &m).map_err(PyValueError::new_err)?;
-        let res = power_scale_sensitivity(&fit, &bound, alpha).map_err(PyRuntimeError::new_err)?;
-        serde_json::to_string(&res).map_err(|e| PyRuntimeError::new_err(e.to_string()))
-    })
-}
-
-fn bound_to_ref_data(bound: &BoundData) -> DataEnv {
-    DataEnv {
-        dim_sizes: bound.dim_sizes.clone(),
-        reals: bound.reals.clone(),
-        ints: bound.ints.clone(),
-    }
-}
-
-fn ppl_parse_params(params_json: &str) -> Result<ParamEnv, String> {
-    let val: Value =
-        serde_json::from_str(params_json).map_err(|e| format!("invalid params JSON: {e}"))?;
-    let obj = val
-        .as_object()
-        .ok_or_else(|| "JSON params root must be an object".to_owned())?;
-    let mut env = ParamEnv::new();
-    for (key, item) in obj {
-        let reals = match item {
-            Value::Array(_) => parse_json_tensor_f64(item, key)?.0,
-            Value::Number(n) => {
-                let f = n
-                    .as_f64()
-                    .ok_or_else(|| format!("expected number for `{key}`, got {n}"))?;
-                if !f.is_finite() {
-                    return Err(format!("non-finite number for `{key}`"));
-                }
-                vec![f]
-            }
-            other => {
-                return Err(format!("expected number or array for `{key}`, got {other}"));
-            }
-        };
-        env.reals.insert(key.clone(), reals);
-    }
-    Ok(env)
+    py.detach(|| priorsense_json(fit_json, data_json, alpha).map_err(map_py_err))
 }
 
 /// Evaluate exact constrained joint log-density `log p(params, data)` of a `.num` model via
@@ -1285,12 +842,8 @@ fn ppl_log_density(
     model: Option<&str>,
 ) -> PyResult<String> {
     py.detach(|| {
-        let m = compile_source(source, &ModuleRegistry::new(), model)
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let bound = ppl_parse_bound_data(data_json, &m).map_err(PyValueError::new_err)?;
-        let params = ppl_parse_params(params_json).map_err(PyValueError::new_err)?;
-        let ref_data = bound_to_ref_data(&bound);
-        let outcome = RefInterpreter::new(&m).eval_log_density(&ref_data, &params);
+        let outcome =
+            log_density_eval(source, data_json, params_json, model).map_err(map_py_err)?;
         let doc = match outcome {
             Outcome::Finite(v) => json!({ "status": "finite", "log_density": v }),
             Outcome::OutsideSupport => json!({ "status": "outside_support" }),
@@ -1309,111 +862,10 @@ fn ppl_log_density(
     })
 }
 
-fn observed_factor_name(model: &Model, value_expr: numenomics_model::ExprId, idx: usize) -> String {
-    let mut cur = value_expr;
-    loop {
-        let Some(node) = model.exprs.get(cur) else {
-            return format!("obs_{idx}");
-        };
-        match &node.kind {
-            numenomics_model::ExprKind::Atom {
-                atom: numenomics_model::Atom::Ref(vid),
-                ..
-            } => {
-                return model
-                    .var(*vid)
-                    .map_or_else(|| format!("obs_{idx}"), |v| v.name.clone());
-            }
-            numenomics_model::ExprKind::Gather { source, .. } => cur = *source,
-            _ => return format!("obs_{idx}"),
-        }
-    }
-}
-
 /// Evaluate pointwise observed log-likelihoods for every draw in a serialized `numfit/v1` artifact.
 #[pyfunction]
 fn ppl_log_likelihood(py: Python<'_>, fit_json: &str, data_json: &str) -> PyResult<String> {
-    py.detach(|| {
-        let fit = NumFit::from_json_str(fit_json).map_err(PyValueError::new_err)?;
-        let m = compile_source(
-            &fit.num_source,
-            &ModuleRegistry::new(),
-            Some(&fit.model_name),
-        )
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        let bound = ppl_parse_bound_data(data_json, &m).map_err(PyValueError::new_err)?;
-        let ref_data = bound_to_ref_data(&bound);
-
-        // Map each parameter variable to its ordered column indices in `fit.draws`.
-        let mut var_cols: Vec<(String, Vec<usize>)> = Vec::new();
-        for var in &m.vars {
-            if var.kind != VarKind::Param {
-                continue;
-            }
-            let prefix = format!("{}[", var.name);
-            let mut cols: Vec<usize> = Vec::new();
-            for (c, col_name) in fit.param_names.iter().enumerate() {
-                if col_name == &var.name || col_name.starts_with(&prefix) {
-                    cols.push(c);
-                }
-            }
-            if !cols.is_empty() {
-                var_cols.push((var.name.clone(), cols));
-            }
-        }
-
-        // Collect observed factor names in model factor order.
-        let mut factor_names: Vec<String> = Vec::new();
-        let mut seen_counts: BTreeMap<String, usize> = BTreeMap::new();
-        for (idx, factor) in m.factors.iter().enumerate() {
-            if let FactorKind::Dist {
-                value,
-                role: FactorRole::Observed,
-                ..
-            } = &factor.kind
-            {
-                let base = observed_factor_name(&m, *value, idx);
-                let count = seen_counts.entry(base.clone()).or_insert(0);
-                let unique = if *count == 0 {
-                    base
-                } else {
-                    format!("{base}_{count}")
-                };
-                *count += 1;
-                factor_names.push(unique);
-            }
-        }
-
-        let n_draws = fit.draws.len();
-        let mut by_name: BTreeMap<String, Vec<Vec<f64>>> = BTreeMap::new();
-        for name in &factor_names {
-            by_name.insert(name.clone(), Vec::with_capacity(n_draws));
-        }
-
-        for row in &fit.draws {
-            let mut params = ParamEnv::new();
-            for (vname, cols) in &var_cols {
-                let vals: Vec<f64> = cols.iter().map(|&c| row[c]).collect();
-                params.reals.insert(vname.clone(), vals);
-            }
-            let res = PointwiseLogLik
-                .eval(&m, &ref_data, &params)
-                .map_err(PyRuntimeError::new_err)?;
-            for (name, (_, vals)) in factor_names.iter().zip(res.by_factor) {
-                if let Some(slot) = by_name.get_mut(name) {
-                    slot.push(vals);
-                }
-            }
-        }
-
-        let doc = json!({
-            "chains": fit.chains,
-            "draws_per_chain": fit.draws_per_chain,
-            "obs_names": factor_names,
-            "log_likelihood": by_name,
-        });
-        serde_json::to_string(&doc).map_err(|e| PyRuntimeError::new_err(e.to_string()))
-    })
+    py.detach(|| log_likelihood_json(fit_json, data_json).map_err(map_py_err))
 }
 
 /// Caller-thread `DensityOracle` wrapping a Python `value_and_grad(theta_1d) -> (lp, grad_1d)`
