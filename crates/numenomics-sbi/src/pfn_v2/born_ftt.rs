@@ -10,7 +10,7 @@
 //!    slope-divergence/kurtosis BIC test (`0%` false triggers on smooth unimodal tasks).
 
 use super::linalg::{
-    Result, cholesky_lower, cholesky_solve_vec, dot, gauss_legendre, invalid, logaddexp,
+    Result, cholesky_clamped, cholesky_solve_vec, dot, gauss_legendre, invalid, logaddexp,
     normal_logpdf, quantile, sym_eigh, thin_qr,
 };
 use crate::SbiError;
@@ -850,7 +850,7 @@ pub fn detect_bimodal_regime_ftt(
             }
         }
     }
-    let chol1 = cholesky_lower(&a1, d, 1e-10)?;
+    let chol1 = cholesky_clamped(&a1, d, 1e-10)?;
     let w1 = cholesky_solve_vec(&chol1, d, &b1);
     let r1: Vec<f64> = (0..n)
         .map(|i| yn[i] - dot(&phi[i * d..(i + 1) * d], &w1))
@@ -889,7 +889,7 @@ pub fn detect_bimodal_regime_ftt(
                 (-0.5 * d2_mat[i * n + j] / ell2).exp() + if i == j { 0.05 } else { 0.0 };
         }
     }
-    let (s2_rbf, ll_rbf) = if let Ok(chol_k) = cholesky_lower(&k_reg, n, 1e-10) {
+    let (s2_rbf, ll_rbf) = if let Ok(chol_k) = cholesky_clamped(&k_reg, n, 1e-10) {
         let alpha = cholesky_solve_vec(&chol_k, n, &yn);
         let mut e = vec![0.0; n];
         let mut sum_loo2 = 0.0;
@@ -974,7 +974,7 @@ pub fn detect_bimodal_regime_ftt(
                         }
                     }
                 }
-                let chol_c = cholesky_lower(&ac, d, 1e-10)?;
+                let chol_c = cholesky_clamped(&ac, d, 1e-10)?;
                 ws[c] = cholesky_solve_vec(&chol_c, d, &bc);
                 let mut rss = 0.0;
                 for i in 0..n {
@@ -1069,7 +1069,7 @@ pub fn detect_bimodal_regime_ftt(
             }
         }
     }
-    let chol_q = cholesky_lower(&aq, dq, 1e-10)?;
+    let chol_q = cholesky_clamped(&aq, dq, 1e-10)?;
     let w_cls = cholesky_solve_vec(&chol_q, dq, &bq);
     let mut err_sq = 0.0;
     for i in 0..n {

@@ -4,7 +4,11 @@ use crate::SbiError;
 use faer::dyn_stack::{MemBuffer, MemStack};
 use faer::linalg::evd::{ComputeEigenvectors, self_adjoint_evd, self_adjoint_evd_scratch};
 use faer::{Mat, Par};
-use numenomics_core::special::lgamma;
+pub(crate) use numenomics_core::simd::dot;
+pub(crate) use numenomics_core::special::{
+    lgamma, log_add_exp as logaddexp, log_sum_exp as logsumexp, normal_quantile, sigmoid, softplus,
+};
+pub(crate) use numenomics_core::stats::quantile_sorted;
 use std::f64::consts::PI;
 
 pub(crate) type Result<T> = std::result::Result<T, SbiError>;
@@ -23,59 +27,7 @@ pub(crate) fn numerical(detail: impl Into<String>) -> SbiError {
 
 #[inline]
 pub(crate) fn silu(x: f64) -> f64 {
-    x / (1.0 + (-x).exp())
-}
-
-#[inline]
-pub(crate) fn softplus(x: f64) -> f64 {
-    if x > 30.0 {
-        x
-    } else if x < -30.0 {
-        x.exp()
-    } else {
-        x.exp().ln_1p()
-    }
-}
-
-#[inline]
-pub(crate) fn sigmoid(x: f64) -> f64 {
-    if x >= 0.0 {
-        1.0 / (1.0 + (-x).exp())
-    } else {
-        let e = x.exp();
-        e / (1.0 + e)
-    }
-}
-
-#[inline]
-pub(crate) fn logaddexp(a: f64, b: f64) -> f64 {
-    if a == f64::NEG_INFINITY {
-        return b;
-    }
-    if b == f64::NEG_INFINITY {
-        return a;
-    }
-    let hi = a.max(b);
-    let lo = a.min(b);
-    hi + (lo - hi).exp().ln_1p()
-}
-
-pub(crate) fn logsumexp(xs: &[f64]) -> f64 {
-    if xs.is_empty() {
-        return f64::NEG_INFINITY;
-    }
-    let m = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    if !m.is_finite() {
-        return m;
-    }
-    let sum: f64 = xs.iter().map(|&x| (x - m).exp()).sum();
-    m + sum.ln()
-}
-
-#[inline]
-pub(crate) fn dot(a: &[f64], b: &[f64]) -> f64 {
-    debug_assert_eq!(a.len(), b.len());
-    numenomics_core::simd::dot(a, b)
+    x * sigmoid(x)
 }
 
 /// Dense row-major `Linear` layer (`y = W x + b`), shape `W: (out_dim, in_dim)`.
@@ -164,23 +116,41 @@ impl LayerNormWeights {
     }
 }
 
-/// Lower-triangular Cholesky decomposition `L` (`L L^T = A`) of symmetric row-major `d x d` SPD matrix.
-/// Clamps diagonal pivots smoothly at `eps` (matching `pure_cholesky` in Python).
-pub(crate) fn cholesky_lower(a: &[f64], d: usize, eps: f64) -> Result<Vec<f64>> {
+/// Symmetrized lower-triangular Cholesky factor `L` (`L L^T ≈ A`) backed by
+/// `numenomics_core::simd::cholesky_in_place` on the SPD fast path, with pivot floor `eps`
+/// fallback for near-singular matrices.
+pub(crate) fn cholesky_clamped(a: &[f64], d: usize, eps: f64) -> Result<Vec<f64>> {
     if a.len() != d * d {
         return Err(SbiError::DimensionMismatch {
             expected: d * d,
             actual: a.len(),
         });
     }
+    let mut l_fast = vec![0.0; d * d];
+    for i in 0..d {
+        l_fast[i * d + i] = a[i * d + i];
+        for j in 0..i {
+            l_fast[i * d + j] = f64::midpoint(a[i * d + j], a[j * d + i]);
+        }
+    }
+    if numenomics_core::simd::cholesky_in_place(&mut l_fast, d).is_ok()
+        && (0..d).all(|i| {
+            let p = l_fast[i * d + i];
+            p.is_finite() && p * p >= eps
+        })
+    {
+        return Ok(l_fast);
+    }
+
     let mut l = vec![0.0; d * d];
+    let min_piv = eps.sqrt().max(1e-150);
     for i in 0..d {
         for j in 0..i {
             let mut sum = f64::midpoint(a[i * d + j], a[j * d + i]);
             for k in 0..j {
                 sum -= l[i * d + k] * l[j * d + k];
             }
-            let piv = l[j * d + j].max(eps.sqrt().max(1e-150));
+            let piv = l[j * d + j].max(min_piv);
             l[i * d + j] = sum / piv;
         }
         let mut diag = a[i * d + i];
@@ -195,7 +165,8 @@ pub(crate) fn cholesky_lower(a: &[f64], d: usize, eps: f64) -> Result<Vec<f64>> 
     Ok(l)
 }
 
-/// Strict Cholesky returning `Err` if matrix is not positive definite (used for exact GP factorizations).
+/// Strict Cholesky returning `Err` if matrix is not positive definite (backed by
+/// `numenomics_core::simd::cholesky_in_place`).
 pub(crate) fn cholesky_strict(a: &[f64], d: usize) -> Result<Vec<f64>> {
     if a.len() != d * d {
         return Err(SbiError::DimensionMismatch {
@@ -205,21 +176,15 @@ pub(crate) fn cholesky_strict(a: &[f64], d: usize) -> Result<Vec<f64>> {
     }
     let mut l = vec![0.0; d * d];
     for i in 0..d {
+        l[i * d + i] = a[i * d + i];
         for j in 0..i {
-            let mut sum = f64::midpoint(a[i * d + j], a[j * d + i]);
-            for k in 0..j {
-                sum -= l[i * d + k] * l[j * d + k];
-            }
-            l[i * d + j] = sum / l[j * d + j];
+            l[i * d + j] = f64::midpoint(a[i * d + j], a[j * d + i]);
         }
-        let mut diag = a[i * d + i];
-        for k in 0..i {
-            diag -= l[i * d + k] * l[i * d + k];
-        }
-        if !(diag > 0.0 && diag.is_finite()) {
-            return Err(numerical("matrix is not positive definite"));
-        }
-        l[i * d + i] = diag.sqrt();
+    }
+    numenomics_core::simd::cholesky_in_place(&mut l, d)
+        .map_err(|_| numerical("matrix is not positive definite"))?;
+    if !l.iter().all(|v| v.is_finite()) {
+        return Err(numerical("non-finite Cholesky entry"));
     }
     Ok(l)
 }
@@ -359,76 +324,19 @@ pub(crate) fn normal_logpdf(x: f64, loc: f64, scale: f64) -> f64 {
     -0.5 * ((2.0 * PI).ln() + z * z) - s.ln()
 }
 
-/// Exact empirical quantile (linear interpolation, matching `NumPy` default).
-pub(crate) fn quantile_sorted(sorted: &[f64], q: f64) -> f64 {
-    if sorted.is_empty() {
+pub(crate) fn quantile(xs: &[f64], q: f64) -> f64 {
+    if xs.is_empty() {
         return 0.0;
     }
-    if sorted.len() == 1 {
-        return sorted[0];
-    }
-    let q_c = q.clamp(0.0, 1.0);
-    let pos = q_c * ((sorted.len() - 1) as f64);
-    let lo = pos.floor() as usize;
-    let hi = (lo + 1).min(sorted.len() - 1);
-    let frac = pos - (lo as f64);
-    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
-}
-
-pub(crate) fn quantile(xs: &[f64], q: f64) -> f64 {
     let mut s = xs.to_vec();
     s.sort_by(f64::total_cmp);
     quantile_sorted(&s, q)
 }
 
-/// Exact inverse standard normal CDF (Acklam rational approximation, accuracy `< 1.2e-9`).
+/// Clamped inverse standard normal CDF forwarding to `numenomics_core::special::normal_quantile`.
+#[inline]
 pub(crate) fn probit(p: f64) -> f64 {
-    const A: [f64; 6] = [
-        -3.969_683_028_665_376e1,
-        2.209_460_984_245_205e2,
-        -2.759_285_104_469_687e2,
-        1.383_577_518_672_69e2,
-        -3.066_479_806_614_716e1,
-        2.506_628_277_459_239e0,
-    ];
-    const B: [f64; 5] = [
-        -5.447_609_879_822_406e1,
-        1.615_858_368_580_409e2,
-        -1.556_989_798_598_866e2,
-        6.680_131_188_771_972e1,
-        -1.328_068_155_288_572e1,
-    ];
-    const C: [f64; 6] = [
-        -7.784_894_002_430_293e-3,
-        -3.223_964_580_411_365e-1,
-        -2.400_758_277_161_838e0,
-        -2.549_732_539_343_734e0,
-        4.374_664_141_464_968e0,
-        2.938_163_982_698_783e0,
-    ];
-    const D: [f64; 4] = [
-        7.784_695_709_041_462e-3,
-        3.224_671_290_700_398e-1,
-        2.445_134_137_142_996e0,
-        3.754_408_661_907_416e0,
-    ];
-    let p_c = p.clamp(1e-15, 1.0 - 1e-15);
-    let p_low = 0.02425;
-    let p_high = 1.0 - p_low;
-    if p_c < p_low {
-        let q = (-2.0 * p_c.ln()).sqrt();
-        (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
-            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
-    } else if p_c <= p_high {
-        let q = p_c - 0.5;
-        let r = q * q;
-        (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
-            / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
-    } else {
-        let q = (-2.0 * (1.0 - p_c).ln()).sqrt();
-        -(((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
-            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
-    }
+    normal_quantile(p.clamp(1e-15, 1.0 - 1e-15))
 }
 
 /// Thin Householder QR factorization of row-major `a` (`rows x cols`), returning `(Q, R, k)`

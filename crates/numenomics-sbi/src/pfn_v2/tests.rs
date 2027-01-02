@@ -1,6 +1,6 @@
 //! Unit & property tests for `numenomics_sbi::pfn_v2`.
 
-use super::linalg::{LayerNormWeights, LinearWeights, cholesky_lower, gauss_legendre, sym_eigh};
+use super::linalg::{LayerNormWeights, LinearWeights, cholesky_clamped, gauss_legendre, sym_eigh};
 use super::*;
 use numenomics_core::rng::{PhaseDomain, Substream};
 
@@ -216,7 +216,7 @@ fn bijective_flow_exact_roundtrip_and_jacobian_d8_and_d32() {
                 jtj[j * d + i] = s;
             }
         }
-        let chol = cholesky_lower(&jtj, d, 1e-15).expect("chol jtj");
+        let chol = cholesky_clamped(&jtj, d, 1e-15).expect("chol jtj");
         let fd_log_det: f64 = (0..d).map(|i| chol[i * d + i].ln()).sum();
         assert!(
             (log_det - fd_log_det).abs() < 1e-5,

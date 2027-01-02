@@ -11,7 +11,7 @@
 
 use super::born_ftt::{BornRuleFtt, detect_bimodal_regime_ftt};
 use super::linalg::{
-    Result, cholesky_lower, cholesky_solve_vec, cholesky_strict, dot, gauss_legendre, invalid,
+    Result, cholesky_clamped, cholesky_solve_vec, cholesky_strict, dot, gauss_legendre, invalid,
     invert_lower, logaddexp, logsumexp, normal_logpdf, probit, quantile, sigmoid, solve_lower_mat,
     solve_lower_vec, student_t_logpdf, sym_eigh,
 };
@@ -218,7 +218,7 @@ impl SchurStudentTLaw {
                 cov_q[j * m + j] = d_base + jitter_j;
                 diag_v.push(cov_q[j * m + j]);
             }
-            let chol_q = cholesky_lower(&cov_q, m, 1e-300)?;
+            let chol_q = cholesky_clamped(&cov_q, m, 1e-300)?;
             let log_det_q: f64 = (0..m).map(|j| chol_q[j * m + j].ln()).sum();
             mix_chols.push(chol_q);
             mix_log_dets.push(log_det_q);
@@ -731,7 +731,7 @@ impl RawPredictivePfn {
                             gram[b * pm1 + a] = gram[a * pm1 + b];
                         }
                     }
-                    if let Ok(chol) = cholesky_lower(&gram, pm1, 1e-8) {
+                    if let Ok(chol) = cholesky_clamped(&gram, pm1, 1e-8) {
                         let w = cholesky_solve_vec(&chol, pm1, &rhs);
                         for i in 0..n {
                             if miss_c[i * p + j] {
@@ -1090,7 +1090,7 @@ impl RawPredictivePfn {
             for i in 0..n {
                 k_mat[i * n + i] += noise_vec[i];
             }
-            let chol = cholesky_lower(&k_mat, n, 1e-9)?;
+            let chol = cholesky_clamped(&k_mat, n, 1e-9)?;
             let alpha = cholesky_solve_vec(&chol, n, &yc);
             let k_inv_diag = Self::cholesky_inv_diag(&chol, n);
             for i in 0..n {
@@ -1126,7 +1126,7 @@ impl RawPredictivePfn {
         for i in 0..n {
             k_final[i * n + i] += noise_vec[i];
         }
-        let chol_f = cholesky_lower(&k_final, n, 1e-9)?;
+        let chol_f = cholesky_clamped(&k_final, n, 1e-9)?;
         let alpha_f = cholesky_solve_vec(&chol_f, n, &yc);
 
         let mut mean_std = vec![0.0; m];
@@ -1430,8 +1430,8 @@ impl RawPredictivePfn {
                 a_mat[b * r + a] = a_mat[a * r + b];
             }
         }
-        let chol_u = cholesky_lower(&k_uu, r, 1e-8)?;
-        let chol_a = cholesky_lower(&a_mat, r, 1e-8)?;
+        let chol_u = cholesky_clamped(&k_uu, r, 1e-8)?;
+        let chol_a = cholesky_clamped(&a_mat, r, 1e-8)?;
         let alpha_u = cholesky_solve_vec(&chol_a, r, &rhs);
 
         let mean_out: Vec<f64> = (0..m)
@@ -1514,7 +1514,7 @@ impl RawPredictivePfn {
                         sqw[i] * k_cc[i * n + j] * sqw[j] + if i == j { 1.0 } else { 0.0 };
                 }
             }
-            let lb = cholesky_lower(&b_mat, n, 1e-9)?;
+            let lb = cholesky_clamped(&b_mat, n, 1e-9)?;
             let b_vec: Vec<f64> = (0..n).map(|i| w[i] * f[i] + (yc[i] - p_v[i])).collect();
             let kb: Vec<f64> = (0..n)
                 .map(|i| sqw[i] * dot(&k_cc[i * n..(i + 1) * n], &b_vec))
@@ -1544,7 +1544,7 @@ impl RawPredictivePfn {
                     sqw[i] * k_cc[i * n + j] * sqw[j] + if i == j { 1.0 } else { 0.0 };
             }
         }
-        let lb = cholesky_lower(&b_mat, n, 1e-9)?;
+        let lb = cholesky_clamped(&b_mat, n, 1e-9)?;
         let res: Vec<f64> = (0..n).map(|i| yc[i] - p_v[i]).collect();
         let mu_q: Vec<f64> = (0..m)
             .map(|j| dot(&k_qc[j * n..(j + 1) * n], &res))
@@ -1772,7 +1772,7 @@ impl RawPredictivePfn {
                 gram[b * d + a] = gram[a * d + b];
             }
         }
-        let Ok(chol) = cholesky_lower(&gram, d, 1e-8) else {
+        let Ok(chol) = cholesky_clamped(&gram, d, 1e-8) else {
             return (vec![1.0; n], vec![1.0; m]);
         };
         let w = cholesky_solve_vec(&chol, d, &rhs);

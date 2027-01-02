@@ -6,8 +6,8 @@
 //! norms `loop_deltas` (verified OOD & fixed-point certificate).
 
 use super::linalg::{
-    LinearWeights, Result, cholesky_lower, cholesky_solve_vec, dot, invalid, invert_lower, sigmoid,
-    silu, softplus,
+    LinearWeights, Result, cholesky_clamped, cholesky_solve_vec, dot, invalid, invert_lower,
+    sigmoid, silu, softplus,
 };
 use crate::SbiError;
 use serde::{Deserialize, Serialize};
@@ -255,7 +255,7 @@ impl ScoreNewtonMesaFiber {
                 }
             }
 
-            l_h = cholesky_lower(&h_mat, p, 1e-6)?;
+            l_h = cholesky_clamped(&h_mat, p, 1e-6)?;
             let mut rhs = vec![0.0; p];
             for a in 0..p {
                 let mut gp = 0.0;
@@ -289,7 +289,7 @@ impl ScoreNewtonMesaFiber {
                 cov[b * p + a] = val;
             }
         }
-        let chol_cov = cholesky_lower(&cov, p, 1e-7)?;
+        let chol_cov = cholesky_clamped(&cov, p, 1e-7)?;
 
         let mut resid = vec![0.0; n];
         for i in 0..n {

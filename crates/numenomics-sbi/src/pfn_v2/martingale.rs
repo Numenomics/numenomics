@@ -5,7 +5,7 @@
 //! strongest zero-training Track A solver under 10% extreme OOD outliers (`ES=0.739, Cov90=0.90`).
 
 use super::linalg::{
-    Result, cholesky_lower, cholesky_solve_vec, dot, invalid, quantile, sigmoid, sym_eigh,
+    Result, cholesky_clamped, cholesky_solve_vec, dot, invalid, quantile, sigmoid, sym_eigh,
 };
 use super::{PosteriorCapability, PosteriorEstimateV2, VisiblePosteriorContext};
 use numenomics_core::rng::Substream;
@@ -125,7 +125,7 @@ impl BaggedMartingalePosterior {
                     gram[b * d + a] = gram[a * d + b];
                 }
             }
-            let chol = cholesky_lower(&gram, d, 1e-8)?;
+            let chol = cholesky_clamped(&gram, d, 1e-8)?;
             w_hat = cholesky_solve_vec(&chol, d, &rhs);
             if iter < 4 {
                 let abs_r: Vec<f64> = (0..n)
@@ -198,7 +198,7 @@ impl BaggedMartingalePosterior {
             }
         }
 
-        let chol_g = cholesky_lower(&gram, d, 1e-8)?;
+        let chol_g = cholesky_clamped(&gram, d, 1e-8)?;
         let mut p0 = vec![0.0; d * d];
         let mut e = vec![0.0; d];
         for col in 0..d {
@@ -361,7 +361,7 @@ impl BaggedMartingalePosterior {
                     h_mat[b * d + a] = h_mat[a * d + b];
                 }
             }
-            let chol = cholesky_lower(&h_mat, d, 1e-8)?;
+            let chol = cholesky_clamped(&h_mat, d, 1e-8)?;
             let step = cholesky_solve_vec(&chol, d, &grad);
             let snorm: f64 = step.iter().map(|v| v * v).sum::<f64>().sqrt();
             for a in 0..d {
@@ -411,7 +411,7 @@ impl BaggedMartingalePosterior {
                         h_mat[b * d + a] = h_mat[a * d + b];
                     }
                 }
-                let chol = cholesky_lower(&h_mat, d, 1e-8)?;
+                let chol = cholesky_clamped(&h_mat, d, 1e-8)?;
                 let step = cholesky_solve_vec(&chol, d, &grad);
                 for a in 0..d {
                     w_cur[a] += step[a];
