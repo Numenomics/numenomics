@@ -46,6 +46,11 @@ pub(super) enum ScalarExpr {
 /// and dense `&mut [f64]` buffers for zero-allocation Stage-0 evaluation).
 pub(super) trait SlotGradSink {
     fn add_grad(&mut self, slot: usize, val: f64);
+
+    #[inline]
+    fn as_slice_mut(&mut self) -> Option<&mut [f64]> {
+        None
+    }
 }
 
 impl SlotGradSink for FastSlotGrads {
@@ -61,6 +66,11 @@ impl SlotGradSink for [f64] {
         if val != 0.0 {
             self[slot] += val;
         }
+    }
+
+    #[inline]
+    fn as_slice_mut(&mut self) -> Option<&mut [f64]> {
+        Some(self)
     }
 }
 
@@ -535,23 +545,18 @@ impl MemBudget {
     }
 }
 
-/// Sparse-first symmetric Gram matrix accumulator: stays compact for diagonal/sparse groups
-/// (avoiding `O(K d^2)` allocation explosions) and promotes to dense only when `nnz > 2 * d`
-/// and within `MemBudget`.
+/// Sparse-first symmetric Gram matrix accumulator: stays empty until first non-rank1 entry,
+/// stays compact for diagonal/sparse groups (avoiding `O(K d^2)` allocation explosions), and
+/// promotes to dense only when `nnz > 4 * d` (or `dim <= 32`) and within `MemBudget`.
 enum GramAccum {
+    Empty,
     Sparse(HashMap<(usize, usize), f64>),
     Dense(Vec<f64>),
 }
 
 impl GramAccum {
-    fn new(dim: usize, budget: &mut MemBudget) -> Option<Self> {
-        if dim <= 32 {
-            let bytes = dim.checked_mul(dim)?.checked_mul(size_of::<f64>())?;
-            budget.charge(bytes)?;
-            Some(Self::Dense(vec![0.0; dim * dim]))
-        } else {
-            Some(Self::Sparse(HashMap::new()))
-        }
+    const fn new() -> Self {
+        Self::Empty
     }
 
     fn add(
@@ -565,7 +570,17 @@ impl GramAccum {
         if val == 0.0 {
             return Some(());
         }
+        if matches!(self, Self::Empty) {
+            if dim <= 32 {
+                let bytes = dim.checked_mul(dim)?.checked_mul(size_of::<f64>())?;
+                budget.charge(bytes)?;
+                *self = Self::Dense(vec![0.0; dim * dim]);
+            } else {
+                *self = Self::Sparse(HashMap::new());
+            }
+        }
         match self {
+            Self::Empty => unreachable!(),
             Self::Dense(v) => {
                 v[i * dim + j] += val;
                 Some(())
@@ -594,6 +609,7 @@ impl GramAccum {
 
     fn into_group_mat(self, dim: usize) -> GroupMat {
         match self {
+            Self::Empty => GroupMat::Diagonal(Vec::new()),
             Self::Dense(gram) => classify_group_mat(&gram, dim),
             Self::Sparse(map) => {
                 let mut diag = Vec::new();
@@ -620,6 +636,20 @@ impl GramAccum {
     }
 }
 
+/// Exact compact rank-1 observation `weight * (r0(u) + sum_k a_k s_k(θ) w_k)^2` stored
+/// without expanding `a a^T` into an `O(d^2)` dense Gram matrix.
+#[derive(Clone, Debug)]
+pub(super) struct HoistedRank1 {
+    /// Positive scalar weight `w_i > 0`.
+    pub(super) weight: f64,
+    /// Sorted nonzero `(coord_index, a_k)` pairs (`coefs.len() >= 2`).
+    pub(super) coefs: Vec<(usize, f64)>,
+    /// Constant offset term `c_0` of `r0(u) = c_0 + sum_t c_t * (e_t - shift_t)`.
+    pub(super) r0_const: f64,
+    /// Dynamic offset terms `(offset_idx, c_t)` indexing `header.offsets[offset_idx]`.
+    pub(super) r0_dyn: Vec<(usize, f64)>,
+}
+
 /// Intermediate unified constant-design (or per-coordinate parameter-scaled) representation
 /// extracted once from `GaussianMarginalSpec`.
 pub(super) struct HoistedGroup {
@@ -631,6 +661,10 @@ pub(super) struct HoistedGroup {
     /// Optional per-coordinate dynamic scaling `s_{g,k}(θ)` (`P_g = τ_g S_g G_g S_g`,
     /// `b_g = τ_g S_g L_g^T u_g`). Empty for constant-design groups.
     pub(super) coord_scales: Vec<(usize, ScalarExpr)>,
+    /// When `Some`, this group holds a single unexpanded rank-1 observation (avoiding `O(d^2)`
+    /// Gram storage). Legacy consumers (`SpectralTwoGroup`, `BlockArrowhead`) must materialize
+    /// via [`HoistedForm::materialize_rank1_for_legacy`] before inspecting `mat`/`lin_basis`/`q_res`.
+    pub(super) rank1: Option<HoistedRank1>,
 }
 
 impl HoistedGroup {
@@ -647,6 +681,81 @@ impl HoistedGroup {
 pub(super) struct HoistedForm {
     pub(super) dim: usize,
     pub(super) groups: Vec<HoistedGroup>,
+}
+
+impl HoistedForm {
+    /// Materialize `mat`, `lin_basis`, and `header.q_res` for any rank-1 groups so legacy
+    /// fast paths (`SpectralTwoGroup`, `BlockArrowhead`) can inspect them without altering
+    /// `rank1`. Returns `false` if any rank-1 group exceeds `max_nnz` or total materialized
+    /// storage exceeds `MAX_FAST_PATH_BYTES`.
+    pub(super) fn materialize_rank1_for_legacy(&mut self, max_nnz: usize) -> bool {
+        let d = self.dim;
+        let mut budget = MemBudget::new(MAX_FAST_PATH_BYTES);
+        for g in &self.groups {
+            if let Some(r1) = &g.rank1
+                && r1.coefs.len() > max_nnz
+            {
+                return false;
+            }
+        }
+        for g in &mut self.groups {
+            let Some(r1) = &g.rank1 else {
+                continue;
+            };
+            if !g.header.q_res.is_empty() {
+                continue;
+            }
+            let m = g.header.n_u();
+            let mut gram = GramAccum::new();
+            let mut r0_terms: Vec<(usize, f64)> = Vec::with_capacity(1 + r1.r0_dyn.len());
+            if r1.r0_const != 0.0 {
+                r0_terms.push((0, r1.r0_const));
+            }
+            for &(oidx, c) in &r1.r0_dyn {
+                r0_terms.push((1 + oidx, c));
+            }
+            let mut any_lin = false;
+            let mut lin_basis = Vec::new();
+            for &(k, ak) in &r1.coefs {
+                let wak = r1.weight * ak;
+                for &(l, al) in &r1.coefs {
+                    if gram.add(d, k, l, wak * al, &mut budget).is_none() {
+                        return false;
+                    }
+                }
+                for &(u_idx, c_u) in &r0_terms {
+                    if c_u == 0.0 {
+                        continue;
+                    }
+                    if !any_lin {
+                        let Some(bytes) = m
+                            .checked_mul(d)
+                            .and_then(|v| v.checked_mul(size_of::<f64>()))
+                        else {
+                            return false;
+                        };
+                        if budget.charge(bytes).is_none() {
+                            return false;
+                        }
+                        lin_basis.resize(m * d, 0.0);
+                        any_lin = true;
+                    }
+                    lin_basis[u_idx * d + k] -= wak * c_u;
+                }
+            }
+            let mut q_res = vec![0.0; m * m];
+            for &(u1, c1) in &r0_terms {
+                let wc1 = r1.weight * c1;
+                for &(u2, c2) in &r0_terms {
+                    q_res[u1 * m + u2] += wc1 * c2;
+                }
+            }
+            g.mat = gram.into_group_mat(d);
+            g.lin_basis = lin_basis;
+            g.header.q_res = q_res;
+        }
+        true
+    }
 }
 
 /// Evaluate a tape node if it is purely constant (reads no slots or holes).
@@ -682,7 +791,7 @@ fn eval_const_node(tape: &LocalTape, node: u32) -> Option<f64> {
 }
 
 /// Decompose a `keep`-only tape node into `const_val + sum_k coef_k * expr_k`.
-fn decompose_offset(
+pub(super) fn decompose_offset(
     tape: &LocalTape,
     node: u32,
     scale: f64,
@@ -790,6 +899,12 @@ enum CoordScaleKey {
     Scaled(String),
 }
 
+struct PendingRank1 {
+    weight: f64,
+    coefs: Vec<(usize, f64)>,
+    r0_terms: Vec<(usize, f64)>,
+}
+
 struct GroupBuilder {
     prec: GroupPrec,
     const_alpha: f64,
@@ -801,6 +916,10 @@ struct GroupBuilder {
     lin_rows: Vec<Option<Vec<f64>>>,
     /// Per-u-index symmetric residual matrix stored dynamically as `Vec<Vec<f64>>`.
     q_rows: Vec<Vec<f64>>,
+    /// Unexpanded single rank-1 observation, flushed lazily if a second contribution arrives.
+    pending_rank1: Option<PendingRank1>,
+    /// Set once any general (non-rank1 or multi-observation) contribution has been accumulated.
+    has_non_rank1: bool,
     /// Per-coordinate dynamic scale lock (`Unset`, constant `1.0`, or keyed `ScalarExpr`).
     coord_scale_keys: Vec<CoordScaleKey>,
     coord_scales: Vec<Option<ScalarExpr>>,
@@ -808,21 +927,51 @@ struct GroupBuilder {
 }
 
 impl GroupBuilder {
-    fn new(prec: GroupPrec, dim: usize, budget: &mut MemBudget) -> Option<Self> {
-        let gram = GramAccum::new(dim, budget)?;
-        Some(Self {
+    fn new(prec: GroupPrec, dim: usize) -> Self {
+        Self {
             prec,
             const_alpha: 0.0,
             offset_map: HashMap::new(),
             offsets: Vec::new(),
             offset_shifts: Vec::new(),
-            gram,
+            gram: GramAccum::new(),
             lin_rows: vec![None],
             q_rows: vec![vec![0.0]],
+            pending_rank1: None,
+            has_non_rank1: false,
             coord_scale_keys: vec![CoordScaleKey::Unset; dim],
             coord_scales: vec![None; dim],
             dim,
-        })
+        }
+    }
+
+    fn flush_pending_rank1(&mut self, budget: &mut MemBudget) -> Option<()> {
+        let Some(r1) = self.pending_rank1.take() else {
+            return Some(());
+        };
+        self.has_non_rank1 = true;
+        for &(k, ak) in &r1.coefs {
+            let wak = r1.weight * ak;
+            for &(l, al) in &r1.coefs {
+                self.gram.add(self.dim, k, l, wak * al, budget)?;
+            }
+            for &(u_idx, c_u) in &r1.r0_terms {
+                self.add_lin_raw(u_idx, k, -wak * c_u, budget)?;
+            }
+        }
+        for &(u1, c1) in &r1.r0_terms {
+            let wc1 = r1.weight * c1;
+            for &(u2, c2) in &r1.r0_terms {
+                self.q_rows[u1][u2] += wc1 * c2;
+            }
+        }
+        Some(())
+    }
+
+    fn ensure_general(&mut self, budget: &mut MemBudget) -> Option<()> {
+        self.flush_pending_rank1(budget)?;
+        self.has_non_rank1 = true;
+        Some(())
     }
 
     fn register_coord_scale(
@@ -866,10 +1015,16 @@ impl GroupBuilder {
         Some(u_idx)
     }
 
-    /// `true` iff offset `u_idx >= 1` has not yet been accumulated into `lin_rows` or `q_rows`,
-    /// so its constant centering shift `offset_shifts[u_idx - 1]` may be chosen freely.
+    /// `true` iff offset `u_idx >= 1` has not yet been accumulated into `lin_rows`, `q_rows`,
+    /// or `pending_rank1`, so its constant centering shift `offset_shifts[u_idx - 1]` may be
+    /// chosen freely.
     fn offset_unused(&self, u_idx: usize) -> bool {
-        self.lin_rows[u_idx].is_none()
+        let used_in_r1 = self
+            .pending_rank1
+            .as_ref()
+            .is_some_and(|r1| r1.r0_terms.iter().any(|&(idx, _)| idx == u_idx));
+        !used_in_r1
+            && self.lin_rows[u_idx].is_none()
             && self.q_rows[u_idx].iter().all(|&x| x == 0.0)
             && self.q_rows.iter().all(|row| row[u_idx] == 0.0)
     }
@@ -890,10 +1045,17 @@ impl GroupBuilder {
     }
 
     fn add_gram(&mut self, i: usize, j: usize, val: f64, budget: &mut MemBudget) -> Option<()> {
+        self.ensure_general(budget)?;
         self.gram.add(self.dim, i, j, val, budget)
     }
 
-    fn add_lin(&mut self, u_idx: usize, k: usize, val: f64, budget: &mut MemBudget) -> Option<()> {
+    fn add_lin_raw(
+        &mut self,
+        u_idx: usize,
+        k: usize,
+        val: f64,
+        budget: &mut MemBudget,
+    ) -> Option<()> {
         if val == 0.0 {
             return Some(());
         }
@@ -908,6 +1070,11 @@ impl GroupBuilder {
         Some(())
     }
 
+    fn add_lin(&mut self, u_idx: usize, k: usize, val: f64, budget: &mut MemBudget) -> Option<()> {
+        self.ensure_general(budget)?;
+        self.add_lin_raw(u_idx, k, val, budget)
+    }
+
     /// Add one scalar quadratic residual term `r = r0(u) + sum_k a_k w_k` with weight `w_scale`
     /// (`P += tau * w_scale * a a^T`, `b -= tau * w_scale * r0 a`, `c -= 0.5 * tau * w_scale * r0^2`).
     fn add_rank1_residual(
@@ -920,13 +1087,29 @@ impl GroupBuilder {
         if w_scale == 0.0 {
             return Some(());
         }
+        if !self.has_non_rank1
+            && self.pending_rank1.is_none()
+            && w_scale > 0.0
+            && w_scale.is_finite()
+            && coefs.len() >= 2
+        {
+            let bytes = coefs.len().checked_mul(size_of::<(usize, f64)>())?;
+            budget.charge(bytes)?;
+            self.pending_rank1 = Some(PendingRank1 {
+                weight: w_scale,
+                coefs: coefs.to_vec(),
+                r0_terms: r0_terms.to_vec(),
+            });
+            return Some(());
+        }
+        self.ensure_general(budget)?;
         for &(k, ak) in coefs {
             let wak = w_scale * ak;
             for &(l, al) in coefs {
-                self.add_gram(k, l, wak * al, budget)?;
+                self.gram.add(self.dim, k, l, wak * al, budget)?;
             }
             for &(u_idx, c_u) in r0_terms {
-                self.add_lin(u_idx, k, -wak * c_u, budget)?;
+                self.add_lin_raw(u_idx, k, -wak * c_u, budget)?;
             }
         }
         for &(u1, c1) in r0_terms {
@@ -939,6 +1122,64 @@ impl GroupBuilder {
     }
 
     fn finish(self, budget: &mut MemBudget) -> Option<HoistedGroup> {
+        let coord_scales: Vec<(usize, ScalarExpr)> = self
+            .coord_scales
+            .into_iter()
+            .enumerate()
+            .filter_map(|(k, opt)| opt.map(|expr| (k, expr)))
+            .collect();
+        if let Some(r1) = self.pending_rank1 {
+            // Canonicalize sorted `coefs` (summing any duplicate coordinate entries).
+            let mut coefs = r1.coefs;
+            coefs.sort_unstable_by_key(|&(k, _)| k);
+            let mut dedup_coefs: Vec<(usize, f64)> = Vec::with_capacity(coefs.len());
+            for (k, v) in coefs {
+                if let Some(last) = dedup_coefs.last_mut()
+                    && last.0 == k
+                {
+                    last.1 += v;
+                } else {
+                    dedup_coefs.push((k, v));
+                }
+            }
+            dedup_coefs.retain(|&(_, v)| v != 0.0);
+            let mut r0_const = 0.0_f64;
+            let mut r0_dyn: Vec<(usize, f64)> = Vec::new();
+            for (u_idx, c) in r1.r0_terms {
+                if c == 0.0 {
+                    continue;
+                }
+                if u_idx == 0 {
+                    r0_const += c;
+                } else {
+                    let oidx = u_idx - 1;
+                    if let Some(existing) = r0_dyn.iter_mut().find(|(i, _)| *i == oidx) {
+                        existing.1 += c;
+                    } else {
+                        r0_dyn.push((oidx, c));
+                    }
+                }
+            }
+            r0_dyn.retain(|&(_, c)| c != 0.0);
+            return Some(HoistedGroup {
+                header: GroupHeader {
+                    prec: self.prec,
+                    const_alpha: self.const_alpha,
+                    offsets: self.offsets,
+                    offset_shifts: self.offset_shifts,
+                    q_res: Vec::new(),
+                },
+                mat: GroupMat::Diagonal(Vec::new()),
+                lin_basis: Vec::new(),
+                coord_scales,
+                rank1: Some(HoistedRank1 {
+                    weight: r1.weight,
+                    coefs: dedup_coefs,
+                    r0_const,
+                    r0_dyn,
+                }),
+            });
+        }
         let m = 1 + self.offsets.len();
         let d = self.dim;
         let any_lin = self
@@ -968,12 +1209,6 @@ impl GroupBuilder {
                 q_res[i * m + j] = self.q_rows[i][j];
             }
         }
-        let coord_scales: Vec<(usize, ScalarExpr)> = self
-            .coord_scales
-            .into_iter()
-            .enumerate()
-            .filter_map(|(k, opt)| opt.map(|expr| (k, expr)))
-            .collect();
         Some(HoistedGroup {
             header: GroupHeader {
                 prec: self.prec,
@@ -985,6 +1220,7 @@ impl GroupBuilder {
             mat: self.gram.into_group_mat(d),
             lin_basis,
             coord_scales,
+            rank1: None,
         })
     }
 }
@@ -1005,7 +1241,7 @@ pub(super) fn extract_hoisted_form(spec: &GaussianMarginalSpec) -> Option<Hoiste
 
     let get_or_insert = |map: &mut HashMap<String, usize>,
                          builders: &mut Vec<GroupBuilder>,
-                         budget: &mut MemBudget,
+                         _budget: &mut MemBudget,
                          key: String,
                          prec: GroupPrec|
      -> Option<usize> {
@@ -1013,7 +1249,7 @@ pub(super) fn extract_hoisted_form(spec: &GaussianMarginalSpec) -> Option<Hoiste
             Some(idx)
         } else {
             let idx = builders.len();
-            builders.push(GroupBuilder::new(prec, d, budget)?);
+            builders.push(GroupBuilder::new(prec, d));
             map.insert(key, idx);
             Some(idx)
         }
@@ -1346,6 +1582,7 @@ pub(super) fn extract_hoisted_form(spec: &GaussianMarginalSpec) -> Option<Hoiste
                 // 2) Scalar residual matrix Q_g = u^T Q_g u:
                 // Express r0_i = (y_i) * u_0 + (-o_const * u_0 - sum o_t u_t) * 1 + sum_m (-xc_m u_0 - sum x_{m,t} u_t) A_{im}.
                 // Let `o_all = [(0, o_const)] + o_terms`, `x_all[m] = [(0, xc_m)] + xterms_m`.
+                gb.ensure_general(&mut budget)?;
                 let mut o_all: Vec<(usize, f64)> = Vec::with_capacity(1 + o_terms.len());
                 if o_const != 0.0 {
                     o_all.push((0, o_const));
@@ -1556,6 +1793,7 @@ pub(super) fn extract_hoisted_form(spec: &GaussianMarginalSpec) -> Option<Hoiste
                             }
                             row_r0.push(gb.shift_r0_terms(r0c, &dyn_terms));
                         }
+                        gb.ensure_general(&mut budget)?;
                         for i in 0..dm {
                             for j in 0..dm {
                                 let qij = q0[i * dm + j];
@@ -1642,10 +1880,31 @@ pub(super) struct FastScratch {
     pub(super) mg_p: Vec<f64>,
     pub(super) mg_b: Vec<f64>,
     pub(super) mg_li: Vec<f64>,
+    pub(super) mg_li_row: Vec<f64>,
     pub(super) mg_diag: Vec<f64>,
     pub(super) mg_scales: Vec<f64>,
     pub(super) mg_sigma: Vec<f64>,
     pub(super) mg_d_s: Vec<f64>,
+    /// Reusable shared-tape forward primal values & reverse adjoints (zero-alloc hot path).
+    pub(super) tape_vals: Vec<f64>,
+    pub(super) tape_adj: Vec<f64>,
+    /// Reusable packed `Rank1Batch` work buffers (zero-alloc SYRK / TRMM / backward).
+    pub(super) rank1_scaled: Vec<f64>,
+    pub(super) rank1_p0: Vec<f64>,
+    pub(super) rank1_b0: Vec<f64>,
+    pub(super) rank1_v: Vec<f64>,
+    pub(super) rank1_z: Vec<f64>,
+    pub(super) rank1_mu_eff: Vec<f64>,
+    pub(super) rank1_taus: Vec<f64>,
+    pub(super) rank1_raws: Vec<f64>,
+    pub(super) rank1_r0: Vec<f64>,
+    pub(super) rank1_scales: Vec<f64>,
+    pub(super) rank1_tr: Vec<f64>,
+    pub(super) rank1_q: Vec<f64>,
+    pub(super) rank1_yhat: Vec<f64>,
+    pub(super) rank1_eta: Vec<f64>,
+    pub(super) rank1_inv_s: Vec<f64>,
+    pub(super) rank1_z_basis: Vec<f64>,
 }
 
 thread_local! {
