@@ -158,12 +158,41 @@ impl Translator {
 
     /// Stan rejects an index out of bounds. `.num` does too, unless reading the
     /// element removes the index: `rep_vector(x, 3)[i]` is `x`.
-    fn check_bounds(&self, base: &Expr, idx: &Expr) -> Result<(), Refusal> {
+    fn check_bounds(&self, base: &Expr, axis: usize, idx: &Expr) -> Result<(), Refusal> {
         if idx.depends_on_param() {
             return refuse(
                 "index that depends on parameters",
                 "`.num` has no such index; write `cond ? x[1] : x[2]`",
             );
+        }
+        let check_static_elem = |elem: &Expr| -> Result<(), Refusal> {
+            if let Some(k) = elem.const_int() {
+                if k < 1 {
+                    return refuse(
+                        "out-of-bounds index",
+                        format!("Stan indices are 1-based; index {k} must be >= 1"),
+                    );
+                }
+                if let Some(dim) = base.ty.dims().get(axis)
+                    && let Some(len) = self.dims.static_size(dim)
+                    && usize::try_from(k).is_ok_and(|pos| pos > len)
+                {
+                    return refuse(
+                        "out-of-bounds index",
+                        format!("index {k} exceeds static dimension size {len}"),
+                    );
+                }
+            }
+            Ok(())
+        };
+        if self.need != Need::Always {
+            if let Node::VecLit(elems) = &idx.node {
+                for elem in elems {
+                    check_static_elem(elem)?;
+                }
+            } else {
+                check_static_elem(idx)?;
+            }
         }
         if self.need == Need::Always
             && !matches!(idx.node, Node::Plate(_))
@@ -261,7 +290,7 @@ impl Translator {
                                 }
                                 StanIndex::At(idx) => {
                                     let idx = self.expr(idx, line)?;
-                                    self.check_bounds(&out, &idx).map_err(at)?;
+                                    self.check_bounds(&out, axis, &idx).map_err(at)?;
                                     let keeps_axis = !idx.ty.is_scalar();
                                     out = out.at(axis, idx).map_err(at)?;
                                     axis += usize::from(keeps_axis);
@@ -299,7 +328,7 @@ impl Translator {
                         }
                         StanIndex::At(idx) => {
                             let idx = self.expr(idx, line)?;
-                            self.check_bounds(&out, &idx).map_err(at)?;
+                            self.check_bounds(&out, axis, &idx).map_err(at)?;
                             let keeps_axis = !idx.ty.is_scalar();
                             out = out.at(axis, idx).map_err(at)?;
                             axis += usize::from(keeps_axis);
@@ -466,7 +495,8 @@ impl Translator {
                     }
                     self.reads.insert(rc.var.clone());
                     let other_val = self.expr(other_idx, line)?;
-                    self.check_bounds(&rc.carry_expr, &other_val).map_err(at)?;
+                    self.check_bounds(&rc.carry_expr, 0, &other_val)
+                        .map_err(at)?;
                     rc.carry_expr.clone().at(0, other_val).map_err(at)
                 }
                 [StanIndex::At(t_idx), StanIndex::Range { start, end }]
@@ -498,7 +528,8 @@ impl Translator {
                     }
                     self.reads.insert(rc.var.clone());
                     let other_val = self.expr(other_idx, line)?;
-                    self.check_bounds(&rc.carry_expr, &other_val).map_err(at)?;
+                    self.check_bounds(&rc.carry_expr, 0, &other_val)
+                        .map_err(at)?;
                     rc.carry_expr.clone().at(0, other_val).map_err(at)
                 }
                 [StanIndex::Range { start, end }, StanIndex::At(t_idx)]

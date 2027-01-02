@@ -973,7 +973,7 @@ impl Emitter {
             value = *inner;
         }
         let mut facts = self.facts.clone();
-        facts.check(&value)?;
+        facts.check(&value, &self.scope.dims)?;
         self.facts = facts;
         let node = Node::Var {
             name: name.to_owned(),

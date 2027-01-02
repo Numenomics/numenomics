@@ -69,7 +69,7 @@ impl Emitter {
                         let mut facts = self.facts.clone();
                         value
                             .lift_comps()
-                            .and_then(|value| facts.check(&value).map(|()| value))
+                            .and_then(|value| facts.check(&value, &self.scope.dims).map(|()| value))
                             .inspect(|_| self.facts = facts)
                             .map_err(|r| r.at(decl.line))
                     }

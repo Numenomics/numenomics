@@ -245,14 +245,43 @@ so a second `target += lprior` counts its terms again. An accumulator is
 `Unsupported` if it contains a prior and is counted twice, or if one of its
 terms never reaches `target`.
 
-`brms` truncated positive-support SD prior normalizers
-`d_lpdf(sd | [nu,] loc, s) - k * d_lccdf(0 | [nu,] loc, s)` (`student_t`,
-`normal`, `cauchy`) are recognized with exact log-density parity: for `loc == 0`,
-they lower to `half_student_t(nu, s)` / `half_normal(s)` / `half_cauchy(s)`
-(with exact `(k - N_x) * ln(2)` potential only when `k` differs from element
-count `N_x`, even when `nu` or `s` is a parameter); for `loc != 0`, `normal` and
-`cauchy` with `k == N_x` lower to `| trunc(0, _)`, and constant-hyperparameter
-forms emit the exact `-k * d_lccdf(0 | ...)` normalizer.
+Bounded and truncated prior normalizers
+(`- k * d_lccdf(lb | ...)`, `- k * d_lcdf(ub | ...)`, and
+`- k * log_diff_exp(d_lcdf(ub | ...), d_lcdf(lb | ...))` or `d_lccdf` form)
+are recognized with exact log-density parity:
+- For zero-centered symmetric `student_t`, `normal`, and `cauchy` at `lb = 0`
+  (with positive scale and `nu`), paired positive-support priors lower to
+  `half_student_t(nu, s)` / `half_normal(s)` / `half_cauchy(s)` (emitting exact
+  `(k - w * N_x) * ln(2)` whenever `k` differs from `w * N_x`, and reconciling
+  split statements, weighted priors, mixed integer/real literals, and duplicate
+  normalizers without double-counting `ln(2)`), even when `nu` or `s` is a
+  parameter.
+- For the `.num` CDF families (`dists::has_cdf`: `normal` / `std_normal`,
+  `cauchy`, `double_exponential`, `logistic`, `gumbel`, `exponential`,
+  `lognormal`, `weibull`, `frechet`, `pareto`), a paired whole/plated parameter
+  prior whose declared bounds enforce `(lb, ub)` and `k == N_x` lowers directly
+  to `| trunc(lb, ub)` / `| trunc(lb, _)` / `| trunc(_, ub)` (handling both
+  constant and parameter-dependent hyperparameters).
+- For other families (`uniform`, `student_t`, `gamma`, `inv_gamma`,
+  `chi_square`, `inv_chi_square`, `beta`, `beta_proportion`, `rayleigh`) and
+  for unpaired, mismatched-count (`k != N_x`), or per-element normalizers:
+  any strictly parameter-free normalizer evaluates its exact constant offset at
+  import time when compile-time constant (omitting exact-zero offsets, emitting
+  `potential() += ...` for non-zero offsets, and failing closed on invalid
+  constant domains), or drops a parameter-independent data constant with a
+  warning. Any parameter-dependent normalizer outside the exact `half_*` and
+  `dists::has_cdf` `| trunc(...)` cases is never dropped and remains
+  `Unsupported`.
+
+Per-element priors on parameter vectors and nested arrays (such as
+`lprior += lognormal_lpdf(b[1] | 0, 1); lprior += normal_lpdf(b[2] | 0, 1);` or
+`lscale_a_1[1][1]`) lower as `potential(...) += ...` factors paired with the
+parameter's whole declaration (`flat()` or any shared vector prior), using
+short-circuiting runtime support guards (with nested direct-comparison `select`
+for two-sided bounds like `beta`/`beta_proportion`/`uniform`) when a
+restricted-support prior targets an unconstrained parameter element. Static
+out-of-bounds indices (`b[0]` or `b[k]` with `k > N` on `vector[N] b`) are
+rejected at import time, including inside guarded expressions that reach `.num`.
 
 ## 6a. Data-constant `if` blocks and 1D `scatter`
 

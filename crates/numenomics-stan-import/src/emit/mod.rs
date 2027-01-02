@@ -335,15 +335,55 @@ pub(super) struct Factor<'a> {
     pub(super) role: Role<'a>,
 }
 
+pub(super) enum TargetMod {
+    None,
+    Weight(Expr),
+    Trunc(Box<(Option<Expr>, Option<Expr>)>),
+}
+
 pub(super) enum Role<'a> {
     Sample(Option<&'a StanTrunc>),
-    /// `target += weight * d_lpdf(...)`; `trunc_zero` attaches `| trunc(0, _)` when paired
-    /// with `- k * d_lccdf(0 | ...)` on a positive-support parameter.
-    Target(Option<Expr>, bool),
+    /// `target += [weight *] d_lpdf(...)`; optional `trunc` attaches `| trunc(lo, hi)` when paired
+    /// with a matching truncation normalizer (`- k * d_lccdf`, `- k * d_lcdf`, or
+    /// `- k * log_diff_exp(d_lcdf, d_lcdf)`) on a parameter whose declared bounds cover `(lo, hi)`.
+    /// `paired_half_norm` is `true` when Case A already accounted for `fold_half`'s `+w * N_x * ln(2)`.
+    Target {
+        modifier: TargetMod,
+        paired_half_norm: bool,
+    },
     /// `d_lcdf`: the value is known to be at most `y`.
     AtMost,
     /// `d_lccdf`: the value is known to be at least `y`.
     AtLeast,
+}
+
+/// Unconsumed `fold_half` credit (`+ w * N_x * ln(2)`) from a positive-support zero-centered prior
+/// folded without an in-statement normalizer, reconciled if a later statement supplies a matching
+/// `- k * d_lccdf(0 | [nu,] 0, s)`.
+#[derive(Debug, Clone)]
+pub(super) struct HalfFoldCredit {
+    pub(super) dist: &'static str,
+    pub(super) args: Vec<Expr>,
+    /// Per-iteration `w * N_unlooped` multiplicity inside `loops`.
+    pub(super) per_iter_weight_times_count: Expr,
+    /// Total outer-scope `w * N_total` multiplicity across all dimensions of the parameter.
+    pub(super) total_weight_times_count: Expr,
+    pub(super) loops: Vec<Frame>,
+    pub(super) accumulator: Option<String>,
+    pub(super) guard: Option<Expr>,
+}
+
+/// Standalone zero-centered `- k * d_lccdf(0 | [nu,] 0, s)` normalizer already emitted as
+/// `+ k * ln(2)`; if a subsequent matching positive-support prior lowers via `latent()` (or a
+/// deferred accumulator promotes a matching credit into this scope), `ln(2)` is reconciled so it
+/// is never double-counted.
+#[derive(Debug, Clone)]
+pub(super) struct StandaloneZeroSymNorm {
+    pub(super) dist: &'static str,
+    pub(super) args: Vec<Expr>,
+    pub(super) loops: Vec<Frame>,
+    pub(super) accumulator: Option<String>,
+    pub(super) guard: Option<Expr>,
 }
 
 /// Metadata for a local variable eligible for straight-line SSA reassignment.
@@ -376,6 +416,12 @@ pub(super) struct Emitter {
     pub(super) locals_meta: BTreeMap<String, LocalMeta>,
     /// Active data-constant, plate-free `if (cond)` guards enclosing the current statements.
     pub(super) if_guards: Vec<Expr>,
+    /// Name of the density accumulator currently being appended to (`lprior += ...`), or `None`.
+    pub(super) active_accumulator: Option<String>,
+    /// Unconsumed `fold_half` credits reconciled against split-statement `- d_lccdf(0 | 0, s)`.
+    pub(super) unconsumed_half_folds: Vec<HalfFoldCredit>,
+    /// Standalone `- d_lccdf(0 | 0, s)` normalizers already emitted as `+k * ln(2)`.
+    pub(super) standalone_zero_sym_norms: Vec<StandaloneZeroSymNorm>,
     /// Scalar real variables declared in `transformed parameters` that accumulate in `model`.
     pub(super) model_accumulators: BTreeSet<String>,
     pub(super) leaves: Vec<Leaf>,
@@ -516,6 +562,9 @@ pub(crate) fn emit_num(
         partial: Vec::new(),
         locals_meta: BTreeMap::new(),
         if_guards: Vec::new(),
+        active_accumulator: None,
+        unconsumed_half_folds: Vec::new(),
+        standalone_zero_sym_norms: Vec::new(),
         model_accumulators,
         leaves: Vec::new(),
         facts: Facts::default(),

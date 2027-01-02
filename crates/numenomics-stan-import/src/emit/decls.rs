@@ -175,7 +175,9 @@ impl Emitter {
                 )
                 .map_err(|r| r.at(decl.line));
             }
-            self.facts.check(&value).map_err(|r| r.at(decl.line))?;
+            self.facts
+                .check(&value, &self.scope.dims)
+                .map_err(|r| r.at(decl.line))?;
             Ok(Some(value))
         };
         let lower = bound(&decl.ty.constraint.lower)?;
@@ -228,7 +230,7 @@ impl Emitter {
                     mi: None,
                     modifier: Modifier::None,
                 };
-                leaves.push(self.latent(&param, target, density, param.line)?);
+                leaves.push(self.latent(&param, target, density, false, param.line)?);
             } else {
                 leaves.push(self.latent_flat(&param)?);
             }
@@ -258,7 +260,7 @@ impl Emitter {
         } else {
             (target, Vec::new())
         };
-        self.facts.check(&target).map_err(at)?;
+        self.facts.check(&target, &self.scope.dims).map_err(at)?;
         self.facts.dims.extend(param.ty.dims());
         let kind = LeafKind::Latent {
             name: name.clone(),

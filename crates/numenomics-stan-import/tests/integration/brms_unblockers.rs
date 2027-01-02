@@ -4546,3 +4546,993 @@ model {
         diag_unified.warnings
     );
 }
+
+// ---------------------------------------------------------------------------
+// Issue #419: General constant bounded/truncated prior normalizers and
+// per-element parameter vector / nested array priors.
+// ---------------------------------------------------------------------------
+
+/// Issue #419 Part 1a: Two-sided bounded priors (`Ch04:b4.1` `uniform` + `log_diff_exp`,
+/// strict sub-interval `uniform`, two-sided `normal`, `student_t`, `beta`, `gamma`, `lognormal`,
+/// `weibull`, `lccdf`-form `log_diff_exp`, and data-bound `uniform`) with exact logp & AD-vs-FD parity.
+#[test]
+fn brms_419_two_sided_and_general_bounded_prior_normalizers_exact_parity() {
+    use numenomics_core::special::{
+        log_diff_exp, log_gamma_q, log_inc_beta, normal_lcdf, student_t_lcdf,
+    };
+
+    // 1. Verbatim `Ch04:b4.1` Howell1 model with `uniform_lpdf(sigma | 0, 50) - 1 * log_diff_exp(...)`.
+    let b4_1 = r"
+data {
+  int<lower=1> N;
+  vector[N] Y;
+  int prior_only;
+}
+parameters {
+  real Intercept;
+  real<lower=0,upper=50> sigma;
+}
+transformed parameters {
+  real lprior = 0;
+  lprior += normal_lpdf(Intercept | 178, 20);
+  lprior += uniform_lpdf(sigma | 0, 50)
+    - 1 * log_diff_exp(uniform_lcdf(50 | 0, 50), uniform_lcdf(0 | 0, 50));
+}
+model {
+  if (!prior_only) {
+    target += normal_lpdf(Y | Intercept, sigma);
+  }
+  target += lprior;
+}
+";
+    let imp_b41 = import(b4_1);
+    let y = vec![151.765, 139.7, 136.525, 156.845];
+    for prior_only in [0_i64, 1_i64] {
+        let bound = BoundData::new()
+            .with_dim("N", y.len())
+            .with_reals("Y", y.clone())
+            .with_ints("prior_only", vec![prior_only]);
+        let plan = compile_plan(&imp_b41.model, CompileOptions::default()).unwrap();
+        let post = ReducedPosterior::bind(plan, &bound).unwrap();
+        let mut imap = std::collections::BTreeMap::new();
+        for v in &post.layout().vars {
+            imap.insert(v.name.as_str(), v.offset);
+        }
+        let mut q = vec![0.0; 2];
+        q[imap["Intercept"]] = 154.6;
+        // interval(0, 50): sigma = 50 * sigmoid(u), log|J| = ln(50) + ln(s) + ln(1 - s)
+        q[imap["sigma"]] = -1.2;
+        verify_compiled_exact_and_fd(
+            &imp_b41,
+            &bound,
+            &q,
+            |qv| {
+                let mu = qv[imap["Intercept"]];
+                let u = qv[imap["sigma"]];
+                let s = 1.0 / (1.0 + (-u).exp());
+                let sigma = 50.0 * s;
+                let log_jac = 50.0_f64.ln() + s.ln() + (1.0 - s).ln();
+                let mut lp = normal_lpdf(mu, 178.0, 20.0) - 50.0_f64.ln() + log_jac;
+                if prior_only == 0 {
+                    for &yi in &y {
+                        lp += normal_lpdf(yi, mu, sigma);
+                    }
+                }
+                lp
+            },
+            1e-12,
+        );
+    }
+
+    // 2. General constant normalizers across families (strict sub-interval uniform, Ch12:b12.1
+    //    non-zero lower bound exponential, Ch16:b16.5a non-zero-mean truncated normal,
+    //    two-sided normal, upper-only normal, student_t, gamma, beta, lognormal, weibull,
+    //    and parameter-dependent two-sided normal -> `| trunc(0, 10)`).
+    let general_stan = r"
+parameters {
+  real<lower=10, upper=40> u_sub;
+  real<lower=2> phi_exp;
+  real<lower=0> x_norm_nz;
+  real<lower=0, upper=10> x_norm_2s;
+  real<upper=0> x_norm_ub;
+  real<lower=0, upper=5> x_t_2s;
+  real<lower=1.5> x_gamma;
+  real<lower=0.2, upper=0.8> x_beta;
+  real<lower=0.5> x_lnorm;
+  real<lower=0.5> x_weib;
+  real mu_p;
+  real<lower=0> s_p;
+  real<lower=0, upper=10> x_norm_dyn;
+}
+transformed parameters {
+  real lprior = 0;
+  lprior += uniform_lpdf(u_sub | 0, 50)
+    - 1 * log_diff_exp(uniform_lcdf(40 | 0, 50), uniform_lcdf(10 | 0, 50));
+  lprior += exponential_lpdf(phi_exp | 1) - 1 * exponential_lccdf(2 | 1);
+  lprior += normal_lpdf(x_norm_nz | 1, 0.5) - 1 * normal_lccdf(0 | 1, 0.5);
+  lprior += normal_lpdf(x_norm_2s | 1, 0.5)
+    - 1 * log_diff_exp(normal_lcdf(10 | 1, 0.5), normal_lcdf(0 | 1, 0.5));
+  lprior += normal_lpdf(x_norm_ub | 1, 0.5) - 1 * normal_lcdf(0 | 1, 0.5);
+  lprior += student_t_lpdf(x_t_2s | 3, 1, 2.5)
+    - 1 * log_diff_exp(student_t_lcdf(5 | 3, 1, 2.5), student_t_lcdf(0 | 3, 1, 2.5));
+  lprior += gamma_lpdf(x_gamma | 2, 1) - 1 * gamma_lccdf(1.5 | 2, 1);
+  lprior += beta_lpdf(x_beta | 2, 3)
+    - 1 * log_diff_exp(beta_lcdf(0.8 | 2, 3), beta_lcdf(0.2 | 2, 3));
+  lprior += lognormal_lpdf(x_lnorm | 0, 1) - 1 * lognormal_lccdf(0.5 | 0, 1);
+  lprior += weibull_lpdf(x_weib | 2, 1) - 1 * weibull_lccdf(0.5 | 2, 1);
+  lprior += normal_lpdf(mu_p | 2, 1);
+  lprior += exponential_lpdf(s_p | 1);
+  lprior += normal_lpdf(x_norm_dyn | mu_p, s_p)
+    - 1 * log_diff_exp(normal_lcdf(10 | mu_p, s_p), normal_lcdf(0 | mu_p, s_p));
+}
+model {
+  target += lprior;
+}
+";
+    let imp_gen = import(general_stan);
+    assert!(
+        imp_gen.num_source.contains("exponential(1) | trunc(2, _)"),
+        "expected exponential trunc(2, _):\n{}",
+        imp_gen.num_source
+    );
+    assert!(
+        imp_gen.num_source.contains("normal(1, 0.5) | trunc(0, _)"),
+        "expected normal trunc(0, _):\n{}",
+        imp_gen.num_source
+    );
+    assert!(
+        imp_gen.num_source.contains("normal(1, 0.5) | trunc(0, 10)"),
+        "expected normal trunc(0, 10):\n{}",
+        imp_gen.num_source
+    );
+    assert!(
+        imp_gen.num_source.contains("normal(1, 0.5) | trunc(_, 0)"),
+        "expected normal trunc(_, 0):\n{}",
+        imp_gen.num_source
+    );
+    assert!(
+        imp_gen
+            .num_source
+            .contains("normal(mu_p, s_p) | trunc(0, 10)"),
+        "expected dynamic normal trunc(0, 10):\n{}",
+        imp_gen.num_source
+    );
+
+    let bound_empty = BoundData::new();
+    let plan = compile_plan(&imp_gen.model, CompileOptions::default()).unwrap();
+    let post = ReducedPosterior::bind(plan, &bound_empty).unwrap();
+    let mut imap = std::collections::BTreeMap::new();
+    for v in &post.layout().vars {
+        imap.insert(v.name.as_str(), v.offset);
+    }
+    let mut q = vec![0.0; post.layout().total_dim];
+    q[imap["u_sub"]] = 0.3;
+    q[imap["phi_exp"]] = 0.4;
+    q[imap["x_norm_nz"]] = 0.2;
+    q[imap["x_norm_2s"]] = -0.5;
+    q[imap["x_norm_ub"]] = -0.3;
+    q[imap["x_t_2s"]] = 0.1;
+    q[imap["x_gamma"]] = 0.6;
+    q[imap["x_beta"]] = -0.2;
+    q[imap["x_lnorm"]] = 0.3;
+    q[imap["x_weib"]] = 0.2;
+    q[imap["mu_p"]] = 2.5;
+    q[imap["s_p"]] = 0.3;
+    q[imap["x_norm_dyn"]] = -0.4;
+
+    let sigmoid = |u: f64| 1.0 / (1.0 + (-u).exp());
+    let interval = |u: f64, lo: f64, hi: f64| -> (f64, f64) {
+        let s = sigmoid(u);
+        let span = hi - lo;
+        (lo + span * s, span.ln() + s.ln() + (1.0 - s).ln())
+    };
+    let lower = |u: f64, lo: f64| -> (f64, f64) { (lo + u.exp(), u) };
+    let upper = |u: f64, hi: f64| -> (f64, f64) { (hi - u.exp(), u) };
+
+    verify_compiled_exact_and_fd(
+        &imp_gen,
+        &bound_empty,
+        &q,
+        |qv| {
+            let (_, j_usub) = interval(qv[imap["u_sub"]], 10.0, 40.0);
+            let (phi, j_phi) = lower(qv[imap["phi_exp"]], 2.0);
+            let (x_nz, j_xnz) = lower(qv[imap["x_norm_nz"]], 0.0);
+            let (x_2s, j_x2s) = interval(qv[imap["x_norm_2s"]], 0.0, 10.0);
+            let (x_ub, j_xub) = upper(qv[imap["x_norm_ub"]], 0.0);
+            let (x_t, j_xt) = interval(qv[imap["x_t_2s"]], 0.0, 5.0);
+            let (x_g, j_xg) = lower(qv[imap["x_gamma"]], 1.5);
+            let (x_b, j_xb) = interval(qv[imap["x_beta"]], 0.2, 0.8);
+            let (x_ln, j_xln) = lower(qv[imap["x_lnorm"]], 0.5);
+            let (x_w, j_xw) = lower(qv[imap["x_weib"]], 0.5);
+            let mu_p = qv[imap["mu_p"]];
+            let (s_p, j_sp) = lower(qv[imap["s_p"]], 0.0);
+            let (x_dyn, j_xdyn) = interval(qv[imap["x_norm_dyn"]], 0.0, 10.0);
+
+            let mut lp = 0.0;
+            // u_sub: uniform(0, 50) - log(30/50) = -ln(30)
+            lp += -50.0_f64.ln() - (30.0_f64 / 50.0).ln() + j_usub;
+            // phi_exp: exponential(1) - (-2) = -phi + 2
+            lp += -phi + 2.0 + j_phi;
+            // x_norm_nz
+            lp += normal_lpdf(x_nz, 1.0, 0.5) - normal_lccdf((0.0 - 1.0) / 0.5) + j_xnz;
+            // x_norm_2s
+            let norm_2s = log_diff_exp(
+                normal_lcdf((10.0 - 1.0) / 0.5),
+                normal_lcdf((0.0 - 1.0) / 0.5),
+            );
+            lp += normal_lpdf(x_2s, 1.0, 0.5) - norm_2s + j_x2s;
+            // x_norm_ub
+            lp += normal_lpdf(x_ub, 1.0, 0.5) - normal_lcdf((0.0 - 1.0) / 0.5) + j_xub;
+            // x_t_2s
+            let t_2s = log_diff_exp(
+                student_t_lcdf(5.0, 3.0, 1.0, 2.5),
+                student_t_lcdf(0.0, 3.0, 1.0, 2.5),
+            );
+            lp += student_t_lpdf(x_t, 3.0, 1.0, 2.5) - t_2s + j_xt;
+            // x_gamma: gamma(2, 1) -> ln(x) - x - log_gamma_q(2, 1.5)
+            lp += x_g.ln() - x_g - log_gamma_q(2.0, 1.5) + j_xg;
+            // x_beta: beta(2, 3) -> lgamma(5) - lgamma(2) - lgamma(3) + ln(x) + 2*ln(1-x)
+            let beta_2s = log_diff_exp(log_inc_beta(2.0, 3.0, 0.8), log_inc_beta(2.0, 3.0, 0.2));
+            lp += (lgamma(5.0) - lgamma(2.0) - lgamma(3.0) + x_b.ln() + 2.0 * (1.0 - x_b).ln())
+                - beta_2s
+                + j_xb;
+            // x_lnorm: lognormal(0, 1) - normal_lccdf(ln(0.5))
+            lp += (-0.5 * (2.0 * PI).ln() - x_ln.ln() - 0.5 * x_ln.ln().powi(2))
+                - normal_lccdf(0.5_f64.ln())
+                + j_xln;
+            // x_weib: weibull(2, 1) -> ln(2) + ln(x) - x^2 - (-0.5^2)
+            lp += 2.0_f64.ln() + x_w.ln() - x_w * x_w + 0.25 + j_xw;
+            // mu_p, s_p
+            lp += normal_lpdf(mu_p, 2.0, 1.0);
+            lp += -s_p + j_sp;
+            // x_norm_dyn: normal(mu_p, s_p) | trunc(0, 10)
+            let dyn_norm = log_diff_exp(
+                normal_lcdf((10.0 - mu_p) / s_p),
+                normal_lcdf((0.0 - mu_p) / s_p),
+            );
+            lp += normal_lpdf(x_dyn, mu_p, s_p) - dyn_norm + j_xdyn;
+            lp
+        },
+        1e-12,
+    );
+
+    // 3. Data-bound uniform normalizer (`ub` is data, strictly parameter-free).
+    let data_bound_stan = r"
+data {
+  real<lower=0> ub;
+}
+parameters {
+  real<lower=0, upper=ub> sigma;
+}
+transformed parameters {
+  real lprior = 0;
+  lprior += uniform_lpdf(sigma | 0, ub)
+    - 1 * log_diff_exp(uniform_lcdf(ub | 0, ub), uniform_lcdf(0 | 0, ub));
+}
+model {
+  target += lprior;
+}
+";
+    let imp_db = import(data_bound_stan);
+    let bound_db = BoundData::new().with_reals("ub", vec![25.0]);
+    verify_compiled_exact_and_fd(
+        &imp_db,
+        &bound_db,
+        &[0.4],
+        |qv| {
+            let (_, log_jac) = interval(qv[0], 0.0, 25.0);
+            -25.0_f64.ln() + log_jac
+        },
+        1e-12,
+    );
+}
+
+/// Issue #419 Part 1b (Soundness fail-closed negative tests):
+/// Any normalizer term whose arguments depend on a parameter or transformed parameter MUST NEVER
+/// be silently dropped; invalid constant domains MUST also fail closed.
+#[test]
+fn brms_419_parameter_dependent_and_invalid_normalizers_fail_closed() {
+    // 1. Standalone parameter-dependent `normal_lccdf(0 | mu, sigma)` MUST be refused.
+    refused(
+        r"
+parameters { real mu; real<lower=0> sigma; }
+model {
+  mu ~ normal(0, 1);
+  sigma ~ exponential(1);
+  target += - 1 * normal_lccdf(0 | mu, sigma);
+}
+",
+    );
+
+    // 2. Mismatched prior + parameter-dependent `normal_lccdf(0 | mu, sigma)` MUST be refused.
+    refused(
+        r"
+parameters { real mu; real<lower=0> sigma; real<lower=0> x; }
+model {
+  mu ~ normal(0, 1);
+  sigma ~ exponential(1);
+  target += normal_lpdf(x | 0, 1) - 1 * normal_lccdf(0 | mu, sigma);
+}
+",
+    );
+
+    // 3. Parameter-dependent `log_diff_exp(normal_lcdf(...), normal_lcdf(...))` on unconstrained `x`
+    //    cannot soundly lower to `| trunc(0, 10)` and MUST NOT be dropped.
+    refused(
+        r"
+parameters { real mu; real<lower=0> sigma; real x; }
+model {
+  mu ~ normal(0, 1);
+  sigma ~ exponential(1);
+  target += normal_lpdf(x | mu, sigma)
+    - 1 * log_diff_exp(normal_lcdf(10 | mu, sigma), normal_lcdf(0 | mu, sigma));
+}
+",
+    );
+
+    // 4. Parameter-dependent `uniform_lcdf` inside `log_diff_exp` MUST be refused.
+    refused(
+        r"
+parameters { real<lower=1> ub; real<lower=0, upper=ub> sigma; }
+model {
+  ub ~ exponential(1);
+  target += uniform_lpdf(sigma | 0, ub)
+    - 1 * log_diff_exp(uniform_lcdf(ub | 0, ub), uniform_lcdf(0 | 0, ub));
+}
+",
+    );
+
+    // 5. Parameter-dependent non-zero location `student_t_lcdf` in `log_diff_exp` MUST be refused.
+    refused(
+        r"
+parameters { real mu; real<lower=0, upper=5> x; }
+model {
+  mu ~ normal(0, 1);
+  target += student_t_lpdf(x | 3, mu, 2.5)
+    - 1 * log_diff_exp(student_t_lcdf(5 | 3, mu, 2.5), student_t_lcdf(0 | 3, mu, 2.5));
+}
+",
+    );
+
+    // 6. Transformed-parameter-dependent `normal_lccdf` MUST NOT be dropped.
+    refused(
+        r"
+parameters { real a; }
+transformed parameters { real mu = 2 * a; }
+model {
+  a ~ normal(0, 1);
+  target += - 1 * normal_lccdf(0 | mu, 1);
+}
+",
+    );
+
+    // 7. Invalid constant normalizer domains MUST fail closed.
+    refused(
+        r"
+parameters { real<lower=0, upper=50> sigma; }
+model {
+  target += uniform_lpdf(sigma | 0, 50)
+    - 1 * log_diff_exp(uniform_lcdf(0 | 0, 50), uniform_lcdf(50 | 0, 50));
+}
+",
+    );
+    refused(
+        r"
+parameters { real<lower=0> phi; }
+model {
+  target += exponential_lpdf(phi | 1) - 1 * exponential_lccdf(-1 | 1);
+}
+",
+    );
+    refused(
+        r"
+parameters { real<lower=0> x; }
+model {
+  target += normal_lpdf(x | 0, 1) - 1 * normal_lccdf(0 | 1, -2);
+}
+",
+    );
+}
+
+/// Issue #419 Part 2a: Per-element heterogeneous priors on parameter vectors (`Ch04:b4.5`
+/// `lprior += lognormal_lpdf(b[1] | 0, 1); lprior += normal_lpdf(b[2] | 0, 1);`, partial
+/// coverage, shared vector prior + element prior, `~` syntax) and nested parameter arrays
+/// (`Ch14:b14.8` `lscale_a_1[1][1]`) with exact logp, out-of-support `-inf`, and AD-vs-FD parity.
+#[test]
+fn brms_419_per_element_vector_and_nested_array_priors_exact_parity() {
+    // 1. Realistic `Ch04:b4.5` polynomial regression with `Xc` centering + heterogeneous
+    //    `lognormal_lpdf(b[1] | 0, 1)` and `normal_lpdf(b[2] | 0, 1)` on unconstrained `vector[Kc] b`.
+    let b4_5 = r"
+data {
+  int<lower=1> N;
+  vector[N] Y;
+  int<lower=1> K;
+  matrix[N, K] X;
+  int prior_only;
+}
+transformed data {
+  int Kc = K - 1;
+  matrix[N, Kc] Xc;
+  vector[Kc] means_X;
+  for (i in 2:K) {
+    means_X[i - 1] = mean(X[, i]);
+    Xc[, i - 1] = X[, i] - means_X[i - 1];
+  }
+}
+parameters {
+  vector[Kc] b;
+  real Intercept;
+  real<lower=0> sigma;
+}
+transformed parameters {
+  real lprior = 0;
+  lprior += lognormal_lpdf(b[1] | 0, 1);
+  lprior += normal_lpdf(b[2] | 0, 1);
+  lprior += normal_lpdf(Intercept | 178, 20);
+  lprior += exponential_lpdf(sigma | 1);
+}
+model {
+  if (!prior_only) {
+    target += normal_lpdf(Y | Intercept + Xc * b, sigma);
+  }
+  target += lprior;
+}
+";
+    let imp_b45 = import(b4_5);
+    let y = vec![151.0, 162.5, 145.0, 170.2];
+    let x = vec![
+        1.0, -0.5, 0.25, //
+        1.0, 0.8, 0.64, //
+        1.0, -1.1, 1.21, //
+        1.0, 0.9, 0.81,
+    ];
+    let m1 = (0..4).map(|n| x[n * 3 + 1]).sum::<f64>() / 4.0;
+    let m2 = (0..4).map(|n| x[n * 3 + 2]).sum::<f64>() / 4.0;
+    let xc: Vec<[f64; 2]> = (0..4)
+        .map(|n| [x[n * 3 + 1] - m1, x[n * 3 + 2] - m2])
+        .collect();
+
+    let bound_b45 = BoundData::new()
+        .with_dim("N", 4)
+        .with_dim("K", 3)
+        .with_dim("Kc", 2)
+        .with_reals("Y", y.clone())
+        .with_reals("X", x)
+        .with_ints("prior_only", vec![0]);
+    let plan = compile_plan(&imp_b45.model, CompileOptions::default()).unwrap();
+    let post = ReducedPosterior::bind(plan, &bound_b45).unwrap();
+    let layout = post.layout().clone();
+    let mut imap = std::collections::BTreeMap::new();
+    for v in &layout.vars {
+        imap.insert(v.name.as_str(), (v.offset, v.len));
+    }
+    let mut q = vec![0.0; layout.total_dim];
+    q[imap["b"].0] = 1.35; // b[1] > 0 (in lognormal support)
+    q[imap["b"].0 + 1] = -0.65; // b[2] < 0 (valid for normal)
+    q[imap["Intercept"].0] = 156.0;
+    q[imap["sigma"].0] = 2.1_f64.ln();
+
+    verify_compiled_exact_and_fd(
+        &imp_b45,
+        &bound_b45,
+        &q,
+        |qv| {
+            let b0 = qv[imap["b"].0];
+            let b1 = qv[imap["b"].0 + 1];
+            let intercept = qv[imap["Intercept"].0];
+            let lsigma = qv[imap["sigma"].0];
+            let sigma = lsigma.exp();
+            let lognormal_b0 = -0.5 * (2.0 * PI).ln() - b0.ln() - 0.5 * b0.ln().powi(2);
+            let mut lp =
+                lognormal_b0 + normal_lpdf(b1, 0.0, 1.0) + normal_lpdf(intercept, 178.0, 20.0)
+                    - sigma
+                    + lsigma;
+            for i in 0..4 {
+                let mu = intercept + xc[i][0] * b0 + xc[i][1] * b1;
+                lp += normal_lpdf(y[i], mu, sigma);
+            }
+            lp
+        },
+        1e-12,
+    );
+
+    // Exact Stan semantics when unconstrained `b[1] <= 0`: lognormal_lpdf returns `-inf` (`OutsideSupport`)!
+    let mut scratch = ReducedScratch::default();
+    for bad_b0 in [0.0_f64, -0.5_f64] {
+        let mut q_bad = q.clone();
+        q_bad[imap["b"].0] = bad_b0;
+        let out = post.eval_value(&q_bad, &mut scratch);
+        assert!(
+            matches!(out, Outcome::OutsideSupport),
+            "expected OutsideSupport for b[1]={bad_b0}, got {out:?}\n{}",
+            imp_b45.num_source
+        );
+    }
+
+    // 2. Nested array-of-vector priors (`lscale_a_1[1][1]`, `lscale_uncon[1][1]`), sampling `~`
+    //    syntax, partial coverage (implicit flat on unmentioned elements), shared vector prior +
+    //    per-element prior (zero double-counting), and truncated per-element prior.
+    let nested_stan = r"
+parameters {
+  array[1] vector<lower=0>[1] lscale_a_1;
+  array[2] vector[2] lscale_mix;
+  vector[3] b_partial;
+  vector[2] b_shared;
+  vector<lower=0>[2] b_pos;
+}
+transformed parameters {
+  real lprior = 0;
+  lprior += inv_gamma_lpdf(lscale_a_1[1][1] | 1.494197, 0.056607);
+  lprior += lognormal_lpdf(lscale_mix[1][1] | 0, 1);
+  lprior += normal_lpdf(lscale_mix[2][2] | 0, 2);
+  lprior += student_t_lpdf(b_pos[1] | 3, 0, 2.5) - 1 * student_t_lccdf(0 | 3, 0, 2.5);
+  lprior += exponential_lpdf(b_pos[2] | 1);
+}
+model {
+  b_partial[1] ~ lognormal(0, 1);
+  b_partial[2] ~ normal(0, 1);
+  b_shared ~ normal(0, 5);
+  b_shared[1] ~ normal(1, 0.5);
+  target += lprior;
+}
+";
+    let imp_nested = import(nested_stan);
+    let bound_empty = BoundData::new();
+    let plan_n = compile_plan(&imp_nested.model, CompileOptions::default()).unwrap();
+    let post_n = ReducedPosterior::bind(plan_n, &bound_empty).unwrap();
+    let layout_n = post_n.layout().clone();
+    let mut nmap = std::collections::BTreeMap::new();
+    for v in &layout_n.vars {
+        nmap.insert(v.name.as_str(), (v.offset, v.len));
+    }
+    let mut qn = vec![0.0; layout_n.total_dim];
+    qn[nmap["lscale_a_1"].0] = 0.8_f64.ln();
+    qn[nmap["lscale_mix"].0] = 1.2; // [0, 0] > 0
+    qn[nmap["lscale_mix"].0 + 1] = -0.3; // [0, 1] flat
+    qn[nmap["lscale_mix"].0 + 2] = 0.4; // [1, 0] flat
+    qn[nmap["lscale_mix"].0 + 3] = -0.7; // [1, 1] normal(0, 2)
+    qn[nmap["b_partial"].0] = 0.9; // [0] > 0 lognormal
+    qn[nmap["b_partial"].0 + 1] = -0.4; // [1] normal
+    qn[nmap["b_partial"].0 + 2] = 3.2; // [2] flat
+    qn[nmap["b_shared"].0] = 0.6;
+    qn[nmap["b_shared"].0 + 1] = -1.1;
+    qn[nmap["b_pos"].0] = 1.4_f64.ln();
+    qn[nmap["b_pos"].0 + 1] = 0.7_f64.ln();
+
+    verify_compiled_exact_and_fd(
+        &imp_nested,
+        &bound_empty,
+        &qn,
+        |qv| {
+            let ls_a_u = qv[nmap["lscale_a_1"].0];
+            let ls_a = ls_a_u.exp();
+            let a = 1.494_197_f64;
+            let b = 0.056_607_f64;
+            let inv_gam = a * b.ln() - lgamma(a) - (a + 1.0) * ls_a.ln() - b / ls_a + ls_a_u;
+
+            let m00 = qv[nmap["lscale_mix"].0];
+            let m11 = qv[nmap["lscale_mix"].0 + 3];
+            let mix_lp = (-0.5 * (2.0 * PI).ln() - m00.ln() - 0.5 * m00.ln().powi(2))
+                + normal_lpdf(m11, 0.0, 2.0);
+
+            let bp0 = qv[nmap["b_partial"].0];
+            let bp1 = qv[nmap["b_partial"].0 + 1];
+            let partial_lp = (-0.5 * (2.0 * PI).ln() - bp0.ln() - 0.5 * bp0.ln().powi(2))
+                + normal_lpdf(bp1, 0.0, 1.0);
+
+            let bs0 = qv[nmap["b_shared"].0];
+            let bs1 = qv[nmap["b_shared"].0 + 1];
+            let shared_lp = normal_lpdf(bs0, 0.0, 5.0)
+                + normal_lpdf(bs1, 0.0, 5.0)
+                + normal_lpdf(bs0, 1.0, 0.5);
+
+            let bpos0_u = qv[nmap["b_pos"].0];
+            let bpos1_u = qv[nmap["b_pos"].0 + 1];
+            let bpos_lp = student_t_lpdf(bpos0_u.exp(), 3.0, 0.0, 2.5)
+                + LN_2
+                + bpos0_u
+                + (-bpos1_u.exp() + bpos1_u);
+
+            inv_gam + mix_lp + partial_lp + shared_lp + bpos_lp
+        },
+        1e-12,
+    );
+}
+
+/// Issue #419 Part 2b (Soundness fail-closed negative tests):
+/// Out-of-bounds static indices (`b[0]`, `b[3]` on `vector[2] b`, nested OOB on `array[1] vector[2]`)
+/// and sampling on a genuine unconstrained `transformed parameter` MUST still fail cleanly.
+#[test]
+fn brms_419_per_element_oob_and_transformed_param_fail_closed() {
+    // 1. Out-of-bounds static index `b[0]` on `vector[2] b`.
+    let (c0, _, _) = refused(
+        r"
+parameters { vector[2] b; }
+model {
+  target += normal_lpdf(b[0] | 0, 1);
+}
+",
+    );
+    assert!(c0.contains("out-of-bounds"), "unexpected refusal: {c0}");
+
+    // 2. Out-of-bounds static index `b[3]` on `vector[2] b`.
+    let (c3, _, _) = refused(
+        r"
+parameters { vector[2] b; }
+model {
+  target += normal_lpdf(b[3] | 0, 1);
+}
+",
+    );
+    assert!(c3.contains("out-of-bounds"), "unexpected refusal: {c3}");
+
+    // 3. Out-of-bounds nested static indices on `array[1] vector[2] lscale`.
+    let (cn1, _, _) = refused(
+        r"
+parameters { array[1] vector<lower=0>[2] lscale; }
+model {
+  target += exponential_lpdf(lscale[2][1] | 1);
+}
+",
+    );
+    assert!(cn1.contains("out-of-bounds"), "unexpected refusal: {cn1}");
+    let (cn2, _, _) = refused(
+        r"
+parameters { array[1] vector<lower=0>[2] lscale; }
+model {
+  target += exponential_lpdf(lscale[1][3] | 1);
+}
+",
+    );
+    assert!(cn2.contains("out-of-bounds"), "unexpected refusal: {cn2}");
+
+    // 4. Genuine transformed parameter (not a parameter index) with restricted-support or
+    //    truncated sampling statement MUST still fail cleanly.
+    let (ctp1, _, _) = refused(
+        r"
+parameters { real a; }
+transformed parameters { real tp = 2 * a; }
+model {
+  a ~ normal(0, 1);
+  tp ~ lognormal(0, 1);
+}
+",
+    );
+    assert!(
+        ctp1.contains("transformed parameter"),
+        "unexpected refusal: {ctp1}"
+    );
+    let (ctp2, _, _) = refused(
+        r"
+parameters { real a; }
+transformed parameters { real tp = 2 * a; }
+model {
+  a ~ normal(0, 1);
+  tp ~ normal(0, 1) T[0, ];
+}
+",
+    );
+    assert!(
+        ctp2.contains("transformed parameter"),
+        "unexpected refusal: {ctp2}"
+    );
+}
+
+/// Issue #419 R1 Finding 1 [P1]: Zero-symmetric `ln(2)` reconciliation with `fold_half` MUST
+/// match exact Stan log-density (`<= 1e-12`, zero double-counting or dropped `ln(2)`) across:
+/// (a) split statements (forward, reverse, and across `lprior` + `model`),
+/// (b) weighted priors (same statement and split),
+/// (c) mixed integer/real literals (`1.0` vs `1`),
+/// (d) duplicate normalizers on the same prior.
+#[test]
+fn brms_419_r1_zero_sym_ln2_reconciliation_exact_parity() {
+    let stan = r"
+parameters {
+  real<lower=0> s_split_fwd;
+  real<lower=0> s_split_rev;
+  real<lower=0> s_split_lprior;
+  real<lower=0> s_weighted;
+  real<lower=0> s_weighted_split;
+  real<lower=0> s_mixed_lit;
+  real<lower=0> s_dup;
+}
+transformed parameters {
+  real lprior = 0;
+  lprior += student_t_lpdf(s_split_lprior | 3, 0, 2.5);
+}
+model {
+  // (a1) Split forward: prior then normalizer
+  target += normal_lpdf(s_split_fwd | 0, 1);
+  target += - 1 * normal_lccdf(0 | 0, 1);
+
+  // (a2) Split reverse: normalizer then prior
+  target += - 1 * cauchy_lccdf(0 | 0, 2);
+  target += cauchy_lpdf(s_split_rev | 0, 2);
+
+  // (a3) Split across lprior and model
+  target += lprior;
+  target += - 1 * student_t_lccdf(0 | 3, 0, 2.5);
+
+  // (b1) Weighted prior in same statement
+  target += 2.5 * normal_lpdf(s_weighted | 0, 1.5) - 1 * normal_lccdf(0 | 0, 1.5);
+
+  // (b2) Weighted prior split across statements
+  target += 2.5 * cauchy_lpdf(s_weighted_split | 0, 1.5);
+  target += - 1 * cauchy_lccdf(0 | 0, 1.5);
+
+  // (c) Mixed integer/real literal (`1.0` vs `1`)
+  target += normal_lpdf(s_mixed_lit | 0, 1.0) - 1 * normal_lccdf(0 | 0, 1);
+
+  // (d) Duplicate normalizers on the same prior (`+2 * ln(2)`)
+  target += normal_lpdf(s_dup | 0, 3) - 1 * normal_lccdf(0 | 0, 3) - 1 * normal_lccdf(0 | 0, 3);
+}
+";
+    let imported = import(stan);
+    let bound = BoundData::new();
+    let plan = compile_plan(&imported.model, CompileOptions::default()).unwrap();
+    let post = ReducedPosterior::bind(plan, &bound).unwrap();
+    let mut imap = std::collections::BTreeMap::new();
+    for v in &post.layout().vars {
+        imap.insert(v.name.as_str(), v.offset);
+    }
+    let mut q = vec![0.0; post.layout().total_dim];
+    q[imap["s_split_fwd"]] = 0.7_f64.ln();
+    q[imap["s_split_rev"]] = 1.3_f64.ln();
+    q[imap["s_split_lprior"]] = 1.8_f64.ln();
+    q[imap["s_weighted"]] = 0.9_f64.ln();
+    q[imap["s_weighted_split"]] = 1.1_f64.ln();
+    q[imap["s_mixed_lit"]] = 0.6_f64.ln();
+    q[imap["s_dup"]] = 1.4_f64.ln();
+
+    verify_compiled_exact_and_fd(
+        &imported,
+        &bound,
+        &q,
+        |qv| {
+            let u_fwd = qv[imap["s_split_fwd"]];
+            let u_rev = qv[imap["s_split_rev"]];
+            let u_lp = qv[imap["s_split_lprior"]];
+            let u_w = qv[imap["s_weighted"]];
+            let u_ws = qv[imap["s_weighted_split"]];
+            let u_ml = qv[imap["s_mixed_lit"]];
+            let u_dup = qv[imap["s_dup"]];
+
+            let mut lp = 0.0;
+            lp += normal_lpdf(u_fwd.exp(), 0.0, 1.0) + LN_2 + u_fwd;
+            lp += cauchy_lpdf(u_rev.exp(), 0.0, 2.0) + LN_2 + u_rev;
+            lp += student_t_lpdf(u_lp.exp(), 3.0, 0.0, 2.5) + LN_2 + u_lp;
+            lp += 2.5 * normal_lpdf(u_w.exp(), 0.0, 1.5) + LN_2 + u_w;
+            lp += 2.5 * cauchy_lpdf(u_ws.exp(), 0.0, 1.5) + LN_2 + u_ws;
+            lp += normal_lpdf(u_ml.exp(), 0.0, 1.0) + LN_2 + u_ml;
+            lp += normal_lpdf(u_dup.exp(), 0.0, 3.0) + 2.0 * LN_2 + u_dup;
+            lp
+        },
+        1e-12,
+    );
+}
+
+/// Issue #419 R1 Findings 2, 3, 4 [P2]:
+/// - Case A invalid constant hyperparameters (`scale <= 0`, `nu <= 0`) fail closed.
+/// - Static OOB inside `Need::Always` parameter-dependent conditionals fails closed.
+/// - Per-element `beta` / `beta_proportion` priors emit nested direct-comparison `select`s
+///   (ModelGraph-compatible, no `&&` inside `select`) with exact logp, AD-vs-FD, and `-inf` OOS.
+#[test]
+fn brms_419_r1_p2_const_domain_oob_always_and_nested_beta_select() {
+    // 1. Finding 2: Case A invalid constant hyperparameters MUST fail closed.
+    for bad in [
+        "parameters { real<lower=0> x; } model { target += normal_lpdf(x | 0, 1) - 1 * normal_lccdf(0 | 0, 0); }",
+        "parameters { real<lower=0> x; } model { target += normal_lpdf(x | 0, 1) - 1 * normal_lccdf(0 | 0, -2); }",
+        "parameters { real<lower=0> x; } model { target += cauchy_lpdf(x | 0, 1) - 1 * cauchy_lccdf(0 | 0, -1); }",
+        "parameters { real<lower=0> x; } model { target += student_t_lpdf(x | 3, 0, 2) - 1 * student_t_lccdf(0 | -1, 0, 2); }",
+        "parameters { real<lower=0> s; } model { s ~ exponential(1); target += - 1 * student_t_lccdf(0 | -1, 0, s); }",
+    ] {
+        refused(bad);
+    }
+
+    // 2. Finding 3: Static OOB inside `Need::Always` parameter-dependent ternary MUST fail closed.
+    for bad_oob in [
+        "parameters { real x; vector[2] b; } model { x ~ std_normal(); b ~ std_normal(); target += (x > 0 ? b[3] : 0); }",
+        "parameters { real x; vector[2] b; } model { x ~ std_normal(); b ~ std_normal(); target += (x > 0 ? b[0] : 0); }",
+    ] {
+        let (c, _, _) = refused(bad_oob);
+        assert!(c.contains("out-of-bounds"), "unexpected refusal: {c}");
+    }
+
+    // 3. Finding 4: Per-element `beta` and `beta_proportion` priors on unconstrained `vector[2] b`
+    //    must emit nested direct-comparison `select`s (no `&&`) and achieve exact logp & AD-vs-FD.
+    let beta_stan = r"
+parameters {
+  vector[2] b;
+}
+transformed parameters {
+  real lprior = 0;
+  lprior += beta_lpdf(b[1] | 2, 3);
+  lprior += beta_proportion_lpdf(b[2] | 0.4, 5);
+}
+model {
+  target += lprior;
+}
+";
+    let imp_beta = import(beta_stan);
+    assert!(
+        !imp_beta.num_source.contains("&&"),
+        "expected nested direct-comparison selects without `&&`:\n{}",
+        imp_beta.num_source
+    );
+    let bound = BoundData::new();
+    let plan = compile_plan(&imp_beta.model, CompileOptions::default()).unwrap();
+    let post = ReducedPosterior::bind(plan, &bound).unwrap();
+    let q = vec![0.35, 0.62];
+    verify_compiled_exact_and_fd(
+        &imp_beta,
+        &bound,
+        &q,
+        |qv| {
+            let x0 = qv[0];
+            let x1 = qv[1];
+            let lp_beta = lgamma(5.0) - lgamma(2.0) - lgamma(3.0) + x0.ln() + 2.0 * (1.0 - x0).ln();
+            let a = 0.4 * 5.0; // 2.0
+            let b = 0.6 * 5.0; // 3.0
+            let lp_bp = lgamma(5.0) - lgamma(a) - lgamma(b)
+                + (a - 1.0) * x1.ln()
+                + (b - 1.0) * (1.0 - x1).ln();
+            lp_beta + lp_bp
+        },
+        1e-12,
+    );
+    let mut scratch = ReducedScratch::default();
+    for bad_q in [[-0.1, 0.5], [1.0, 0.5], [0.5, 0.0], [0.5, 1.2]] {
+        let out = post.eval_value(&bad_q, &mut scratch);
+        assert!(
+            matches!(out, Outcome::OutsideSupport),
+            "expected OutsideSupport for {bad_q:?}, got {out:?}\n{}",
+            imp_beta.num_source
+        );
+    }
+}
+
+/// Issue #419 R2 [P1]: Reverse cross-`lprior`/`model` order and loop-split (forward, reverse,
+/// mismatched `k`, and in-loop split) zero-symmetric `ln(2)` reconciliation MUST match exact
+/// Stan log-density (`<= 1e-12`) and AD-vs-FD gradients without double-counting `ln(2)`.
+#[test]
+fn brms_419_r2_reverse_lprior_and_loop_split_ln2_exact_parity() {
+    let stan = r"
+data {
+  int<lower=1> N;
+}
+parameters {
+  real<lower=0> s_rev_lp;
+  real<lower=0> s_rev_norm_in_lp;
+  real<lower=0> s_rev_w_lp;
+  vector<lower=0>[N] sig_loop_fwd;
+  vector<lower=0>[N] sig_loop_rev;
+  vector<lower=0>[N] sig_loop_k1;
+  vector<lower=0>[N] sig_in_loop_fwd;
+  vector<lower=0>[N] sig_in_loop_rev;
+}
+transformed parameters {
+  real lprior = 0;
+  lprior += normal_lpdf(s_rev_lp | 0, 1);
+  lprior += - 1 * cauchy_lccdf(0 | 0, 2);
+  lprior += 2.5 * student_t_lpdf(s_rev_w_lp | 3, 0, 2.5);
+}
+model {
+  // (a1) Reverse cross-lprior/model: normalizer in model BEFORE `target += lprior`
+  target += - 1 * normal_lccdf(0 | 0, 1);
+  // (a2) Symmetric reverse: prior in model BEFORE `target += lprior` (norm in lprior)
+  target += cauchy_lpdf(s_rev_norm_in_lp | 0, 2);
+  // (a3) Weighted reverse cross-lprior/model
+  target += - 1 * student_t_lccdf(0 | 3, 0, 2.5);
+  target += lprior;
+
+  // (b1) Loop-split forward: loop prior then outer `-N * lccdf`
+  for (i in 1:N) {
+    sig_loop_fwd[i] ~ normal(0, 1);
+  }
+  target += - N * normal_lccdf(0 | 0, 1);
+
+  // (b2) Loop-split reverse: outer `-N * lccdf` then loop prior
+  target += - N * cauchy_lccdf(0 | 0, 2);
+  for (i in 1:N) {
+    sig_loop_rev[i] ~ cauchy(0, 2);
+  }
+
+  // (b3) Loop-split forward with mismatched `k = 1` vs `N`
+  for (i in 1:N) {
+    sig_loop_k1[i] ~ normal(0, 1.5);
+  }
+  target += - 1 * normal_lccdf(0 | 0, 1.5);
+
+  // (b4) In-loop split forward & reverse
+  for (i in 1:N) {
+    sig_in_loop_fwd[i] ~ normal(0, 2.5);
+    target += - 1 * normal_lccdf(0 | 0, 2.5);
+  }
+  for (i in 1:N) {
+    target += - 1 * normal_lccdf(0 | 0, 3.5);
+    sig_in_loop_rev[i] ~ normal(0, 3.5);
+  }
+}
+";
+    let imported = import(stan);
+    let n = 3usize;
+    let bound = BoundData::new().with_dim("N", n);
+    let plan = compile_plan(&imported.model, CompileOptions::default()).unwrap();
+    let post = ReducedPosterior::bind(plan, &bound).unwrap();
+    let layout = post.layout().clone();
+    let mut imap = std::collections::BTreeMap::new();
+    for v in &layout.vars {
+        imap.insert(v.name.as_str(), (v.offset, v.len));
+    }
+    let mut q = vec![0.0; layout.total_dim];
+    let set = |q: &mut [f64], name: &str, vals: &[f64]| {
+        let (off, len) = imap[name];
+        assert_eq!(len, vals.len());
+        q[off..off + len].copy_from_slice(vals);
+    };
+    set(&mut q, "s_rev_lp", &[0.8_f64.ln()]);
+    set(&mut q, "s_rev_norm_in_lp", &[1.2_f64.ln()]);
+    set(&mut q, "s_rev_w_lp", &[1.5_f64.ln()]);
+    set(
+        &mut q,
+        "sig_loop_fwd",
+        &[0.5_f64.ln(), 0.9_f64.ln(), 1.4_f64.ln()],
+    );
+    set(
+        &mut q,
+        "sig_loop_rev",
+        &[0.6_f64.ln(), 1.1_f64.ln(), 1.7_f64.ln()],
+    );
+    set(
+        &mut q,
+        "sig_loop_k1",
+        &[0.4_f64.ln(), 1.0_f64.ln(), 1.8_f64.ln()],
+    );
+    set(
+        &mut q,
+        "sig_in_loop_fwd",
+        &[0.7_f64.ln(), 1.3_f64.ln(), 2.0_f64.ln()],
+    );
+    set(
+        &mut q,
+        "sig_in_loop_rev",
+        &[0.8_f64.ln(), 1.6_f64.ln(), 2.2_f64.ln()],
+    );
+
+    verify_compiled_exact_and_fd(
+        &imported,
+        &bound,
+        &q,
+        |qv| {
+            let get = |name: &str| {
+                let (off, len) = imap[name];
+                &qv[off..off + len]
+            };
+            let u_rlp = get("s_rev_lp")[0];
+            let u_rn = get("s_rev_norm_in_lp")[0];
+            let u_rw = get("s_rev_w_lp")[0];
+            let mut lp = 0.0;
+            lp += normal_lpdf(u_rlp.exp(), 0.0, 1.0) + LN_2 + u_rlp;
+            lp += cauchy_lpdf(u_rn.exp(), 0.0, 2.0) + LN_2 + u_rn;
+            lp += 2.5 * student_t_lpdf(u_rw.exp(), 3.0, 0.0, 2.5) + LN_2 + u_rw;
+            for &u in get("sig_loop_fwd") {
+                lp += normal_lpdf(u.exp(), 0.0, 1.0) + LN_2 + u;
+            }
+            for &u in get("sig_loop_rev") {
+                lp += cauchy_lpdf(u.exp(), 0.0, 2.0) + LN_2 + u;
+            }
+            for &u in get("sig_loop_k1") {
+                lp += normal_lpdf(u.exp(), 0.0, 1.5) + u;
+            }
+            lp += LN_2; // -1 * normal_lccdf(0 | 0, 1.5)
+            for &u in get("sig_in_loop_fwd") {
+                lp += normal_lpdf(u.exp(), 0.0, 2.5) + LN_2 + u;
+            }
+            for &u in get("sig_in_loop_rev") {
+                lp += normal_lpdf(u.exp(), 0.0, 3.5) + LN_2 + u;
+            }
+            lp
+        },
+        1e-12,
+    );
+}

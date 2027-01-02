@@ -127,12 +127,12 @@ impl<'a> Guard<'a> {
 impl Facts {
     /// Checks `expr` as a value, recording what it needs.
     #[allow(clippy::too_many_lines)]
-    pub(crate) fn check(&mut self, expr: &Expr) -> Res<()> {
+    pub(crate) fn check(&mut self, expr: &Expr, dims: &DimTable) -> Res<()> {
         self.dims.extend(expr.ty.dims());
         if let Some((name, subs)) = int_data(expr) {
             self.numbers.insert(name.to_owned());
             if let Node::Index { base, .. } = &expr.node {
-                self.check_subscripts(base.ty.dims(), subs)?;
+                self.check_subscripts(base.ty.dims(), subs, dims)?;
             }
             return Ok(());
         }
@@ -147,8 +147,8 @@ impl Facts {
                 Ok(())
             }
             Node::Index { base, subs } => {
-                self.check(base)?;
-                self.check_subscripts(base.ty.dims(), subs)
+                self.check(base, dims)?;
+                self.check_subscripts(base.ty.dims(), subs, dims)
             }
             Node::Map("select", args)
                 if !expr.ty.is_scalar() && !args.iter().all(|a| a.is_defined(Need::Num)) =>
@@ -159,18 +159,18 @@ impl Facts {
                 )
             }
             Node::Map("select", args) if let Some(guard) = Guard::of(&args[0], &self.first) => {
-                self.check(&args[0])?;
+                self.check(&args[0], dims)?;
                 for (branch, arg) in [(true, &args[1]), (false, &args[2])] {
                     if branch == guard.when {
                         let before = self.first.insert(guard.plate.dim.clone(), guard.first);
-                        let result = self.check(arg);
+                        let result = self.check(arg, dims);
                         match before {
                             Some(first) => self.first.insert(guard.plate.dim.clone(), first),
                             None => self.first.remove(&guard.plate.dim),
                         };
                         result?;
                     } else {
-                        self.check(arg)?;
+                        self.check(arg, dims)?;
                     }
                 }
                 Ok(())
@@ -178,13 +178,13 @@ impl Facts {
             // Bound in front of the statement, outside its conditionals.
             Node::Local { def, .. } => {
                 let first = std::mem::take(&mut self.first);
-                let result = self.check(def);
+                let result = self.check(def, dims);
                 self.first = first;
                 result
             }
             Node::Expand(inner, dim) => {
                 self.dims.insert(dim.clone());
-                self.check(inner)
+                self.check(inner, dims)
             }
             Node::VecLit(elems) => {
                 if expr.ty.rank() != 1 {
@@ -194,16 +194,16 @@ impl Facts {
                     );
                 }
                 for elem in elems {
-                    self.check(elem)?;
+                    self.check(elem, dims)?;
                 }
                 Ok(())
             }
-            Node::Transpose(inner) | Node::Cholesky(inner) => self.check(inner),
+            Node::Transpose(inner) | Node::Cholesky(inner) => self.check(inner, dims),
             Node::Call("scatter", args) if args.len() == 3 => {
-                self.check(&args[0])?;
+                self.check(&args[0], dims)?;
                 let dim = args[0].ty.dims()[0].clone();
-                self.check_index(&args[1], &dim)?;
-                self.check(&args[2])
+                self.check_index(&args[1], &dim, dims)?;
+                self.check(&args[2], dims)
             }
             Node::Flat(_) => refuse(
                 "to_vector(matrix)",
@@ -224,11 +224,11 @@ impl Facts {
                 }
                 self.seq.insert(plate.dim.clone());
                 self.dims.insert(plate.dim.clone());
-                self.check(init)?;
+                self.check(init, dims)?;
                 let first_iter = if *select_init { 2 } else { 1 };
                 let before = self.first.insert(plate.dim.clone(), first_iter);
                 self.scan_dims.insert(plate.dim.clone());
-                let result = self.check(step);
+                let result = self.check(step, dims);
                 self.scan_dims.remove(&plate.dim);
                 match before {
                     Some(first) => self.first.insert(plate.dim.clone(), first),
@@ -237,24 +237,24 @@ impl Facts {
                 result
             }
             Node::UserOde(ode) => {
-                self.check(&ode.y0)?;
-                self.check(&ode.t0)?;
-                self.check(&ode.ts)?;
+                self.check(&ode.y0, dims)?;
+                self.check(&ode.t0, dims)?;
+                self.check(&ode.ts, dims)?;
                 if let Some(tol_arr) = &ode.tols {
                     for te in tol_arr {
-                        self.check(te)?;
+                        self.check(te, dims)?;
                     }
                 }
-                self.check(&ode.rhs)
+                self.check(&ode.rhs, dims)
             }
             Node::UserAlgebra(alg) => {
-                self.check(&alg.y_guess)?;
+                self.check(&alg.y_guess, dims)?;
                 if let Some(tol_arr) = &alg.tols {
                     for te in tol_arr {
-                        self.check(te)?;
+                        self.check(te, dims)?;
                     }
                 }
-                self.check(&alg.residual)
+                self.check(&alg.residual, dims)
             }
             Node::Comp { .. } => refuse(
                 "whole use of a loop-assigned container",
@@ -268,7 +268,7 @@ impl Facts {
                 let mut result = Ok(());
                 expr.for_children(&mut |child| {
                     if result.is_ok() {
-                        result = self.check(child);
+                        result = self.check(child, dims);
                     }
                 });
                 result
@@ -277,24 +277,29 @@ impl Facts {
     }
 
     /// Checks `expr` as a 0-based category outcome over `dim`.
-    pub(crate) fn check_category(&mut self, expr: &Expr, dim: &Dim) -> Res<()> {
-        self.check_index(expr, dim).map(|_| ())
+    pub(crate) fn check_category(&mut self, expr: &Expr, dim: &Dim, dims: &DimTable) -> Res<()> {
+        self.check_index(expr, dim, dims).map(|_| ())
     }
 
     /// `.num` resolves `x[a, b]` one index at a time: a typed index picks the
     /// first axis with its dimension, an integer picks the leading axis.
     /// Refuses when that differs from Stan's positional rule.
-    fn check_subscripts(&mut self, mut dims: Vec<Dim>, subs: &[Option<Expr>]) -> Res<()> {
+    fn check_subscripts(
+        &mut self,
+        mut base_dims: Vec<Dim>,
+        subs: &[Option<Expr>],
+        dims: &DimTable,
+    ) -> Res<()> {
         let mut axis = 0;
         for sub in subs {
             let Some(idx) = sub else {
                 axis += 1;
                 continue;
             };
-            let dim = dims[axis].clone();
-            let typed = self.check_index(idx, &dim)?;
+            let dim = base_dims[axis].clone();
+            let typed = self.check_index(idx, &dim, dims)?;
             let picked = if typed {
-                dims.iter().position(|d| *d == dim)
+                base_dims.iter().position(|d| *d == dim)
             } else {
                 Some(0)
             };
@@ -305,19 +310,19 @@ impl Facts {
                 );
             }
             if let Some(kept) = idx.ty.dims().pop() {
-                dims[axis] = kept;
+                base_dims[axis] = kept;
                 axis += 1;
             } else {
-                dims.remove(axis);
+                base_dims.remove(axis);
             }
         }
         Ok(())
     }
 
     /// Returns whether the index carries its dimension in its `.num` type.
-    fn check_index(&mut self, idx: &Expr, dim: &Dim) -> Res<bool> {
+    fn check_index(&mut self, idx: &Expr, dim: &Dim, dims: &DimTable) -> Res<bool> {
         if let Node::Local { def, .. } = &idx.node {
-            return self.check_index(def, dim);
+            return self.check_index(def, dim, dims);
         }
         if let Some((name, subs)) = int_data(idx) {
             if let Some(other) = self.index_of.insert(name.to_owned(), dim.clone())
@@ -331,13 +336,28 @@ impl Facts {
                 );
             }
             if let Node::Index { base, .. } = &idx.node {
-                self.check_subscripts(base.ty.dims(), subs)?;
+                self.check_subscripts(base.ty.dims(), subs, dims)?;
             }
             return Ok(true);
         }
         match &idx.node {
             Node::Plate(p) if p.dim == *dim => return Ok(true),
-            Node::Int(n) if *n >= 1 => {}
+            Node::Int(n) => {
+                if *n < 1 {
+                    return refuse(
+                        "out-of-bounds index",
+                        format!("Stan indices are 1-based; index {n} must be >= 1"),
+                    );
+                }
+                if let Some(len) = dims.static_size(dim)
+                    && usize::try_from(*n).is_ok_and(|pos| pos > len)
+                {
+                    return refuse(
+                        "out-of-bounds index",
+                        format!("index {n} exceeds static dimension size {len}"),
+                    );
+                }
+            }
             _ if let Some((plate, a, b)) = affine_index(idx) => {
                 let first = self.first.get(&plate.dim).copied().unwrap_or(1);
                 if a.saturating_mul(first).saturating_add(b) < 1 {
@@ -355,7 +375,7 @@ impl Facts {
                     && idx.ty.scalar == crate::expr::Scalar::Int
                     && !idx.depends_on_param() =>
             {
-                self.check(idx)?;
+                self.check(idx, dims)?;
             }
             _ => {
                 return refuse(

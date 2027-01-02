@@ -89,7 +89,9 @@ impl Emitter {
             let indicator = Expr::map("select", vec![valid, Expr::real(1.0), Expr::real(0.0)])
                 .map_err(|r| r.at(1))?;
             let guard_expr = Expr::map1("log", indicator);
-            self.facts.check(&guard_expr).map_err(|r| r.at(1))?;
+            self.facts
+                .check(&guard_expr, &self.scope.dims)
+                .map_err(|r| r.at(1))?;
             guards.push(self.leaf(Vec::new(), LeafKind::Potential(guard_expr), 1));
         }
         for (alias_dim, target_dim) in unified {
@@ -102,7 +104,9 @@ impl Emitter {
             let indicator = Expr::map("select", vec![valid, Expr::real(1.0), Expr::real(0.0)])
                 .map_err(|r| r.at(1))?;
             let guard_expr = Expr::map1("log", indicator);
-            self.facts.check(&guard_expr).map_err(|r| r.at(1))?;
+            self.facts
+                .check(&guard_expr, &self.scope.dims)
+                .map_err(|r| r.at(1))?;
             guards.push(self.leaf(Vec::new(), LeafKind::Potential(guard_expr), 1));
         }
         if !guards.is_empty() {

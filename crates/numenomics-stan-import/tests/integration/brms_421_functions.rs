@@ -1930,8 +1930,8 @@ fn user_density_trunc_zero_never_silently_dropped() {
     assert!(c.contains("subtracted normal_lccdf"), "got `{c}`");
 
     // When `loc == 0`, shadowing `normal_lpdf` MUST NOT spuriously fold into `half_normal`
-    // (which would add `+ln(2)`). The standalone `- 1 * normal_lccdf(0 | 0, 2.5)` is a pure constant
-    // `-(-ln(2))` dropped with a warning, leaving exact custom `normal_lpdf(sigma | 0, 2.5)`.
+    // (which would overwrite the custom density). The standalone `- 1 * normal_lccdf(0 | 0, 2.5)`
+    // emits its exact constant `+ln(2)`, matching Stan's exact normalized log-density.
     let shadow_zero_stan = r"
 functions {
   real normal_lpdf(real y, real mu, real sigma) {
@@ -1963,7 +1963,7 @@ model {
         |qv| {
             let ls = qv[idx["sigma"].0];
             let s = ls.exp();
-            -(2.5_f64.ln()) - 0.5 * (s / 2.5).powi(2) + ls
+            -(2.5_f64.ln()) - 0.5 * (s / 2.5).powi(2) + std::f64::consts::LN_2 + ls
         },
         1e-12,
     );
