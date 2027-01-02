@@ -648,6 +648,7 @@ fn collect_unconditional_prior_params(program: &StanProgram) -> BTreeSet<String>
                 | StanStmt::Assign { .. }
                 | StanStmt::CheckGrainsize { .. }
                 | StanStmt::IndexPlusEq { .. }
+                | StanStmt::Return { .. }
                 | StanStmt::Unsupported { .. } => {}
             }
         }

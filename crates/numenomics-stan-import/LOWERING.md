@@ -304,9 +304,17 @@ Straight-line pure functions in `functions {}` (no control flow, no `target +=`,
 no `_lp` or `_rng` side effects; including pure `_lpdf`/`_lpmf`/`_lupdf`/`_lupmf`
 custom density wrappers such as `beta_binomial2_lpmf`, `normal_fcor_hom_lpdf`,
 `normal_fcor_het_lpdf`, and `custom_normal_lpdf`) are supported via capture-free
-closed-scope inlining for expression calls, `target +=`, `~`, and as ODE RHS
-definitions in `integrate_ode_rk45` / `ode_rk45` / `ode_bdf` (including inside
-pure wrapper functions), which lower to `.num`'s `ode_rk45(y0, t0, ts) with |t, y| { ... }`.
+closed-scope inlining for expression calls, `target +=`, `~` (probing all four
+suffixes `_lpdf`/`_lpmf`/`_lupdf`/`_lupmf`, failing closed on overloads), and as
+ODE RHS definitions in `integrate_ode_rk45` / `ode_rk45` / `ode_bdf` (including
+inside pure wrapper functions), which lower to `.num`'s `ode_rk45(y0, t0, ts) with |t, y| { ... }`.
+Following Stan's probability-function alias rule, statement-level `target += foo_lupdf(...)`
+/ `foo_lupmf(...)` resolves a defined `foo_lpdf`/`foo_lpmf` while propagating
+unnormalized (`propto`) status through nested wrappers and inner density calls:
+parameter-dependent weights fail closed whenever outer, intermediate, or inner
+callees are `_lupdf`/`_lupmf`, unnormalized user densities inside expressions
+fail closed, and `| trunc(0, _)` normalizer folding applies only to built-in
+densities (failing closed on user-defined densities).
 Canonical `brms` helpers with control flow (`zero_inflated_*_lpmf`, `hurdle_*_lpmf`,
 `gp_exp_quad` / `gp_matern32` / `gp_matern52` / `gp_exponential`, and `mo`) are
 recognized only after strict signature, AST-body, and built-in shadow verification

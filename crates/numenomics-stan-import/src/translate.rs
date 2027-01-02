@@ -314,7 +314,16 @@ impl Translator {
             } => self.literal(elements, *bracketed, line),
             StanExpr::Call { name, args } => self.call(name, args, line),
             StanExpr::DistCall { name, value, args } => {
-                if let Some(user_fn) = self.resolve_user_density_fn(name).map_err(at)? {
+                if (name.ends_with("_lupdf") || name.ends_with("_lupmf"))
+                    && self.is_user_defined_density(name)
+                {
+                    return refuse(
+                        format!("{name} inside an expression"),
+                        "unnormalized user-defined `_lupdf` / `_lupmf` densities are only supported as `target +=` terms or `~` statements, not inside expressions",
+                    )
+                    .map_err(at);
+                }
+                if let Some(user_fn) = self.resolve_user_density_fn(name, false).map_err(at)? {
                     let val = self.expr(value, line)?;
                     let arg_vals = self.exprs(args, line)?;
                     return match user_fn {
@@ -850,6 +859,13 @@ impl Translator {
         Ok(())
     }
 
+    pub(crate) fn is_user_defined_density(&self, name: &str) -> bool {
+        self.functions.contains(name)
+            || canonical_normalized_density_name(name)
+                .as_deref()
+                .is_some_and(|c| self.functions.contains(c))
+    }
+
     pub(crate) fn check_not_user_defined_density(&self, name: &str, line: usize) -> Res<()> {
         self.check_not_user_defined(name, line)?;
         if let Some(canonical) = canonical_normalized_density_name(name) {
@@ -860,15 +876,27 @@ impl Translator {
 
     /// Resolves a user-defined `_lpdf`/`_lpmf`/`_lupdf`/`_lupmf` function from `functions {}`,
     /// rejecting overloaded definitions and returning `None` for non-user or unverified helpers.
+    ///
+    /// When `allow_unnormalized_alias` is `true` (statement-level `target +=` context),
+    /// calling `foo_lupdf`/`foo_lupmf` falls back to a defined `foo_lpdf`/`foo_lpmf` per
+    /// Stan's probability-function alias rule (callers must still treat the call as
+    /// unnormalized so parameter-dependent weights fail closed).
     pub(crate) fn resolve_user_density_fn(
         &self,
         name: &str,
+        allow_unnormalized_alias: bool,
     ) -> Result<Option<UserDensityFn>, Refusal> {
-        let canonical = canonical_normalized_density_name(name);
+        let canonical = allow_unnormalized_alias
+            .then(|| canonical_normalized_density_name(name))
+            .flatten();
         if self.overloaded_functions.contains(name)
             || canonical
                 .as_deref()
                 .is_some_and(|c| self.overloaded_functions.contains(c))
+            || (self.functions.contains(name)
+                && canonical
+                    .as_deref()
+                    .is_some_and(|c| self.functions.contains(c)))
         {
             return refuse(
                 format!("overloaded user-defined function {name}"),

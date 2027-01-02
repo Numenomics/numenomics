@@ -53,6 +53,9 @@ impl Emitter {
             let Some((dist, "lccdf")) = density_name(lccdf_name) else {
                 continue;
             };
+            if self.scope.is_user_defined_density(lccdf_name) {
+                continue;
+            }
             if !matches!(dist, "student_t" | "normal" | "cauchy") {
                 continue;
             }
@@ -103,6 +106,9 @@ impl Emitter {
                 let Some((p_dist, p_suf)) = density_name(p_name) else {
                     continue;
                 };
+                if self.scope.is_user_defined_density(p_name) {
+                    continue;
+                }
                 if p_dist != dist || !matches!(p_suf, "lpdf" | "lupdf") {
                     continue;
                 }
@@ -483,11 +489,11 @@ impl Emitter {
         line: usize,
     ) -> Res<Vec<Leaf>> {
         let at = |r: Refusal| r.at(line);
-        if let Some(user_fn) = self.scope.resolve_user_density_fn(name).map_err(at)? {
+        if let Some(user_fn) = self.scope.resolve_user_density_fn(name, true).map_err(at)? {
             let val_expr = self.scope.expr(value, line)?;
             let arg_exprs = self.scope.exprs(args, line)?;
             return self.user_density_leaves(
-                user_fn, name, val_expr, arg_exprs, negative, weight, trunc_zero, line,
+                user_fn, name, val_expr, arg_exprs, negative, weight, trunc_zero, false, line,
             );
         }
         self.scope.check_not_user_defined_density(name, line)?;
@@ -653,10 +659,19 @@ impl Emitter {
         negative: bool,
         weight: Option<Expr>,
         trunc_zero: bool,
+        inherited_unnormalized: bool,
         line: usize,
     ) -> Res<Vec<Leaf>> {
         let at = |r: Refusal| r.at(line);
-        let unnormalized = name.ends_with("_lupdf") || name.ends_with("_lupmf");
+        if trunc_zero {
+            return refuse(
+                format!("truncated user-defined density {name}"),
+                "truncation normalizer folding is only supported on built-in densities",
+            )
+            .map_err(at);
+        }
+        let unnormalized =
+            inherited_unnormalized || name.ends_with("_lupdf") || name.ends_with("_lupmf");
         match user_fn {
             UserDensityFn::ZeroInflatedOrHurdle(spec) => {
                 let refusal = match &weight {
@@ -689,10 +704,17 @@ impl Emitter {
                 let (family, y, num_args) = Self::transform_zero_inflated_or_hurdle_args(
                     name, spec, val_expr, arg_exprs, line,
                 )?;
-                self.warnings.push(format!(
-                    "Line {line}: lowered verified `{name}` helper to native `{}` factor.",
-                    family.as_str()
-                ));
+                if unnormalized {
+                    self.warnings.push(format!(
+                        "Line {line}: `{name}` drops normalizing constants; lowered verified helper to native `{}` factor.",
+                        family.as_str()
+                    ));
+                } else {
+                    self.warnings.push(format!(
+                        "Line {line}: lowered verified `{name}` helper to native `{}` factor.",
+                        family.as_str()
+                    ));
+                }
                 self.factor_evaled(
                     y,
                     family.as_str(),
@@ -729,7 +751,7 @@ impl Emitter {
                     }
                     if let Some(nested_fn) = self
                         .scope
-                        .resolve_user_density_fn(&inner_name)
+                        .resolve_user_density_fn(&inner_name, true)
                         .map_err(at)?
                     {
                         if self.scope.active_inlines.contains(&fn_def.name)
@@ -750,7 +772,8 @@ impl Emitter {
                             inner_args,
                             false,
                             weight,
-                            trunc_zero,
+                            false,
+                            unnormalized,
                             line,
                         );
                         self.scope.active_inlines.pop();
@@ -767,7 +790,17 @@ impl Emitter {
                             )
                             .at(line)
                         })?;
-                    if unnormalized || matches!(inner_suffix, "lupdf" | "lupmf") {
+                    let effective_unnormalized =
+                        unnormalized || matches!(inner_suffix, "lupdf" | "lupmf");
+                    if effective_unnormalized && weight.as_ref().is_some_and(Expr::depends_on_param)
+                    {
+                        return refuse(
+                            format!("{name} with a parameter as weight"),
+                            "the weight multiplies the constants that Stan drops here; use the normalized density",
+                        )
+                        .map_err(at);
+                    }
+                    if effective_unnormalized {
                         self.warnings.push(format!(
                             "Line {line}: `{name}` drops normalizing constants; emitted as normalized `{inner_dist}` factor."
                         ));
@@ -787,8 +820,15 @@ impl Emitter {
                         inner_args,
                         None,
                         line,
-                        Role::Target(weight, trunc_zero),
+                        Role::Target(weight, false),
                     );
+                }
+                if unnormalized && weight.as_ref().is_some_and(Expr::depends_on_param) {
+                    return refuse(
+                        format!("{name} with a parameter as weight"),
+                        "the weight multiplies the constants that Stan drops here; use the normalized density",
+                    )
+                    .map_err(at);
                 }
                 let mut lp = self.scope.inline_pure_fn_evaled(&fn_def, all_args, line)?;
                 if !lp.ty.is_scalar() {
@@ -797,6 +837,11 @@ impl Emitter {
                         "a user-defined `_lpdf` / `_lpmf` function must return scalar `real`",
                     )
                     .map_err(at);
+                }
+                if unnormalized {
+                    self.warnings.push(format!(
+                        "Line {line}: `{name}` drops normalizing constants in Stan; emitted with exact body log-density."
+                    ));
                 }
                 if let Some(w) = weight {
                     lp = Expr::bin(BinOp::Mul, w, lp).map_err(at)?;
@@ -924,59 +969,64 @@ impl Emitter {
             role,
         } = factor;
         let at = |r: Refusal| r.at(line);
-        let cont_name = format!("{raw_dist}_lpdf");
-        let disc_name = format!("{raw_dist}_lpmf");
-        if self.scope.functions.contains(&cont_name) && self.scope.functions.contains(&disc_name) {
+        let candidate_names = [
+            format!("{raw_dist}_lpdf"),
+            format!("{raw_dist}_lpmf"),
+            format!("{raw_dist}_lupdf"),
+            format!("{raw_dist}_lupmf"),
+        ];
+        let defined_names: Vec<&str> = candidate_names
+            .iter()
+            .map(String::as_str)
+            .filter(|n| self.scope.functions.contains(*n))
+            .collect();
+        if defined_names.len() > 1 {
             return refuse(
                 format!("overloaded user-defined distribution {raw_dist}"),
-                "both `_lpdf` and `_lpmf` are defined for this name",
+                "multiple `_lpdf`/`_lpmf`/`_lupdf`/`_lupmf` definitions exist for this name",
             )
             .map_err(at);
         }
-        let user_cont = self.scope.resolve_user_density_fn(&cont_name).map_err(at)?;
-        let user_disc = self.scope.resolve_user_density_fn(&disc_name).map_err(at)?;
-        let resolved_user = match (user_cont, user_disc) {
-            (Some(user_fn), None) => Some((user_fn, cont_name)),
-            (None, Some(user_fn)) => Some((user_fn, disc_name)),
-            (Some(_), Some(_)) => unreachable!("checked above"),
-            (None, None) => None,
-        };
-        if let Some((user_fn, density_call_name)) = resolved_user {
-            if let Role::Sample(Some(_)) = role {
-                return refuse(
-                    format!("truncated user-defined distribution {raw_dist}"),
-                    "truncation `T[...]` is only supported on built-in continuous distributions with exact CDFs",
-                )
-                .map_err(at);
+        if let Some(&density_call_name) = defined_names.first() {
+            if let Some(user_fn) = self
+                .scope
+                .resolve_user_density_fn(density_call_name, false)
+                .map_err(at)?
+            {
+                if let Role::Sample(Some(_)) = role {
+                    return refuse(
+                        format!("truncated user-defined distribution {raw_dist}"),
+                        "truncation `T[...]` is only supported on built-in continuous distributions with exact CDFs",
+                    )
+                    .map_err(at);
+                }
+                if matches!(role, Role::AtMost | Role::AtLeast) {
+                    return refuse(
+                        format!("{raw_dist} CDF on user-defined distribution"),
+                        "CDF/CCDF censoring is only supported on built-in continuous distributions",
+                    )
+                    .map_err(at);
+                }
+                let (weight, trunc_zero) = match role {
+                    Role::Target(w, tz) => (w, tz),
+                    Role::Sample(None) => (None, false),
+                    _ => unreachable!(),
+                };
+                let val_expr = self.scope.expr(target, line)?;
+                let arg_exprs = self.scope.exprs(args, line)?;
+                return self.user_density_leaves(
+                    user_fn,
+                    density_call_name,
+                    val_expr,
+                    arg_exprs,
+                    false,
+                    weight,
+                    trunc_zero,
+                    false,
+                    line,
+                );
             }
-            if matches!(role, Role::AtMost | Role::AtLeast) {
-                return refuse(
-                    format!("{raw_dist} CDF on user-defined distribution"),
-                    "CDF/CCDF censoring is only supported on built-in continuous distributions",
-                )
-                .map_err(at);
-            }
-            let (weight, trunc_zero) = match role {
-                Role::Target(w, tz) => (w, tz),
-                Role::Sample(None) => (None, false),
-                _ => unreachable!(),
-            };
-            let val_expr = self.scope.expr(target, line)?;
-            let arg_exprs = self.scope.exprs(args, line)?;
-            return self.user_density_leaves(
-                user_fn,
-                &density_call_name,
-                val_expr,
-                arg_exprs,
-                false,
-                weight,
-                trunc_zero,
-                line,
-            );
-        }
-        for suffix in ["lpdf", "lpmf"] {
-            self.scope
-                .check_not_user_defined(&format!("{raw_dist}_{suffix}"), line)?;
+            self.scope.check_not_user_defined(density_call_name, line)?;
         }
         if let Some(dim) = repeated(self.loops.iter().map(|f| &f.plate.dim)) {
             return Err(repeated_plate(dim).at(line));
@@ -2404,9 +2454,9 @@ fn stmt_axis0_indices_within(stmt: &StanStmt, name: &str, max_k: i64) -> bool {
                             .is_none_or(|e| expr_axis0_indices_within(e, name, max_k))
                 })
         }
-        StanStmt::CheckGrainsize { expr, .. } | StanStmt::TargetPlusEq { expr, .. } => {
-            expr_axis0_indices_within(expr, name, max_k)
-        }
+        StanStmt::CheckGrainsize { expr, .. }
+        | StanStmt::TargetPlusEq { expr, .. }
+        | StanStmt::Return { expr, .. } => expr_axis0_indices_within(expr, name, max_k),
         StanStmt::VarPlusEq {
             name: var, expr, ..
         } => var != name && expr_axis0_indices_within(expr, name, max_k),

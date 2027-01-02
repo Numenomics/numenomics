@@ -1653,3 +1653,957 @@ model {
          model { sigma ~ std_normal(); }",
     );
 }
+
+// ============================================================================
+// 7. R1 Review Regression & Coverage Tests
+//    - P1: inner/outer `_lupdf`/`_lupmf` param-weight fail-closed guard
+//    - P2: `~` lookup for `_lupdf`/`_lupmf`, alias consistency, expr refusal
+//    - P2: `trunc_zero` never silently dropped on user-density paths
+//    - P2: non-log-link ZI/hurdle, Matern 3/2 & 5/2 & Exp & Form-2 GP, `mo()` with `index[D]` & OOB
+// ============================================================================
+
+#[test]
+fn user_density_lupdf_wrapper_weight_guard_tilde_and_expr_rules() {
+    // P1 regression: normalized outer wrapper calling `normal_lupdf` with a parameter weight `w`
+    // MUST fail closed (emitting normalized `w * normal(...)` would add `w * -0.5 * log(2*pi)`).
+    let (c, ..) = refused(
+        "functions {
+           real my_norm_lpdf(real y, real mu, real sigma) {
+             return normal_lupdf(y | mu, sigma);
+           }
+         }
+         data { real y; }
+         parameters { real mu; real<lower=0> sigma; real<lower=0> w; }
+         model {
+           mu ~ std_normal();
+           sigma ~ exponential(1);
+           w ~ exponential(1);
+           target += w * my_norm_lpdf(y | mu, sigma);
+         }",
+    );
+    assert!(c.contains("with a parameter as weight"), "got `{c}`");
+
+    // P1 regression (nested chain): `outer_lpdf -> mid_lupdf -> normal_lpdf` with parameter weight.
+    let (c, ..) = refused(
+        "functions {
+           real mid_lupdf(real y, real mu, real sigma) {
+             return normal_lpdf(y | mu, sigma);
+           }
+           real outer_lpdf(real y, real mu, real sigma) {
+             return mid_lupdf(y | mu, sigma);
+           }
+         }
+         data { real y; }
+         parameters { real mu; real<lower=0> sigma; real<lower=0> w; }
+         model {
+           mu ~ std_normal();
+           sigma ~ exponential(1);
+           w ~ exponential(1);
+           target += w * outer_lpdf(y | mu, sigma);
+         }",
+    );
+    assert!(c.contains("with a parameter as weight"), "got `{c}`");
+
+    // P1/P2 regression: outer `_lupdf` alias when only `my_norm_lpdf` is defined, with param weight.
+    let (c, ..) = refused(
+        "functions {
+           real my_norm_lpdf(real y, real mu, real sigma) {
+             return normal_lpdf(y | mu, sigma);
+           }
+         }
+         data { real y; }
+         parameters { real mu; real<lower=0> sigma; real<lower=0> w; }
+         model {
+           mu ~ std_normal();
+           sigma ~ exponential(1);
+           w ~ exponential(1);
+           target += w * my_norm_lupdf(y | mu, sigma);
+         }",
+    );
+    assert!(c.contains("with a parameter as weight"), "got `{c}`");
+
+    // P1/P2 regression: arithmetic body called via `_lupdf` alias with parameter weight.
+    let (c, ..) = refused(
+        "functions {
+           real custom_lpdf(real y, real mu, real sigma) {
+             return -log(sigma) - 0.5 * square((y - mu) / sigma);
+           }
+         }
+         data { real y; }
+         parameters { real mu; real<lower=0> sigma; real<lower=0> w; }
+         model {
+           mu ~ std_normal();
+           sigma ~ exponential(1);
+           w ~ exponential(1);
+           target += w * custom_lupdf(y | mu, sigma);
+         }",
+    );
+    assert!(c.contains("with a parameter as weight"), "got `{c}`");
+
+    // P2 regression: unnormalized user `_lupdf`/`_lupmf` inside a model expression (`log_mix`)
+    // MUST fail closed (both direct `_lupdf` definitions and aliases of `_lpdf`).
+    for bad_expr in [
+        "functions {
+           real my_norm_lupdf(real y, real mu, real sigma) {
+             return normal_lpdf(y | mu, sigma);
+           }
+         }
+         data { real y; }
+         parameters { real mu; real<lower=0> sigma; }
+         model {
+           mu ~ std_normal(); sigma ~ exponential(1);
+           target += log_mix(0.5, my_norm_lupdf(y | mu, sigma), normal_lpdf(y | 0, 1));
+         }",
+        "functions {
+           real my_norm_lpdf(real y, real mu, real sigma) {
+             return normal_lpdf(y | mu, sigma);
+           }
+         }
+         data { real y; }
+         parameters { real mu; real<lower=0> sigma; }
+         model {
+           mu ~ std_normal(); sigma ~ exponential(1);
+           target += log_mix(0.5, my_norm_lupdf(y | mu, sigma), normal_lpdf(y | 0, 1));
+         }",
+    ] {
+        let (c, ..) = refused(bad_expr);
+        assert!(c.contains("inside an expression"), "got `{c}`");
+    }
+
+    // And inside `generated quantities`, unnormalized `my_norm_lupdf` is rejected and omitted
+    // (posterior unaffected, exact refusal reason reported in warnings).
+    let gq_lupdf = import(
+        "functions {
+           real my_norm_lpdf(real y, real mu, real sigma) {
+             return normal_lpdf(y | mu, sigma);
+           }
+         }
+         data { real y; }
+         parameters { real mu; real<lower=0> sigma; }
+         model { mu ~ std_normal(); sigma ~ exponential(1); y ~ normal(mu, sigma); }
+         generated quantities { real lp = my_norm_lupdf(y | mu, sigma); }",
+    );
+    assert!(
+        gq_lupdf.model.emits.is_empty(),
+        "expected unsupported GQ emit `lp` to be omitted"
+    );
+    assert!(
+        gq_lupdf
+            .warnings
+            .iter()
+            .any(|w| w.contains("my_norm_lupdf inside an expression")),
+        "expected GQ refusal warning, got {:?}",
+        gq_lupdf.warnings
+    );
+
+    // P2 regression: overloaded `foo_lpdf` + `foo_lupdf` MUST fail closed for both `~` and `target +=`.
+    for bad_overload in [
+        "functions {
+           real foo_lpdf(real y, real mu, real sigma) { return normal_lpdf(y | mu, sigma); }
+           real foo_lupdf(real y, real mu, real sigma) { return normal_lupdf(y | mu, sigma); }
+         }
+         data { real y; }
+         parameters { real mu; real<lower=0> sigma; }
+         model { mu ~ std_normal(); sigma ~ exponential(1); y ~ foo(mu, sigma); }",
+        "functions {
+           real foo_lpdf(real y, real mu, real sigma) { return normal_lpdf(y | mu, sigma); }
+           real foo_lupdf(real y, real mu, real sigma) { return normal_lupdf(y | mu, sigma); }
+         }
+         data { real y; }
+         parameters { real mu; real<lower=0> sigma; }
+         model { mu ~ std_normal(); sigma ~ exponential(1); target += foo_lupdf(y | mu, sigma); }",
+    ] {
+        let (c, ..) = refused(bad_overload);
+        assert!(c.contains("overloaded"), "got `{c}`");
+    }
+
+    // Positive P2: `real my_norm_lupdf(...)` works with BOTH `y ~ my_norm(mu, sigma)` AND
+    // constant-weighted `target += 2.0 * my_norm_lupdf(y | mu, sigma)`, emitting warnings
+    // and matching normalized logp + AD-vs-FD parity!
+    let lupdf_tilde_stan = r"
+functions {
+  real my_norm_lupdf(real y, real mu, real sigma) {
+    return normal_lupdf(y | mu, sigma);
+  }
+}
+data { real y; }
+parameters { real mu; real<lower=0> sigma; }
+model {
+  mu ~ std_normal();
+  sigma ~ exponential(1);
+  y ~ my_norm(mu, sigma);
+}
+";
+    let imp_tilde = import(lupdf_tilde_stan);
+    assert!(
+        imp_tilde
+            .warnings
+            .iter()
+            .any(|w| w.contains("drops normalizing constants")),
+        "expected unnormalized warning, got {:?}",
+        imp_tilde.warnings
+    );
+    let bound = BoundData::new().with_reals("y", vec![1.3]);
+    let post_t = bind_for_data(&imp_tilde, &bound);
+    let idx_t = layout_map(&post_t);
+    let mut q_t = vec![0.0; post_t.layout().total_dim];
+    q_t[idx_t["mu"].0] = 0.4;
+    q_t[idx_t["sigma"].0] = 1.2_f64.ln();
+    verify_compiled_for_data_exact_and_fd(
+        &imp_tilde,
+        &bound,
+        &q_t,
+        |qv| {
+            let mu = qv[idx_t["mu"].0];
+            let ls = qv[idx_t["sigma"].0];
+            let s = ls.exp();
+            normal_lpdf(mu, 0.0, 1.0) + exponential_lpdf(s, 1.0) + normal_lpdf(1.3, mu, s) + ls
+        },
+        1e-12,
+    );
+
+    // Positive P2: `real my_norm_lpdf(...)` called via constant-weighted `target += 1.5 * my_norm_lupdf(...)`.
+    let lupdf_alias_stan = r"
+functions {
+  real my_norm_lpdf(real y, real mu, real sigma) {
+    return normal_lpdf(y | mu, sigma);
+  }
+}
+data { real y; }
+parameters { real mu; real<lower=0> sigma; }
+model {
+  mu ~ std_normal();
+  sigma ~ exponential(1);
+  target += 1.5 * my_norm_lupdf(y | mu, sigma);
+}
+";
+    let imp_alias = import(lupdf_alias_stan);
+    assert!(
+        imp_alias
+            .warnings
+            .iter()
+            .any(|w| w.contains("drops normalizing constants")),
+        "expected unnormalized warning, got {:?}",
+        imp_alias.warnings
+    );
+    let post_a = bind_for_data(&imp_alias, &bound);
+    let idx_a = layout_map(&post_a);
+    let mut q_a = vec![0.0; post_a.layout().total_dim];
+    q_a[idx_a["mu"].0] = 0.4;
+    q_a[idx_a["sigma"].0] = 1.2_f64.ln();
+    verify_compiled_for_data_exact_and_fd(
+        &imp_alias,
+        &bound,
+        &q_a,
+        |qv| {
+            let mu = qv[idx_a["mu"].0];
+            let ls = qv[idx_a["sigma"].0];
+            let s = ls.exp();
+            normal_lpdf(mu, 0.0, 1.0)
+                + exponential_lpdf(s, 1.0)
+                + 1.5 * normal_lpdf(1.3, mu, s)
+                + ls
+        },
+        1e-12,
+    );
+}
+
+#[test]
+fn user_density_trunc_zero_never_silently_dropped() {
+    // Shadowing `normal_lpdf` with a custom arithmetic body paired with `- 1 * normal_lccdf(0 | mu, 2.5)`
+    // (parameter `mu`) MUST NOT fold `trunc_zero` or silently drop `- normal_lccdf(...)` — it fails closed!
+    let (c, ..) = refused(
+        "functions {
+           real normal_lpdf(real y, real mu, real sigma) {
+             return -log(sigma) - 0.5 * square((y - mu) / sigma);
+           }
+         }
+         parameters {
+           real mu;
+           real<lower=0> sigma;
+         }
+         model {
+           mu ~ std_normal();
+           target += normal_lpdf(sigma | mu, 2.5) - 1 * normal_lccdf(0 | mu, 2.5);
+         }",
+    );
+    assert!(c.contains("subtracted normal_lccdf"), "got `{c}`");
+
+    // When `loc == 0`, shadowing `normal_lpdf` MUST NOT spuriously fold into `half_normal`
+    // (which would add `+ln(2)`). The standalone `- 1 * normal_lccdf(0 | 0, 2.5)` is a pure constant
+    // `-(-ln(2))` dropped with a warning, leaving exact custom `normal_lpdf(sigma | 0, 2.5)`.
+    let shadow_zero_stan = r"
+functions {
+  real normal_lpdf(real y, real mu, real sigma) {
+    return -log(sigma) - 0.5 * square((y - mu) / sigma);
+  }
+}
+parameters {
+  real<lower=0> sigma;
+}
+model {
+  target += normal_lpdf(sigma | 0.0, 2.5) - 1 * normal_lccdf(0 | 0.0, 2.5);
+}
+";
+    let imp = import(shadow_zero_stan);
+    assert!(
+        !imp.num_source.contains("half_normal"),
+        "shadowed normal_lpdf must not fold to half_normal:\n{}",
+        imp.num_source
+    );
+    let bound = BoundData::new();
+    let post = bind_for_data(&imp, &bound);
+    let idx = layout_map(&post);
+    let mut q = vec![0.0; post.layout().total_dim];
+    q[idx["sigma"].0] = 1.4_f64.ln();
+    verify_compiled_for_data_exact_and_fd(
+        &imp,
+        &bound,
+        &q,
+        |qv| {
+            let ls = qv[idx["sigma"].0];
+            let s = ls.exp();
+            -(2.5_f64.ln()) - 0.5 * (s / 2.5).powi(2) + ls
+        },
+        1e-12,
+    );
+}
+
+#[test]
+fn brms_zero_inflated_and_hurdle_identity_link_exact_parity() {
+    let ys = vec![0_i64, 1, 0, 4, 2, 0];
+    let n = ys.len();
+    let bound = BoundData::new().with_dim("N", n).with_ints("Y", ys.clone());
+
+    // 1. `zero_inflated_poisson_lpmf(y | lambda, zi)` (identity count + prob link)
+    let zip_id = r"
+functions {
+  real zero_inflated_poisson_lpmf(int y, real lambda, real zi) {
+    if (y == 0) {
+      return log_sum_exp(bernoulli_lpmf(1 | zi), bernoulli_lpmf(0 | zi) + poisson_lpmf(0 | lambda));
+    } else {
+      return bernoulli_lpmf(0 | zi) + poisson_lpmf(y | lambda);
+    }
+  }
+}
+data { int<lower=1> N; array[N] int Y; }
+parameters { real<lower=0> lambda; real<lower=0, upper=1> zi; }
+model {
+  lambda ~ exponential(1);
+  zi ~ beta(2, 2);
+  for (n in 1:N) target += zero_inflated_poisson_lpmf(Y[n] | lambda, zi);
+}
+";
+    let imp_zip = import(zip_id);
+    assert!(
+        imp_zip.num_source.contains("zero_inflated_poisson("),
+        "{}",
+        imp_zip.num_source
+    );
+    let post_zip = bind_for_data(&imp_zip, &bound);
+    let idx_zip = layout_map(&post_zip);
+    let mut q_zip = vec![0.0; post_zip.layout().total_dim];
+    q_zip[idx_zip["lambda"].0] = 2.1_f64.ln();
+    q_zip[idx_zip["zi"].0] = -0.6;
+    verify_compiled_for_data_exact_and_fd(
+        &imp_zip,
+        &bound,
+        &q_zip,
+        |qv| {
+            let ll = qv[idx_zip["lambda"].0];
+            let lam = ll.exp();
+            let u = qv[idx_zip["zi"].0];
+            let zi = sigmoid(u);
+            let jac_zi = zi.ln() + (1.0 - zi).ln();
+            let mut lp = exponential_lpdf(lam, 1.0) + beta_lpdf(zi, 2.0, 2.0) + ll + jac_zi;
+            for &y in &ys {
+                lp += if y == 0 {
+                    log_add_exp(zi.ln(), (1.0 - zi).ln() + poisson_lpmf(0, lam))
+                } else {
+                    (1.0 - zi).ln() + poisson_lpmf(y, lam)
+                };
+            }
+            lp
+        },
+        1e-12,
+    );
+
+    // 2. `zero_inflated_neg_binomial_lpmf(y | mu, phi, zi)` (identity count + prob link)
+    let zinb_id = r"
+functions {
+  real zero_inflated_neg_binomial_lpmf(int y, real mu, real phi, real zi) {
+    if (y == 0) {
+      return log_sum_exp(bernoulli_lpmf(1 | zi), bernoulli_lpmf(0 | zi) + neg_binomial_2_lpmf(0 | mu, phi));
+    } else {
+      return bernoulli_lpmf(0 | zi) + neg_binomial_2_lpmf(y | mu, phi);
+    }
+  }
+}
+data { int<lower=1> N; array[N] int Y; }
+parameters { real<lower=0> mu; real<lower=0> phi; real<lower=0, upper=1> zi; }
+model {
+  mu ~ exponential(1);
+  phi ~ exponential(1);
+  zi ~ beta(2, 2);
+  for (n in 1:N) target += zero_inflated_neg_binomial_lpmf(Y[n] | mu, phi, zi);
+}
+";
+    let imp_zinb = import(zinb_id);
+    assert!(
+        imp_zinb.num_source.contains("zero_inflated_neg_binomial("),
+        "{}",
+        imp_zinb.num_source
+    );
+    let post_zinb = bind_for_data(&imp_zinb, &bound);
+    let idx_zinb = layout_map(&post_zinb);
+    let mut q_zinb = vec![0.0; post_zinb.layout().total_dim];
+    q_zinb[idx_zinb["mu"].0] = 2.4_f64.ln();
+    q_zinb[idx_zinb["phi"].0] = 1.7_f64.ln();
+    q_zinb[idx_zinb["zi"].0] = -0.5;
+    verify_compiled_for_data_exact_and_fd(
+        &imp_zinb,
+        &bound,
+        &q_zinb,
+        |qv| {
+            let lm = qv[idx_zinb["mu"].0];
+            let mu = lm.exp();
+            let lp_phi = qv[idx_zinb["phi"].0];
+            let phi = lp_phi.exp();
+            let u = qv[idx_zinb["zi"].0];
+            let zi = sigmoid(u);
+            let jac_zi = zi.ln() + (1.0 - zi).ln();
+            let mut lp = exponential_lpdf(mu, 1.0)
+                + exponential_lpdf(phi, 1.0)
+                + beta_lpdf(zi, 2.0, 2.0)
+                + lm
+                + lp_phi
+                + jac_zi;
+            for &y in &ys {
+                lp += if y == 0 {
+                    log_add_exp(zi.ln(), (1.0 - zi).ln() + nb2_lpmf(0, mu, phi))
+                } else {
+                    (1.0 - zi).ln() + nb2_lpmf(y, mu, phi)
+                };
+            }
+            lp
+        },
+        1e-12,
+    );
+
+    // 3. `hurdle_poisson_lpmf(y | lambda, hu)` (identity count + prob link)
+    let hp_id = r"
+functions {
+  real hurdle_poisson_lpmf(int y, real lambda, real hu) {
+    if (y == 0) {
+      return bernoulli_lpmf(1 | hu);
+    } else {
+      return bernoulli_lpmf(0 | hu) + poisson_lpmf(y | lambda) - log1m_exp(-lambda);
+    }
+  }
+}
+data { int<lower=1> N; array[N] int Y; }
+parameters { real<lower=0> lambda; real<lower=0, upper=1> hu; }
+model {
+  lambda ~ exponential(1);
+  hu ~ beta(2, 2);
+  for (n in 1:N) target += hurdle_poisson_lpmf(Y[n] | lambda, hu);
+}
+";
+    let imp_hp = import(hp_id);
+    assert!(
+        imp_hp.num_source.contains("hurdle_poisson("),
+        "{}",
+        imp_hp.num_source
+    );
+    let post_hp = bind_for_data(&imp_hp, &bound);
+    let idx_hp = layout_map(&post_hp);
+    let mut q_hp = vec![0.0; post_hp.layout().total_dim];
+    q_hp[idx_hp["lambda"].0] = 1.9_f64.ln();
+    q_hp[idx_hp["hu"].0] = 0.25;
+    verify_compiled_for_data_exact_and_fd(
+        &imp_hp,
+        &bound,
+        &q_hp,
+        |qv| {
+            let ll = qv[idx_hp["lambda"].0];
+            let lam = ll.exp();
+            let u = qv[idx_hp["hu"].0];
+            let hu = sigmoid(u);
+            let jac_hu = hu.ln() + (1.0 - hu).ln();
+            let mut lp = exponential_lpdf(lam, 1.0) + beta_lpdf(hu, 2.0, 2.0) + ll + jac_hu;
+            let trunc = (-(-lam).exp_m1()).ln();
+            for &y in &ys {
+                lp += if y == 0 {
+                    hu.ln()
+                } else {
+                    (1.0 - hu).ln() + poisson_lpmf(y, lam) - trunc
+                };
+            }
+            lp
+        },
+        1e-12,
+    );
+
+    // 4. `hurdle_neg_binomial_lpmf(y | mu, phi, hu)` (identity count + prob link)
+    let hnb_id = r"
+functions {
+  real hurdle_neg_binomial_lpmf(int y, real mu, real phi, real hu) {
+    if (y == 0) {
+      return bernoulli_lpmf(1 | hu);
+    } else {
+      return bernoulli_lpmf(0 | hu) + neg_binomial_2_lpmf(y | mu, phi) - log1m((phi / (mu + phi)) ^ phi);
+    }
+  }
+}
+data { int<lower=1> N; array[N] int Y; }
+parameters { real<lower=0> mu; real<lower=0> phi; real<lower=0, upper=1> hu; }
+model {
+  mu ~ exponential(1);
+  phi ~ exponential(1);
+  hu ~ beta(2, 2);
+  for (n in 1:N) target += hurdle_neg_binomial_lpmf(Y[n] | mu, phi, hu);
+}
+";
+    let imp_hnb = import(hnb_id);
+    assert!(
+        imp_hnb.num_source.contains("hurdle_neg_binomial("),
+        "{}",
+        imp_hnb.num_source
+    );
+    let post_hnb = bind_for_data(&imp_hnb, &bound);
+    let idx_hnb = layout_map(&post_hnb);
+    let mut q_hnb = vec![0.0; post_hnb.layout().total_dim];
+    q_hnb[idx_hnb["mu"].0] = 2.2_f64.ln();
+    q_hnb[idx_hnb["phi"].0] = 1.6_f64.ln();
+    q_hnb[idx_hnb["hu"].0] = -0.35;
+    verify_compiled_for_data_exact_and_fd(
+        &imp_hnb,
+        &bound,
+        &q_hnb,
+        |qv| {
+            let lm = qv[idx_hnb["mu"].0];
+            let mu = lm.exp();
+            let lp_phi = qv[idx_hnb["phi"].0];
+            let phi = lp_phi.exp();
+            let u = qv[idx_hnb["hu"].0];
+            let hu = sigmoid(u);
+            let jac_hu = hu.ln() + (1.0 - hu).ln();
+            let mut lp = exponential_lpdf(mu, 1.0)
+                + exponential_lpdf(phi, 1.0)
+                + beta_lpdf(hu, 2.0, 2.0)
+                + lm
+                + lp_phi
+                + jac_hu;
+            let p0 = (phi / (mu + phi)).powf(phi);
+            let trunc = (-p0).ln_1p();
+            for &y in &ys {
+                lp += if y == 0 {
+                    hu.ln()
+                } else {
+                    (1.0 - hu).ln() + nb2_lpmf(y, mu, phi) - trunc
+                };
+            }
+            lp
+        },
+        1e-12,
+    );
+}
+
+#[test]
+fn brms_gp_matern32_matern52_exponential_and_form2_exact_parity() {
+    type KernelEvalFn = fn(f64, f64, f64) -> f64;
+    let n = 4usize;
+    let x_gp = vec![0.0, 0.7, 1.5, 2.4];
+    let y = vec![0.5, 1.1, -0.3, 0.8];
+    let zgp_init = [0.3, -0.5, 0.7, -0.2];
+    let bound = BoundData::new()
+        .with_dim("N", n)
+        .with_reals("Y", y.clone())
+        .with_reals("Xgp", x_gp.clone());
+
+    let cases: [(&str, &str, &str, KernelEvalFn); 3] = [
+        (
+            "gp_matern32",
+            "gp_matern32_cov",
+            "matern32(",
+            |r, sd, ell| {
+                let s = 3.0_f64.sqrt() * r / ell;
+                sd * sd * (1.0 + s) * (-s).exp()
+            },
+        ),
+        (
+            "gp_matern52",
+            "gp_matern52_cov",
+            "matern52(",
+            |r, sd, ell| {
+                let s = 5.0_f64.sqrt() * r / ell;
+                sd * sd * (1.0 + s + s * s / 3.0) * (-s).exp()
+            },
+        ),
+        (
+            "gp_exponential",
+            "gp_exponential_cov",
+            "ou(",
+            |r, sd, ell| sd * sd * (-r / ell).exp(),
+        ),
+    ];
+
+    for (helper_name, cov_fn, expected_num_kernel, kernel_eval) in cases {
+        let stan = format!(
+            "functions {{
+               vector {helper_name}(data array[] real x, real sdgp, vector lscale, vector zgp) {{
+                 int Dls = rows(lscale);
+                 int N = size(x);
+                 matrix[N, N] cov;
+                 if (Dls == 1) {{
+                   cov = {cov_fn}(x, sdgp, lscale[1]);
+                 }} else {{
+                   cov = {cov_fn}(x[, 1], sdgp, lscale[1]);
+                   for (d in 2:Dls) {{
+                     cov = cov .* {cov_fn}(x[, d], 1, lscale[d]);
+                   }}
+                 }}
+                 for (n in 1:N) {{
+                   cov[n, n] += 1e-12;
+                 }}
+                 return cholesky_decompose(cov) * zgp;
+               }}
+             }}
+             data {{ int<lower=1> N; vector[N] Y; array[N] real Xgp; }}
+             parameters {{ real<lower=0> sigma; real<lower=0> sdgp; vector<lower=0>[1] lscale; vector[N] zgp; }}
+             model {{
+               sigma ~ exponential(1);
+               sdgp ~ exponential(1);
+               lscale ~ exponential(1);
+               zgp ~ std_normal();
+               vector[N] f = {helper_name}(Xgp, sdgp, lscale, zgp);
+               Y ~ normal(f, sigma);
+             }}"
+        );
+        let imp = import(&stan);
+        assert!(
+            imp.num_source.contains(expected_num_kernel),
+            "expected `{expected_num_kernel}` for {helper_name}:\n{}",
+            imp.num_source
+        );
+        let post = bind_for_data(&imp, &bound);
+        let idx = layout_map(&post);
+        let mut q = vec![0.0; post.layout().total_dim];
+        q[idx["sigma"].0] = 0.7_f64.ln();
+        q[idx["sdgp"].0] = 1.1_f64.ln();
+        q[idx["lscale"].0] = 1.3_f64.ln();
+        q[idx["zgp"].0..idx["zgp"].0 + n].copy_from_slice(&zgp_init);
+
+        verify_compiled_for_data_exact_and_fd(
+            &imp,
+            &bound,
+            &q,
+            |qv| {
+                let ls = qv[idx["sigma"].0];
+                let s = ls.exp();
+                let lsd = qv[idx["sdgp"].0];
+                let sd = lsd.exp();
+                let ll = qv[idx["lscale"].0];
+                let ell = ll.exp();
+                let z = &qv[idx["zgp"].0..idx["zgp"].0 + n];
+                let mut cov = vec![0.0; n * n];
+                for i in 0..n {
+                    for j in 0..n {
+                        let r = (x_gp[i] - x_gp[j]).abs();
+                        cov[i * n + j] = kernel_eval(r, sd, ell);
+                        if i == j {
+                            cov[i * n + j] += 1e-12;
+                        }
+                    }
+                }
+                cholesky_in_place(&mut cov, n).expect("SPD");
+                let mut f = vec![0.0; n];
+                for i in 0..n {
+                    for j in 0..=i {
+                        f[i] += cov[i * n + j] * z[j];
+                    }
+                }
+                let mut lp = exponential_lpdf(s, 1.0)
+                    + exponential_lpdf(sd, 1.0)
+                    + exponential_lpdf(ell, 1.0)
+                    + ls
+                    + lsd
+                    + ll;
+                for i in 0..n {
+                    lp += normal_lpdf(z[i], 0.0, 1.0) + normal_lpdf(y[i], f[i], s);
+                }
+                lp
+            },
+            1e-11,
+        );
+    }
+
+    // Form-2 simplified isotropic GP helper (with `for (n in 1:N) cov[n, n] += 1e-10;` jitter loop,
+    // which requires the Form-2 structural verifier because of the loop).
+    let form2_stan = r"
+functions {
+  vector gp_simple(data array[] real x, real sdgp, vector lscale, vector zgp) {
+    int N = size(x);
+    matrix[N, N] cov = gp_exp_quad_cov(x, sdgp, lscale[1]);
+    for (n in 1:N) {
+      cov[n, n] += 1e-10;
+    }
+    return cholesky_decompose(cov) * zgp;
+  }
+}
+data { int<lower=1> N; vector[N] Y; array[N] real Xgp; }
+parameters { real<lower=0> sigma; real<lower=0> sdgp; vector<lower=0>[1] lscale; vector[N] zgp; }
+model {
+  sigma ~ exponential(1);
+  sdgp ~ exponential(1);
+  lscale ~ exponential(1);
+  zgp ~ std_normal();
+  vector[N] f = gp_simple(Xgp, sdgp, lscale, zgp);
+  Y ~ normal(f, sigma);
+}
+";
+    let imp_f2 = import(form2_stan);
+    assert!(
+        imp_f2.num_source.contains("cholesky(rbf("),
+        "expected cholesky(rbf(...)):\n{}",
+        imp_f2.num_source
+    );
+    // Also verify Form-2 with `cov = add_diag(cov, 1e-10);` (and confirm that replacing
+    // `cholesky_decompose(cov) * zgp` with `cov * zgp` is NOT misclassified as a GP helper:
+    // it pure-inlines faithfully without `cholesky`).
+    let form2_add_diag = form2_stan.replace(
+        "for (n in 1:N) {\n      cov[n, n] += 1e-10;\n    }",
+        "cov = add_diag(cov, 1e-10);",
+    );
+    let imp_f2_ad = import(&form2_add_diag);
+    assert!(
+        imp_f2_ad.num_source.contains("cholesky(rbf("),
+        "expected cholesky(rbf(...)) for add_diag Form-2:\n{}",
+        imp_f2_ad.num_source
+    );
+    let imp_f2_no_chol_pure = import(
+        &form2_add_diag.replace("return cholesky_decompose(cov) * zgp;", "return cov * zgp;"),
+    );
+    assert!(
+        !imp_f2_no_chol_pure.num_source.contains("cholesky("),
+        "mutated straight-line GP body must not be misclassified as cholesky GP helper:\n{}",
+        imp_f2_no_chol_pure.num_source
+    );
+    let post_f2 = bind_for_data(&imp_f2, &bound);
+    let idx_f2 = layout_map(&post_f2);
+    let mut q_f2 = vec![0.0; post_f2.layout().total_dim];
+    q_f2[idx_f2["sigma"].0] = 0.7_f64.ln();
+    q_f2[idx_f2["sdgp"].0] = 1.1_f64.ln();
+    q_f2[idx_f2["lscale"].0] = 1.3_f64.ln();
+    q_f2[idx_f2["zgp"].0..idx_f2["zgp"].0 + n].copy_from_slice(&zgp_init);
+    verify_compiled_for_data_exact_and_fd(
+        &imp_f2,
+        &bound,
+        &q_f2,
+        |qv| {
+            let ls = qv[idx_f2["sigma"].0];
+            let s = ls.exp();
+            let lsd = qv[idx_f2["sdgp"].0];
+            let sd = lsd.exp();
+            let ll = qv[idx_f2["lscale"].0];
+            let ell = ll.exp();
+            let z = &qv[idx_f2["zgp"].0..idx_f2["zgp"].0 + n];
+            let mut cov = vec![0.0; n * n];
+            for i in 0..n {
+                for j in 0..n {
+                    let dx = x_gp[i] - x_gp[j];
+                    cov[i * n + j] = sd * sd * (-0.5 * dx * dx / (ell * ell)).exp();
+                    if i == j {
+                        cov[i * n + j] += 1e-10;
+                    }
+                }
+            }
+            cholesky_in_place(&mut cov, n).expect("SPD");
+            let mut f = vec![0.0; n];
+            for i in 0..n {
+                for j in 0..=i {
+                    f[i] += cov[i * n + j] * z[j];
+                }
+            }
+            let mut lp = exponential_lpdf(s, 1.0)
+                + exponential_lpdf(sd, 1.0)
+                + exponential_lpdf(ell, 1.0)
+                + ls
+                + lsd
+                + ll;
+            for i in 0..n {
+                lp += normal_lpdf(z[i], 0.0, 1.0) + normal_lpdf(y[i], f[i], s);
+            }
+            lp
+        },
+        1e-11,
+    );
+
+    // Mutated Form-2 (with jitter loop) negative controls MUST fail closed!
+    for bad_f2 in [
+        // Missing `cholesky_decompose`
+        form2_stan.replace("return cholesky_decompose(cov) * zgp;", "return cov * zgp;"),
+        // Non-positive jitter `0.0`
+        form2_stan.replace("cov[n, n] += 1e-10;", "cov[n, n] += 0.0;"),
+        // Wrong length-scale index `lscale[2]`
+        form2_stan.replace("lscale[1]", "lscale[2]"),
+        // ARD `vector<lower=0>[2] lscale` passed to isotropic-only Form-2 helper
+        form2_stan.replace("vector<lower=0>[1] lscale", "vector<lower=0>[2] lscale"),
+    ] {
+        refused(&bad_f2);
+    }
+}
+
+#[test]
+fn brms_mo_with_index_type_and_negative_oob_behavior() {
+    // `Xmo` is used BOTH as a 1-based array index `alpha[Xmo[n]]` (so `.num` types it as
+    // `index[D][N]`, storing 0-based `0..D-1`) AND inside `mo(simo, Xmo[n])`!
+    let mo_index_stan = r"
+functions {
+  real mo(vector scale, int i) {
+    if (i == 0) {
+      return 0;
+    } else {
+      return rows(scale) * sum(scale[1:i]);
+    }
+  }
+}
+data {
+  int<lower=1> N;
+  int<lower=1> D;
+  vector[N] Y;
+  array[N] int<lower=1, upper=D> Xmo;
+  vector[D] con;
+}
+parameters {
+  vector[D] alpha;
+  real bsp;
+  simplex[D] simo;
+  real<lower=0> sigma;
+}
+model {
+  alpha ~ normal(0, 1);
+  bsp ~ normal(0, 1);
+  simo ~ dirichlet(con);
+  sigma ~ exponential(1);
+  for (n in 1:N) {
+    Y[n] ~ normal(alpha[Xmo[n]] + bsp * mo(simo, Xmo[n]), sigma);
+  }
+}
+";
+    let imp = import(mo_index_stan);
+    assert!(
+        imp.num_source.contains("Xmo: index[D][N]"),
+        "expected Xmo to be typed as `index[D][N]`:\n{}",
+        imp.num_source
+    );
+
+    let d = 3usize;
+    // In `.num`, `index[D]` is stored 0-based (representing Stan 1-based `1, 2, 3, 1, 3`).
+    let xmo_0based = vec![0_i64, 1, 2, 0, 2];
+    let y = vec![0.4, 1.3, 2.2, 0.2, 2.5];
+    let con = vec![2.0; d];
+    let n = xmo_0based.len();
+    let bound = BoundData::new()
+        .with_dim("N", n)
+        .with_dim("D", d)
+        .with_reals("Y", y.clone())
+        .with_ints("Xmo", xmo_0based.clone())
+        .with_reals("con", con.clone());
+
+    let post = bind_for_data(&imp, &bound);
+    let idx = layout_map(&post);
+    let mut q = vec![0.0; post.layout().total_dim];
+    q[idx["alpha"].0] = 0.2;
+    q[idx["alpha"].0 + 1] = -0.3;
+    q[idx["alpha"].0 + 2] = 0.5;
+    q[idx["bsp"].0] = 0.7;
+    q[idx["simo"].0] = -0.3;
+    q[idx["simo"].0 + 1] = 0.4;
+    q[idx["sigma"].0] = 0.8_f64.ln();
+
+    verify_compiled_for_data_exact_and_fd(
+        &imp,
+        &bound,
+        &q,
+        |qv| {
+            let (_, jac) = post.forward_transform(qv).expect("forward_transform");
+            let draw = post.reconstruct(qv, 0).expect("reconstruct");
+            let alpha = &draw.values["alpha"];
+            let bsp = draw.values["bsp"][0];
+            let simo = &draw.values["simo"];
+            let sigma = draw.values["sigma"][0];
+            let dir_norm =
+                lgamma(con.iter().sum::<f64>()) - con.iter().map(|&c| lgamma(c)).sum::<f64>();
+            let dir_core: f64 = con
+                .iter()
+                .zip(simo)
+                .map(|(&c, &p)| (c - 1.0) * p.ln())
+                .sum();
+            let mut lp = normal_lpdf(bsp, 0.0, 1.0)
+                + dir_norm
+                + dir_core
+                + exponential_lpdf(sigma, 1.0)
+                + jac;
+            for &a in alpha {
+                lp += normal_lpdf(a, 0.0, 1.0);
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let df = d as f64;
+            for row in 0..n {
+                #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+                let idx0 = xmo_0based[row] as usize;
+                // Stan 1-based index is `idx0 + 1`, so `sum(simo[1:(idx0 + 1)])`.
+                let mo_val = df * simo[..=idx0].iter().sum::<f64>();
+                lp += normal_lpdf(y[row], alpha[idx0] + bsp * mo_val, sigma);
+            }
+            lp
+        },
+        1e-12,
+    );
+
+    // Negative constant index `mo(s, -1)` MUST fail closed at import time!
+    let (c, ..) = refused(
+        "functions {
+           real mo(vector scale, int i) {
+             if (i == 0) { return 0; } else { return rows(scale) * sum(scale[1:i]); }
+           }
+         }
+         data { int<lower=1> D; real y; }
+         parameters { simplex[D] s; }
+         model { s ~ dirichlet(rep_vector(1, D)); y ~ normal(mo(s, -1), 1); }",
+    );
+    assert!(c.contains("negative index -1 in mo"), "got `{c}`");
+
+    // Runtime negative (`-1`) and out-of-bounds (`D + 1 = 4`) indices on integer-data `Xmo_1`
+    // MUST NOT silently produce a bogus finite log-density!
+    let mo_runtime_stan = r"
+functions {
+  real mo(vector scale, int i) {
+    if (i == 0) { return 0; } else { return rows(scale) * sum(scale[1:i]); }
+  }
+}
+data { int<lower=1> N; int<lower=1> D; vector[N] Y; array[N] int Xmo_1; }
+parameters { simplex[D] s; }
+model {
+  s ~ dirichlet(rep_vector(1, D));
+  for (n in 1:N) Y[n] ~ normal(mo(s, Xmo_1[n]), 1);
+}
+";
+    let imp_rt = import(mo_runtime_stan);
+    for bad_xmo in [vec![-1_i64], vec![4_i64]] {
+        let data_bad = DataEnv::new()
+            .with_dim("N", 1)
+            .with_dim("D", 3)
+            .with_reals("Y", vec![0.5])
+            .with_ints("Xmo_1", bad_xmo.clone());
+        let outcome = RefInterpreter::new(&imp_rt.model).eval_log_density(
+            &data_bad,
+            &ParamEnv::new().with_reals("s", vec![0.2, 0.3, 0.5]),
+        );
+        assert!(
+            !matches!(outcome, Outcome::Finite(_)),
+            "expected non-finite/error outcome for OOB Xmo_1={bad_xmo:?}, got {outcome:?}"
+        );
+    }
+}

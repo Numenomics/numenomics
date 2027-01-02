@@ -648,6 +648,24 @@ impl Renderer<'_> {
         }
     }
 
+    /// Prints `expr` as a 0-based `int` (coercing `index[D]` and plate variables via `+ 0`
+    /// so `select(cond, a, b)` branches always share `.num` `Dtype::Int`).
+    fn index_as_int(&self, expr: &Expr) -> String {
+        if let Some((name, _)) = int_data(expr) {
+            let raw = self.raw_int_data(expr);
+            return if self.index_types.contains_key(name) {
+                format!("{raw} + 0")
+            } else {
+                format!("{raw} - 1")
+            };
+        }
+        match &expr.node {
+            Node::Plate(p) => format!("{} + 0", p.var),
+            Node::Local { def, .. } => self.index_as_int(def),
+            _ => self.index(expr),
+        }
+    }
+
     /// Prints `expr` as a 0-based index.
     pub(crate) fn index(&self, expr: &Expr) -> String {
         if let Some((name, _)) = int_data(expr) {
@@ -667,8 +685,8 @@ impl Renderer<'_> {
             Node::Map("select", args) if args.len() == 3 => format!(
                 "select({}, {}, {})",
                 self.value(&args[0]),
-                self.index(&args[1]),
-                self.index(&args[2])
+                self.index_as_int(&args[1]),
+                self.index_as_int(&args[2])
             ),
             _ => {
                 if let Some((plate, a, b)) = affine_index(expr) {
