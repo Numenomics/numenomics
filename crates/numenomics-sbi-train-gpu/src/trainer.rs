@@ -279,7 +279,6 @@ impl ExportedStructuredPosteriorExt for ExportedStructuredPosterior {
     }
 }
 
-<<<<<<< HEAD
 /// Complete backend-free CPU `f64` high-dimensional `TarFlow` posterior snapshot embedded inside
 /// `.numsbi/v1` `GraphIr`.
 #[derive(Clone, Debug, Serialize, Deserialize)]

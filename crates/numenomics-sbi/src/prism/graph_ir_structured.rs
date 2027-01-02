@@ -2236,9 +2236,8 @@ impl ExportedStructuredPosterior {
         }
         if !ctx.iter().all(|v| v.is_finite()) {
             return Err(SbiError::NumericalFailure {
-                detail:
-                    "NUMSBI_NUMERICAL_FAILURE: non-finite ctx in log_prob_with_ctx_checked_f64"
-                        .to_owned(),
+                detail: "NUMSBI_NUMERICAL_FAILURE: non-finite ctx in log_prob_with_ctx_checked_f64"
+                    .to_owned(),
             });
         }
         if !self.is_in_strict_support(theta) {
@@ -2271,9 +2270,7 @@ impl ExportedStructuredPosterior {
         let lp_z = match &self.flow {
             ExportedFlowCore::GmmRqs(snap) => snap.log_prob_u_f64(&z, ctx),
             ExportedFlowCore::GmmRqsEnsemble(ens) => ens.log_prob_u_f64(&z, ctx),
-            ExportedFlowCore::DualCouplingEnsemble(snap) => {
-                snap.log_prob_z_checked_f64(&z, ctx)?
-            }
+            ExportedFlowCore::DualCouplingEnsemble(snap) => snap.log_prob_z_checked_f64(&z, ctx)?,
         };
         let total = lp_z + ld_stage0 + ld_sup;
         if !lp_z.is_finite() || !total.is_finite() {
