@@ -1389,4 +1389,83 @@ fn regression_round6_all_four_counterexamples() {
         bin_wide.marginal_log_prob_all(&[1.0 + 1e-13]).is_err(),
         "near-binary 1 + 1e-13 must be rejected"
     );
+
+    // 5. Non-integer floating-point VFE tied-row permutation invariance (zero 1-ULP split!)
+    // Counterexample: a=1.643420123686913, b=0.5031590800266661, c=1.1680807910822022, d=1.5823100485111739
+    let (a, b, c, d) = (
+        1.643_420_123_686_913_f64,
+        0.503_159_080_026_666_1_f64,
+        1.168_080_791_082_202_2_f64,
+        1.582_310_048_511_173_9_f64,
+    );
+    let req_f1 = VisiblePredictiveRequest {
+        n_context: 4,
+        m_queries: 1,
+        p_dim: 2,
+        x_ctx: &[a, b, b, a, c, d, d, c],
+        y_ctx: &[1.0, 1.0, -2.0, -2.0],
+        x_query: &[1.0, 0.5],
+        binary: false,
+        x_ctx_mask: None,
+        x_query_mask: None,
+    };
+    let req_f2 = VisiblePredictiveRequest {
+        n_context: 4,
+        m_queries: 1,
+        p_dim: 2,
+        x_ctx: &[c, d, d, c, a, b, b, a],
+        y_ctx: &[-2.0, -2.0, 1.0, 1.0],
+        x_query: &[1.0, 0.5],
+        binary: false,
+        x_ctx_mask: None,
+        x_query_mask: None,
+    };
+    let lf1 = pfn_vfe.fit_law(&req_f1, 7).expect("lf1");
+    let lf2 = pfn_vfe.fit_law(&req_f2, 7).expect("lf2");
+    assert!(
+        (lf1.joint_log_prob(&[0.0]).unwrap() - lf2.joint_log_prob(&[0.0]).unwrap()).abs() < 1e-12,
+        "non-integer VFE row permutation broke invariance"
+    );
+
+    // 6. Centroid branch followed by another landmark (m_ind=2 with 3-way tie + 1 extra point):
+    // must keep l_rows/diag consistent and stay strictly permutation-invariant!
+    let cfg_vfe2 = RawPfnConfig {
+        enable_bimodal_ftt_gate: false,
+        vfe_threshold: 1,
+        vfe_landmarks: 2,
+        ..RawPfnConfig::default()
+    };
+    let pfn_vfe2 = RawPredictivePfn::new(cfg_vfe2);
+    let req_c1 = VisiblePredictiveRequest {
+        n_context: 4,
+        m_queries: 1,
+        p_dim: 3,
+        x_ctx: &[
+            1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, -2.0, -2.0, -2.0,
+        ],
+        y_ctx: &[1.0, 1.0, 1.0, -3.0],
+        x_query: &[0.5, 0.2, -0.1],
+        binary: false,
+        x_ctx_mask: None,
+        x_query_mask: None,
+    };
+    let req_c2 = VisiblePredictiveRequest {
+        n_context: 4,
+        m_queries: 1,
+        p_dim: 3,
+        x_ctx: &[
+            0.0, 0.0, 1.0, -2.0, -2.0, -2.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+        ],
+        y_ctx: &[1.0, -3.0, 1.0, 1.0],
+        x_query: &[0.5, 0.2, -0.1],
+        binary: false,
+        x_ctx_mask: None,
+        x_query_mask: None,
+    };
+    let lc1 = pfn_vfe2.fit_law(&req_c1, 7).expect("lc1");
+    let lc2 = pfn_vfe2.fit_law(&req_c2, 7).expect("lc2");
+    assert!(
+        (lc1.joint_log_prob(&[0.0]).unwrap() - lc2.joint_log_prob(&[0.0]).unwrap()).abs() < 1e-12,
+        "centroid + subsequent landmark broke permutation invariance"
+    );
 }

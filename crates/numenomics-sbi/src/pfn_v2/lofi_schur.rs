@@ -32,7 +32,7 @@ type ViewSelection<'a> = (
 /// Exact continuous or binary joint predictive law produced by `RawPredictivePfn`.
 #[derive(Clone, Debug)]
 pub enum PredictiveLawV2 {
-    /// Unimodal / heavy-tailed full-rank Gaussian-epistemic + independent Student-t aleatoric convolution.
+    /// Unimodal / heavy-tailed full-rank Gaussian-epistemic + shared-scale 48-node Gamma-GL MVN scale-mixture.
     NeuralLoFiSchur(SchurStudentTLaw),
     /// Multimodal regime-switching Born-Rule Legendre Functional Tensor-Train (`H6a`).
     BornRuleFtt { ftt: BornRuleFtt, sep_sigma: f64 },
@@ -96,7 +96,7 @@ impl PredictiveLawV2 {
 }
 
 /// Fitted continuous H4 joint predictive law: exact closed-form Gaussian (when `nu_hat >= 40`)
-/// or exact 32-node Gauss-Legendre Inverse-Gamma Scale-Mixture of Multivariate Normals
+/// or exact 48-node Gauss-Legendre Inverse-Gamma Scale-Mixture of Multivariate Normals
 /// `sum_q w_q N(mean, Sigma_epist + lambda_q diag(aleat_scale^2))` (when `nu_hat < 40`).
 ///
 /// Guarantees:
@@ -156,7 +156,7 @@ impl SchurStudentTLaw {
         }
 
         // Build exact normalized Gamma-GL scale mixture (1 component for Gaussian nu >= 40,
-        // 32-node transformed Gauss-Legendre Inverse-Gamma quadrature for heavy-tailed nu < 40).
+        // 48-node transformed Gauss-Legendre Inverse-Gamma quadrature for heavy-tailed nu < 40).
         let (lambdas, mix_log_w): (Vec<f64>, Vec<f64>) = if nu_hat >= 40.0 {
             (vec![1.0], vec![0.0])
         } else {
@@ -459,11 +459,12 @@ impl BinaryLaplaceLaw {
         let bits = Self::validate_binary_targets(y_star)?;
         let mut out = Vec::with_capacity(m);
         for j in 0..m {
-            out.push(Self::exact_1d_marginal_log_prob(
-                self.mu_q[j],
-                self.cov_q[j * m + j],
-                bits[j],
-            )?);
+            // Use the exact same PSD variance `sum_k sqrt_cov[j, k]^2` as `sample` & `joint_log_prob`.
+            let v = dot(
+                &self.sqrt_cov[j * m..(j + 1) * m],
+                &self.sqrt_cov[j * m..(j + 1) * m],
+            );
+            out.push(Self::exact_1d_marginal_log_prob(self.mu_q[j], v, bits[j])?);
         }
         Ok(out)
     }
@@ -633,23 +634,29 @@ impl RawPredictivePfn {
 
         let mut means = vec![0.0; p];
         let mut stds = vec![1.0; p];
+        let mut col_vals = Vec::with_capacity(n);
         for j in 0..p {
-            let mut sum = 0.0;
-            let mut cnt = 0.0;
+            // Sort observed column values before summing so means & stds are bit-exact
+            // invariant under arbitrary row permutations (zero 1-ULP row-order drift!).
+            col_vals.clear();
             for i in 0..n {
                 if is_obs_c(i, j) {
-                    sum += x_ctx[i * p + j];
-                    cnt += 1.0;
+                    col_vals.push(x_ctx[i * p + j]);
                 }
             }
+            col_vals.sort_by(f64::total_cmp);
+            let cnt = col_vals.len() as f64;
+            let sum: f64 = col_vals.iter().sum();
             means[j] = if cnt > 0.0 { sum / cnt } else { 0.0 };
-            let mut v = 0.0;
-            for i in 0..n {
-                if is_obs_c(i, j) {
-                    let d = x_ctx[i * p + j] - means[j];
-                    v += d * d;
-                }
-            }
+            let mut sq_diffs: Vec<f64> = col_vals
+                .iter()
+                .map(|&val| {
+                    let d = val - means[j];
+                    d * d
+                })
+                .collect();
+            sq_diffs.sort_by(f64::total_cmp);
+            let v: f64 = sq_diffs.iter().sum();
             stds[j] = if cnt > 1.0 {
                 (v / cnt).sqrt().max(1e-6)
             } else {
@@ -1231,9 +1238,18 @@ impl RawPredictivePfn {
             let lin = dot(ri, ri) / (p as f64);
             diag[i] = hp[6] * hp[6] + hp[0] * hp[0] * lin + hp[1] * hp[1] + hp[3] * hp[3];
         }
-        // Strictly S_N x S_p (row- AND column-permutation) invariant inducing selection:
-        // when multiple unused rows tie on (diag, sorted_x, y), either include the entire tied
-        // equivalence class (if budget allows) or emit their exact centroid z_bar (1 inducing slot)!
+        // Strictly S_N x S_p (row- AND column-permutation) invariant inducing selection with
+        // tolerance-aware key comparison and exact general Nyström Schur updates for both
+        // single-row landmarks and tied-equivalence-class centroids (keeps `l_rows` & `diag`
+        // algebraically consistent at every step!).
+        let approx_cmp = |a: f64, b: f64| -> std::cmp::Ordering {
+            let t = 1e-12 * a.abs().max(b.abs()).max(1.0);
+            if (a - b).abs() <= t {
+                std::cmp::Ordering::Equal
+            } else {
+                a.total_cmp(&b)
+            }
+        };
         let row_keys: Vec<Vec<f64>> = (0..n)
             .map(|i| {
                 let mut k = xc[i * p..(i + 1) * p].to_vec();
@@ -1242,8 +1258,57 @@ impl RawPredictivePfn {
             })
             .collect();
         let mut z_ind_rows: Vec<Vec<f64>> = Vec::with_capacity(m_ind);
+        let mut l_uu_rows: Vec<Vec<f64>> = Vec::with_capacity(m_ind);
         let mut used = vec![false; n];
         let mut l_rows: Vec<Vec<f64>> = Vec::with_capacity(m_ind);
+
+        // Exact general Schur update appending ANY inducing point `z_new` (row or centroid)
+        // while keeping `l_uu_rows`, `l_rows`, and `diag` strictly consistent!
+        let append_inducing = |z_new: Vec<f64>,
+                               z_ind_rows: &mut Vec<Vec<f64>>,
+                               l_uu_rows: &mut Vec<Vec<f64>>,
+                               l_rows: &mut Vec<Vec<f64>>,
+                               diag: &mut [f64]| {
+            let k_cur = z_ind_rows.len();
+            let k_zz = Self::build_kernel_block(&z_new, None, &z_new, None, 1, 1, p, ard, &hp)[0];
+            let mut c_vec = vec![0.0; k_cur];
+            if k_cur > 0 {
+                let mut z_flat = Vec::with_capacity(k_cur * p);
+                for zr in z_ind_rows.iter() {
+                    z_flat.extend_from_slice(zr);
+                }
+                let k_uz =
+                    Self::build_kernel_block(&z_flat, None, &z_new, None, k_cur, 1, p, ard, &hp);
+                for row in 0..k_cur {
+                    let mut rhs = k_uz[row];
+                    for col in 0..row {
+                        rhs -= l_uu_rows[row][col] * c_vec[col];
+                    }
+                    c_vec[row] = rhs / l_uu_rows[row][row].max(1e-12);
+                }
+            }
+            let d_z = (k_zz - dot(&c_vec, &c_vec)).max(0.0);
+            if d_z <= 1e-10 {
+                return;
+            }
+            let piv = d_z.sqrt();
+            let k_col = Self::build_kernel_block(xc, None, &z_new, None, n, 1, p, ard, &hp);
+            let mut l_new = vec![0.0; n];
+            for i in 0..n {
+                let mut s = k_col[i];
+                for (r_idx, prev) in l_rows.iter().enumerate() {
+                    s -= prev[i] * c_vec[r_idx];
+                }
+                l_new[i] = s / piv;
+                diag[i] = (diag[i] - l_new[i] * l_new[i]).max(0.0);
+            }
+            let mut l_uu_new = c_vec;
+            l_uu_new.push(piv);
+            l_uu_rows.push(l_uu_new);
+            l_rows.push(l_new);
+            z_ind_rows.push(z_new);
+        };
+
         while z_ind_rows.len() < m_ind {
             let mut best_i = None;
             let mut best_d = -1.0_f64;
@@ -1261,11 +1326,11 @@ impl RawPredictivePfn {
                             let ord = row_keys[i]
                                 .iter()
                                 .zip(&row_keys[bi])
-                                .find_map(|(a, b)| {
-                                    let c = a.total_cmp(b);
+                                .find_map(|(&a, &b)| {
+                                    let c = approx_cmp(a, b);
                                     if c.is_eq() { None } else { Some(c) }
                                 })
-                                .unwrap_or_else(|| yc[i].total_cmp(&yc[bi]));
+                                .unwrap_or_else(|| approx_cmp(yc[i], yc[bi]));
                             ord.is_gt()
                         } else {
                             false
@@ -1283,7 +1348,8 @@ impl RawPredictivePfn {
             if best_d <= 1e-10 {
                 break;
             }
-            // Collect ALL unused rows exactly tied with best_i on (diag, sorted_x, y)
+            // Collect ALL unused rows tied with best_i within 1e-12 relative tolerance on
+            // (diag, sorted_x, y) so 1-ULP float jitter never splits an equivalence class!
             let tol = 1e-12 * best_d.abs().max(1.0);
             let mut tied: Vec<usize> = Vec::new();
             for i in 0..n {
@@ -1292,8 +1358,8 @@ impl RawPredictivePfn {
                     && row_keys[i]
                         .iter()
                         .zip(&row_keys[best_i])
-                        .all(|(a, b)| a.total_cmp(b).is_eq())
-                    && yc[i].total_cmp(&yc[best_i]).is_eq()
+                        .all(|(&a, &b)| approx_cmp(a, b).is_eq())
+                    && approx_cmp(yc[i], yc[best_i]).is_eq()
                 {
                     tied.push(i);
                 }
@@ -1303,53 +1369,33 @@ impl RawPredictivePfn {
                 for &idx in &tied {
                     used[idx] = true;
                     let row_z = xc[idx * p..(idx + 1) * p].to_vec();
-                    z_ind_rows.push(row_z);
-                    let d_cur = diag[idx];
-                    if d_cur > 1e-10 {
-                        let k_col = Self::build_kernel_block(
-                            xc,
-                            None,
-                            &xc[idx * p..(idx + 1) * p],
-                            None,
-                            n,
-                            1,
-                            p,
-                            ard,
-                            &hp,
-                        );
-                        let mut l_new = vec![0.0; n];
-                        let piv = d_cur.sqrt();
-                        for i in 0..n {
-                            let mut s = k_col[i];
-                            for prev in &l_rows {
-                                s -= prev[i] * prev[idx];
-                            }
-                            l_new[i] = s / piv;
-                            diag[i] = (diag[i] - l_new[i] * l_new[i]).max(0.0);
-                        }
-                        l_rows.push(l_new);
-                    }
+                    append_inducing(
+                        row_z,
+                        &mut z_ind_rows,
+                        &mut l_uu_rows,
+                        &mut l_rows,
+                        &mut diag,
+                    );
                 }
             } else {
                 // Exact S_N x S_p invariant centroid of the tied equivalence class (1 inducing slot)
                 let mut z_bar = vec![0.0; p];
                 let inv_t = 1.0 / (tied.len() as f64);
+                for j in 0..p {
+                    let mut vals: Vec<f64> = tied.iter().map(|&idx| xc[idx * p + j]).collect();
+                    vals.sort_by(f64::total_cmp);
+                    z_bar[j] = vals.iter().sum::<f64>() * inv_t;
+                }
                 for &idx in &tied {
                     used[idx] = true;
-                    for j in 0..p {
-                        z_bar[j] += xc[idx * p + j] * inv_t;
-                    }
                 }
-                let k_zz =
-                    Self::build_kernel_block(&z_bar, None, &z_bar, None, 1, 1, p, ard, &hp)[0];
-                if k_zz > 1e-10 {
-                    let k_col = Self::build_kernel_block(xc, None, &z_bar, None, n, 1, p, ard, &hp);
-                    let inv_kzz = 1.0 / k_zz;
-                    for i in 0..n {
-                        diag[i] = (diag[i] - k_col[i] * k_col[i] * inv_kzz).max(0.0);
-                    }
-                }
-                z_ind_rows.push(z_bar);
+                append_inducing(
+                    z_bar,
+                    &mut z_ind_rows,
+                    &mut l_uu_rows,
+                    &mut l_rows,
+                    &mut diag,
+                );
             }
         }
         let r = z_ind_rows.len();

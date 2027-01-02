@@ -180,7 +180,7 @@ pub(crate) fn cholesky_lower(a: &[f64], d: usize, eps: f64) -> Result<Vec<f64>> 
             for k in 0..j {
                 sum -= l[i * d + k] * l[j * d + k];
             }
-            let piv = l[j * d + j].max(1e-12);
+            let piv = l[j * d + j].max(eps.sqrt().max(1e-150));
             l[i * d + j] = sum / piv;
         }
         let mut diag = a[i * d + i];
