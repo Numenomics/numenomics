@@ -884,8 +884,10 @@ fn bdlr_selected_over_dense_under_bimodal_curvature_while_healthy_unimodal_stays
         promoted_tri.hi_clipped_frac
     );
     assert!(
-        promoted_tri.top_pencil_interior_gap >= 0.80 && promoted_tri.has_severe_pencil_mismatch(),
-        "trimodal 72-D draws must trip has_severe_pencil_mismatch via interior valley gap (eta2={}, gap={})",
+        promoted_tri.top_pencil_bimodal_eta2 < 0.85
+            && promoted_tri.top_pencil_interior_gap >= 0.80
+            && promoted_tri.has_severe_pencil_mismatch(),
+        "trimodal 72-D draws must trip has_severe_pencil_mismatch strictly via interior valley gap (eta2={}, gap={})",
         promoted_tri.top_pencil_bimodal_eta2,
         promoted_tri.top_pencil_interior_gap
     );

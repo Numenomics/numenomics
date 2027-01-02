@@ -93,7 +93,10 @@ const PENCIL_INTERIOR_GAP_THRESH: f64 = 0.80;
 
 /// Maximum number of top offending pencil eigenvectors (`λ_i > 512`) projected for the
 /// 1D multimodality gate.
-const PENCIL_MAX_OFFENDING_EIGVECS: usize = 4;
+const PENCIL_MAX_OFFENDING_EIGVECS: usize = 8;
+
+/// Minimum sample count required to evaluate the trimmed `[5%, 95%]` 1D multimodality gate.
+const PENCIL_MIN_SAMPLES: usize = 20;
 
 /// Configuration for certified statistical Fisher shrinkage & generalized-eigenvalue
 /// spectral damping (`Cascade.Metrics.FisherDamping`).
@@ -273,13 +276,18 @@ pub struct PromotedFisherMetric {
     /// Fraction of raw generalized eigenvalues whose powered value `λ_i^γ` exceeded `hi`.
     pub hi_clipped_frac: f64,
     /// Maximum Otsu 1D 2-means between-class variance ratio `η² ∈ [0, 1]` across whitened
-    /// position projections onto the top offending pencil eigenvectors (`λ_i > 512`), or `0.0`
-    /// when no eigenvalue exceeded `512` (or when fitted from gradients alone).
+    /// position projections onto the top `<= 8` offending pencil eigenvectors (`λ_i > 512`),
+    /// or `0.0` when no eigenvalue exceeded `512` (or when fitted without position draws).
     pub top_pencil_bimodal_eta2: f64,
     /// Maximum interior standardized valley gap `max_k (z_(k) - z_(k-1)) / sd(z)` (trimmed to
-    /// `[5%, 95%]`) across the top offending pencil eigenvectors (`λ_i > 512`), or `0.0` when
-    /// no eigenvalue exceeded `512` (or when fitted from gradients alone).
+    /// `[5%, 95%]`) across the top `<= 8` offending pencil eigenvectors (`λ_i > 512`), or `0.0`
+    /// when no eigenvalue exceeded `512` (or when fitted without position draws).
     pub top_pencil_interior_gap: f64,
+    /// Whether the 1D position-projection multimodality gate was actually evaluated (or was
+    /// unnecessary because `max_raw_gen_eig <= 512.0`). `false` for gradient-only fits
+    /// ([`promote_metric_with_fisher_damping`]) or `n < 20`, causing
+    /// [`Self::has_severe_pencil_mismatch`] to fail closed whenever `max_raw_gen_eig > 512.0`.
+    pub pencil_multimodality_checked: bool,
 }
 
 impl PromotedFisherMetric {
@@ -287,14 +295,19 @@ impl PromotedFisherMetric {
     /// pervasive curvature mismatch:
     /// - any non-finite diagnostic (fail-closed),
     /// - pervasive upper spectral saturation (`hi_clipped_frac >= 0.25`), or
-    /// - an extreme generalized eigenvalue (`max_raw_gen_eig > 512.0`) whose top offending
-    ///   pencil eigenvector projection exhibits genuine 1D multimodality (Otsu 2-means
-    ///   `top_pencil_bimodal_eta2 >= 0.85` or interior standardized valley gap
-    ///   `top_pencil_interior_gap >= 0.80`).
+    /// - an extreme generalized eigenvalue (`max_raw_gen_eig > 512.0`) where either position
+    ///   multimodality was not checked (`!pencil_multimodality_checked`, fail-closed) or at
+    ///   least one of the top `<= 8` offending pencil eigenvector projections exhibits genuine
+    ///   1D multimodality (Otsu 2-means `top_pencil_bimodal_eta2 >= 0.85` or interior
+    ///   standardized valley gap `top_pencil_interior_gap >= 0.80`).
     ///
     /// Strictly unimodal curved ridges with a handful of stiff nonlinear coupling directions
     /// (`hi_clipped_frac < 0.25`, unimodal projections with `η² < 0.75` and small interior
     /// gaps) return `false` so dense Fisher damping stays active instead of downgrading to `BdLr`.
+    ///
+    /// Note: assumes continuous unconstrained posterior coordinates; the `[5%, 95%]` trim window
+    /// protects against single-draw tail outliers at the cost of ignoring `< 5%` minority modes,
+    /// and inspection is capped at the top 8 offending eigenvectors (`λ_i > 512`).
     #[must_use]
     pub fn has_severe_pencil_mismatch(&self) -> bool {
         !self.max_raw_gen_eig.is_finite()
@@ -303,7 +316,8 @@ impl PromotedFisherMetric {
             || !self.top_pencil_interior_gap.is_finite()
             || self.hi_clipped_frac >= PENCIL_HI_CLIPPED_FRAC_THRESH
             || (self.max_raw_gen_eig > PENCIL_MAX_GEN_EIG_THRESH
-                && (self.top_pencil_bimodal_eta2 >= PENCIL_BIMODAL_ETA2_THRESH
+                && (!self.pencil_multimodality_checked
+                    || self.top_pencil_bimodal_eta2 >= PENCIL_BIMODAL_ETA2_THRESH
                     || self.top_pencil_interior_gap >= PENCIL_INTERIOR_GAP_THRESH))
     }
 }
@@ -312,8 +326,10 @@ impl PromotedFisherMetric {
 /// standardized valley gap `Δ_gap = max_k (z_(k) - z_(k-1)) / sd(z)` over trimmed split
 /// indices `k ∈ [ceil(0.05 n).max(2), floor(0.95 n).min(n - 2)]`.
 ///
-/// Sorts and normalizes `zs` in place in `O(n log n)` with zero heap allocations and zero
-/// `unsafe`. Both statistics are strictly affine-invariant (`z ↦ a z + b`, `a > 0`):
+/// Sorts (`sort_unstable_by`) and normalizes `zs` in place in `O(n log n)` with zero heap
+/// allocations and zero `unsafe`. Both statistics are strictly affine-invariant (`z ↦ a z + b`,
+/// `a > 0`) and assume continuous unconstrained draws (the `[5%, 95%]` trim rejects tail
+/// outliers while leaving `< 5%` minority-mass clusters outside the split range):
 /// - Returns `(f64::NAN, f64::NAN)` if any entry is non-finite (fail-closed in
 ///   [`PromotedFisherMetric::has_severe_pencil_mismatch`]).
 /// - Returns `(0.0, 0.0)` for insufficient samples (`n < 20`) or zero-variance inputs.
@@ -327,11 +343,11 @@ pub(crate) fn pencil_1d_multimodality(zs: &mut [f64]) -> (f64, f64) {
         return (f64::NAN, f64::NAN);
     }
     let n = zs.len();
-    if n < 20 {
+    if n < PENCIL_MIN_SAMPLES {
         return (0.0, 0.0);
     }
 
-    zs.sort_by(f64::total_cmp);
+    zs.sort_unstable_by(f64::total_cmp);
 
     // Affine-normalize into `[-1, 1]` using midpoint and half-span so mean/variance stay
     // immune to overflow and underflow across the full finite `f64` range.
@@ -1407,6 +1423,7 @@ pub fn promote_metric_with_fisher_damping(
         hi_clipped_frac,
         top_pencil_bimodal_eta2: 0.0,
         top_pencil_interior_gap: 0.0,
+        pencil_multimodality_checked: false,
     })
 }
 
@@ -1621,12 +1638,25 @@ pub fn fit_whitened_fisher_damped_metric(
 
     // Zero-overhead gate on normal targets: only project onto top offending pencil
     // eigenvectors when `max_raw_gen_eig > 512.0` to separate genuine multimodal clusters
-    // from strictly unimodal curved ridges.
-    let (top_pencil_bimodal_eta2, top_pencil_interior_gap) =
+    // from strictly unimodal curved ridges. If `n < PENCIL_MIN_SAMPLES`, fail closed via
+    // `pencil_multimodality_checked = false`.
+    let (top_pencil_bimodal_eta2, top_pencil_interior_gap, pencil_multimodality_checked) =
         if max_raw_gen_eig > PENCIL_MAX_GEN_EIG_THRESH {
-            top_pencil_multimodality(&damped.raw_gen_eigs, &q_pencil, &b_u, &u_flat, n, dim)
+            if n >= PENCIL_MIN_SAMPLES {
+                let (eta2, gap) = top_pencil_multimodality(
+                    &damped.raw_gen_eigs,
+                    &q_pencil,
+                    &b_u,
+                    &u_flat,
+                    n,
+                    dim,
+                );
+                (eta2, gap, true)
+            } else {
+                (0.0, 0.0, false)
+            }
         } else {
-            (0.0, 0.0)
+            (0.0, 0.0, true)
         };
 
     Some(PromotedFisherMetric {
@@ -1639,6 +1669,7 @@ pub fn fit_whitened_fisher_damped_metric(
         hi_clipped_frac,
         top_pencil_bimodal_eta2,
         top_pencil_interior_gap,
+        pencil_multimodality_checked,
     })
 }
 
@@ -2736,6 +2767,49 @@ mod tests {
             promoted.top_pencil_bimodal_eta2,
             promoted.top_pencil_interior_gap
         );
+        assert!(promoted.pencil_multimodality_checked);
         assert!(promoted.has_severe_pencil_mismatch());
+    }
+
+    #[test]
+    fn gradient_only_promotion_fails_closed_when_max_raw_gen_eig_exceeds_512() {
+        // Gradient-only `promote_metric_with_fisher_damping` has no position draws to evaluate
+        // 1D multimodality, so it must set `pencil_multimodality_checked = false` and fail
+        // closed (`has_severe_pencil_mismatch() == true`) whenever `max_raw_gen_eig > 512.0`,
+        // even when `hi_clipped_frac < 0.25`.
+        let dim = 5_usize;
+        let base = LowRankDiagMetric::diagonal(&vec![1.0_f64; dim]);
+        let g_extreme = vec![1e5_f64.sqrt(), 0.0, 0.0, 0.0, 0.0];
+        let grads = vec![g_extreme; 32];
+        let cfg = FisherDampingConfig::default();
+        let promoted = promote_metric_with_fisher_damping(&base, &grads, &cfg, 100)
+            .expect("gradient-only promotion must succeed");
+        assert!(
+            promoted.max_raw_gen_eig > PENCIL_MAX_GEN_EIG_THRESH,
+            "setup precondition: max_raw_gen_eig must exceed 512 (got {})",
+            promoted.max_raw_gen_eig
+        );
+        assert!(
+            promoted.hi_clipped_frac < PENCIL_HI_CLIPPED_FRAC_THRESH,
+            "setup precondition: only 1/5 eigenvalues clipped (got {})",
+            promoted.hi_clipped_frac
+        );
+        assert!(!promoted.pencil_multimodality_checked);
+        assert!(
+            promoted.has_severe_pencil_mismatch(),
+            "gradient-only promotion with max_raw_gen_eig > 512 must fail closed"
+        );
+
+        // When `max_raw_gen_eig <= 512` and `hi_clipped_frac < 0.25`, gradient-only promotion
+        // remains clean (not falsely rejected).
+        let mut rng = sampling::stream(0x0750_0003, PhaseDomain::Pilot, 2, StreamTag::Proposal, 3);
+        let grads_ok: Vec<Vec<f64>> = (0..64)
+            .map(|_| (0..dim).map(|_| rng.normal_f64()).collect())
+            .collect();
+        let promoted_ok = promote_metric_with_fisher_damping(&base, &grads_ok, &cfg, 100)
+            .expect("healthy gradient-only promotion must succeed");
+        assert!(!promoted_ok.pencil_multimodality_checked);
+        assert!(promoted_ok.max_raw_gen_eig <= PENCIL_MAX_GEN_EIG_THRESH);
+        assert!(!promoted_ok.has_severe_pencil_mismatch());
     }
 }
