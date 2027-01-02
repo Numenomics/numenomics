@@ -16,8 +16,8 @@ use numenomics_core::dense::{matrix_inverse_row_major, qr_thin_row_major};
 use numenomics_core::special::{lgamma, normal_lccdf, student_t_lccdf};
 use numenomics_model::{Outcome, Posterior};
 use numenomics_passes::{
-    BoundData, CompileOptions, ReducedPosterior, ReducedScratch, compile_plan,
-    compile_plan_for_data,
+    BoundData, CompileOptions, ReducedPosterior, ReducedScratch, ThinQrConfig, ThinQrRewrite,
+    compile_plan, compile_plan_for_data, eval_thin_qr_design_matrix, stan_scaled_thin_qr,
 };
 use numenomics_ref::{DataEnv, ParamEnv};
 use std::f64::consts::{LN_2, PI};
@@ -1853,8 +1853,10 @@ fn ordered_logistic_lpmf_1based(y: usize, eta: f64, cuts: &[f64]) -> f64 {
     }
 }
 
-/// Verifies `compile_plan_for_data` (including data-aware passes like thin-QR) matches
-/// `expected_unconstrained_logp(q)` and central finite-difference gradients on every coordinate.
+/// Verifies `compile_plan_for_data` both with `thin_qr` disabled (in original `b` coordinates
+/// against `expected_unconstrained_logp(q)` and exact central FD) and with `CompileOptions::default()`
+/// (`thin_qr` enabled, mapping each rewritten `b -> theta = R_ast @ b` with Jacobian
+/// `sum(log_abs_det_inv)` and verifying analytic AD gradients against central FD at `q_qr`).
 #[track_caller]
 fn verify_compiled_for_data_exact_and_fd(
     imported: &numenomics_stan_import::ImportedStan,
@@ -1863,8 +1865,78 @@ fn verify_compiled_for_data_exact_and_fd(
     expected_unconstrained_logp: impl Fn(&[f64]) -> f64,
     tol_lp: f64,
 ) {
+    // 1. Verify original coordinates (`thin_qr` disabled).
+    let raw_plan = compile_plan_for_data(
+        &imported.model,
+        CompileOptions::default().with_thin_qr(false),
+        Some(bound_data),
+    )
+    .unwrap_or_else(|e| {
+        panic!(
+            "compile_plan_for_data(thin_qr=false) failed: {e}\n{}",
+            imported.num_source
+        )
+    });
+    assert!(raw_plan.thin_qr_rewrites.is_empty());
+    let raw_post = ReducedPosterior::bind(raw_plan, bound_data).unwrap_or_else(|e| {
+        panic!(
+            "ReducedPosterior::bind (for_data, thin_qr=false) failed: {e}\n{}",
+            imported.num_source
+        )
+    });
+    assert_eq!(raw_post.layout().total_dim, q.len());
+    let mut scratch = ReducedScratch::default();
+    let mut raw_grad = vec![0.0_f64; q.len()];
+    let Outcome::Finite(raw_lp) = raw_post.eval_value_grad(q, &mut raw_grad, &mut scratch) else {
+        panic!(
+            "CompiledDensity (for_data, thin_qr=false) eval_value_grad failed\n{}",
+            imported.num_source
+        );
+    };
+    let expected = expected_unconstrained_logp(q);
+    assert!(
+        (raw_lp - expected).abs() <= tol_lp * (1.0 + expected.abs()),
+        "compile_plan_for_data(thin_qr=false) logp ({raw_lp:.15}) != exact ({expected:.15}), diff={:e}\n{}",
+        (raw_lp - expected).abs(),
+        imported.num_source
+    );
+    let h = 1e-6_f64;
+    for j in 0..q.len() {
+        let mut qp = q.to_vec();
+        let mut qm = q.to_vec();
+        qp[j] += h;
+        qm[j] -= h;
+        let Outcome::Finite(lp_p) = raw_post.eval_value(&qp, &mut scratch) else {
+            panic!("+h eval failed (for_data, thin_qr=false)");
+        };
+        let Outcome::Finite(lp_m) = raw_post.eval_value(&qm, &mut scratch) else {
+            panic!("-h eval failed (for_data, thin_qr=false)");
+        };
+        let fd_compiled = (lp_p - lp_m) / (2.0 * h);
+        let fd_exact =
+            (expected_unconstrained_logp(&qp) - expected_unconstrained_logp(&qm)) / (2.0 * h);
+        let scale = 1.0 + fd_exact.abs();
+        assert!(
+            (raw_grad[j] - fd_compiled).abs() < 1e-5 * scale,
+            "for_data(thin_qr=false) AD grad[{j}]={} != compiled FD {}\n{}",
+            raw_grad[j],
+            fd_compiled,
+            imported.num_source
+        );
+        assert!(
+            (raw_grad[j] - fd_exact).abs() < 1e-5 * scale,
+            "for_data(thin_qr=false) AD grad[{j}]={} != exact FD {}\n{}",
+            raw_grad[j],
+            fd_exact,
+            imported.num_source
+        );
+    }
+
+    // 2. Verify default `compile_plan_for_data` (`thin_qr` enabled).
     let plan = compile_plan_for_data(&imported.model, CompileOptions::default(), Some(bound_data))
         .unwrap_or_else(|e| panic!("compile_plan_for_data failed: {e}\n{}", imported.num_source));
+    let thin_qr_rewrites: Vec<ThinQrRewrite> = plan.thin_qr_rewrites.clone();
+    let pre_density = plan.pre_density.clone();
     let post = ReducedPosterior::bind(plan, bound_data).unwrap_or_else(|e| {
         panic!(
             "ReducedPosterior::bind (for_data) failed: {e}\n{}",
@@ -1872,25 +1944,83 @@ fn verify_compiled_for_data_exact_and_fd(
         )
     });
     assert_eq!(post.layout().total_dim, q.len());
-    let mut scratch = ReducedScratch::default();
-    let mut grad = vec![0.0_f64; q.len()];
-    let Outcome::Finite(compiled_lp) = post.eval_value_grad(q, &mut grad, &mut scratch) else {
+
+    let (q_qr, total_log_abs_det_inv) = if thin_qr_rewrites.is_empty() {
+        (q.to_vec(), 0.0)
+    } else {
+        let mut raw_slices = std::collections::BTreeMap::new();
+        for v in &raw_post.layout().vars {
+            raw_slices.insert(v.name.as_str(), &q[v.offset..v.offset + v.len]);
+        }
+        let mut qr_by_theta = std::collections::BTreeMap::new();
+        for qr in &thin_qr_rewrites {
+            qr_by_theta.insert(qr.theta_name.as_str(), qr);
+        }
+        let mut q_qr = vec![0.0_f64; q.len()];
+        let mut log_det_sum = 0.0_f64;
+        for v in &post.layout().vars {
+            if let Some(qr) = qr_by_theta.get(v.name.as_str()) {
+                let beta = raw_slices[qr.beta_name.as_str()];
+                let p = v.len;
+                assert_eq!(
+                    beta.len(),
+                    p,
+                    "thin_qr beta/theta len mismatch for {}",
+                    v.name
+                );
+                let x_eff = eval_thin_qr_design_matrix(
+                    &pre_density,
+                    qr.design_var,
+                    qr.obs_dim,
+                    qr.pred_dim,
+                    qr.transposed,
+                    bound_data,
+                )
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "eval_thin_qr_design_matrix failed for {}: {e}",
+                        qr.design_name
+                    )
+                });
+                let n = x_eff.len() / p;
+                let report = stan_scaled_thin_qr(&x_eff, n, p, ThinQrConfig::default())
+                    .unwrap_or_else(|e| {
+                        panic!("stan_scaled_thin_qr failed for {}: {e}", qr.design_name)
+                    });
+                for i in 0..p {
+                    let mut acc = 0.0;
+                    for col in i..p {
+                        acc += report.r_ast[i * p + col] * beta[col];
+                    }
+                    q_qr[v.offset + i] = acc;
+                }
+                log_det_sum += report.log_abs_det_inv;
+            } else {
+                let slice = raw_slices[v.name.as_str()];
+                assert_eq!(slice.len(), v.len);
+                q_qr[v.offset..v.offset + v.len].copy_from_slice(slice);
+            }
+        }
+        (q_qr, log_det_sum)
+    };
+
+    let mut grad = vec![0.0_f64; q_qr.len()];
+    let Outcome::Finite(compiled_lp) = post.eval_value_grad(&q_qr, &mut grad, &mut scratch) else {
         panic!(
             "CompiledDensity (for_data) eval_value_grad failed\n{}",
             imported.num_source
         );
     };
-    let expected = expected_unconstrained_logp(q);
+    let expected_qr = expected + total_log_abs_det_inv;
     assert!(
-        (compiled_lp - expected).abs() <= tol_lp * (1.0 + expected.abs()),
-        "compile_plan_for_data logp ({compiled_lp:.15}) != exact ({expected:.15}), diff={:e}\n{}",
-        (compiled_lp - expected).abs(),
+        (compiled_lp - expected_qr).abs() <= tol_lp * (1.0 + expected_qr.abs()),
+        "compile_plan_for_data logp ({compiled_lp:.15}) != Jacobian-adjusted exact ({expected_qr:.15}), diff={:e}\n{}",
+        (compiled_lp - expected_qr).abs(),
         imported.num_source
     );
-    let h = 1e-6_f64;
-    for j in 0..q.len() {
-        let mut qp = q.to_vec();
-        let mut qm = q.to_vec();
+    for j in 0..q_qr.len() {
+        let mut qp = q_qr.clone();
+        let mut qm = q_qr.clone();
         qp[j] += h;
         qm[j] -= h;
         let Outcome::Finite(lp_p) = post.eval_value(&qp, &mut scratch) else {
@@ -1900,9 +2030,7 @@ fn verify_compiled_for_data_exact_and_fd(
             panic!("-h eval failed (for_data)");
         };
         let fd_compiled = (lp_p - lp_m) / (2.0 * h);
-        let fd_exact =
-            (expected_unconstrained_logp(&qp) - expected_unconstrained_logp(&qm)) / (2.0 * h);
-        let scale = 1.0 + fd_exact.abs();
+        let scale = 1.0 + fd_compiled.abs();
         assert!(
             (grad[j] - fd_compiled).abs() < 1e-5 * scale,
             "for_data AD grad[{j}]={} != compiled FD {}\n{}",
@@ -1910,13 +2038,21 @@ fn verify_compiled_for_data_exact_and_fd(
             fd_compiled,
             imported.num_source
         );
-        assert!(
-            (grad[j] - fd_exact).abs() < 1e-5 * scale,
-            "for_data AD grad[{j}]={} != exact FD {}\n{}",
-            grad[j],
-            fd_exact,
-            imported.num_source
-        );
+        if thin_qr_rewrites.is_empty() {
+            let mut qep = q.to_vec();
+            let mut qem = q.to_vec();
+            qep[j] += h;
+            qem[j] -= h;
+            let fd_exact =
+                (expected_unconstrained_logp(&qep) - expected_unconstrained_logp(&qem)) / (2.0 * h);
+            assert!(
+                (grad[j] - fd_exact).abs() < 1e-5 * (1.0 + fd_exact.abs()),
+                "for_data AD grad[{j}]={} != exact FD {}\n{}",
+                grad[j],
+                fd_exact,
+                imported.num_source
+            );
+        }
     }
 }
 
