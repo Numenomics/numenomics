@@ -1045,6 +1045,9 @@ pub fn run_mams_lockstep4<E: Batch4GradEvaluator>(
 pub struct MamsLockstep4WarmupState {
     /// Shared adapted diagonal-plus-low-rank metric frozen across all 4 lanes.
     pub metric: LowRankDiagMetric,
+    /// Pooled position mean frozen from the slow metric-adaptation window (strictly disjoint from
+    /// terminal `thetas` produced after the terminal fast step-size window).
+    pub warmup_mean: Vec<f64>,
     /// Shared adapted step size frozen across all 4 lanes.
     pub step_size: f64,
     /// Shared adapted nominal leapfrog/MN2 step count frozen across all 4 lanes.
@@ -1080,6 +1083,7 @@ impl MamsLockstep4WarmupState {
 struct Lockstep4WarmupInternal {
     lp_cur: [f64; 4],
     metrics: [LowRankDiagMetric; 4],
+    warmup_mean: Vec<f64>,
     all_diag: bool,
     eps: [f64; 4],
     adapted_ls: [usize; 4],
@@ -1174,6 +1178,7 @@ fn run_mams_lockstep4_warmup_internal<E: Batch4GradEvaluator>(
 
     let mut r_eff = [1.0_f64; 4];
     let mut has_slow_spread = [false; 4];
+    let mut warmup_mean = vec![0.0_f64; dim];
     let mut diag_steps = 0_u64;
     let mut diag_divs = 0_u64;
     let mut diag_accept_sum = 0.0_f64;
@@ -1425,6 +1430,7 @@ fn run_mams_lockstep4_warmup_internal<E: Batch4GradEvaluator>(
                         SlowWindowAction::None => {}
                         SlowWindowAction::RefreshKeep => {
                             let old_log_det = metrics[0].log_det_inv_mass();
+                            warmup_mean.copy_from_slice(adapter_shared.pos_mean());
                             adapter_shared.write_fisher_inv_mass(&mut shared_inv_mass);
                             let shared_metric = LowRankDiagMetric::fit_from_history(
                                 adapter_shared.pos_hist(),
@@ -1450,6 +1456,7 @@ fn run_mams_lockstep4_warmup_internal<E: Batch4GradEvaluator>(
                         }
                         SlowWindowAction::InstallAndReset => {
                             let old_log_det = metrics[0].log_det_inv_mass();
+                            warmup_mean.copy_from_slice(adapter_shared.pos_mean());
                             adapter_shared.write_fisher_inv_mass(&mut shared_inv_mass);
                             let shared_metric = LowRankDiagMetric::fit_from_history(
                                 adapter_shared.pos_hist(),
@@ -1546,6 +1553,7 @@ fn run_mams_lockstep4_warmup_internal<E: Batch4GradEvaluator>(
     Ok(Lockstep4WarmupInternal {
         lp_cur,
         metrics,
+        warmup_mean,
         all_diag,
         eps,
         adapted_ls,
@@ -1607,6 +1615,7 @@ pub fn run_mams_lockstep4_warmup_with_abort<E: Batch4GradEvaluator>(
     });
     Ok(MamsLockstep4WarmupState {
         metric: warm.metrics[0].clone(),
+        warmup_mean: warm.warmup_mean,
         step_size: warm.eps[0],
         n_leapfrog: warm.adapted_ls[0],
         refresh_rate: warm.refresh_rate[0],

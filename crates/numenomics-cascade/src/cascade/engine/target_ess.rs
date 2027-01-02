@@ -557,60 +557,26 @@ fn unpack_mams_draws(out: &MamsChainOutput, dim: usize) -> Vec<Vec<f64>> {
     out.draws.chunks_exact(dim).map(<[f64]>::to_vec).collect()
 }
 
-fn dispersed_superchain_starts_around(
-    dim: usize,
-    k_superchains: usize,
-    center: &[f64],
-    scales: &[Vec<f64>],
-    seed: u64,
-) -> Vec<[Vec<f64>; 4]> {
-    // Antithetic overdispersed superchain starts centered at `center` scaled by frozen Phase-1a
-    // metric diagonal scales so freshly initialized Phase-2 trajectories are strictly decoupled
-    // from Phase-1b pilot starting states (`warm_states[k].thetas`) while remaining well-scaled
-    // for arbitrarily shifted or rescaled posteriors.
-    let mut unit_anchors: Vec<Vec<f64>> = Vec::with_capacity(k_superchains);
-    for k in 0..k_superchains {
-        if k % 2 == 1 {
-            let prev = &unit_anchors[k - 1];
-            unit_anchors.push(prev.iter().map(|&v| -v).collect());
-        } else {
-            let mut anchor_rng = Substream::new(seed, PhaseDomain::Pilot, (k / 2) as u32, 0xA100);
-            unit_anchors.push((0..dim).map(|_| 2.0 * anchor_rng.normal_f64()).collect());
-        }
-    }
-    (0..k_superchains)
-        .map(|k| {
-            let anchor = &unit_anchors[k];
-            let sc = &scales[k];
-            core::array::from_fn(|w| {
-                let mut lane_rng =
-                    Substream::new(seed, PhaseDomain::Pilot, (4 * k + w) as u32, 0xA200);
-                (0..dim)
-                    .map(|j| {
-                        let s = sc[j];
-                        center[j] + s * (anchor[j] + 0.15 * lane_rng.normal_f64())
-                    })
-                    .collect()
-            })
-        })
-        .collect()
-}
+/// Worst-case gradient evaluations per lane inside `initialize_state` in
+/// `numenomics_algo::mams` (`1` initial attempt + up to `32` jittered fallback attempts).
+const MAX_FROZEN_INIT_EVALS_PER_LANE: u64 = 33;
 
-fn pooled_warmup_center_and_scales(
+fn frozen_metric_center_and_scales(
     warm_states: &[MamsLockstep4WarmupState],
     dim: usize,
 ) -> (Vec<f64>, Vec<Vec<f64>>) {
+    // Compute the pooled location strictly from `warmup_mean` (frozen during the slow metric
+    // window alongside `metric`), NEVER reading `warm_states[*].thetas` (the terminal Phase-1a
+    // positions launched by Phase-1b).
     let mut center = vec![0.0_f64; dim];
-    let mut buf = Vec::with_capacity(warm_states.len() * 4);
+    let mut buf = Vec::with_capacity(warm_states.len());
     for (j, cj) in center.iter_mut().enumerate() {
         buf.clear();
         for st in warm_states {
-            for lane in &st.thetas {
-                if let Some(&v) = lane.get(j)
-                    && v.is_finite()
-                {
-                    buf.push(v);
-                }
+            if let Some(&v) = st.warmup_mean.get(j)
+                && v.is_finite()
+            {
+                buf.push(v);
             }
         }
         if !buf.is_empty() {
@@ -642,10 +608,55 @@ fn pooled_warmup_center_and_scales(
     (center, scales)
 }
 
+fn dispersed_superchain_starts_scaled(
+    dim: usize,
+    k_superchains: usize,
+    center: &[f64],
+    scales: &[Vec<f64>],
+    seed: u64,
+) -> Vec<[Vec<f64>; 4]> {
+    // Antithetic overdispersed superchain starts centered at `center` and scaled by frozen
+    // Phase-1a metric diagonal scales (never reading `warm_states[*].thetas`, which are the
+    // Phase-1b pilot starting states).
+    let mut unit_anchors: Vec<Vec<f64>> = Vec::with_capacity(k_superchains);
+    for k in 0..k_superchains {
+        if k % 2 == 1 {
+            let prev = &unit_anchors[k - 1];
+            unit_anchors.push(prev.iter().map(|&v| -v).collect());
+        } else {
+            let mut anchor_rng = Substream::new(seed, PhaseDomain::Pilot, (k / 2) as u32, 0xA100);
+            unit_anchors.push((0..dim).map(|_| 2.0 * anchor_rng.normal_f64()).collect());
+        }
+    }
+    (0..k_superchains)
+        .map(|k| {
+            let anchor = &unit_anchors[k];
+            let sc = &scales[k];
+            core::array::from_fn(|w| {
+                let mut lane_rng =
+                    Substream::new(seed, PhaseDomain::Pilot, (4 * k + w) as u32, 0xA200);
+                (0..dim)
+                    .map(|j| center[j] + sc[j] * (anchor[j] + 0.15 * lane_rng.normal_f64()))
+                    .collect()
+            })
+        })
+        .collect()
+}
+
+fn phase2_fresh_superchain_starts(
+    dim: usize,
+    k_superchains: usize,
+    warm_states: &[MamsLockstep4WarmupState],
+    seed: u64,
+) -> Vec<[Vec<f64>; 4]> {
+    let (center, scales) = frozen_metric_center_and_scales(warm_states, dim);
+    dispersed_superchain_starts_scaled(dim, k_superchains, &center, &scales, seed)
+}
+
 fn dispersed_superchain_starts(dim: usize, k_superchains: usize, seed: u64) -> Vec<[Vec<f64>; 4]> {
     let zero_center = vec![0.0_f64; dim];
     let unit_scales = vec![vec![1.0_f64; dim]; k_superchains];
-    dispersed_superchain_starts_around(dim, k_superchains, &zero_center, &unit_scales, seed)
+    dispersed_superchain_starts_scaled(dim, k_superchains, &zero_center, &unit_scales, seed)
 }
 
 fn certify_compiled_for_lockstep<'a>(
@@ -930,9 +941,10 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
             clock.elapsed(),
         )
     };
+    let frozen_init_evals = (total_chains as u64).saturating_mul(MAX_FROZEN_INIT_EVALS_PER_LANE);
     let pilot_upper_evals = (pilot_n as u64)
         .saturating_mul(upper_evals_per_draw)
-        .saturating_add(total_chains as u64)
+        .saturating_add(frozen_init_evals)
         .saturating_add(audit_reserve);
     if !budget.can_afford_evals(current_used_evals(), pilot_upper_evals, clock.elapsed()) {
         return LockstepAttempt::Declined {
@@ -1058,23 +1070,23 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
     let diag_target_ess = (te_cfg.target_ess as f64) * safety;
     let diag_rhat_threshold = 1.0 + (rhat_threshold - 1.0) / safety;
 
-    // P0-2: Decouple Phase-2 initial states and trajectories cleanly from Phase-1b's pilot
+    // P0-2: Decouple Phase-2 initial states and trajectories strictly from Phase-1b's pilot
     // starting states (`warm_states[k].thetas`). Every Phase-2 fresh block (diagnostic probe or
-    // post-commit production) starts from freshly dispersed antithetic superchain positions scaled
-    // by the frozen Phase-1a metric and runs a fixed discarded frozen burn-in on a disjoint RNG
-    // substream, never reusing `warm_states[k].thetas` or discarded pilot/chunk terminal states.
-    let (warm_center, warm_scales) = pooled_warmup_center_and_scales(&warm_states, dim);
+    // post-commit production) starts from freshly dispersed antithetic superchain positions
+    // centered at the slow-window `warmup_mean` scaled by the frozen Phase-1a metric diagonal
+    // (zero dependence on `warm_states[*].thetas`) and runs a fixed discarded frozen burn-in on a
+    // disjoint RNG substream.
     let independent_burn_in = (warmup_n / 4).clamp(24, 128);
     let fresh_block_upper_evals = |draws: u64| -> u64 {
         draws
             .saturating_add(independent_burn_in as u64)
             .saturating_mul(upper_evals_per_draw)
-            .saturating_add((total_chains as u64).saturating_mul(2))
+            .saturating_add(frozen_init_evals.saturating_mul(2))
     };
     let cont_block_upper_evals = |draws: u64| -> u64 {
         draws
             .saturating_mul(upper_evals_per_draw)
-            .saturating_add(total_chains as u64)
+            .saturating_add(frozen_init_evals)
     };
 
     // Helper: run a frozen burn-in from freshly dispersed independent starts (strictly discarded)
@@ -1089,13 +1101,8 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
         let init_seed = derive_seed(cascade_cfg.seed, mode_salt ^ phase_salt ^ 0x0001, round_idx);
         let burn_seed = derive_seed(cascade_cfg.seed, mode_salt ^ phase_salt ^ 0x0002, round_idx);
         let prod_seed = derive_seed(cascade_cfg.seed, mode_salt ^ phase_salt ^ 0x0003, round_idx);
-        let fresh_starts = dispersed_superchain_starts_around(
-            dim,
-            k_superchains,
-            &warm_center,
-            &warm_scales,
-            init_seed,
-        );
+        let fresh_starts =
+            phase2_fresh_superchain_starts(dim, k_superchains, &warm_states, init_seed);
         let burn_fn = |k: usize| {
             let mut eval = CompiledDensityBatch4::new(density, &eval_counter);
             let st = &warm_states[k];
@@ -3287,6 +3294,27 @@ mod tests {
                 .unwrap()
             })
             .collect();
+
+        // Directly verify ZERO dependence on `warm_states[*].thetas`: mutating every lane's
+        // Phase-1a terminal position (which Phase-1b launches from) MUST produce bit-for-bit
+        // identical Phase-2 fresh starting states given the same frozen metric and seed.
+        let fresh_init_seed = derive_seed(seed, 0x4444_0000 ^ 0x0020_0000 ^ 0x0001, 0);
+        let starts_orig =
+            phase2_fresh_superchain_starts(4, k_superchains, &warm_states, fresh_init_seed);
+        let mut warm_states_mut = warm_states.clone();
+        for (k, st) in warm_states_mut.iter_mut().enumerate() {
+            for (w, th) in st.thetas.iter_mut().enumerate() {
+                for (j, v) in th.iter_mut().enumerate() {
+                    *v = ((k * 100 + w * 10 + j) as f64) * 999.0 - 12_345.0;
+                }
+            }
+        }
+        let starts_mut =
+            phase2_fresh_superchain_starts(4, k_superchains, &warm_states_mut, fresh_init_seed);
+        assert_eq!(
+            starts_orig, starts_mut,
+            "Phase-2 fresh starting states must be bit-for-bit independent of warm_states[*].thetas"
+        );
 
         // Run a hypothetical coupled block starting directly from `warm_states[k].thetas` with
         // the exact Phase-2 `PROD` seed.

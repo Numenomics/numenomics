@@ -990,9 +990,15 @@ impl StationaryKernel {
             }
             Self::OrnsteinUhlenbeck => (-r / rho).exp(),
             Self::Periodic { period } => {
-                let s = (PI * r / period).sin();
-                let arg = 2.0 * (s * s) / (rho * rho);
-                (-arg).exp()
+                let frac = r.rem_euclid(period) / period;
+                let s = (PI * frac).sin();
+                if s == 0.0 {
+                    1.0
+                } else {
+                    let u = s / rho;
+                    let arg = 2.0 * u * u;
+                    if arg.is_finite() { (-arg).exp() } else { 0.0 }
+                }
             }
         };
         if phi == 0.0 { 0.0 } else { a2 * phi }
@@ -1058,13 +1064,23 @@ impl StationaryKernel {
                 }
             }
             Self::Periodic { period } => {
-                let s = (PI * r / period).sin();
-                let arg = 2.0 * (s * s) / (rho * rho);
-                let phi = (-arg).exp();
-                if phi == 0.0 {
-                    (0.0, 0.0)
+                let frac = r.rem_euclid(period) / period;
+                let s = (PI * frac).sin();
+                if s == 0.0 {
+                    (1.0, 0.0)
                 } else {
-                    (phi, (2.0 * arg * phi) / rho)
+                    let u = s / rho;
+                    let arg = 2.0 * u * u;
+                    if arg.is_finite() {
+                        let phi = (-arg).exp();
+                        if phi == 0.0 {
+                            (0.0, 0.0)
+                        } else {
+                            (phi, (2.0 * arg * phi) / rho)
+                        }
+                    } else {
+                        (0.0, 0.0)
+                    }
                 }
             }
         };
@@ -5243,5 +5259,34 @@ mod tests {
                 ke.d_rho
             );
         }
+
+        // Periodic edge cases: `rho*rho` underflow at `r = 0.0` (`0.0 / 0.0 = NaN` if unguarded)
+        // and `PI * r` overflow at `r = 1e308` (`sin(inf) = NaN` without modulo reduction).
+        let p1 = StationaryKernel::Periodic { period: 1.0 };
+        let v_zero_tiny_rho = p1.eval(0.0, 1.0, 1e-200);
+        let ke_zero_tiny_rho = p1.eval_with_derivs(0.0, 1.0, 1e-200);
+        assert_eq!(v_zero_tiny_rho, 1.0);
+        assert_eq!(ke_zero_tiny_rho.value, 1.0);
+        assert_eq!(ke_zero_tiny_rho.d_alpha, 2.0);
+        assert_eq!(ke_zero_tiny_rho.d_rho, 0.0);
+
+        let v_huge_r = p1.eval(1e308, 1.0, 1.0);
+        let ke_huge_r = p1.eval_with_derivs(1e308, 1.0, 1.0);
+        assert!(v_huge_r.is_finite());
+        assert_eq!(v_huge_r, 1.0);
+        assert_eq!(ke_huge_r.value, 1.0);
+        assert_eq!(ke_huge_r.d_alpha, 2.0);
+        assert_eq!(ke_huge_r.d_rho, 0.0);
+
+        let p_tiny = StationaryKernel::Periodic { period: 1e-308 };
+        let v_tiny_p = p_tiny.eval(1e308, 1.0, 1.0);
+        let ke_tiny_p = p_tiny.eval_with_derivs(1e308, 1.0, 1.0);
+        assert!(v_tiny_p.is_finite(), "expected finite eval, got {v_tiny_p}");
+        assert!(
+            ke_tiny_p.value.is_finite()
+                && ke_tiny_p.d_alpha.is_finite()
+                && ke_tiny_p.d_rho.is_finite(),
+            "expected finite eval_with_derivs for tiny period, got {ke_tiny_p:?}"
+        );
     }
 }
