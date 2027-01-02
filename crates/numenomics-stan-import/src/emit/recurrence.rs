@@ -254,7 +254,7 @@ impl Emitter {
         } else {
             if self.block != Block::TransformedData
                 || !self.if_guards.is_empty()
-                || !self.scope.dims.is_dynamic_data_dim(&target_dim)
+                || !self.scope.dims.is_data_dim(&target_dim)
             {
                 return Ok(false);
             }

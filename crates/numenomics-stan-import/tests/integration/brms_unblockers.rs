@@ -4221,4 +4221,328 @@ model {
         c6.contains("conflicting dimension constraint"),
         "expected N == N + 1 contradiction refusal, got: {c6}"
     );
+
+    // 7. Non-positive static specialization (`K <= 0`): `D + 1 == 1 => D == 0` and `D + 2 == 1 => D == -1`.
+    let (c7a, ..) = refused(
+        r"
+data { int D; }
+parameters { real a; }
+model {
+  vector[D + 1] v = transpose([a]);
+  a ~ std_normal();
+  target += sum(v);
+}
+",
+    );
+    assert!(
+        c7a.contains("impossible static specialization"),
+        "expected K == 0 static specialization refusal, got: {c7a}"
+    );
+    let (c7b, ..) = refused(
+        r"
+data { int D; }
+parameters { real a; }
+model {
+  vector[D + 2] v = transpose([a]);
+  a ~ std_normal();
+  target += sum(v);
+}
+",
+    );
+    assert!(
+        c7b.contains("impossible static specialization"),
+        "expected K == -1 static specialization refusal, got: {c7b}"
+    );
+
+    // 8. Non-integer static specialization (`2 * D == 3`).
+    let (c8, ..) = refused(
+        r"
+data { int<lower=1> D; }
+parameters { real a; real b; real c; }
+model {
+  vector[2 * D] v = transpose([a, b, c]);
+  a ~ std_normal(); b ~ std_normal(); c ~ std_normal();
+  target += sum(v);
+}
+",
+    );
+    assert!(
+        c8.contains("conflicting static specialization"),
+        "expected non-integer static specialization refusal, got: {c8}"
+    );
+}
+
+/// Issue #420 R1 review regressions:
+/// 1. Shifted `transformed data` affine constraint (`Kc == K - 1`) combined with static
+///    specialization (`Kc == 2`) propagates `K == 3`, verifies parity, and rejects conflicts.
+/// 2. Partial-range indexing (`array[N + 1] real x; for (n in 1:N) x[n]`) and non-square
+///    diagonal indexing (`matrix[N, M] A; for (n in 1:N) ... A[n, n]`) do NOT over-constrain.
+/// 3. `generated quantities`-only dimension constraints and canonicalized `diagonal(M)`.
+#[test]
+fn brms_420_r1_review_regressions_shifted_static_partial_loop_and_gq() {
+    // 1a. Consistent shifted affine + static specialization (`Kc == K - 1` + `Kc == 2` => `K == 3`).
+    let shifted_static = import(
+        r"
+data {
+  int<lower=1> N;
+  int<lower=1> K;
+  int<lower=1> Kc;
+  matrix[N, K] X;
+  vector[N] Y;
+}
+transformed data {
+  vector[Kc] means_X;
+  matrix[N, Kc] Xc;
+  for (i in 2:K) {
+    means_X[i - 1] = mean(X[, i]);
+    Xc[, i - 1] = X[, i] - means_X[i - 1];
+  }
+}
+parameters {
+  vector[Kc] b;
+}
+model {
+  vector[Kc] b0 = transpose([0.0, 0.0]);
+  b ~ normal(b0, 1.0);
+  Y ~ normal(Xc * b, 1.0);
+}
+",
+    );
+    assert!(
+        shifted_static.num_source.contains("K = 3") && shifted_static.num_source.contains("Kc = 2"),
+        "expected K = 3 and Kc = 2 in emitted .num:\n{}",
+        shifted_static.num_source
+    );
+    let x_mat = vec![
+        1.0, 0.0, 1.0, //
+        1.0, 2.0, -1.0, //
+        1.0, -2.0, 0.0,
+    ];
+    let y_vec = vec![0.5, -0.3, 0.8];
+    let bound = BoundData::new()
+        .with_dim("N", 3)
+        .with_dim("K", 3)
+        .with_dim("Kc", 2)
+        .with_reals("X", x_mat.clone())
+        .with_reals("Y", y_vec.clone());
+    verify_compiled_for_data_exact_and_fd(
+        &shifted_static,
+        &bound,
+        &[0.3, -0.4],
+        |q| {
+            let mut lp = normal_lpdf(q[0], 0.0, 1.0) + normal_lpdf(q[1], 0.0, 1.0);
+            let xc = [[0.0, 1.0], [2.0, -1.0], [-2.0, 0.0]];
+            for n in 0..3 {
+                lp += normal_lpdf(y_vec[n], xc[n][0] * q[0] + xc[n][1] * q[1], 1.0);
+            }
+            lp
+        },
+        1e-11,
+    );
+    // Conflicting K = 4 MUST fail at bind time.
+    let bad_k = BoundData::new()
+        .with_dim("N", 3)
+        .with_dim("K", 4)
+        .with_dim("Kc", 2)
+        .with_reals("X", x_mat)
+        .with_reals("Y", y_vec);
+    let plan = compile_plan(&shifted_static.model, CompileOptions::default()).unwrap();
+    assert!(
+        ReducedPosterior::bind(plan, &bad_k).is_err(),
+        "K = 4 must fail at bind time when K = 3 is inferred from Kc = 2 and Kc == K - 1"
+    );
+
+    // 1b. Conflicting shifted affine + static specialization (`Kc == K - 1`, `Kc == 2`, `K == 4`).
+    refused(
+        r"
+data {
+  int<lower=1> K;
+  int<lower=1> Kc;
+}
+transformed data {
+  vector[Kc] a;
+  for (i in 2:K) a[i - 1] = i;
+}
+parameters { real theta; }
+model {
+  vector[Kc] v1 = transpose([1.0, 2.0]);
+  vector[K] v2 = transpose([1.0, 2.0, 3.0, 4.0]);
+  theta ~ normal(sum(a) + sum(v1) + sum(v2), 1);
+}
+",
+    );
+
+    // 1c. Shifted affine + static specialization violating lower bound (`int<lower=4> K`, `Kc == 2` => `K == 3 < 4`).
+    let (c_bound, ..) = refused(
+        r"
+data {
+  int<lower=4> K;
+  int<lower=1> Kc;
+}
+transformed data {
+  vector[Kc] a;
+  for (i in 2:K) a[i - 1] = i;
+}
+parameters { real theta; }
+model {
+  vector[Kc] v1 = transpose([1.0, 2.0]);
+  theta ~ normal(sum(a) + sum(v1), 1);
+}
+",
+    );
+    assert!(
+        c_bound.contains("conflicting static specialization"),
+        "expected lower-bound refusal for inferred K=3 < 4, got: {c_bound}"
+    );
+
+    // 2a. Valid partial-range indexing (`array[N + 1] real x; for (n in 1:N) x[n] = ...`)
+    //     in unused `transformed data` must NOT trigger a false `N == N + 1` unification error.
+    let partial_td = import(
+        r"
+data {
+  int<lower=1> N;
+  vector[N] y;
+}
+transformed data {
+  array[N + 1] real x;
+  for (n in 1:N) {
+    x[n] = n;
+  }
+  x[N + 1] = 0;
+}
+parameters { real mu; }
+model {
+  mu ~ std_normal();
+  y ~ normal(mu, 1);
+}
+",
+    );
+    assert!(
+        !partial_td.num_source.contains("N_plus_1"),
+        "unused partial-range transformed data should omit cleanly:\n{}",
+        partial_td.num_source
+    );
+
+    // 2b. Non-square `matrix[N, M] A;` with diagonal `A[n, n]` inside unused `transformed data`
+    //     must NOT falsely unify `N == M`!
+    let nonsquare = import(
+        r"
+data {
+  int<lower=1> N;
+  int<lower=1> M;
+  matrix[N, M] A;
+  vector[N] y;
+}
+transformed data {
+  vector[N] d;
+  for (n in 1:N) {
+    d[n] = A[n, n];
+  }
+}
+parameters { vector[M] beta; }
+model {
+  beta ~ std_normal();
+  y ~ normal(A * beta, 1.0);
+}
+",
+    );
+    assert!(
+        nonsquare
+            .warnings
+            .iter()
+            .all(|w| !w.contains("M == N") && !w.contains("N == M")),
+        "A[n, n] on non-square matrix[N, M] must NOT unify N and M; warnings: {:?}",
+        nonsquare.warnings
+    );
+    // Must bind cleanly with distinct `N = 2, M = 4`!
+    let ns_bound = BoundData::new()
+        .with_dim("N", 2)
+        .with_dim("M", 4)
+        .with_reals("A", vec![1.0, 0.0, 0.5, -0.5, 0.0, 1.0, -0.2, 0.3])
+        .with_reals("y", vec![0.4, -0.2]);
+    let ns_plan =
+        compile_plan_for_data(&nonsquare.model, CompileOptions::default(), Some(&ns_bound))
+            .expect("non-square compile_plan_for_data");
+    let ns_post = ReducedPosterior::bind(ns_plan, &ns_bound).expect("non-square bind N=2, M=4");
+    assert_eq!(ns_post.layout().total_dim, 4);
+
+    // 3a. GQ-only static specialization (`D == 2` only appears in `generated quantities`).
+    let gq_only = import(
+        r"
+data {
+  int<lower=1> D;
+}
+parameters {
+  real a;
+  real b;
+}
+model {
+  a ~ std_normal();
+  b ~ std_normal();
+}
+generated quantities {
+  vector[D] pair_out = transpose([a, b]);
+}
+",
+    );
+    assert!(
+        gq_only.num_source.contains("D = 2") && gq_only.num_source.contains("emit pair_out"),
+        "expected GQ-only D = 2 specialization and emit:\n{}",
+        gq_only.num_source
+    );
+
+    // 3b. Conflicting static specialization between `model` (`D == 3`) and `generated quantities` (`D == 2`).
+    let (c_gq, ..) = refused(
+        r"
+data {
+  int<lower=1> D;
+}
+parameters {
+  real a;
+  real b;
+  real c;
+}
+model {
+  vector[D] v = transpose([a, b, c]);
+  a ~ std_normal(); b ~ std_normal(); c ~ std_normal();
+  target += sum(v);
+}
+generated quantities {
+  vector[D] bad = transpose([a, b]);
+}
+",
+    );
+    assert!(
+        c_gq.contains("conflicting static specialization"),
+        "expected GQ conflict refusal, got: {c_gq}"
+    );
+
+    // 3c. Canonicalized `diagonal(M)` on `matrix[N_a, N_b]` after `N_a == N_b` unification.
+    let diag_unified = import(
+        r"
+data {
+  int<lower=1> N_a;
+  int<lower=1> N_b;
+  vector[N_a] xa;
+  vector[N_b] xb;
+  matrix[N_a, N_b] M;
+}
+parameters {
+  real alpha;
+}
+model {
+  vector[N_a] s = xa + xb;
+  vector[N_b] d = diagonal(M);
+  alpha ~ normal(sum(s) + sum(d), 1.0);
+}
+",
+    );
+    assert!(
+        diag_unified
+            .warnings
+            .iter()
+            .any(|w| w.contains("inferred data dimension constraint `N_b == N_a`")),
+        "expected N_b == N_a warning, got: {:?}",
+        diag_unified.warnings
+    );
 }

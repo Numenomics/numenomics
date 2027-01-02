@@ -76,8 +76,9 @@ value (`1.0 / N`) becomes `sum(ones(N))`.
 ### 2a. General static-literal & `data`-dimension unification
 
 Before lowering, a whole-program unification pass over `data`, `transformed
-data`, `parameters`, `transformed parameters`, and `model` resolves two common
-Stan / `brms` / `ulam` dimension patterns without hardcoding identifier names:
+data`, `parameters`, `transformed parameters`, `model`, and `generated
+quantities` resolves two common Stan / `brms` / `ulam` dimension patterns
+without hardcoding identifier names:
 
 - **Static-literal specialization (`D == Static(K)`)**: when a `data` integer
   dimension `D` meets a compile-time-known positive static length `K` (for

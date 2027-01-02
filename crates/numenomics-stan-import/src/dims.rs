@@ -131,6 +131,18 @@ impl LinearForm {
             .any(|atom| matches!(atom, DimAtom::Var(name) if pred(name)))
     }
 
+    /// When this linear form is `constant + coef * Var(name)` with a single scalar-variable term
+    /// (and no indexed-array atoms), returns `(name, coef, constant)`.
+    pub(crate) fn single_var_solution(&self) -> Option<(&str, i64, i64)> {
+        if self.terms.len() != 1 {
+            return None;
+        }
+        match self.terms.iter().next()? {
+            (DimAtom::Var(name), &coef) if coef != 0 => Some((name.as_str(), coef, self.constant)),
+            _ => None,
+        }
+    }
+
     fn as_indexed(&self) -> Option<(&str, usize)> {
         match (self.constant, self.terms.iter().next(), self.terms.len()) {
             (0, Some((DimAtom::Indexed { array, index }, 1)), 1) => Some((array, *index)),
@@ -473,111 +485,174 @@ impl DimTable {
         Ok(())
     }
 
-    /// Verifies that all recorded shifted-loop `affine_constraints` remain globally consistent
-    /// under the current `substitutions`.
-    fn verify_affine_consistency(&self) -> Result<(), Refusal> {
-        let mut norm_eqs: BTreeMap<String, LinearForm> = BTreeMap::new();
-        for (lhs_var, (rhs_form, _)) in &self.affine_constraints {
-            let Some(norm_lhs) = self.normalize(&LinearForm::variable(lhs_var)) else {
-                return refuse(
-                    format!("conflicting data dimension constraint on {lhs_var}"),
-                    "inferred dimension constraints overflowed",
-                );
-            };
-            let Some(norm_rhs) = self.normalize(rhs_form) else {
-                return refuse(
-                    format!("conflicting data dimension constraint on {lhs_var}"),
-                    "inferred dimension constraints overflowed",
-                );
-            };
-            let Some(diff) = norm_lhs.clone().add_scaled(&norm_rhs, -1) else {
-                return refuse(
-                    format!("conflicting data dimension constraint on {lhs_var}"),
-                    "inferred dimension constraints overflowed",
-                );
-            };
-            if let Some(c) = diff.as_constant() {
-                if c != 0 {
+    /// Solves a single-variable linear difference `coef * Var(v) + constant == 0` when `v` is a
+    /// declared scalar `data` integer, rejecting non-integer solutions and arithmetic overflow.
+    fn solve_single_var_linear(
+        &self,
+        diff: &LinearForm,
+        lhs_desc: &str,
+        rhs_desc: &str,
+    ) -> Result<Option<(String, i64)>, Refusal> {
+        let Some((var, coef, constant)) = diff.single_var_solution() else {
+            return Ok(None);
+        };
+        if !self.is_data_int(var) {
+            return Ok(None);
+        }
+        if constant % coef != 0 {
+            return refuse(
+                format!("conflicting static specialization for dimension {var}"),
+                format!("`{lhs_desc}` == `{rhs_desc}` has no integer solution for `{var}`"),
+            );
+        }
+        let Some(k) = constant.checked_div(coef).and_then(i64::checked_neg) else {
+            return refuse(
+                format!("conflicting data dimension constraint on {var}"),
+                "inferred dimension constraints overflowed",
+            );
+        };
+        Ok(Some((var.to_owned(), k)))
+    }
+
+    /// Verifies that all recorded `affine_constraints` remain globally consistent under the
+    /// current `substitutions`, propagating any forced single-variable static specializations
+    /// (e.g. `Kc == K - 1` combined with `Kc == 2` => `K == 3`) to a fixed point.
+    #[allow(clippy::too_many_lines)]
+    fn verify_and_propagate_affine_constraints(&mut self, line: usize) -> Result<(), Refusal> {
+        let max_rounds = self.affine_constraints.len().saturating_add(2);
+        for _ in 0..max_rounds {
+            let mut norm_eqs: BTreeMap<String, LinearForm> = BTreeMap::new();
+            let mut pending_spec: Option<(String, i64, usize)> = None;
+            let snapshot: Vec<(String, LinearForm, usize)> = self
+                .affine_constraints
+                .iter()
+                .map(|(k, (f, l))| (k.clone(), f.clone(), *l))
+                .collect();
+
+            for (lhs_var, rhs_form, c_line) in &snapshot {
+                let Some(norm_lhs) = self.normalize(&LinearForm::variable(lhs_var)) else {
                     return refuse(
                         format!("conflicting data dimension constraint on {lhs_var}"),
-                        format!(
-                            "`{lhs_var}` cannot satisfy both `{}` and `{}`",
-                            norm_lhs.describe(),
-                            norm_rhs.describe(),
-                        ),
+                        "inferred dimension constraints overflowed",
                     );
+                };
+                let Some(norm_rhs) = self.normalize(rhs_form) else {
+                    return refuse(
+                        format!("conflicting data dimension constraint on {lhs_var}"),
+                        "inferred dimension constraints overflowed",
+                    );
+                };
+                let Some(diff) = norm_lhs.clone().add_scaled(&norm_rhs, -1) else {
+                    return refuse(
+                        format!("conflicting data dimension constraint on {lhs_var}"),
+                        "inferred dimension constraints overflowed",
+                    );
+                };
+                if let Some(c) = diff.as_constant() {
+                    if c != 0 {
+                        return refuse(
+                            format!("conflicting data dimension constraint on {lhs_var}"),
+                            format!(
+                                "`{lhs_var}` cannot satisfy both `{}` and `{}`",
+                                norm_lhs.describe(),
+                                norm_rhs.describe(),
+                            ),
+                        );
+                    }
+                    continue;
+                }
+                if let Some((var, k)) =
+                    self.solve_single_var_linear(&diff, &norm_lhs.describe(), &norm_rhs.describe())?
+                {
+                    pending_spec = Some((var, k, (*c_line).max(line)));
+                    break;
+                }
+                if let Some(target_var) = norm_lhs.as_variable() {
+                    if norm_rhs.mentions(target_var) {
+                        return refuse(
+                            format!("conflicting data dimension constraint on {lhs_var}"),
+                            format!(
+                                "cannot constrain `{lhs_var}` to `{}` given existing dimension constraints",
+                                rhs_form.describe(),
+                            ),
+                        );
+                    }
+                    if let Some(prev) = norm_eqs.get(target_var)
+                        && *prev != norm_rhs
+                    {
+                        return refuse(
+                            format!("conflicting data dimension constraint on {lhs_var}"),
+                            format!(
+                                "`{lhs_var}` was already constrained to `{}` and cannot also equal `{}`",
+                                prev.describe(),
+                                norm_rhs.describe(),
+                            ),
+                        );
+                    }
+                    norm_eqs.insert(target_var.to_owned(), norm_rhs);
+                }
+            }
+
+            if let Some((var, k, spec_line)) = pending_spec {
+                let members = self.equivalence_class(&var);
+                self.check_static_bounds(&members, k)?;
+                let const_form = LinearForm::constant(k);
+                for name in &members {
+                    self.substitutions.insert(name.clone(), const_form.clone());
+                    self.unify_lines.entry(name.clone()).or_insert(spec_line);
                 }
                 continue;
             }
-            if let Some(target_var) = norm_lhs.as_variable() {
-                if norm_rhs.mentions(target_var) {
+
+            // Check for transitive cycles across normalized affine equations.
+            for (lhs_var, rhs_form) in &norm_eqs {
+                let mut expanded = rhs_form.clone();
+                for _ in 0..=norm_eqs.len() {
+                    let mut changed = false;
+                    for (k, v) in &norm_eqs {
+                        if expanded.mentions(k) {
+                            let Some(next) = expanded.substitute(k, v) else {
+                                return refuse(
+                                    format!("conflicting data dimension constraint on {lhs_var}"),
+                                    "inferred dimension constraints overflowed",
+                                );
+                            };
+                            expanded = next;
+                            changed = true;
+                        }
+                    }
+                    if !changed {
+                        break;
+                    }
+                }
+                if expanded.mentions(lhs_var) && expanded != LinearForm::variable(lhs_var) {
                     return refuse(
                         format!("conflicting data dimension constraint on {lhs_var}"),
                         format!(
-                            "cannot constrain `{lhs_var}` to `{}` given existing dimension constraints",
+                            "cyclic dimension constraint involving `{lhs_var}` and `{}`",
                             rhs_form.describe(),
                         ),
                     );
                 }
-                if let Some(prev) = norm_eqs.get(target_var)
-                    && *prev != norm_rhs
-                {
+                if expanded.as_constant().is_some_and(|c| c <= 0) {
                     return refuse(
-                        format!("conflicting data dimension constraint on {lhs_var}"),
+                        format!("impossible data dimension constraint on {lhs_var}"),
                         format!(
-                            "`{lhs_var}` was already constrained to `{}` and cannot also equal `{}`",
-                            prev.describe(),
-                            norm_rhs.describe(),
+                            "`.num` dimensions must be positive, so `{lhs_var}` cannot equal `{}`",
+                            rhs_form.describe(),
                         ),
                     );
                 }
-                norm_eqs.insert(target_var.to_owned(), norm_rhs);
             }
+            return Ok(());
         }
-        // Check for transitive cycles across normalized affine equations.
-        for (lhs_var, rhs_form) in &norm_eqs {
-            let mut expanded = rhs_form.clone();
-            for _ in 0..=norm_eqs.len() {
-                let mut changed = false;
-                for (k, v) in &norm_eqs {
-                    if expanded.mentions(k) {
-                        let Some(next) = expanded.substitute(k, v) else {
-                            return refuse(
-                                format!("conflicting data dimension constraint on {lhs_var}"),
-                                "inferred dimension constraints overflowed",
-                            );
-                        };
-                        expanded = next;
-                        changed = true;
-                    }
-                }
-                if !changed {
-                    break;
-                }
-            }
-            if expanded.mentions(lhs_var) && expanded != LinearForm::variable(lhs_var) {
-                return refuse(
-                    format!("conflicting data dimension constraint on {lhs_var}"),
-                    format!(
-                        "cyclic dimension constraint involving `{lhs_var}` and `{}`",
-                        rhs_form.describe(),
-                    ),
-                );
-            }
-            if expanded.as_constant().is_some_and(|c| c <= 0) {
-                return refuse(
-                    format!("impossible data dimension constraint on {lhs_var}"),
-                    format!(
-                        "`.num` dimensions must be positive, so `{lhs_var}` cannot equal `{}`",
-                        rhs_form.describe(),
-                    ),
-                );
-            }
-        }
-        Ok(())
+        refuse(
+            "conflicting data dimension constraint",
+            "inferred dimension constraints did not converge",
+        )
     }
 
-    /// Records a shifted `transformed data` container-build constraint (`target_var == expected_len_form`)
+    /// Records a shifted `transformed data` or affine constraint (`target_var == expected_len_form`)
     /// and validates global algebraic consistency with all existing unifications and constraints.
     pub(crate) fn record_affine_constraint(
         &mut self,
@@ -613,10 +688,14 @@ impl DimTable {
                 ),
             );
         }
+        let saved_substs = self.substitutions.clone();
+        let saved_lines = self.unify_lines.clone();
         self.affine_constraints
             .insert(target_var.to_owned(), (expected_len_form.clone(), line));
-        if let Err(err) = self.verify_affine_consistency() {
+        if let Err(err) = self.verify_and_propagate_affine_constraints(line) {
             self.affine_constraints.remove(target_var);
+            self.substitutions = saved_substs;
+            self.unify_lines = saved_lines;
             return Err(err);
         }
         Ok(())
@@ -633,7 +712,7 @@ impl DimTable {
             self.substitutions.insert(name.clone(), const_form.clone());
             self.unify_lines.entry(name.clone()).or_insert(line);
         }
-        if let Err(err) = self.verify_affine_consistency() {
+        if let Err(err) = self.verify_and_propagate_affine_constraints(line) {
             self.substitutions = saved_substs;
             self.unify_lines = saved_lines;
             return Err(err);
@@ -662,7 +741,7 @@ impl DimTable {
                 .insert(member.clone(), target_form.clone());
         }
         self.unify_lines.entry(alias.to_owned()).or_insert(line);
-        if let Err(err) = self.verify_affine_consistency() {
+        if let Err(err) = self.verify_and_propagate_affine_constraints(line) {
             self.substitutions = saved_substs;
             self.unify_lines = saved_lines;
             return Err(err);
@@ -672,12 +751,15 @@ impl DimTable {
 
     /// Attempts to unify two Stan dimension linear forms (`raw_lhs == raw_rhs`).
     ///
-    /// - Always unifies `data` integer dim `D` with positive static literal `K` (`D == Static(K)`).
-    /// - When `allow_data_eq` is `true`, also unifies two distinct `data` integer dims `D1` and
-    ///   `D2` (`D1 == D2`). When `false` (e.g. multivariate distribution event axes), distinct
-    ///   dynamic data dims are left un-unified so shape mismatches fail closed.
-    /// - Fails closed on conflicting specializations, declared bound violations, or algebraic
-    ///   contradictions involving data dims (`D == 2` & `D == 3`, `N == N + 1`).
+    /// - Solves any single-variable linear equality involving a `data` integer dim `D`
+    ///   (e.g. `D == K`, `D - 1 == K`, `2 * D == 4`), failing closed on non-integer solutions,
+    ///   non-positive sizes (`K <= 0`), or declared `<lower, upper>` bound violations.
+    /// - When `allow_data_eq` is `true`, also unifies two distinct `data` integer dims `D1 == D2`
+    ///   and tracks affine constraints (`D == E + c`) for consistency/propagation. When `false`
+    ///   (e.g. multivariate distribution event axes), distinct dynamic data dims are left
+    ///   un-unified so shape mismatches fail closed.
+    /// - Fails closed on conflicting specializations or algebraic contradictions involving data
+    ///   dims (`D == 2` & `D == 3`, `N == N + 1`).
     pub(crate) fn unify_forms(
         &mut self,
         raw_lhs: &LinearForm,
@@ -737,26 +819,41 @@ impl DimTable {
             }
             return Ok(());
         }
-        match (
-            norm_lhs.as_variable(),
-            norm_lhs.as_constant(),
-            norm_rhs.as_variable(),
-            norm_rhs.as_constant(),
-        ) {
-            (Some(var), None, None, Some(k)) | (None, Some(k), Some(var), None)
-                if self.is_data_int(var) =>
-            {
-                let var = var.to_owned();
-                self.specialize_data_dim(&var, k, line)
-            }
-            (Some(v1), None, Some(v2), None)
-                if allow_data_eq && self.is_data_int(v1) && self.is_data_int(v2) =>
-            {
-                let (v1, v2) = (v1.to_owned(), v2.to_owned());
-                self.unify_data_dims(&v1, &v2, line)
-            }
-            _ => Ok(()),
+        if let Some((var, k)) =
+            self.solve_single_var_linear(&diff, &raw_lhs.describe(), &raw_rhs.describe())?
+        {
+            return self.specialize_data_dim(&var, k, line);
         }
+        if !allow_data_eq {
+            return Ok(());
+        }
+        if let (Some(v1), Some(v2)) = (norm_lhs.as_variable(), norm_rhs.as_variable())
+            && self.is_data_int(v1)
+            && self.is_data_int(v2)
+        {
+            let (v1, v2) = (v1.to_owned(), v2.to_owned());
+            return self.unify_data_dims(&v1, &v2, line);
+        }
+        // Record affine data constraints `D == E + c` (when neither mentions the other and no
+        // indexed array atoms appear) so contradictions or later static specializations propagate
+        // immediately while unspecialized dynamic mismatches still fail closed during lowering.
+        if let Some(v) = norm_lhs.as_variable()
+            && self.is_data_int(v)
+            && !norm_rhs.mentions(v)
+            && !norm_rhs.has_indexed()
+        {
+            let v = v.to_owned();
+            return self.record_affine_constraint(&v, &norm_rhs, line);
+        }
+        if let Some(v) = norm_rhs.as_variable()
+            && self.is_data_int(v)
+            && !norm_lhs.mentions(v)
+            && !norm_lhs.has_indexed()
+        {
+            let v = v.to_owned();
+            return self.record_affine_constraint(&v, &norm_lhs, line);
+        }
+        Ok(())
     }
 
     /// Commits all collected dimension unifications and static specializations into `entries`,
@@ -1109,12 +1206,6 @@ impl DimTable {
     /// Whether `name` is integer data emitted in the `.num` header rather than as a data field.
     pub(crate) fn is_data_dim(&self, name: &str) -> bool {
         self.entry(name).is_some_and(DimEntry::is_data_origin)
-    }
-
-    /// Whether `name` is still an unspecialized canonical dynamic `data` dimension.
-    pub(crate) fn is_dynamic_data_dim(&self, name: &str) -> bool {
-        self.entry(name)
-            .is_some_and(|e| e.origin == DimOrigin::Data)
     }
 
     /// Used dimensions whose defining [`LinearForm`] mentions at least one

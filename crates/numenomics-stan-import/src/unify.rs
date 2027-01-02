@@ -192,9 +192,10 @@ struct Unifier<'a> {
     cond_depth: usize,
 }
 
-/// Runs whole-program dimension unification over `program`'s posterior-defining blocks
-/// (`data`, `transformed data`, `parameters`, `transformed parameters`, and `model`),
-/// committing unified equivalence classes and static specializations into `dims`.
+/// Runs whole-program dimension unification over `program`'s blocks (`data`,
+/// `transformed data`, `parameters`, `transformed parameters`, `model`, and
+/// `generated quantities`), committing unified equivalence classes and static
+/// specializations into `dims`.
 pub(crate) fn unify_program(program: &StanProgram, dims: &mut DimTable) -> Res<()> {
     let mut unifier = Unifier {
         dims,
@@ -219,7 +220,11 @@ pub(crate) fn unify_program(program: &StanProgram, dims: &mut DimTable) -> Res<(
     }
 
     unifier.stmts(&program.transformed_parameters)?;
+    let pre_model_env = unifier.env.clone();
     unifier.stmts(&program.model)?;
+    // Stan `model {}` locals are block-scoped and not visible in `generated quantities {}`.
+    unifier.env = pre_model_env;
+    unifier.stmts(&program.generated_quantities)?;
 
     dims.finalize_unifications();
     Ok(())
@@ -336,7 +341,7 @@ impl Unifier<'_> {
                 line,
             } => {
                 let target_shape = self.env.get(target).cloned().unwrap_or(DimShape::Unknown);
-                let lhs_shape = self.apply_indices(target_shape, indices, *line)?;
+                let lhs_shape = self.apply_indices(None, target_shape, indices, *line)?;
                 let rhs_shape = self.expr(value, *line)?;
                 self.unify_shapes(&lhs_shape, &rhs_shape, *line)
             }
@@ -355,7 +360,7 @@ impl Unifier<'_> {
                 line,
             } => {
                 let target_shape = self.env.get(target).cloned().unwrap_or(DimShape::Unknown);
-                let lhs_shape = self.apply_indices(target_shape, indices, *line)?;
+                let lhs_shape = self.apply_indices(None, target_shape, indices, *line)?;
                 let rhs_shape = self.expr(value, *line)?;
                 if !lhs_shape.is_scalar() && !rhs_shape.is_scalar() {
                     self.unify_shapes(&lhs_shape, &rhs_shape, *line)?;
@@ -566,12 +571,29 @@ impl Unifier<'_> {
         Ok(false)
     }
 
+    fn is_simple_loop_dim(&self, form: &LinearForm) -> bool {
+        form.as_constant().is_some() || form.as_variable().is_some_and(|v| self.dims.is_data_int(v))
+    }
+
     fn apply_indices(
         &mut self,
+        base_expr: Option<&StanExpr>,
         base: DimShape,
         indices: &[StanIndex],
         line: usize,
     ) -> Res<DimShape> {
+        // Count how many positions in `indices` use each active loop variable so diagonal /
+        // multi-axis indexing like `A[n, n]` on a non-square `matrix[N, M]` never falsely
+        // unifies `N == M`.
+        let mut loop_var_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for index in indices {
+            if let StanIndex::At(idx_expr) = index
+                && let StanExpr::Ident(v) = strip_parens(idx_expr)
+                && self.loop_vars.contains_key(v)
+            {
+                *loop_var_counts.entry(v.as_str()).or_insert(0) += 1;
+            }
+        }
         let mut cur = base;
         let mut axis = 0;
         for index in indices {
@@ -608,9 +630,18 @@ impl Unifier<'_> {
                 }
                 StanIndex::At(idx_expr) => {
                     let idx_shape = self.expr(idx_expr, line)?;
+                    // Only unify a `for (v in 1:D1)` loop variable with a container axis `D2`
+                    // when `v` indexes at most one axis of the container (excluding `A[n, n]`
+                    // and chained `A[n][n]`) and both `D1` and `D2` are simple data dims or
+                    // static literals (excluding valid partial-range indexing like `array[N + 1]`
+                    // inside `for (n in 1:N)`).
                     if let StanExpr::Ident(v) = strip_parens(idx_expr)
+                        && loop_var_counts.get(v.as_str()) == Some(&1)
+                        && !base_expr.is_some_and(|b| expr_already_indexes_with(b, v))
                         && let Some(loop_dim) = self.loop_vars.get(v).cloned()
                         && let Some(axis_dim) = cur.dims().and_then(|d| d.get(axis).cloned())
+                        && self.is_simple_loop_dim(&loop_dim)
+                        && self.is_simple_loop_dim(&axis_dim)
                     {
                         self.unify_pair(&loop_dim, &axis_dim, line)?;
                     }
@@ -655,7 +686,7 @@ impl Unifier<'_> {
             }
             StanExpr::Index { base, indices } => {
                 let base_shape = self.expr(base, line)?;
-                self.apply_indices(base_shape, indices, line)
+                self.apply_indices(Some(base), base_shape, indices, line)
             }
             StanExpr::Literal {
                 elements,
@@ -1020,7 +1051,8 @@ impl Unifier<'_> {
                     inner: InnerShape::Matrix(r, c),
                 } = &shapes[0]
                     && array.is_empty()
-                    && r == c
+                    && let (Some(nr), Some(nc)) = (self.dims.normalize(r), self.dims.normalize(c))
+                    && nr == nc
                 {
                     return Ok(DimShape::vector(r.clone()));
                 }
@@ -1225,6 +1257,18 @@ fn strip_parens(mut expr: &StanExpr) -> &StanExpr {
         expr = inner;
     }
     expr
+}
+
+fn expr_already_indexes_with(expr: &StanExpr, loop_var: &str) -> bool {
+    match strip_parens(expr) {
+        StanExpr::Index { base, indices } => indices.iter().any(|idx| {
+            matches!(
+                idx,
+                StanIndex::At(e) if matches!(strip_parens(e), StanExpr::Ident(id) if id == loop_var)
+            )
+        }) || expr_already_indexes_with(base, loop_var),
+        _ => false,
+    }
 }
 
 fn literal_int(expr: &StanExpr) -> Option<i64> {

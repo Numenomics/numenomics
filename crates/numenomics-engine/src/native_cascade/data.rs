@@ -5,7 +5,7 @@ use std::fs;
 use std::path::Path;
 
 use numenomics_model::{Dtype, Model, Size, Support, VarKind};
-use numenomics_passes::BoundData;
+use numenomics_passes::{BoundData, propagate_dim_equality_guards};
 use serde_json::Value;
 
 /// Loads [`BoundData`] for `model` from a JSON file, supporting nested N-D row-major arrays
@@ -99,6 +99,9 @@ pub fn load_bound_data_from_value(
             }
         }
     }
+
+    // 2b. Validate and propagate unified-dimension equality guards (`sum(ones(D1)) == sum(ones(D2))`).
+    propagate_dim_equality_guards(model, &mut data.dim_sizes)?;
 
     // 3. Validate and flatten all `Data` variables into `BoundData::reals` / `BoundData::ints`.
     for var in &model.vars {
@@ -299,5 +302,208 @@ fn flatten_json_bools(val: &Value, name: &str, out: &mut Vec<i64>) -> Result<(),
         other => Err(format!(
             "expected boolean, 0/1 integer, or array for `{name}`, got {other}"
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::load_bound_data_from_value;
+    use numenomics_model::{Outcome, Posterior};
+    use numenomics_passes::{
+        CompileOptions, ReducedPosterior, ReducedScratch, compile_plan_for_data,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn brms_420_engine_loader_validates_static_specialization_dim() {
+        // 1. Static specialization (`ncat = 3`): accepts 3, rejects 4 immediately at bind time.
+        let cat_stan = r"
+data {
+  int<lower=1> N;
+  int<lower=2> ncat;
+  array[N] int Y;
+  int prior_only;
+}
+parameters {
+  real a1;
+  real a2;
+}
+model {
+  if (!prior_only) {
+    array[N] vector[ncat] mu;
+    for (n in 1:N) {
+      mu[n] = transpose([a1, a2, 0]);
+    }
+    for (n in 1:N) {
+      target += categorical_logit_lpmf(Y[n] | mu[n]);
+    }
+  }
+  a1 ~ std_normal();
+  a2 ~ std_normal();
+}
+";
+        let cat = numenomics_stan_import::import_stan(cat_stan, "eng_cat", None).expect("import");
+        let ok_cat = load_bound_data_from_value(
+            &json!({"N": 3, "ncat": 3, "Y": [1, 2, 3], "prior_only": 0}),
+            &cat.model,
+            &["Y".to_owned()],
+        )
+        .expect("ncat=3 binds cleanly");
+        let cat_plan =
+            compile_plan_for_data(&cat.model, CompileOptions::default(), Some(&ok_cat)).unwrap();
+        let cat_post = ReducedPosterior::bind(cat_plan, &ok_cat).unwrap();
+        assert!(matches!(
+            cat_post.eval_value(&[0.1, -0.2], &mut ReducedScratch::default()),
+            Outcome::Finite(v) if v.is_finite()
+        ));
+        let bad_cat_err = load_bound_data_from_value(
+            &json!({"N": 3, "ncat": 4, "Y": [1, 2, 3], "prior_only": 0}),
+            &cat.model,
+            &["Y".to_owned()],
+        )
+        .expect_err("ncat=4 must fail immediately in engine loader");
+        assert!(
+            bad_cat_err.contains("ncat") && bad_cat_err.contains('3') && bad_cat_err.contains('4'),
+            "unexpected error: {bad_cat_err}"
+        );
+    }
+
+    #[test]
+    fn brms_420_engine_loader_propagates_and_validates_unified_dim_guards() {
+        // Unified data dimensions (`N_e == N`, `N_w == N`) + static `nresp = 2`:
+        // omitted alias dims propagate from `N`, and mismatched `N_e` rejects immediately.
+        let rescor_stan = r"
+data {
+  int<lower=1> N;
+  int<lower=1> N_e;
+  vector[N_e] Y_e;
+  int<lower=1> N_w;
+  vector[N_w] Y_w;
+  int<lower=1> nresp;
+}
+transformed data {
+  array[N] vector[nresp] Y;
+  for (n in 1:N) {
+    Y[n] = transpose([Y_e[n], Y_w[n]]);
+  }
+}
+parameters {
+  real a_e;
+  real a_w;
+  real<lower=0> s_e;
+  real<lower=0> s_w;
+  cholesky_factor_corr[nresp] L;
+}
+model {
+  array[N] vector[nresp] Mu;
+  vector[nresp] sig = transpose([s_e, s_w]);
+  matrix[nresp, nresp] LS = diag_pre_multiply(sig, L);
+  for (n in 1:N) {
+    Mu[n] = transpose([a_e, a_w]);
+  }
+  target += multi_normal_cholesky_lpdf(Y | Mu, LS);
+  a_e ~ std_normal();
+  a_w ~ std_normal();
+  s_e ~ exponential(1);
+  s_w ~ exponential(1);
+  L ~ lkj_corr_cholesky(1);
+}
+";
+        let rescor =
+            numenomics_stan_import::import_stan(rescor_stan, "eng_rescor", None).expect("import");
+        let omitted_alias = load_bound_data_from_value(
+            &json!({
+                "N": 3,
+                "Y_e": [0.1, -0.2, 0.3],
+                "Y_w": [0.4, 0.2, -0.5],
+                "nresp": 2
+            }),
+            &rescor.model,
+            &[],
+        )
+        .expect("omitted N_e/N_w must propagate from N");
+        assert_eq!(omitted_alias.dim_sizes.get("N_e"), Some(&3));
+        assert_eq!(omitted_alias.dim_sizes.get("N_w"), Some(&3));
+        let rplan = compile_plan_for_data(
+            &rescor.model,
+            CompileOptions::default(),
+            Some(&omitted_alias),
+        )
+        .unwrap();
+        let rpost = ReducedPosterior::bind(rplan, &omitted_alias).unwrap();
+        let rq = vec![0.1; rpost.layout().total_dim];
+        assert!(matches!(
+            rpost.eval_value(&rq, &mut ReducedScratch::default()),
+            Outcome::Finite(v) if v.is_finite()
+        ));
+
+        let bad_ne_err = load_bound_data_from_value(
+            &json!({
+                "N": 3,
+                "N_e": 5,
+                "N_w": 3,
+                "Y_e": [0.1, -0.2, 0.3],
+                "Y_w": [0.4, 0.2, -0.5],
+                "nresp": 2
+            }),
+            &rescor.model,
+            &[],
+        )
+        .expect_err("mismatched N_e=5 != N=3 must fail immediately in engine loader");
+        assert!(
+            bad_ne_err.contains("N_e") && bad_ne_err.contains('N'),
+            "unexpected error: {bad_ne_err}"
+        );
+    }
+
+    #[test]
+    fn brms_420_engine_loader_rejects_mismatched_mi_unified_dims() {
+        let mi_stan = r"
+data {
+  int<lower=1> N_k;
+  vector[N_k] Y_k;
+  int<lower=1> N_b;
+  vector[N_b] Y_b;
+  int<lower=1> Nmi_b;
+  array[Nmi_b] int<lower=1> Jmi_b;
+}
+parameters {
+  real a_k;
+  real b_k;
+  real a_b;
+  vector[Nmi_b] Ymi_b;
+}
+model {
+  vector[N_b] Yl_b = Y_b;
+  vector[N_k] mu_k = rep_vector(a_k, N_k);
+  Yl_b[Jmi_b] = Ymi_b;
+  for (n in 1:N_k) {
+    mu_k[n] += b_k * Yl_b[n];
+  }
+  Y_k ~ normal(mu_k, 1);
+  Yl_b ~ normal(a_b, 1);
+  a_k ~ std_normal();
+  b_k ~ std_normal();
+  a_b ~ std_normal();
+}
+";
+        let mi = numenomics_stan_import::import_stan(mi_stan, "eng_mi", None).expect("import");
+        let bad_mi_err = load_bound_data_from_value(
+            &json!({
+                "N_k": 4,
+                "Y_k": [1.0, 2.0, 3.0, 4.0],
+                "N_b": 6,
+                "Y_b": [0.1, 0.2, 0.3, 0.4],
+                "Nmi_b": 1,
+                "Jmi_b": [2]
+            }),
+            &mi.model,
+            &["Jmi_b".to_owned()],
+        )
+        .expect_err("N_k=4, N_b=6 must fail immediately in engine loader");
+        assert!(
+            bad_mi_err.contains("N_b") && bad_mi_err.contains("N_k"),
+            "unexpected error: {bad_mi_err}"
+        );
     }
 }
