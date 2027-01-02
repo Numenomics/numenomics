@@ -864,11 +864,9 @@ impl Emitter {
                 } else {
                     indicator
                 };
-                let leaf = self.leaf(
-                    Vec::new(),
-                    LeafKind::Potential(Expr::map1("log", checked)),
-                    *line,
-                );
+                let pot = Expr::map1("log", checked);
+                self.facts.check(&pot).map_err(at)?;
+                let leaf = self.leaf(Vec::new(), LeafKind::Potential(pot), *line);
                 self.leaves.push(leaf);
                 self.warnings.push(format!("Line {line}: lowered additive reduce_sum over contiguous normal GLM rows to a single observation plate."));
                 Ok(())
@@ -7006,7 +7004,7 @@ impl Writes {
     }
 }
 
-fn for_each_decl<'a>(stmts: &'a [StanStmt], f: &mut dyn FnMut(&'a StanDecl)) {
+pub(crate) fn for_each_decl<'a>(stmts: &'a [StanStmt], f: &mut dyn FnMut(&'a StanDecl)) {
     for stmt in stmts {
         match stmt {
             StanStmt::Decl(decl) => f(decl),

@@ -1716,9 +1716,21 @@ fn threaded_glm_reuses_row_likelihood_and_respects_prior_only() {
             .with_reals("brms_offset", vec![0.7])
             .with_reals("sigma", vec![1.3])
     };
-    for (grain, prior) in [(1, 0), (2, 0), (100, 0), (0, 1)] {
+    let bounded = import(&THREADED_GLM.replace("int grain;", "int<lower=1, upper=N> grain;"));
+    assert!(
+        bounded.num_source.contains("grain: int"),
+        "{}",
+        bounded.num_source
+    );
+    for (model, grain, prior) in [
+        (&bounded, 1, 0),
+        (&m, 1, 0),
+        (&m, 2, 0),
+        (&m, 100, 0),
+        (&m, 0, 1),
+    ] {
         verify_compiled_exact_and_fd(
-            &m,
+            model,
             &bind(grain, prior),
             &[0.2, -0.1],
             |q| {
@@ -1757,6 +1769,17 @@ fn threaded_glm_rejects_nonlocal_or_effectful_callbacks() {
         ("i + lo - 1", "i + lo"),
         ("coef, s);", "coef, hi);"),
         ("grain, Y", "grain, Y + Z"),
+        (
+            "if (!prior_only) {",
+            "if (!prior_only) { array[K] int seq = indices(1,K);",
+        ),
+        ("data matrix x", "data row_vector x"),
+        ("data vector y", "data matrix y"),
+        ("vector coef", "row_vector coef"),
+        (
+            "return lp;\n  }",
+            "return lp;\n  }\n  real rows_lpmf(int n, real p) { return p; }",
+        ),
     ] {
         let changed = THREADED_GLM.replace(from, to);
         assert_ne!(changed, THREADED_GLM);

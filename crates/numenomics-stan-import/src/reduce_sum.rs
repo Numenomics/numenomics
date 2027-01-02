@@ -11,9 +11,22 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) fn normalize(program: &mut StanProgram) -> Result<(), StanImportError> {
     if !program.functions.contains("reduce_sum") && !program.loop_helpers.is_empty() {
-        let (_, mut names) = crate::emit::declared_names(program)?;
+        let (mut seen, mut names) = crate::emit::declared_names(program)?;
+        // Collect shadowing before moving the model out for expansion.
+        let mut shadowed = BTreeSet::new();
+        for block in [
+            &program.transformed_data,
+            &program.transformed_parameters,
+            &program.model,
+        ] {
+            crate::emit::for_each_decl(block, &mut |d| {
+                if !seen.insert(d.name.clone()) {
+                    shadowed.insert(d.name.clone());
+                }
+            });
+        }
         let mut model = std::mem::take(&mut program.model);
-        expand(&mut model, program, &mut names)?;
+        expand(&mut model, program, &mut names, &shadowed)?;
         program.model = model;
     }
     Ok(())
@@ -23,6 +36,7 @@ fn expand(
     stmts: &mut Vec<S>,
     program: &StanProgram,
     names: &mut BTreeSet<String>,
+    shadowed: &BTreeSet<String>,
 ) -> Result<(), StanImportError> {
     for mut stmt in std::mem::take(stmts) {
         match &mut stmt {
@@ -30,7 +44,7 @@ fn expand(
                 expr: E::Call { name, args },
                 line,
             } if name == "reduce_sum" => {
-                let serial = serial_glm(program, args, *line, names).ok_or_else(|| {
+                let serial = serial_glm(program, args, *line, names, shadowed).ok_or_else(|| {
                     Refusal::new(
                         "reduce_sum callback",
                         "expected an additive normal_id_glm over contiguous rows with an identity sequence. Generate serial Stan for other callbacks",
@@ -44,8 +58,8 @@ fn expand(
                 else_body,
                 ..
             } => {
-                expand(then_body, program, names)?;
-                expand(else_body, program, names)?;
+                expand(then_body, program, names, shadowed)?;
+                expand(else_body, program, names, shadowed)?;
             }
             _ => {}
         }
@@ -98,7 +112,10 @@ fn helper<'a>(p: &'a StanProgram, name: &str) -> Option<&'a LoopHelper> {
 
 // Only erase the sequence construction after proving that it is total for
 // these bounds. A user function with the same spelling could reject or log.
-fn extent<'a>(program: &'a StanProgram, seq: &str) -> Option<&'a E> {
+fn extent<'a>(program: &'a StanProgram, seq: &str, shadowed: &BTreeSet<String>) -> Option<&'a E> {
+    if shadowed.contains(seq) {
+        return None;
+    }
     let decl = program.transformed_data.iter().find_map(|s| match s {
         S::Decl(decl) if decl.name == seq => Some(decl),
         _ => None,
@@ -273,12 +290,13 @@ fn serial_glm(
     args: &[E],
     line: usize,
     names: &mut BTreeSet<String>,
+    shadowed: &BTreeSet<String>,
 ) -> Option<Vec<S>> {
     let [fun, seq, grain, shared @ ..] = args else {
         return None;
     };
     let callback = helper(program, ident(fun)?)?;
-    let rows = extent(program, ident(seq)?)?;
+    let rows = extent(program, ident(seq)?, shadowed)?;
     let [(_, slice_ty), (lo, start_ty), (hi, end_ty), params @ ..] = callback.params.as_slice()
     else {
         return None;
@@ -379,14 +397,29 @@ fn serial_glm(
     }
     // A shared vector predictor offset or residual scale could be valid for
     // the full data but have the wrong size on an individual slice.
-    for e in [intercept, sigma] {
-        let formal = ident(e)?;
-        if !params
+    let formal = |e: &E| {
+        let name = ident(e)?;
+        params
             .iter()
-            .any(|(s, ty)| s == formal && *ty == argument(Ty::Real, 0))
-        {
+            .find(|(s, _)| s == name)
+            .map(|(_, ty)| (ty.base, ty.array_rank))
+    };
+    let sliced = |e: &E| {
+        let E::Index { base, .. } = e else {
             return None;
-        }
+        };
+        formal(base)
+    };
+    if formal(intercept)? != (Ty::Real, 0)
+        || formal(sigma)? != (Ty::Real, 0)
+        || sliced(design)? != (Ty::Matrix, 0)
+        || !matches!(
+            sliced(value)?,
+            (Ty::Vector | Ty::RowVector, 0) | (Ty::Real, 1)
+        )
+        || !matches!(formal(beta)?, (Ty::Vector | Ty::Real, 0))
+    {
+        return None;
     }
     let mut unique = BTreeSet::new();
     if !callback
