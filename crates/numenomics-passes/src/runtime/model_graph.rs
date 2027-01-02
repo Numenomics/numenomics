@@ -10235,4 +10235,133 @@ model zs_empty_mg[K](y: real) {
         let zs_bound = BoundData::new().with_dim("K", 0).with_reals("y", vec![0.5]);
         let _ = build_native_model_graph(&zs_plan, &zs_bound, "num", 1);
     }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+    fn compiled_density_4wide_parity_for_scan_all_and_cond_branch_normal_lcdf() {
+        let reg = numenomics_syntax::ModuleRegistry::new();
+
+        // 1. Stateful `scan_all` L2 model compiled to `CompiledDensity`.
+        let nl_src = r"
+model nonlinear_scan_4wide[seq T](y: real[T]) {
+    alpha ~ normal(0, 1)
+    eps: real[T] ~ normal(0, 1)
+    s0 = alpha + 0.5 * eps[0]
+    s = scan_all t in T init s0 with |prev| {
+        select(t == 0, s0, 0.6 * prev + 0.25 * tanh(prev) + 0.4 * eps[t])
+    }
+    plate t in T {
+        observe y[t] ~ normal(s[t], 0.8)
+    }
+}
+";
+        let t_nl = 16usize;
+        let y_nl: Vec<f64> = (0..t_nl).map(|i| ((i as f64) * 0.51).sin()).collect();
+        let nl_bound = BoundData::new().with_dim("T", t_nl).with_reals("y", y_nl);
+        let nl_model = numenomics_syntax::compile_source(nl_src, &reg, None).expect("compile nl");
+        let nl_plan =
+            crate::compile_plan_with_data(&nl_model, crate::CompileOptions::default(), &nl_bound)
+                .expect("plan nl");
+        let nl_post = crate::ReducedPosterior::bind(nl_plan, &nl_bound).expect("bind nl");
+        let nl_mg = nl_post.build_model_graph(&nl_bound, "num").expect("mg nl");
+        let nl_cd = nl_mg.compile_density().expect("compile_density nl");
+
+        let dim = nl_cd.dim();
+        let mut theta4 = vec![[0.0_f64; 4]; dim];
+        for (j, row) in theta4.iter_mut().enumerate() {
+            for (w, val) in row.iter_mut().enumerate() {
+                *val = 0.25 * (((j * 4 + w + 1) as f64) * 0.37).sin();
+            }
+        }
+        let mut sc1 = numenomics_ir::DensityScratch::default();
+        let mut sc4 = numenomics_ir::DensityScratch4Wide::default();
+        let mut grad4 = vec![[0.0_f64; 4]; dim];
+        let lp4 = nl_cd.log_density_grad_4wide(&theta4, &mut grad4, &mut sc4);
+        let lp4_v = nl_cd.log_density_4wide(&theta4, &mut sc4);
+        let mut theta1 = vec![0.0_f64; dim];
+        let mut grad1 = vec![0.0_f64; dim];
+        for w in 0..4 {
+            for j in 0..dim {
+                theta1[j] = theta4[j][w];
+            }
+            let lp1 = nl_cd.log_density_grad(&theta1, &mut grad1, &mut sc1);
+            assert!(
+                (lp4[w] - lp1).abs() <= 1e-12 * lp1.abs().max(1.0),
+                "scan_all lane {w} lp mismatch: 4wide={} vs scalar={lp1}",
+                lp4[w]
+            );
+            assert!(
+                (lp4_v[w] - lp1).abs() <= 1e-12 * lp1.abs().max(1.0),
+                "scan_all lane {w} lp_v mismatch"
+            );
+            for j in 0..dim {
+                assert!(
+                    (grad4[j][w] - grad1[j]).abs() <= 1e-12 * grad1[j].abs().max(1.0),
+                    "scan_all lane {w} grad[{j}] mismatch: {} vs {}",
+                    grad4[j][w],
+                    grad1[j]
+                );
+            }
+        }
+
+        // 2. Plated probit `CondBranchExpression` (`log(normal_cdf)` fast arm + asymptotic else).
+        let probit_src = r"
+model probit_cb_4wide[N](x: real[N], y: real[N]) {
+    a ~ normal(0, 2)
+    b ~ normal(0, 2)
+    plate i in N {
+        eta = a + b * x[i]
+        neta = -eta
+        lp_pos = select(eta >= -20.0, log(normal_cdf(eta)), -0.5 * eta * eta - log(-eta))
+        lp_neg = select(neta >= -20.0, log(normal_cdf(neta)), -0.5 * neta * neta - log(-neta))
+        potential(a, b) += y[i] * lp_pos + (1.0 - y[i]) * lp_neg
+    }
+}
+";
+        let n_obs = 12usize;
+        let x_obs: Vec<f64> = (0..n_obs).map(|i| -1.5 + 0.3 * (i as f64)).collect();
+        let y_obs: Vec<f64> = (0..n_obs)
+            .map(|i| if i % 2 == 0 { 1.0 } else { 0.0 })
+            .collect();
+        let p_bound = BoundData::new()
+            .with_dim("N", n_obs)
+            .with_reals("x", x_obs)
+            .with_reals("y", y_obs);
+        let p_model =
+            numenomics_syntax::compile_source(probit_src, &reg, None).expect("compile probit");
+        let p_plan =
+            crate::compile_plan_with_data(&p_model, crate::CompileOptions::default(), &p_bound)
+                .expect("plan probit");
+        let p_post = crate::ReducedPosterior::bind(p_plan, &p_bound).expect("bind probit");
+        let p_mg = p_post
+            .build_model_graph(&p_bound, "num")
+            .expect("mg probit");
+        let p_cd = p_mg.compile_density().expect("compile_density probit");
+        let p_theta4 = [[-25.0, 0.2, 25.0, -0.5], [1.0, 0.8, 1.0, -1.2]];
+        let mut p_grad4 = vec![[0.0_f64; 4]; 2];
+        let p_lp4 = p_cd.log_density_grad_4wide(&p_theta4, &mut p_grad4, &mut sc4);
+        let p_lp4_v = p_cd.log_density_4wide(&p_theta4, &mut sc4);
+        for w in 0..4 {
+            let th = [p_theta4[0][w], p_theta4[1][w]];
+            let mut g1 = [0.0; 2];
+            let lp1 = p_cd.log_density_grad(&th, &mut g1, &mut sc1);
+            assert!(
+                (p_lp4[w] - lp1).abs() <= 1e-12 * lp1.abs().max(1.0),
+                "probit CondBranch lane {w} lp mismatch: {} vs {lp1}",
+                p_lp4[w]
+            );
+            assert!(
+                (p_lp4_v[w] - lp1).abs() <= 1e-12 * lp1.abs().max(1.0),
+                "probit CondBranch lane {w} lp_v mismatch"
+            );
+            for j in 0..2 {
+                assert!(
+                    (p_grad4[j][w] - g1[j]).abs() <= 1e-12 * g1[j].abs().max(1.0),
+                    "probit CondBranch lane {w} grad[{j}] mismatch: {} vs {}",
+                    p_grad4[j][w],
+                    g1[j]
+                );
+            }
+        }
+    }
 }

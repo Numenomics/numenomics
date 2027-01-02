@@ -235,6 +235,10 @@ impl ConstMatrix {
         &self.x
     }
 
+    pub(crate) fn xt_data(&self) -> &[f64] {
+        &self.xt
+    }
+
     pub(crate) fn mix_fingerprint(&self, h: &mut u64) {
         use crate::program::fnv_mix_u64;
         let Self {

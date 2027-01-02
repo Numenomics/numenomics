@@ -48,7 +48,7 @@ use crate::nuts::{
 };
 
 /// Energy-error threshold above which a finite-evaluation transition is flagged divergent.
-const MAX_DELTA_E: f64 = 1000.0;
+pub(crate) const MAX_DELTA_E: f64 = 1000.0;
 
 /// Maximum rapidity `|eta|` permitted at either endpoint of an isokinetic velocity kick.
 ///
@@ -57,20 +57,20 @@ const MAX_DELTA_E: f64 = 1000.0;
 /// (exact involution) and guarantees `sech(|eta|) >= 2.25e-7`, preventing binary64 rounding
 /// of the outgoing velocity onto `+/- e` that would erase the perpendicular component needed
 /// for exact time reversal.
-const MAX_KICK_RAPIDITY: f64 = 16.0;
+pub(crate) const MAX_KICK_RAPIDITY: f64 = 16.0;
 
 /// Omelyan–Mryglod–Folk minimal-norm 2nd-order splitting constant (`lambda_c`).
-const LAMBDA_MN2: f64 = 0.193_183_327_503_783_6;
+pub(crate) const LAMBDA_MN2: f64 = 0.193_183_327_503_783_6;
 
 /// Central drift fraction `1 - 2 * LAMBDA_MN2` inside a single `MN2` macro-step.
-const MID_MN2: f64 = 1.0 - 2.0 * LAMBDA_MN2;
+pub(crate) const MID_MN2: f64 = 1.0 - 2.0 * LAMBDA_MN2;
 
 /// Number of `MN2` macro-steps `m` for a requested gradient-step count `n_grad_steps`,
 /// enforcing an even gradient-evaluation count `2 * m >= 2` so every trajectory is a
 /// palindromic composition of `m` exact `MN2` macro-steps.
 #[inline]
 #[must_use]
-const fn mn2_macro_steps(n_grad_steps: usize) -> usize {
+pub(crate) const fn mn2_macro_steps(n_grad_steps: usize) -> usize {
     let clamped = if n_grad_steps < 2 { 2 } else { n_grad_steps };
     clamped.div_ceil(2)
 }
@@ -139,7 +139,7 @@ impl MamsConfig {
         }
     }
 
-    fn validate(&self) -> Result<(), OracleError> {
+    pub(crate) fn validate(&self) -> Result<(), OracleError> {
         if !self.target_accept.is_finite() || self.target_accept <= 0.0 || self.target_accept >= 1.0
         {
             return Err(OracleError::DomainError {
@@ -185,10 +185,10 @@ pub struct MamsChainOutput {
 /// Reusable per-chain scratch buffers for zero-allocation MAMS inner loops.
 #[derive(Clone, Debug)]
 pub struct MamsWorkspace {
-    x_cur: Vec<f64>,
-    u_cur: Vec<f64>,
-    theta_cur: Vec<f64>,
-    grad_cur: Vec<f64>,
+    pub(crate) x_cur: Vec<f64>,
+    pub(crate) u_cur: Vec<f64>,
+    pub(crate) theta_cur: Vec<f64>,
+    pub(crate) grad_cur: Vec<f64>,
     x_prop: Vec<f64>,
     u_prop: Vec<f64>,
     theta_prop: Vec<f64>,
@@ -227,7 +227,7 @@ fn l2_norm(v: &[f64]) -> f64 {
 
 /// Draw a uniform unit vector on `S^{d-1}` (`d >= 2`) into `out`
 /// (preserving exact `Philox` draw order and count).
-fn draw_unit_sphere(out: &mut [f64], rng: &mut Substream) {
+pub(crate) fn draw_unit_sphere(out: &mut [f64], rng: &mut Substream) {
     debug_assert!(out.len() >= 2);
     for _ in 0..16 {
         rng.fill_normal_f64(out);
@@ -252,7 +252,7 @@ fn draw_unit_sphere(out: &mut [f64], rng: &mut Substream) {
 /// Fuses RNG generation with `<xi, u>`, uses 4-way SIMD accumulators for projection and
 /// renormalization, and preserves exact `Philox` RNG draw order and count.
 #[allow(clippy::too_many_lines)]
-fn partial_spherical_refresh_signed(
+pub(crate) fn partial_spherical_refresh_signed(
     u: &mut [f64],
     xi: &mut [f64],
     signed_cos_gamma: f64,
@@ -382,7 +382,7 @@ fn partial_spherical_refresh_signed(
 /// without catastrophic cancellation when `traj_len * refresh_rate` is small.
 #[inline]
 #[must_use]
-fn refresh_trig(traj_len: f64, refresh_rate: f64) -> (f64, f64) {
+pub(crate) fn refresh_trig(traj_len: f64, refresh_rate: f64) -> (f64, f64) {
     let decay = (traj_len * refresh_rate).max(0.0);
     if !decay.is_finite() || decay > 40.0 {
         return (0.0, 1.0);
@@ -409,7 +409,7 @@ fn refresh_trig(traj_len: f64, refresh_rate: f64) -> (f64, f64) {
 /// Returns `f64::NAN` on non-finite inputs.
 #[must_use]
 #[allow(clippy::too_many_lines)]
-fn isokinetic_kick_from_stats(
+pub(crate) fn isokinetic_kick_from_stats(
     u: &mut [f64],
     force: &[f64],
     unit_force: &mut [f64],
@@ -1000,7 +1000,7 @@ fn integrate_leapfrog_1d<E: GradEvaluator>(
 
 /// Dual-averaging step-size adapter (Hoffman & Gelman 2014).
 #[derive(Clone, Debug)]
-struct DualAveraging {
+pub(crate) struct DualAveraging {
     mu: f64,
     gamma: f64,
     t0: f64,
@@ -1013,7 +1013,7 @@ struct DualAveraging {
 }
 
 impl DualAveraging {
-    fn new(initial_eps: f64, target_accept: f64) -> Self {
+    pub(crate) fn new(initial_eps: f64, target_accept: f64) -> Self {
         let eps = initial_eps.clamp(1e-6, 50.0);
         // MN2 isokinetic splitting has a sharp stability edge; anchor `mu` at `2 * eps`
         // (rather than HMC's `10 * eps`) so dual averaging never slams past the stability radius.
@@ -1030,7 +1030,7 @@ impl DualAveraging {
         }
     }
 
-    fn reset(&mut self, eps: f64) {
+    pub(crate) fn reset(&mut self, eps: f64) {
         let clamped = eps.clamp(1e-6, 50.0);
         self.mu = (2.0 * clamped).ln();
         self.log_eps = clamped.ln();
@@ -1041,7 +1041,7 @@ impl DualAveraging {
 
     /// Softly shift dual-averaging center and step-size state by `scale_ratio` without
     /// wiping `h_bar` or `m` momentum (used on smooth `RefreshKeep` metric updates).
-    fn shift_scale(&mut self, scale_ratio: f64) {
+    pub(crate) fn shift_scale(&mut self, scale_ratio: f64) {
         if !scale_ratio.is_finite() || scale_ratio <= 0.0 {
             return;
         }
@@ -1053,7 +1053,7 @@ impl DualAveraging {
 
     /// Softly recenter dual averaging around `eps` at a window boundary without the
     /// jarring `10x` jump of [`Self::reset`].
-    fn soft_recenter(&mut self, eps: f64) {
+    pub(crate) fn soft_recenter(&mut self, eps: f64) {
         let clamped = eps.clamp(1e-6, 50.0);
         let log_e = clamped.ln();
         self.mu = log_e;
@@ -1064,7 +1064,7 @@ impl DualAveraging {
     }
 
     #[allow(clippy::cast_precision_loss)]
-    fn update(&mut self, accept_stat: f64) -> f64 {
+    pub(crate) fn update(&mut self, accept_stat: f64) -> f64 {
         self.m += 1;
         let m_f = self.m as f64;
         let stat = if accept_stat.is_finite() {
@@ -1080,7 +1080,7 @@ impl DualAveraging {
         self.log_eps.exp()
     }
 
-    fn final_step_size(&self) -> f64 {
+    pub(crate) fn final_step_size(&self) -> f64 {
         if self.m == 0 {
             self.log_eps.exp()
         } else {
@@ -1126,7 +1126,7 @@ fn compute_grad_log_spread(
 /// from retained slow-window positions under `metric` (`x = S_lr^{-1} theta`)
 /// with zero extra oracle evaluations.
 #[allow(clippy::cast_precision_loss)]
-fn compute_whitened_rms_radius(
+pub(crate) fn compute_whitened_rms_radius(
     pos_hist: &[Vec<f64>],
     metric: &LowRankDiagMetric,
     x_buf: &mut [f64],
@@ -1180,7 +1180,7 @@ fn compute_whitened_rms_radius(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss
 )]
-fn adapt_n_leapfrog(r_eff: f64, dim: usize, final_eps: f64, fallback: usize) -> usize {
+pub(crate) fn adapt_n_leapfrog(r_eff: f64, dim: usize, final_eps: f64, fallback: usize) -> usize {
     let d_quarter = (dim.max(1) as f64).powf(0.25);
     let traj_target = r_eff * (0.35 * d_quarter).clamp(1.0, 2.5);
     let raw_steps = if final_eps.is_finite() && final_eps > 0.0 {
@@ -1197,7 +1197,7 @@ fn adapt_n_leapfrog(r_eff: f64, dim: usize, final_eps: f64, fallback: usize) -> 
 #[inline]
 #[must_use]
 #[allow(clippy::cast_precision_loss)]
-fn adapt_refresh_rate(r_eff: f64, dim: usize) -> f64 {
+pub(crate) fn adapt_refresh_rate(r_eff: f64, dim: usize) -> f64 {
     let scale = r_eff * (dim as f64).sqrt().max(1.0);
     (1.0 / scale).clamp(1e-3, 1.0)
 }
@@ -1207,7 +1207,7 @@ fn adapt_refresh_rate(r_eff: f64, dim: usize) -> f64 {
 #[inline]
 #[must_use]
 #[allow(clippy::cast_possible_truncation)]
-fn jitter_even_steps(n_leapfrog: usize, rng: &mut Substream) -> usize {
+pub(crate) fn jitter_even_steps(n_leapfrog: usize, rng: &mut Substream) -> usize {
     let half = n_leapfrog / 2;
     let lo_raw = n_leapfrog.saturating_sub(half).max(2);
     let hi_raw = n_leapfrog.saturating_add(half).max(2);
@@ -1224,7 +1224,7 @@ fn jitter_even_steps(n_leapfrog: usize, rng: &mut Substream) -> usize {
 
 /// Schedule action at the end of a warmup transition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SlowWindowAction {
+pub(crate) enum SlowWindowAction {
     None,
     RefreshKeep,
     InstallAndReset,
@@ -1232,7 +1232,7 @@ enum SlowWindowAction {
 
 /// Build expanding-window diagonal scale adaptation schedule (25-50-100-200 draws, refreshing
 /// every `<= 100` draws inside long windows, bounded by fast initial and terminal windows).
-fn build_warmup_schedule(
+pub(crate) fn build_warmup_schedule(
     n_warmup: usize,
     adapt_scales: bool,
 ) -> (usize, usize, Vec<SlowWindowAction>) {
@@ -1280,7 +1280,7 @@ fn build_warmup_schedule(
 
 /// Find a reasonable initial step size via Hoffman–Gelman Algorithm 4 adapted for MAMS.
 #[allow(clippy::cast_precision_loss)]
-fn find_reasonable_step_size<E: GradEvaluator>(
+pub(crate) fn find_reasonable_step_size<E: GradEvaluator>(
     eval: &mut E,
     lp_cur: f64,
     metric: &LowRankDiagMetric,
@@ -1462,7 +1462,7 @@ fn mams_transition<E: GradEvaluator>(
 
 /// Evaluate the initial state, falling back to jittered proposals around `initial_theta`
 /// if `initial_theta` lies outside support or produces a non-finite evaluation.
-fn initialize_state<E: GradEvaluator>(
+pub(crate) fn initialize_state<E: GradEvaluator>(
     eval: &mut E,
     initial_theta: &[f64],
     rng: &mut Substream,

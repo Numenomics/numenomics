@@ -19,6 +19,7 @@ pub mod crown_os;
 pub mod importance;
 pub mod jet_sheaf;
 pub mod mams;
+pub mod mams_lockstep4;
 pub mod nuts;
 pub mod polished_inla;
 pub mod stein_sos;

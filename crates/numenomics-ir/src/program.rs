@@ -49,7 +49,7 @@ fn softplus_subnormal_fixup(a: &[f64], out: &mut [f64], sig: &mut [f64]) {
 /// `vmath::EXP_MIN` (`-708`), matching `special::softplus_and_sigmoid` and `RefInterpreter`.
 #[allow(clippy::inline_always)]
 #[inline(always)]
-pub(super) fn softplus_with_subnormal_tail<const FMA: bool>(
+pub(crate) fn softplus_with_subnormal_tail<const FMA: bool>(
     a: &[f64],
     out: &mut [f64],
     sig: &mut [f64],
@@ -87,7 +87,7 @@ fn sigmoid_subnormal_fixup(a: &[f64], out: &mut [f64], deriv: &mut [f64]) {
 /// avoiding `libm::fma` outlining on portable `x86_64` builds.
 #[allow(clippy::inline_always)]
 #[inline(always)]
-pub(super) fn madd_fma<const FMA: bool>(a: f64, b: f64, c: f64) -> f64 {
+pub(crate) fn madd_fma<const FMA: bool>(a: f64, b: f64, c: f64) -> f64 {
     if FMA { a.mul_add(b, c) } else { a * b + c }
 }
 
@@ -95,7 +95,7 @@ pub(super) fn madd_fma<const FMA: bool>(a: f64, b: f64, c: f64) -> f64 {
 /// (`-708`), matching `special::sigmoid` and `RefInterpreter`.
 #[allow(clippy::inline_always)]
 #[inline(always)]
-pub(super) fn sigmoid_with_subnormal_tail<const FMA: bool>(
+pub(crate) fn sigmoid_with_subnormal_tail<const FMA: bool>(
     a: &[f64],
     out: &mut [f64],
     deriv: &mut [f64],
@@ -121,7 +121,7 @@ pub(super) fn sigmoid_with_subnormal_tail<const FMA: bool>(
 /// `#[target_feature(enable = "avx2,fma")]` context.
 #[allow(clippy::inline_always)]
 #[inline(always)]
-pub(super) unsafe fn vmath_log_add_exp_inlined<const FMA: bool>(
+pub(crate) unsafe fn vmath_log_add_exp_inlined<const FMA: bool>(
     a: &[f64],
     b: &[f64],
     out: &mut [f64],
@@ -144,7 +144,7 @@ pub(super) unsafe fn vmath_log_add_exp_inlined<const FMA: bool>(
 /// `#[target_feature(enable = "avx2,fma")]` context.
 #[allow(clippy::inline_always)]
 #[inline(always)]
-pub(super) unsafe fn vmath_add_normal_lcdf_grad_inlined<const FMA: bool>(
+pub(crate) unsafe fn vmath_add_normal_lcdf_grad_inlined<const FMA: bool>(
     dst: &mut [f64],
     g: &[f64],
     x: &[f64],
@@ -166,7 +166,7 @@ pub(super) unsafe fn vmath_add_normal_lcdf_grad_inlined<const FMA: bool>(
 /// `#[target_feature(enable = "avx2,fma")]` context.
 #[allow(clippy::inline_always)]
 #[inline(always)]
-pub(super) unsafe fn vmath_add_normal_lccdf_grad_inlined<const FMA: bool>(
+pub(crate) unsafe fn vmath_add_normal_lccdf_grad_inlined<const FMA: bool>(
     dst: &mut [f64],
     g: &[f64],
     x: &[f64],
@@ -188,7 +188,7 @@ pub(super) unsafe fn vmath_add_normal_lccdf_grad_inlined<const FMA: bool>(
 /// `#[target_feature(enable = "avx2,fma")]` context.
 #[allow(clippy::inline_always)]
 #[inline(always)]
-pub(super) unsafe fn vmath_log_diff_exp_inlined<const FMA: bool>(
+pub(crate) unsafe fn vmath_log_diff_exp_inlined<const FMA: bool>(
     a: &[f64],
     b: &[f64],
     out: &mut [f64],
@@ -209,7 +209,7 @@ pub(super) unsafe fn vmath_log_diff_exp_inlined<const FMA: bool>(
 /// `#[target_feature(enable = "avx2,fma")]` context.
 #[allow(clippy::inline_always)]
 #[inline(always)]
-pub(super) unsafe fn vmath_log_diff_exp_da_inlined<const FMA: bool>(
+pub(crate) unsafe fn vmath_log_diff_exp_da_inlined<const FMA: bool>(
     a: &[f64],
     b: &[f64],
     out: &mut [f64],
@@ -230,7 +230,7 @@ pub(super) unsafe fn vmath_log_diff_exp_da_inlined<const FMA: bool>(
 /// `#[target_feature(enable = "avx2,fma")]` context.
 #[allow(clippy::inline_always)]
 #[inline(always)]
-pub(super) unsafe fn vmath_expm1_inlined<const FMA: bool>(a: &[f64], out: &mut [f64]) {
+pub(crate) unsafe fn vmath_expm1_inlined<const FMA: bool>(a: &[f64], out: &mut [f64]) {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     if FMA {
         // SAFETY: Caller guarantees `avx2,fma` when `FMA == true`.
@@ -247,7 +247,7 @@ pub(super) unsafe fn vmath_expm1_inlined<const FMA: bool>(a: &[f64], out: &mut [
 /// `#[target_feature(enable = "avx2,fma")]` context.
 #[allow(clippy::inline_always)]
 #[inline(always)]
-pub(super) unsafe fn vmath_erf_inlined<const FMA: bool>(a: &[f64], out: &mut [f64]) {
+pub(crate) unsafe fn vmath_erf_inlined<const FMA: bool>(a: &[f64], out: &mut [f64]) {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     if FMA {
         // SAFETY: Caller guarantees `avx2,fma` when `FMA == true`.
@@ -264,7 +264,7 @@ pub(super) unsafe fn vmath_erf_inlined<const FMA: bool>(a: &[f64], out: &mut [f6
 /// `#[target_feature(enable = "avx2,fma")]` context.
 #[allow(clippy::inline_always)]
 #[inline(always)]
-pub(super) unsafe fn vmath_add_erf_grad_inlined<const FMA: bool>(
+pub(crate) unsafe fn vmath_add_erf_grad_inlined<const FMA: bool>(
     dst: &mut [f64],
     g: &[f64],
     x: &[f64],
@@ -285,7 +285,7 @@ pub(super) unsafe fn vmath_add_erf_grad_inlined<const FMA: bool>(
 /// `#[target_feature(enable = "avx2,fma")]` context.
 #[allow(clippy::inline_always)]
 #[inline(always)]
-pub(super) unsafe fn vmath_hypot_grad_inlined<const FMA: bool>(
+pub(crate) unsafe fn vmath_hypot_grad_inlined<const FMA: bool>(
     a: &[f64],
     b: &[f64],
     out: &[f64],
@@ -309,7 +309,7 @@ pub(super) unsafe fn vmath_hypot_grad_inlined<const FMA: bool>(
 /// `#[target_feature(enable = "avx2,fma")]` context.
 #[allow(clippy::inline_always)]
 #[inline(always)]
-pub(super) unsafe fn vmath_exp_inlined<const FMA: bool>(a: &[f64], out: &mut [f64]) {
+pub(crate) unsafe fn vmath_exp_inlined<const FMA: bool>(a: &[f64], out: &mut [f64]) {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     if FMA {
         // SAFETY: Caller guarantees `avx2,fma` when `FMA == true`.
@@ -326,7 +326,7 @@ pub(super) unsafe fn vmath_exp_inlined<const FMA: bool>(a: &[f64], out: &mut [f6
 /// `#[target_feature(enable = "avx2,fma")]` context.
 #[allow(clippy::inline_always)]
 #[inline(always)]
-pub(super) unsafe fn vmath_ln_inlined<const FMA: bool>(a: &[f64], out: &mut [f64]) {
+pub(crate) unsafe fn vmath_ln_inlined<const FMA: bool>(a: &[f64], out: &mut [f64]) {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     if FMA {
         // SAFETY: Caller guarantees `avx2,fma` when `FMA == true`.
@@ -343,7 +343,7 @@ pub(super) unsafe fn vmath_ln_inlined<const FMA: bool>(a: &[f64], out: &mut [f64
 /// `#[target_feature(enable = "avx2,fma")]` context.
 #[allow(clippy::inline_always)]
 #[inline(always)]
-pub(super) unsafe fn vmath_tanh_inlined<const FMA: bool>(a: &[f64], out: &mut [f64]) {
+pub(crate) unsafe fn vmath_tanh_inlined<const FMA: bool>(a: &[f64], out: &mut [f64]) {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     if FMA {
         // SAFETY: Caller guarantees `avx2,fma` when `FMA == true`.
@@ -360,7 +360,7 @@ pub(super) unsafe fn vmath_tanh_inlined<const FMA: bool>(a: &[f64], out: &mut [f
 /// `#[target_feature(enable = "avx2,fma")]` context.
 #[allow(clippy::inline_always)]
 #[inline(always)]
-pub(super) unsafe fn vmath_normal_lcdf_inlined<const FMA: bool>(a: &[f64], out: &mut [f64]) {
+pub(crate) unsafe fn vmath_normal_lcdf_inlined<const FMA: bool>(a: &[f64], out: &mut [f64]) {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     if FMA {
         // SAFETY: Caller guarantees `avx2,fma` when `FMA == true`.
@@ -377,7 +377,7 @@ pub(super) unsafe fn vmath_normal_lcdf_inlined<const FMA: bool>(a: &[f64], out: 
 /// `#[target_feature(enable = "avx2,fma")]` context.
 #[allow(clippy::inline_always)]
 #[inline(always)]
-pub(super) unsafe fn vmath_normal_lccdf_inlined<const FMA: bool>(a: &[f64], out: &mut [f64]) {
+pub(crate) unsafe fn vmath_normal_lccdf_inlined<const FMA: bool>(a: &[f64], out: &mut [f64]) {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     if FMA {
         // SAFETY: Caller guarantees `avx2,fma` when `FMA == true`.
@@ -394,7 +394,7 @@ pub(super) unsafe fn vmath_normal_lccdf_inlined<const FMA: bool>(a: &[f64], out:
 /// `#[target_feature(enable = "avx2,fma")]` context.
 #[allow(clippy::inline_always)]
 #[inline(always)]
-pub(super) unsafe fn vmath_hypot_inlined<const FMA: bool>(a: &[f64], b: &[f64], out: &mut [f64]) {
+pub(crate) unsafe fn vmath_hypot_inlined<const FMA: bool>(a: &[f64], b: &[f64], out: &mut [f64]) {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     if FMA {
         // SAFETY: Caller guarantees `avx2,fma` when `FMA == true`.
@@ -411,7 +411,7 @@ pub(super) unsafe fn vmath_hypot_inlined<const FMA: bool>(a: &[f64], b: &[f64], 
 /// `#[target_feature(enable = "avx2,fma")]` context.
 #[allow(clippy::inline_always)]
 #[inline(always)]
-pub(super) unsafe fn vmath_ln1p_inlined<const FMA: bool>(a: &[f64], out: &mut [f64]) {
+pub(crate) unsafe fn vmath_ln1p_inlined<const FMA: bool>(a: &[f64], out: &mut [f64]) {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     if FMA {
         // SAFETY: Caller guarantees `avx2,fma` when `FMA == true`.
@@ -428,7 +428,7 @@ pub(super) unsafe fn vmath_ln1p_inlined<const FMA: bool>(a: &[f64], out: &mut [f
 /// `#[target_feature(enable = "avx2,fma")]` context.
 #[allow(clippy::inline_always)]
 #[inline(always)]
-pub(super) unsafe fn vmath_log1p_sq_inlined<const FMA: bool>(a: &[f64], out: &mut [f64]) {
+pub(crate) unsafe fn vmath_log1p_sq_inlined<const FMA: bool>(a: &[f64], out: &mut [f64]) {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     if FMA {
         // SAFETY: Caller guarantees `avx2,fma` when `FMA == true`.
@@ -445,7 +445,7 @@ pub(super) unsafe fn vmath_log1p_sq_inlined<const FMA: bool>(a: &[f64], out: &mu
 /// `#[target_feature(enable = "avx2,fma")]` context.
 #[allow(clippy::inline_always)]
 #[inline(always)]
-pub(super) unsafe fn vmath_log1p_sq_div_inlined<const FMA: bool>(
+pub(crate) unsafe fn vmath_log1p_sq_div_inlined<const FMA: bool>(
     a: Operand<'_>,
     b: Operand<'_>,
     out: &mut [f64],
@@ -466,7 +466,7 @@ pub(super) unsafe fn vmath_log1p_sq_div_inlined<const FMA: bool>(
 /// `#[target_feature(enable = "avx2,fma")]` context.
 #[allow(clippy::inline_always)]
 #[inline(always)]
-pub(super) unsafe fn vmath_lgamma_inlined<const FMA: bool>(a: &[f64], out: &mut [f64]) {
+pub(crate) unsafe fn vmath_lgamma_inlined<const FMA: bool>(a: &[f64], out: &mut [f64]) {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     if FMA {
         // SAFETY: Caller guarantees `avx2,fma` when `FMA == true`.
@@ -484,7 +484,7 @@ pub(super) unsafe fn vmath_lgamma_inlined<const FMA: bool>(a: &[f64], out: &mut 
 /// `#[target_feature(enable = "avx2,fma")]` context.
 #[allow(clippy::inline_always)]
 #[inline(always)]
-pub(super) unsafe fn vmath_add_lgamma_grad_inlined<const FMA: bool>(
+pub(crate) unsafe fn vmath_add_lgamma_grad_inlined<const FMA: bool>(
     dst: &mut [f64],
     g: &[f64],
     x: &[f64],
@@ -768,16 +768,16 @@ fn split(columns: &[Vec<u32>], order: &[usize]) -> Vec<Segment> {
 
 /// One scalar operation on value positions; `b` is unused by unary ones.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Step {
-    op: OpKind,
-    a: u32,
-    b: u32,
+pub(crate) struct Step {
+    pub(crate) op: OpKind,
+    pub(crate) a: u32,
+    pub(crate) b: u32,
 }
 
 /// Operations whose operands are all computed before the batch starts. Results occupy
 /// `out..out + n` in the value vector.
 #[derive(Clone, Debug, PartialEq)]
-enum Op {
+pub(crate) enum Op {
     Un(UnOp, Index),
     /// Fused `tanh(x)` recognized from `2 * sigmoid(2 * x) - 1`.
     Tanh(Index),
@@ -807,12 +807,12 @@ enum Op {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-struct Batch {
-    op: Op,
-    out: usize,
-    n: usize,
+pub(crate) struct Batch {
+    pub(crate) op: Op,
+    pub(crate) out: usize,
+    pub(crate) n: usize,
     /// Offset of the intermediate results kept for the reverse pass.
-    aux: usize,
+    pub(crate) aux: usize,
 }
 
 /// Derivatives stored per element by the forward pass.
@@ -825,7 +825,7 @@ const fn n_aux(op: OpKind) -> usize {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum OpKind {
+pub(crate) enum OpKind {
     Un(UnOp),
     Tanh,
     Bin(BinOp),
@@ -896,14 +896,14 @@ impl Default for ProgramOptFlags {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Program {
-    id: u64,
-    n_slots: usize,
-    constants: Vec<f64>,
-    n_vals: usize,
-    n_aux: usize,
+    pub(crate) id: u64,
+    pub(crate) n_slots: usize,
+    pub(crate) constants: Vec<f64>,
+    pub(crate) n_vals: usize,
+    pub(crate) n_aux: usize,
     pub(crate) has_select_batch: bool,
     pub(crate) hoist_inv_div: bool,
-    batches: Vec<Batch>,
+    pub(crate) batches: Vec<Batch>,
 }
 
 impl PartialEq for Program {

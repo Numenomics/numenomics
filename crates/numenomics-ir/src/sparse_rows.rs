@@ -359,6 +359,162 @@ impl SparseRows {
             }
         }
     }
+
+    /// 4-wide lockstep forward pass reading `self.c`, `self.columns`, and `self.plain` once
+    /// across 4 chains stored in `AoSoA` `[n][4]` layout.
+    pub(crate) fn forward_4wide(&self, x: &[[f64; 4]], out: &mut [[f64; 4]]) {
+        if let Some(c) = &self.c {
+            for (o, &ci) in out.iter_mut().zip(c) {
+                *o = [ci; 4];
+            }
+        } else {
+            out.fill([0.0; 4]);
+        }
+        let x = &x[..self.n_in];
+        for column in &self.columns {
+            match (&column.atoms, &column.coefs) {
+                (Atoms::One(a), Some(k)) => {
+                    let v = x[*a];
+                    for (o, &ki) in out.iter_mut().zip(k) {
+                        for l in 0..4 {
+                            o[l] += ki * v[l];
+                        }
+                    }
+                }
+                (Atoms::One(a), None) => {
+                    let v = x[*a];
+                    for o in out.iter_mut() {
+                        for l in 0..4 {
+                            o[l] += v[l];
+                        }
+                    }
+                }
+                (Atoms::Stretches(s), None) => {
+                    let mut start = 0;
+                    for &(a, end) in s {
+                        let v = x[a as usize];
+                        let end_u = end as usize;
+                        for o in &mut out[start..end_u] {
+                            for l in 0..4 {
+                                o[l] += v[l];
+                            }
+                        }
+                        start = end_u;
+                    }
+                }
+                (Atoms::Stretches(s), Some(k)) => {
+                    let mut start = 0;
+                    for &(a, end) in s {
+                        let v = x[a as usize];
+                        let end_u = end as usize;
+                        for (o, &ki) in out[start..end_u].iter_mut().zip(&k[start..end_u]) {
+                            for l in 0..4 {
+                                o[l] += ki * v[l];
+                            }
+                        }
+                        start = end_u;
+                    }
+                }
+                (Atoms::Each(atoms), k) => {
+                    let k = k.as_deref().unwrap_or(&[]);
+                    for ((o, &a), &ki) in out.iter_mut().zip(atoms).zip(k) {
+                        let v = x[a as usize];
+                        for l in 0..4 {
+                            o[l] += ki * v[l];
+                        }
+                    }
+                }
+            }
+        }
+        for a in &self.plain {
+            for (o, &ai) in out.iter_mut().zip(a) {
+                let v = x[ai as usize];
+                for l in 0..4 {
+                    o[l] += v[l];
+                }
+            }
+        }
+    }
+
+    /// 4-wide lockstep VJP reading indices and coefficients once across 4 chains.
+    pub(crate) fn vjp_4wide(&self, g: &[[f64; 4]], g_in: &mut [[f64; 4]]) {
+        let g_in = &mut g_in[..self.n_in];
+        for column in &self.columns {
+            match (&column.atoms, &column.coefs) {
+                (Atoms::One(a), Some(k)) => {
+                    let mut acc = [0.0_f64; 4];
+                    for (gi, &ki) in g.iter().zip(k) {
+                        for l in 0..4 {
+                            acc[l] += ki * gi[l];
+                        }
+                    }
+                    for l in 0..4 {
+                        g_in[*a][l] += acc[l];
+                    }
+                }
+                (Atoms::One(a), None) => {
+                    let mut acc = [0.0_f64; 4];
+                    for gi in g {
+                        for l in 0..4 {
+                            acc[l] += gi[l];
+                        }
+                    }
+                    for l in 0..4 {
+                        g_in[*a][l] += acc[l];
+                    }
+                }
+                (Atoms::Stretches(s), None) => {
+                    let mut start = 0;
+                    for &(a, end) in s {
+                        let end_u = end as usize;
+                        let mut acc = [0.0_f64; 4];
+                        for gi in &g[start..end_u] {
+                            for l in 0..4 {
+                                acc[l] += gi[l];
+                            }
+                        }
+                        for l in 0..4 {
+                            g_in[a as usize][l] += acc[l];
+                        }
+                        start = end_u;
+                    }
+                }
+                (Atoms::Stretches(s), Some(k)) => {
+                    let mut start = 0;
+                    for &(a, end) in s {
+                        let end_u = end as usize;
+                        let mut acc = [0.0_f64; 4];
+                        for (gi, &ki) in g[start..end_u].iter().zip(&k[start..end_u]) {
+                            for l in 0..4 {
+                                acc[l] += ki * gi[l];
+                            }
+                        }
+                        for l in 0..4 {
+                            g_in[a as usize][l] += acc[l];
+                        }
+                        start = end_u;
+                    }
+                }
+                (Atoms::Each(atoms), k) => {
+                    let k = k.as_deref().unwrap_or(&[]);
+                    for ((gi, &a), &ki) in g.iter().zip(atoms).zip(k) {
+                        let dst = &mut g_in[a as usize];
+                        for l in 0..4 {
+                            dst[l] += ki * gi[l];
+                        }
+                    }
+                }
+            }
+        }
+        for a in &self.plain {
+            for (gi, &ai) in g.iter().zip(a) {
+                let dst = &mut g_in[ai as usize];
+                for l in 0..4 {
+                    dst[l] += gi[l];
+                }
+            }
+        }
+    }
 }
 
 /// Mean number of rows per stretch from which a loop over stretches pays off.
