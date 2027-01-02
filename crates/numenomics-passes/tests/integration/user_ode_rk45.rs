@@ -4,77 +4,15 @@
 //! closed-form & central finite-difference gradient parity, tolerance propagation,
 //! and graceful domain/NaN/stiff divergence handling.
 
+use super::common::{central_fd_ref, fd_grad as central_fd_compiled, ref_unconstrained_lp};
 use numenomics_core::special::HALF_LN_2PI;
 use numenomics_model::{
-    Atom, ExprKind, Literal, Model, Outcome, Posterior, SourceSpan, parse_user_ode_kernel,
+    Atom, ExprKind, Literal, Outcome, Posterior, SourceSpan, parse_user_ode_kernel,
 };
 use numenomics_passes::{BoundData, CompileOptions, CompiledPlan, ReducedPosterior, compile_plan};
 use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
 use numenomics_syntax::{ModuleRegistry, compile_source};
 use std::collections::BTreeMap;
-
-fn ref_unconstrained_lp(
-    model: &Model,
-    post: &ReducedPosterior,
-    data: &DataEnv,
-    q: &[f64],
-) -> Outcome {
-    let (_, jac) = post.forward_transform(q).expect("forward_transform");
-    let draw = post.reconstruct(q, 0).expect("reconstruct");
-    let param_env = ParamEnv {
-        reals: draw.values,
-        discrete: BTreeMap::new(),
-    };
-    let interp = RefInterpreter::new(model);
-    match interp.eval_log_density(data, &param_env) {
-        Outcome::Finite(lp) => Outcome::Finite(lp + jac),
-        other => other,
-    }
-}
-
-fn central_fd_compiled(post: &ReducedPosterior, q: &[f64], h: f64) -> Vec<f64> {
-    let mut ev = post.evaluator();
-    let mut dummy = vec![0.0; q.len()];
-    let mut out = vec![0.0; q.len()];
-    let mut qp = q.to_vec();
-    for i in 0..q.len() {
-        qp[i] = q[i] + h;
-        let Outcome::Finite(plus) = ev.value_grad(&qp, &mut dummy) else {
-            panic!("compiled plus eval failed at coord {i}");
-        };
-        qp[i] = q[i] - h;
-        let Outcome::Finite(minus) = ev.value_grad(&qp, &mut dummy) else {
-            panic!("compiled minus eval failed at coord {i}");
-        };
-        qp[i] = q[i];
-        out[i] = (plus - minus) / (2.0 * h);
-    }
-    out
-}
-
-fn central_fd_ref(
-    model: &Model,
-    post: &ReducedPosterior,
-    data: &DataEnv,
-    q: &[f64],
-    h: f64,
-) -> Vec<f64> {
-    let mut out = vec![0.0; q.len()];
-    let mut qp = q.to_vec();
-    for i in 0..q.len() {
-        qp[i] = q[i] + h;
-        let Outcome::Finite(plus) = ref_unconstrained_lp(model, post, data, &qp) else {
-            panic!("ref plus eval failed at coord {i}");
-        };
-        qp[i] = q[i] - h;
-        let Outcome::Finite(minus) = ref_unconstrained_lp(model, post, data, &qp) else {
-            panic!("ref minus eval failed at coord {i}");
-        };
-        qp[i] = q[i];
-        out[i] = (plus - minus) / (2.0 * h);
-    }
-    out
-}
 
 fn normal_lpdf(x: f64, mu: f64, sigma: f64) -> f64 {
     let z = (x - mu) / sigma;

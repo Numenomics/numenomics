@@ -10,39 +10,9 @@
     clippy::float_cmp
 )]
 
+use super::common::{random_orthogonal, rng};
 use numenomics_cascade::cascade::{CgttChild, CgttTarget, MultiDriverCgtt, RadialF2};
 use numenomics_cascade::target::{FnTarget, Target};
-use numenomics_core::rng::{PhaseDomain, Substream};
-
-fn rng(seed: u64) -> Substream {
-    Substream::new(seed, PhaseDomain::Production, 0, 0)
-}
-
-/// Random orthogonal `d x d` (row-major) by Gram–Schmidt on Gaussian columns.
-fn random_orthogonal(d: usize, seed: u64) -> Vec<f64> {
-    let mut r = rng(seed);
-    let mut cols: Vec<Vec<f64>> = Vec::new();
-    while cols.len() < d {
-        let mut v: Vec<f64> = (0..d).map(|_| r.normal_f64()).collect();
-        for _ in 0..2 {
-            for c in &cols {
-                let p: f64 = v.iter().zip(c).map(|(a, b)| a * b).sum();
-                for i in 0..d {
-                    v[i] -= p * c[i];
-                }
-            }
-        }
-        let n = v.iter().map(|x| x * x).sum::<f64>().sqrt();
-        cols.push(v.iter().map(|x| x / n).collect());
-    }
-    let mut m = vec![0.0; d * d];
-    for i in 0..d {
-        for j in 0..d {
-            m[i * d + j] = cols[j][i];
-        }
-    }
-    m
-}
 
 /// `ln |det A|` by partial-pivot LU.
 fn log_abs_det(mut a: Vec<f64>, n: usize) -> f64 {

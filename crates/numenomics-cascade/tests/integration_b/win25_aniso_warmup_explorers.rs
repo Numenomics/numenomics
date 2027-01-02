@@ -32,7 +32,6 @@ use numenomics_algo::nuts::{
 use numenomics_cascade::cascade::engine::scout::{ScoutConfig, run_parallel_scout};
 use numenomics_cascade::cascade::engine::{CascadeConfig, CascadeKernel, run_cascade};
 use numenomics_cascade::target::{FnTarget, Target};
-use numenomics_core::oracle::{DensityEvaluator, EvalOutcome, GradEvaluator, OracleError};
 use numenomics_core::special::log_sum_exp;
 use numenomics_diag::ess::bulk_tail_ess;
 use numenomics_diag::rhat::rank_split_rhat;
@@ -259,29 +258,7 @@ fn ar1_gauss(d: usize, rho: f64, quartic_eps: f64) -> impl Target {
     )
 }
 
-/// Neal's Funnel in `d` dimensions: `v = x[0] ~ N(0, 3^2)`, `x[1..] | v ~ N(0, exp(v))`.
-fn neals_funnel(d: usize) -> impl Target {
-    let n_children = (d - 1) as f64;
-    FnTarget::new(
-        d,
-        move |x: &[f64]| {
-            let v = x[0];
-            let inv_var = (-v).exp();
-            let sum_sq: f64 = x[1..].iter().map(|&xi| xi * xi).sum();
-            -0.5 * v * v / 9.0 - 0.5 * n_children * v - 0.5 * sum_sq * inv_var
-        },
-        move |x: &[f64], g: &mut [f64]| {
-            let v = x[0];
-            let inv_var = (-v).exp();
-            let sum_sq: f64 = x[1..].iter().map(|&xi| xi * xi).sum();
-            g[0] = -v / 9.0 - 0.5 * n_children + 0.5 * sum_sq * inv_var;
-            for j in 1..d {
-                g[j] = -x[j] * inv_var;
-            }
-            -0.5 * v * v / 9.0 - 0.5 * n_children * v - 0.5 * sum_sq * inv_var
-        },
-    )
-}
+use super::common::{TargetGradEval, neals_funnel};
 
 /// Separated unequal-scale two-Gaussian mixture (`0.7 N(-4, s1^2 I) + 0.3 N(+4, s2^2 I)`).
 fn bimodal_gauss(d: usize, s1: f64, s2: f64) -> impl Target {
@@ -411,49 +388,8 @@ fn student_t_mix(d: usize) -> impl Target {
     )
 }
 
-fn max_rhat(chains: &[Vec<Vec<f64>>], d: usize) -> f64 {
-    let mut best = 0.0_f64;
-    for j in 0..d {
-        let cols: Vec<Vec<f64>> = chains
-            .iter()
-            .map(|c| c.iter().map(|row| row[j]).collect())
-            .collect();
-        let refs: Vec<&[f64]> = cols.iter().map(Vec::as_slice).collect();
-        let rh = rank_split_rhat(&refs).value;
-        if rh.is_finite() {
-            best = best.max(rh);
-        }
-    }
-    best
-}
-
-struct TargetGradEval<'a, T: Target>(&'a T);
-impl<T: Target> DensityEvaluator for TargetGradEval<'_, T> {
-    fn dim(&self) -> usize {
-        self.0.dim()
-    }
-    fn log_density(&mut self, q: &[f64]) -> Result<EvalOutcome<f64>, OracleError> {
-        let lp = self.0.log_density(q);
-        if lp.is_finite() {
-            Ok(EvalOutcome::Finite(lp))
-        } else {
-            Ok(EvalOutcome::OutsideSupport)
-        }
-    }
-}
-impl<T: Target> GradEvaluator for TargetGradEval<'_, T> {
-    fn log_density_grad(
-        &mut self,
-        q: &[f64],
-        grad: &mut [f64],
-    ) -> Result<EvalOutcome<f64>, OracleError> {
-        let lp = self.0.log_density_grad(q, grad);
-        if lp.is_finite() && grad.iter().all(|v| v.is_finite()) {
-            Ok(EvalOutcome::Finite(lp))
-        } else {
-            Ok(EvalOutcome::OutsideSupport)
-        }
-    }
+fn max_rhat(chains: &[Vec<Vec<f64>>], _d: usize) -> f64 {
+    super::common::max_rhat(chains)
 }
 
 #[test]

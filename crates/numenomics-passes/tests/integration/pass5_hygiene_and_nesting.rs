@@ -4,6 +4,7 @@
 //!    must compile, verify certificates, match `RefInterpreter` + FD gradients, and sample cleanly without
 //!    `unbound plate index` errors (and non-vectorizable plate expressions must decline Pass 5 cleanly).
 
+use super::common::{assert_close, fd_grad};
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_model::{Draw, Outcome, Posterior};
 use numenomics_passes::{BoundData, CompileOptions, ReducedPosterior, compile_plan};
@@ -11,37 +12,18 @@ use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
 use numenomics_syntax::{ModuleRegistry, compile_source};
 use std::collections::BTreeMap;
 
-fn assert_close(actual: f64, expected: f64, tol: f64, label: &str) {
-    let diff = (actual - expected).abs();
-    assert!(
-        diff <= tol,
-        "{label}: actual={actual:.12}, expected={expected:.12}, diff={diff:.3e} > tol={tol:.3e}"
-    );
-}
-
 fn check_fd_grad(post: &ReducedPosterior, q: &[f64], eps: f64, rel_tol: f64) -> (f64, Vec<f64>) {
     let mut ev = post.evaluator();
     let mut g = vec![0.0_f64; q.len()];
     let Outcome::Finite(lp) = ev.value_grad(q, &mut g) else {
         panic!("expected finite log-density at probe q");
     };
-    let mut dummy = vec![0.0_f64; q.len()];
-    let mut qp = q.to_vec();
-    for i in 0..q.len() {
-        qp[i] = q[i] + eps;
-        let Outcome::Finite(plus) = ev.value_grad(&qp, &mut dummy) else {
-            panic!("plus FD failed at coord {i}");
-        };
-        qp[i] = q[i] - eps;
-        let Outcome::Finite(minus) = ev.value_grad(&qp, &mut dummy) else {
-            panic!("minus FD failed at coord {i}");
-        };
-        qp[i] = q[i];
-        let fd = (plus - minus) / (2.0 * eps);
+    let fd = fd_grad(post, q, eps);
+    for (i, (&ga, &gf)) in g.iter().zip(&fd).enumerate() {
         assert_close(
-            g[i],
-            fd,
-            rel_tol * (1.0 + g[i].abs()),
+            ga,
+            gf,
+            rel_tol * (1.0 + ga.abs()),
             &format!("analytic vs FD grad[{i}]"),
         );
     }

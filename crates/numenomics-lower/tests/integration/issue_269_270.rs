@@ -6,10 +6,10 @@
 
 use numenomics_lower::{
     DEFAULT_POWER_SCALE_ALPHA, NumFit, PredictData, PriorPredictive, SampleConfig, SampleOutput,
-    attach_emits, posterior_predict, power_scale_sensitivity, sample_posterior,
+    attach_emits, posterior_predict, power_scale_sensitivity,
 };
 use numenomics_model::Draw;
-use numenomics_passes::{BoundData, CompileOptions, ReducedPosterior, compile_plan};
+use numenomics_passes::BoundData;
 use numenomics_ref::DataEnv;
 use numenomics_syntax::{ModuleRegistry, compile_source, format_source};
 use std::collections::{BTreeMap, BTreeSet};
@@ -60,12 +60,7 @@ fn mean_and_var(values: impl Iterator<Item = f64>) -> (f64, f64) {
     (mean, var)
 }
 
-fn assert_close(actual: f64, expected: f64, tol: f64, label: &str) {
-    assert!(
-        (actual - expected).abs() <= tol,
-        "{label}: actual={actual}, expected={expected}, tol={tol}"
-    );
-}
+use super::common::assert_close;
 
 /// `path[t] = (t + 1) z` with one `z ~ normal(0, 1)` per draw, so `Var(path[4]) = 25`.
 fn assert_one_shared_step(src: &str) {
@@ -134,29 +129,13 @@ model m[seq S, seq T]() { mu ~ normal(0, 1)
 }
 
 fn fit_model(source: &str, bound: &BoundData, seed: u64) -> NumFit {
-    let model = compile_source(source, &ModuleRegistry::new(), None).expect("compile");
     let cfg = SampleConfig {
         n_chains: 2,
         n_warmup: 100,
         n_draws: 200,
         seed,
     };
-    let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
-    let hash = plan.model_hash.to_hex();
-    let n_certs = plan.eliminations.len();
-    let posterior = ReducedPosterior::bind(plan, bound).expect("bind");
-    let output = sample_posterior(&posterior, &cfg, &model.name).expect("sample");
-    NumFit::from_sample_result(
-        &model.name,
-        hash,
-        format_source(source).expect("format"),
-        bound.dim_sizes.clone(),
-        String::new(),
-        n_certs,
-        &cfg,
-        &output,
-    )
-    .expect("NumFit")
+    super::common::fit_model(source, None, bound, &cfg)
 }
 
 #[test]

@@ -2,6 +2,7 @@
 //! expression is accurate, repairs it where it is not, and leaves a certificate that only the
 //! rewrite it describes satisfies.
 
+use super::common::parse_default_model as compile;
 use numenomics_model::{
     Atom, Constrained, DecisionStatus, Density, DimId, Evidence, ExprId, ExprKind, FactorKind,
     FactorRole, KernelKind, Literal, MapOp, Model, Outcome, Posterior, SourceSpan,
@@ -16,10 +17,6 @@ use numenomics_passes::{
 use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
 use numenomics_syntax::{ModuleRegistry, compile_source};
 use std::f64::consts::LN_2;
-
-fn compile(source: &str) -> Model {
-    compile_source(source, &ModuleRegistry::new(), None).expect("compile")
-}
 
 /// A model whose log-density is `body` alone: the priors only declare the parameters.
 fn potential(body: &str) -> Model {

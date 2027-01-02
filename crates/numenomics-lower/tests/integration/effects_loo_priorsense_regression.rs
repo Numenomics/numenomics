@@ -15,21 +15,15 @@
 use numenomics_lower::{
     DEFAULT_POWER_SCALE_ALPHA, NumFit, PointwiseLogLik, PosteriorSbcConfig, PredictData,
     PriorPredictive, SampleConfig, SampleOutput, attach_emits, compute_loo, posterior_epred,
-    posterior_predict, power_scale_sensitivity, run_posterior_sbc, sample_posterior,
+    posterior_predict, power_scale_sensitivity, run_posterior_sbc,
 };
 use numenomics_model::{CheckErrorKind, Draw, FactorKind, FactorRole, Model};
-use numenomics_passes::{BoundData, CompileOptions, ReducedPosterior, compile_plan};
+use numenomics_passes::{BoundData, CompileOptions, compile_plan};
 use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
 use numenomics_syntax::{CompileError, ModuleRegistry, compile_source, format_source};
 use std::collections::{BTreeMap, BTreeSet};
 
-fn assert_close(actual: f64, expected: f64, tol: f64, label: &str) {
-    assert!(
-        (actual - expected).abs() <= tol,
-        "{label}: actual={actual:.12}, expected={expected:.12}, diff={:.3e} > tol={tol:.1e}",
-        (actual - expected).abs()
-    );
-}
+use super::common::assert_close;
 
 /// Evaluates observed-only log-density using [`RefInterpreter`] directly on built-in
 /// `FactorRole::Observed` distributions (non-circular: only inspects `Dist` role).
@@ -51,26 +45,7 @@ fn ref_builtin_observed_log_density(model: &Model, data: &DataEnv, params: &Para
 }
 
 fn fit_model(source: &str, model_name: &str, bound: &BoundData, cfg: &SampleConfig) -> NumFit {
-    let model = compile_source(source, &ModuleRegistry::new(), Some(model_name))
-        .expect("compile model source");
-    let canonical = format_source(source).expect("format model source");
-    let plan = compile_plan(&model, CompileOptions::default()).expect("compile plan");
-    let model_hash = plan.model_hash.to_hex();
-    let explain_text = plan.explain(&bound.dim_sizes);
-    let n_certs = plan.eliminations.len();
-    let posterior = ReducedPosterior::bind(plan, bound).expect("bind posterior");
-    let output = sample_posterior(&posterior, cfg, model_name).expect("sample posterior");
-    NumFit::from_sample_result(
-        model_name,
-        model_hash,
-        canonical,
-        bound.dim_sizes.clone(),
-        explain_text,
-        n_certs,
-        cfg,
-        &output,
-    )
-    .expect("build NumFit")
+    super::common::fit_model(source, Some(model_name), bound, cfg)
 }
 
 /// Re-wraps an existing [`NumFit`]'s posterior draws with a different equivalent `.num` source

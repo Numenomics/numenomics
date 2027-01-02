@@ -18,50 +18,11 @@
 //!    exhaustion, finite-time blowup, NaN/Inf RHS -> clean `OutsideSupport` + zeroed gradient,
 //!    zero panics, and bit-identical `value_only` vs `value_grad`.
 
-use numenomics_model::{Model, Outcome, Posterior};
+use super::common::{fd_grad as central_fd_compiled, ref_unconstrained_lp};
+use numenomics_model::{Outcome, Posterior};
 use numenomics_passes::{BoundData, CompileOptions, ReducedPosterior, compile_plan};
-use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
+use numenomics_ref::DataEnv;
 use numenomics_syntax::{ModuleRegistry, compile_source, format_source};
-use std::collections::BTreeMap;
-
-fn ref_unconstrained_lp(
-    model: &Model,
-    post: &ReducedPosterior,
-    data: &DataEnv,
-    q: &[f64],
-) -> Outcome {
-    let (_, jac) = post.forward_transform(q).expect("forward_transform");
-    let draw = post.reconstruct(q, 0).expect("reconstruct");
-    let param_env = ParamEnv {
-        reals: draw.values,
-        discrete: BTreeMap::new(),
-    };
-    let interp = RefInterpreter::new(model);
-    match interp.eval_log_density(data, &param_env) {
-        Outcome::Finite(lp) => Outcome::Finite(lp + jac),
-        other => other,
-    }
-}
-
-fn central_fd_compiled(post: &ReducedPosterior, q: &[f64], h: f64) -> Vec<f64> {
-    let mut ev = post.evaluator();
-    let mut dummy = vec![0.0; q.len()];
-    let mut out = vec![0.0; q.len()];
-    let mut qp = q.to_vec();
-    for i in 0..q.len() {
-        qp[i] = q[i] + h;
-        let Outcome::Finite(plus) = ev.value_grad(&qp, &mut dummy) else {
-            panic!("compiled plus eval failed at coord {i}");
-        };
-        qp[i] = q[i] - h;
-        let Outcome::Finite(minus) = ev.value_grad(&qp, &mut dummy) else {
-            panic!("compiled minus eval failed at coord {i}");
-        };
-        qp[i] = q[i];
-        out[i] = (plus - minus) / (2.0 * h);
-    }
-    out
-}
 
 /// 1. Stiff Robertson chemical kinetics (`k1 = 0.04, k2 = 1e4, k3 = 3e7`, stiffness ratio ~1e8):
 ///    - `ode_bdf` solves accurately across `[0, 1e4]` and matches `RefInterpreter` (`SDIRK4`) to

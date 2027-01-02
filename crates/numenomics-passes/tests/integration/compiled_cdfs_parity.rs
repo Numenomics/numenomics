@@ -13,63 +13,18 @@
 
 #![allow(clippy::too_many_lines)]
 
+use super::common::{fd_grad4, ref_unconstrained_lp};
 use numenomics_model::{Outcome, Posterior, check_model};
 use numenomics_passes::{BoundData, CompileOptions, ReducedPosterior, compile_plan};
-use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
+use numenomics_ref::DataEnv;
 use numenomics_syntax::{ModuleRegistry, compile_source};
-use std::collections::BTreeMap;
 
-/// 4th-order central finite difference on `CompiledDensity` in unconstrained space.
 fn fd_grad_with_h(post: &ReducedPosterior, q: &[f64], base_h: f64) -> Vec<f64> {
-    let mut ev = post.evaluator();
-    let mut dummy = vec![0.0; q.len()];
-    let mut out = vec![0.0; q.len()];
-    let mut qp = q.to_vec();
-    for i in 0..q.len() {
-        let h = base_h * q[i].abs().max(1.0);
-        qp[i] = q[i] + h;
-        let Outcome::Finite(p1) = ev.value_grad(&qp, &mut dummy) else {
-            panic!("fd +h failed at coord {i}, q={q:?}");
-        };
-        qp[i] = q[i] - h;
-        let Outcome::Finite(m1) = ev.value_grad(&qp, &mut dummy) else {
-            panic!("fd -h failed at coord {i}, q={q:?}");
-        };
-        qp[i] = q[i] + 2.0 * h;
-        let Outcome::Finite(p2) = ev.value_grad(&qp, &mut dummy) else {
-            panic!("fd +2h failed at coord {i}, q={q:?}");
-        };
-        qp[i] = q[i] - 2.0 * h;
-        let Outcome::Finite(m2) = ev.value_grad(&qp, &mut dummy) else {
-            panic!("fd -2h failed at coord {i}, q={q:?}");
-        };
-        qp[i] = q[i];
-        out[i] = (8.0 * (p1 - m1) - (p2 - m2)) / (12.0 * h);
-    }
-    out
+    fd_grad4(post, q, base_h, true)
 }
 
 fn fd_grad(post: &ReducedPosterior, q: &[f64]) -> Vec<f64> {
     fd_grad_with_h(post, q, 1e-4)
-}
-
-fn ref_unconstrained_lp(
-    model: &numenomics_model::Model,
-    post: &ReducedPosterior,
-    data: &DataEnv,
-    q: &[f64],
-) -> Outcome {
-    let (_, jac) = post.forward_transform(q).expect("forward_transform");
-    let draw = post.reconstruct(q, 0).expect("reconstruct");
-    let param_env = ParamEnv {
-        reals: draw.values,
-        discrete: BTreeMap::new(),
-    };
-    let interp = RefInterpreter::new(model);
-    match interp.eval_log_density(data, &param_env) {
-        Outcome::Finite(lp) => Outcome::Finite(lp + jac),
-        other => other,
-    }
 }
 
 fn compile_and_bind(
@@ -77,11 +32,8 @@ fn compile_and_bind(
     name: &str,
     require_direct_compiled: bool,
 ) -> (numenomics_model::Model, ReducedPosterior) {
-    let reg = ModuleRegistry::new();
-    let model = compile_source(src, &reg, Some(name)).expect("compile_source");
+    let (model, post) = super::common::compile_and_bind(src, Some(name), &BoundData::new());
     check_model(&model).expect("check_model");
-    let plan = compile_plan(&model, CompileOptions::default()).expect("compile_plan");
-    let post = ReducedPosterior::bind(plan, &BoundData::new()).expect("bind");
     if require_direct_compiled {
         assert!(
             post.direct_compiled_density().is_some(),

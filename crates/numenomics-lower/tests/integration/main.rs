@@ -2,8 +2,10 @@
 //! LLVM codegen, linking, and target/ disk bloat across test targets).
 
 mod bayes_factor_sbc;
+mod common;
 mod effects_loo_priorsense_regression;
 mod fast_modes_and_cascade;
+mod hmm_sbc;
 mod issue_216_prior_predictive;
 mod issue_217_regressions;
 mod issue_269_270;

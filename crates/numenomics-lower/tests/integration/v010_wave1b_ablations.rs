@@ -17,14 +17,12 @@ use numenomics_model::Model;
 use numenomics_passes::{
     BoundData, CompileOptions, ReducedPosterior, compile_plan, compile_plan_with_data,
 };
-use numenomics_syntax::{ModuleRegistry, compile_source};
 use std::f64::consts::PI;
 
 const SEEDS: [u64; 5] = [2026_0101, 2026_0202, 2026_0303, 2026_0404, 2026_0505];
 
 fn parse_model(src: &str, entry: &str) -> Model {
-    compile_source(src, &ModuleRegistry::new(), Some(entry))
-        .unwrap_or_else(|e| panic!("failed to compile `{entry}`: {e:?}"))
+    super::common::parse_model(src, Some(entry))
 }
 
 fn min_ess_and_ess_per_s(out: &SampleOutput, target_prefixes: &[&str]) -> (f64, f64) {

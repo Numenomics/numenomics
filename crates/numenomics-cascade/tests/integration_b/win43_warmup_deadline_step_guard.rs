@@ -15,7 +15,6 @@ use numenomics_cascade::cascade::engine::{
 };
 use numenomics_cascade::cascade::plan::{BudgetedTarget, EvalBudget, Stopwatch};
 use numenomics_cascade::target::Target;
-use numenomics_core::oracle::{DensityEvaluator, EvalOutcome, GradEvaluator, OracleError};
 use numenomics_diag::ess::bulk_tail_ess;
 use numenomics_diag::rhat::rank_split_rhat;
 
@@ -80,36 +79,7 @@ impl Target for AnisoAr1 {
     }
 }
 
-struct GuardEval<'a>(&'a BudgetedTarget<'a>);
-
-impl DensityEvaluator for GuardEval<'_> {
-    fn dim(&self) -> usize {
-        self.0.dim()
-    }
-    fn log_density(&mut self, theta: &[f64]) -> Result<EvalOutcome<f64>, OracleError> {
-        let lp = self.0.log_density(theta);
-        Ok(if lp.is_finite() {
-            EvalOutcome::Finite(lp)
-        } else {
-            EvalOutcome::OutsideSupport
-        })
-    }
-}
-
-impl GradEvaluator for GuardEval<'_> {
-    fn log_density_grad(
-        &mut self,
-        theta: &[f64],
-        grad: &mut [f64],
-    ) -> Result<EvalOutcome<f64>, OracleError> {
-        let lp = self.0.log_density_grad(theta, grad);
-        Ok(if lp.is_finite() && grad.iter().all(|g| g.is_finite()) {
-            EvalOutcome::Finite(lp)
-        } else {
-            EvalOutcome::OutsideSupport
-        })
-    }
-}
+use super::common::TargetGradEval as GuardEval;
 
 fn warmed_state(
     target: &dyn Target,

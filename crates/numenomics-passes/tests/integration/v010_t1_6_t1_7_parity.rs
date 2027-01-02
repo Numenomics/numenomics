@@ -7,59 +7,15 @@
     clippy::many_single_char_names
 )]
 
+use super::common::{fd_grad4, ref_unconstrained_lp};
 use numenomics_model::{DistFamily, Outcome, Posterior, SourceSpan, check_model};
 use numenomics_passes::{BoundData, CompileOptions, ReducedPosterior, compile_plan};
+use numenomics_ref::DataEnv;
 use numenomics_ref::math::scalar_dist_logp;
-use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
 use numenomics_syntax::{ModuleRegistry, compile_source};
-use std::collections::BTreeMap;
 
 fn fd_grad(post: &ReducedPosterior, q: &[f64], base_h: f64) -> Vec<f64> {
-    let mut ev = post.evaluator();
-    let mut dummy = vec![0.0; q.len()];
-    let mut out = vec![0.0; q.len()];
-    let mut qp = q.to_vec();
-    for i in 0..q.len() {
-        let h = base_h * q[i].abs().max(1.0);
-        qp[i] = q[i] + h;
-        let Outcome::Finite(p1) = ev.value_grad(&qp, &mut dummy) else {
-            panic!("fd +h failed at coord {i}, q={q:?}");
-        };
-        qp[i] = q[i] - h;
-        let Outcome::Finite(m1) = ev.value_grad(&qp, &mut dummy) else {
-            panic!("fd -h failed at coord {i}, q={q:?}");
-        };
-        qp[i] = q[i] + 2.0 * h;
-        let Outcome::Finite(p2) = ev.value_grad(&qp, &mut dummy) else {
-            panic!("fd +2h failed at coord {i}, q={q:?}");
-        };
-        qp[i] = q[i] - 2.0 * h;
-        let Outcome::Finite(m2) = ev.value_grad(&qp, &mut dummy) else {
-            panic!("fd -2h failed at coord {i}, q={q:?}");
-        };
-        qp[i] = q[i];
-        out[i] = (8.0 * (p1 - m1) - (p2 - m2)) / (12.0 * h);
-    }
-    out
-}
-
-fn ref_unconstrained_lp(
-    model: &numenomics_model::Model,
-    post: &ReducedPosterior,
-    data: &DataEnv,
-    q: &[f64],
-) -> Outcome {
-    let (_, jac) = post.forward_transform(q).expect("forward_transform");
-    let draw = post.reconstruct(q, 0).expect("reconstruct");
-    let param_env = ParamEnv {
-        reals: draw.values,
-        discrete: BTreeMap::new(),
-    };
-    let interp = RefInterpreter::new(model);
-    match interp.eval_log_density(data, &param_env) {
-        Outcome::Finite(lp) => Outcome::Finite(lp + jac),
-        other => other,
-    }
+    fd_grad4(post, q, base_h, true)
 }
 
 fn assert_compiled_ref_and_ad_parity(

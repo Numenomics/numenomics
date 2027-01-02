@@ -503,7 +503,9 @@ jobs:
           MIRIFLAGS: "-Zmiri-deterministic-floats"
         run: cargo miri test --locked -p numenomics-core --test core_tests -- philox
       - name: Miri (special functions, order statistics, Cholesky)
-        run: cargo miri test --locked -p numenomics-core --test special_contracts --test order_and_cholesky
+        run: |
+          cargo miri test --locked -p numenomics-core --test special_contracts
+          cargo miri test --locked -p numenomics-core --test core_tests -- order_and_cholesky
       - name: Miri (SIMD & Philox pointer helpers)
         run: cargo miri test --locked -p numenomics-core --lib -- miri_smoke
       - name: Miri (fused MLP AVX2 pointer helpers)

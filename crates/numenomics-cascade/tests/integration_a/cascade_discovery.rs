@@ -19,6 +19,7 @@
     clippy::type_complexity
 )]
 
+use super::common::random_orthogonal;
 use numenomics_cascade::cascade::{
     DiscoveryConfig, discover_conditional_subspace, discover_conditional_subspace_with_cancel,
 };
@@ -28,32 +29,6 @@ use numenomics_core::rng::{PhaseDomain, Substream};
 const Y: [f64; 8] = [28.0, 8.0, -3.0, 7.0, -1.0, 1.0, 18.0, 12.0];
 const SIGMA: [f64; 8] = [15.0, 10.0, 16.0, 11.0, 9.0, 11.0, 10.0, 18.0];
 const SECOND: [f64; 8] = [-12.0, 24.0, 16.0, -7.0, 11.0, -18.0, 2.0, 31.0];
-
-/// Random orthogonal `d x d` (row-major) by twice-orthogonalized Gram–Schmidt.
-fn random_orthogonal(d: usize, seed: u64) -> Vec<f64> {
-    let mut r = Substream::new(seed, PhaseDomain::Production, 0, 0);
-    let mut cols: Vec<Vec<f64>> = Vec::new();
-    while cols.len() < d {
-        let mut v: Vec<f64> = (0..d).map(|_| r.normal_f64()).collect();
-        for _ in 0..2 {
-            for c in &cols {
-                let p: f64 = v.iter().zip(c).map(|(a, b)| a * b).sum();
-                for i in 0..d {
-                    v[i] -= p * c[i];
-                }
-            }
-        }
-        let n = v.iter().map(|x| x * x).sum::<f64>().sqrt();
-        cols.push(v.iter().map(|x| x / n).collect());
-    }
-    let mut m = vec![0.0; d * d];
-    for i in 0..d {
-        for j in 0..d {
-            m[i * d + j] = cols[j][i];
-        }
-    }
-    m
-}
 
 fn identity(d: usize) -> Vec<f64> {
     let mut m = vec![0.0; d * d];

@@ -3,6 +3,7 @@
 //! Expected values come from closed forms, from `numenomics-ref`, or from an 80-digit evaluation
 //! of the marginal; gradients are also checked against central differences.
 
+use super::common::compile_and_bind;
 use numenomics_model::{FaultKind, Outcome, Posterior};
 use numenomics_passes::{
     BoundData, CompileOptions, ReducedPosterior, compile_black_box, compile_plan,
@@ -13,9 +14,7 @@ use numenomics_syntax::{ModuleRegistry, compile_source};
 const HALF_LN_2PI: f64 = 0.918_938_533_204_672_8;
 
 fn bind(src: &str, data: &BoundData) -> ReducedPosterior {
-    let model = compile_source(src, &ModuleRegistry::new(), None).expect("compile");
-    let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
-    ReducedPosterior::bind(plan, data).expect("bind")
+    compile_and_bind(src, None, data).1
 }
 
 fn value_grad(post: &ReducedPosterior, q: &[f64]) -> (f64, Vec<f64>) {

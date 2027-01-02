@@ -10,7 +10,6 @@ use numenomics_passes::{BoundData, CompileOptions, ReducedPosterior, compile_pla
 use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
 use numenomics_syntax::{ModuleRegistry, compile_source};
 use std::collections::BTreeMap;
-use std::f64::consts::PI;
 
 /// Canonical `radon`-style `(1 + x | group)` correlated varying-slopes `.num` model.
 const RADON_VARYING_SLOPES_NUM: &str = r"
@@ -56,86 +55,10 @@ model unscaled_mv[Group, K, Obs](
 }
 ";
 
-fn assert_close(actual: f64, expected: f64, tol: f64, label: &str) {
-    assert!(
-        (actual - expected).abs() <= tol,
-        "{label}: actual={actual:.12}, expected={expected:.12}, diff={:.3e} > tol={tol:.1e}",
-        (actual - expected).abs()
-    );
-}
+use super::common::{assert_close, conditional_mv_logp};
 
 fn check_central_fd_gradients(posterior: &ReducedPosterior, q: &[f64], eps: f64, tol: f64) {
-    let dim = q.len();
-    let mut grad_analytic = vec![0.0_f64; dim];
-    let mut eval = posterior.evaluator();
-    let _val = eval
-        .value_grad(q, &mut grad_analytic)
-        .as_finite()
-        .expect("finite logp");
-
-    let mut dummy_grad = vec![0.0_f64; dim];
-    for coord in 0..dim {
-        let mut q_plus = q.to_vec();
-        let mut q_minus = q.to_vec();
-        q_plus[coord] += eps;
-        q_minus[coord] -= eps;
-        let lp_plus = eval
-            .value_grad(&q_plus, &mut dummy_grad)
-            .as_finite()
-            .expect("finite lp+");
-        let lp_minus = eval
-            .value_grad(&q_minus, &mut dummy_grad)
-            .as_finite()
-            .expect("finite lp-");
-        let grad_fd = (lp_plus - lp_minus) / (2.0 * eps);
-        let scale = 1.0 + grad_fd.abs();
-        assert_close(
-            grad_analytic[coord],
-            grad_fd,
-            tol * scale,
-            &format!("analytic vs central FD grad[{coord}]"),
-        );
-    }
-}
-
-fn cholesky_lower_test(dim: usize, mat: &[f64]) -> Vec<f64> {
-    let mut chol = vec![0.0_f64; dim * dim];
-    for row in 0..dim {
-        for col in 0..=row {
-            let mut sum = mat[row * dim + col];
-            for mid in 0..col {
-                sum -= chol[row * dim + mid] * chol[col * dim + mid];
-            }
-            if row == col {
-                assert!(sum > 0.0, "expected SPD precision matrix");
-                chol[row * dim + row] = sum.sqrt();
-            } else {
-                chol[row * dim + col] = sum / chol[col * dim + col];
-            }
-        }
-    }
-    chol
-}
-
-/// Evaluates `sum_g log N(beta_g | mean_g, P_g^{-1})` from exact conditional `(mean_g, P_g)`.
-fn conditional_mv_logp(dim: usize, beta_flat: &[f64], moments: &[(Vec<f64>, Vec<f64>)]) -> f64 {
-    #[allow(clippy::cast_precision_loss)]
-    let const_term = -0.5 * (dim as f64) * (2.0 * PI).ln();
-    let mut total = 0.0_f64;
-    for (grp, (mean, prec)) in moments.iter().enumerate() {
-        let beta_g = &beta_flat[grp * dim..(grp + 1) * dim];
-        let chol = cholesky_lower_test(dim, prec);
-        let log_det_half: f64 = (0..dim).map(|d| chol[d * dim + d].ln()).sum();
-        let diff: Vec<f64> = beta_g.iter().zip(mean).map(|(&b, &m)| b - m).collect();
-        let mut quad = 0.0_f64;
-        for row in 0..dim {
-            for col in 0..dim {
-                quad += diff[row] * prec[row * dim + col] * diff[col];
-            }
-        }
-        total += const_term + log_det_half - 0.5 * quad;
-    }
-    total
+    super::common::check_central_fd_gradients(posterior, q, eps, tol, true);
 }
 
 /// Deterministic pseudo-random generator for reproducible synthetic `radon` datasets.

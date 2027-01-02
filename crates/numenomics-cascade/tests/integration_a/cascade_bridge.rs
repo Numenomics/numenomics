@@ -94,22 +94,7 @@ fn marginal_cdf(x0: f64) -> f64 {
         + (1.0 - W_MAJOR) * t_cdf((x0 - MU[1][0]) / SCALE[1])
 }
 
-fn ks_pvalue(mut xs: Vec<f64>, cdf: impl Fn(f64) -> f64) -> f64 {
-    xs.sort_by(f64::total_cmp);
-    let n = xs.len() as f64;
-    let mut dmax = 0.0_f64;
-    for (i, &x) in xs.iter().enumerate() {
-        let f = cdf(x);
-        dmax = dmax.max((i as f64 + 1.0) / n - f).max(f - i as f64 / n);
-    }
-    let t = (n.sqrt() + 0.12 + 0.11 / n.sqrt()) * dmax;
-    let mut p = 0.0;
-    for k in 1..=100 {
-        let k = f64::from(k);
-        p += 2.0 * (-1.0_f64).powf(k - 1.0) * (-2.0 * k * k * t * t).exp();
-    }
-    p.clamp(0.0, 1.0)
-}
+use super::common::ks_pvalue;
 
 /// Deliberately imperfect charts: wrong widths, offset centers, wrong mode weights.
 fn bridge(t: &dyn Target) -> MultiChartResidualBridge<'_> {

@@ -11,6 +11,7 @@
     clippy::many_single_char_names
 )]
 
+use super::common::{ks_pvalue, rng};
 use numenomics_cascade::cascade::{
     AntitheticWindowKernel, FrozenDplrHarmonic, RowIntegrator, RowMhmcConfig, RowMhmcSampler,
     RowState, WindowOrigin,
@@ -18,10 +19,6 @@ use numenomics_cascade::cascade::{
 use numenomics_cascade::target::{FnTarget, Target};
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_core::special::normal_cdf;
-
-fn rng(seed: u64) -> Substream {
-    Substream::new(seed, PhaseDomain::Production, 0, 0)
-}
 
 /// A `d = 6`, `k = 2` DPLR model with a nonzero center.
 fn model() -> FrozenDplrHarmonic {
@@ -172,24 +169,6 @@ fn funnel() -> impl Target {
             -q[0] * q[0] / 18.0 - 0.5 * q[0] - 0.5 * q[1] * q[1] * e
         },
     )
-}
-
-/// One-sample Kolmogorov–Smirnov p-value against a continuous CDF.
-fn ks_pvalue(mut xs: Vec<f64>, cdf: impl Fn(f64) -> f64) -> f64 {
-    xs.sort_by(f64::total_cmp);
-    let n = xs.len() as f64;
-    let mut dmax = 0.0_f64;
-    for (i, &x) in xs.iter().enumerate() {
-        let f = cdf(x);
-        dmax = dmax.max((i as f64 + 1.0) / n - f).max(f - i as f64 / n);
-    }
-    let t = (n.sqrt() + 0.12 + 0.11 / n.sqrt()) * dmax;
-    let mut p = 0.0;
-    for k in 1..=100 {
-        let k = f64::from(k);
-        p += 2.0 * (-1.0_f64).powf(k - 1.0) * (-2.0 * k * k * t * t).exp();
-    }
-    p.clamp(0.0, 1.0)
 }
 
 /// Start `n` chains at exact funnel draws, run `t` transitions, KS-test the final `v`.

@@ -25,39 +25,17 @@
     clippy::too_many_lines
 )]
 
-use std::sync::{Arc, Mutex};
-
+use super::common::RecordingTrace;
 use numenomics_cascade::cascade::engine::fisher_damping::{
     FisherDampingConfig, WarmupDisagreementConfig, default_warmup_disagrees,
     generalized_damped_metric, ledoit_wolf_shrunk_fisher, run_capped_warmup_schedule,
 };
-use numenomics_cascade::cascade::engine::{
-    CascadeConfig, CascadeKernel, Trace, TraceSink, run_cascade,
-};
+use numenomics_cascade::cascade::engine::{CascadeConfig, CascadeKernel, Trace, run_cascade};
 use numenomics_cascade::sampling::{self, StreamTag};
 use numenomics_cascade::target::{FnTarget, Target};
 use numenomics_core::rng::PhaseDomain;
 use numenomics_diag::rhat::rank_split_rhat_and_bulk_ess;
 use serde_json::Value;
-
-#[derive(Clone, Default)]
-struct RecordingTrace {
-    events: Arc<Mutex<Vec<(String, Value)>>>,
-}
-
-impl TraceSink for RecordingTrace {
-    fn event(&self, name: &str, data: Value) {
-        self.events.lock().unwrap().push((name.to_owned(), data));
-    }
-
-    fn history(&self, _stage: &str, _chain: usize, _positions: &[Vec<f64>], _grads: &[Vec<f64>]) {}
-}
-
-impl RecordingTrace {
-    fn events(&self) -> Vec<(String, Value)> {
-        self.events.lock().unwrap().clone()
-    }
-}
 
 struct SamplingStats {
     max_rhat: f64,

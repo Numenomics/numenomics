@@ -5,62 +5,21 @@
 //! 3. `one_comp_mm_elim_abs` (`ode_rk45_one_comp_mm`) and stiff `soil_incubation` (`ode_bdf_two_pool`)
 //! 4. `arK` (`AR(2)` multi-lag guarded indexing), `arma11`, and `garch11` (vector-carry `scan_all`)
 
-use numenomics_model::{
-    CheckErrorKind, DimId, DistFamily, FaultKind, Outcome, SourceSpan, check_model,
+use super::common::{
+    assert_close, check_roundtrip_and_compile, exact_linear2_exp, exp_logpdf, expect_finite,
+    normal_logpdf,
 };
+use numenomics_model::{CheckErrorKind, DimId, DistFamily, FaultKind, Outcome, SourceSpan};
 use numenomics_ref::math::{scalar_dist_logp, wiener_logp};
 use numenomics_ref::ode::{eval_ode_kernel, eval_ode_kernel_with_active};
 use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter, Tensor};
-use numenomics_syntax::{CompileError, ModuleRegistry, compile_source, format_source};
+use numenomics_syntax::{CompileError, ModuleRegistry, compile_source};
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
-
-fn assert_close(actual: f64, expected: f64, tol: f64, label: &str) {
-    assert!(
-        (actual - expected).abs() <= tol,
-        "{label}: actual={actual:.12}, expected={expected:.12}, diff={:.3e} > tol={tol:.1e}",
-        (actual - expected).abs()
-    );
-}
-
-fn check_roundtrip_and_compile(src: &str, entry: &str) -> numenomics_model::Model {
-    let reg = ModuleRegistry::new();
-    let m1 = compile_source(src, &reg, Some(entry))
-        .unwrap_or_else(|e| panic!("failed to compile `{entry}`: {e}"));
-    let fmt1 = format_source(src).unwrap_or_else(|e| panic!("failed to format `{entry}`: {e}"));
-    let fmt2 = format_source(&fmt1).unwrap_or_else(|e| panic!("failed to reformat `{entry}`: {e}"));
-    assert_eq!(fmt1, fmt2, "formatter not idempotent on `{entry}`");
-
-    let m2 = compile_source(&fmt1, &reg, Some(entry))
-        .unwrap_or_else(|e| panic!("failed to compile formatted `{entry}`: {e}"));
-    assert_eq!(
-        m1.content_hash(),
-        m2.content_hash(),
-        "formatted round-trip changed canonical Model IR hash on `{entry}`"
-    );
-    assert!(check_model(&m1).is_ok(), "Pass 0 check failed on `{entry}`");
-    m1
-}
-
-fn expect_finite(outcome: Outcome, label: &str) -> f64 {
-    match outcome {
-        Outcome::Finite(v) => v,
-        other => panic!("{label}: expected Outcome::Finite, got {other:?}"),
-    }
-}
-
-fn normal_logpdf(x: f64, mu: f64, sigma: f64) -> f64 {
-    let z = (x - mu) / sigma;
-    -0.5 * (2.0 * PI).ln() - sigma.ln() - 0.5 * z * z
-}
 
 fn log_normal_logpdf(x: f64, mu: f64, sigma: f64) -> f64 {
     let lx = x.ln();
     -lx + normal_logpdf(lx, mu, sigma)
-}
-
-fn exp_logpdf(x: f64, rate: f64) -> f64 {
-    rate.ln() - rate * x
 }
 
 /// Independent brute-force large-time Fourier series reference for `wiener_lpdf`.
@@ -79,25 +38,6 @@ fn wiener_large_time_ref(y: f64, alpha: f64, tau: f64, beta: f64, delta: f64) ->
     }
     let f0 = PI * sum;
     f0.ln() + delta * alpha * w - 0.5 * delta * delta * elapsed - 2.0 * alpha.ln()
-}
-
-/// Exact analytical solution of the 2x2 linear ODE `dy/dt = A y` via eigenvalues (distinct real roots).
-fn exact_linear2_exp(mat: [f64; 4], y0: [f64; 2], dt: f64) -> [f64; 2] {
-    let [a, b, c, d] = mat;
-    let trace = a + d;
-    let det = a * d - b * c;
-    let disc = (trace * trace - 4.0 * det).sqrt();
-    let lam1 = f64::midpoint(trace, disc);
-    let lam2 = 0.5 * (trace - disc);
-    let e1 = (lam1 * dt).exp();
-    let e2 = (lam2 * dt).exp();
-    // Sylvester's formula: exp(A dt) = e1 * (A - lam2 I)/(lam1 - lam2) + e2 * (A - lam1 I)/(lam2 - lam1)
-    let inv = 1.0 / (lam1 - lam2);
-    let m00 = inv * (e1 * (a - lam2) - e2 * (a - lam1));
-    let m01 = inv * (e1 * b - e2 * b);
-    let m10 = inv * (e1 * c - e2 * c);
-    let m11 = inv * (e1 * (d - lam2) - e2 * (d - lam1));
-    [m00 * y0[0] + m01 * y0[1], m10 * y0[0] + m11 * y0[1]]
 }
 
 // ============================================================================

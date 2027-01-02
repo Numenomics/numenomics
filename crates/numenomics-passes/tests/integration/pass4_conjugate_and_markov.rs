@@ -80,40 +80,7 @@ model v09_brownian_motion_missing[seq T = 30, N_obs](
 }
 ";
 
-fn assert_fd_grad_parity(post: &ReducedPosterior, q: &[f64], tol: f64, label: &str) {
-    let mut ev = post.evaluator();
-    let mut g = vec![0.0; q.len()];
-    let Outcome::Finite(lp0) = ev.value_grad(q, &mut g) else {
-        panic!("{label}: expected finite log-density at q={q:?}");
-    };
-    assert!(lp0.is_finite(), "{label}: non-finite lp0");
-    let eps = 1e-4;
-    let mut q_tmp = q.to_vec();
-    let mut g_tmp = vec![0.0; q.len()];
-    let mut eval_at = |idx: usize, delta: f64| -> f64 {
-        q_tmp[idx] = q[idx] + delta;
-        let Outcome::Finite(lp) = ev.value_grad(&q_tmp, &mut g_tmp) else {
-            panic!("{label}: expected finite lp at delta={delta} coord {idx}");
-        };
-        q_tmp[idx] = q[idx];
-        lp
-    };
-    for (i, &gi) in g.iter().enumerate() {
-        let lp_p1 = eval_at(i, eps);
-        let lp_m1 = eval_at(i, -eps);
-        let lp_p2 = eval_at(i, 2.0 * eps);
-        let lp_m2 = eval_at(i, -2.0 * eps);
-        // 4th-order central difference: O(eps^4) truncation, tiny rounding error.
-        let fd = (8.0 * (lp_p1 - lp_m1) - (lp_p2 - lp_m2)) / (12.0 * eps);
-        let diff = (gi - fd).abs();
-        let scale = 1.0_f64.max(fd.abs());
-        assert!(
-            diff <= tol * scale,
-            "{label}: grad[{i}] analytic={gi} vs fd={fd} (diff={diff}, tol={})",
-            tol * scale
-        );
-    }
-}
+use super::common::assert_fd_grad_parity;
 
 /// Exact 1D Kalman filter marginal log-likelihood for linear-Gaussian AR(1)/RW chain with
 /// missing observations: `x[0] ~ N(mu0, sd0^2)`, `x[t] ~ N(drift + phi * x[t-1], sd_step^2)`,

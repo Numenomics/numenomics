@@ -1,6 +1,7 @@
 //! Regression tests for runtime soundness (B1–B7), numerical cancellation fixes,
 //! saturation-safe Beta priors, and dependent-bound elimination guards.
 
+use super::common::fd_grad;
 use numenomics_model::{Outcome, Posterior};
 use numenomics_passes::{
     BoundData, CompileOptions, ReducedPosterior, compile_black_box, compile_plan,
@@ -8,26 +9,6 @@ use numenomics_passes::{
 use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
 use numenomics_syntax::{ModuleRegistry, compile_source};
 use std::collections::BTreeMap;
-
-fn fd_grad(post: &ReducedPosterior, q: &[f64], h: f64) -> Vec<f64> {
-    let mut ev = post.evaluator();
-    let mut dummy = vec![0.0; q.len()];
-    let mut out = vec![0.0; q.len()];
-    let mut qp = q.to_vec();
-    for i in 0..q.len() {
-        qp[i] = q[i] + h;
-        let Outcome::Finite(plus) = ev.value_grad(&qp, &mut dummy) else {
-            panic!("plus eval failed at coord {i}");
-        };
-        qp[i] = q[i] - h;
-        let Outcome::Finite(minus) = ev.value_grad(&qp, &mut dummy) else {
-            panic!("minus eval failed at coord {i}");
-        };
-        qp[i] = q[i];
-        out[i] = (plus - minus) / (2.0 * h);
-    }
-    out
-}
 
 #[test]
 fn b1_latent_hyperparameter_gradients_match_fd() {
