@@ -2360,9 +2360,19 @@ fn expr_has_plate_index(
             .find(|v| v.id == *vid)
             .and_then(|v| v.init)
             .is_some_and(|init| expr_has_plate_index(d, init, plate, depth + 1)),
-        ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => args
+        ExprKind::Map { args, .. } => args
             .iter()
             .any(|&a| expr_has_plate_index(d, a, plate, depth + 1)),
+        ExprKind::Call { kernel, args } => {
+            args.iter()
+                .any(|&a| expr_has_plate_index(d, a, plate, depth + 1))
+                || numenomics_model::parse_user_ode_kernel(&kernel.0)
+                    .and_then(|(_, ode_id)| d.user_ode(ode_id))
+                    .is_some_and(|ode| expr_has_plate_index(d, ode.rhs, plate, depth + 1))
+                || numenomics_model::parse_user_algebra_kernel(&kernel.0)
+                    .and_then(|alg_id| d.user_algebra(alg_id))
+                    .is_some_and(|alg| expr_has_plate_index(d, alg.residual, plate, depth + 1))
+        }
         ExprKind::Gather { source, index, .. } => {
             expr_has_plate_index(d, *source, plate, depth + 1)
                 || expr_has_plate_index(d, *index, plate, depth + 1)
@@ -2397,9 +2407,19 @@ fn expr_has_any_plate_index(d: &Density<Constrained>, expr: ExprId, depth: usize
             .find(|v| v.id == *vid)
             .and_then(|v| v.init)
             .is_some_and(|init| expr_has_any_plate_index(d, init, depth + 1)),
-        ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => args
+        ExprKind::Map { args, .. } => args
             .iter()
             .any(|&a| expr_has_any_plate_index(d, a, depth + 1)),
+        ExprKind::Call { kernel, args } => {
+            args.iter()
+                .any(|&a| expr_has_any_plate_index(d, a, depth + 1))
+                || numenomics_model::parse_user_ode_kernel(&kernel.0)
+                    .and_then(|(_, ode_id)| d.user_ode(ode_id))
+                    .is_some_and(|ode| expr_has_any_plate_index(d, ode.rhs, depth + 1))
+                || numenomics_model::parse_user_algebra_kernel(&kernel.0)
+                    .and_then(|alg_id| d.user_algebra(alg_id))
+                    .is_some_and(|alg| expr_has_any_plate_index(d, alg.residual, depth + 1))
+        }
         ExprKind::Gather { source, index, .. } => {
             expr_has_any_plate_index(d, *source, depth + 1)
                 || expr_has_any_plate_index(d, *index, depth + 1)
@@ -2490,9 +2510,21 @@ fn expr_plate_indices_subset_of(
             .and_then(|v| v.init)
             .is_none_or(|init| expr_plate_indices_subset_of(d, init, allowed, depth + 1)),
         ExprKind::Atom { .. } => true,
-        ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => args
+        ExprKind::Map { args, .. } => args
             .iter()
             .all(|&a| expr_plate_indices_subset_of(d, a, allowed, depth + 1)),
+        ExprKind::Call { kernel, args } => {
+            args.iter()
+                .all(|&a| expr_plate_indices_subset_of(d, a, allowed, depth + 1))
+                && numenomics_model::parse_user_ode_kernel(&kernel.0)
+                    .and_then(|(_, ode_id)| d.user_ode(ode_id))
+                    .is_none_or(|ode| expr_plate_indices_subset_of(d, ode.rhs, allowed, depth + 1))
+                && numenomics_model::parse_user_algebra_kernel(&kernel.0)
+                    .and_then(|alg_id| d.user_algebra(alg_id))
+                    .is_none_or(|alg| {
+                        expr_plate_indices_subset_of(d, alg.residual, allowed, depth + 1)
+                    })
+        }
         ExprKind::Gather { source, index, .. } => {
             expr_plate_indices_subset_of(d, *source, allowed, depth + 1)
                 && expr_plate_indices_subset_of(d, *index, allowed, depth + 1)
@@ -2550,9 +2582,23 @@ fn collect_obs_group_index_var(
             .find(|v| v.id == *vid)
             .and_then(|v| v.init)
             .is_none_or(|init| collect_obs_group_index_var(d, init, obs_dim, found, depth + 1)),
-        ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => args
+        ExprKind::Map { args, .. } => args
             .iter()
             .all(|&a| collect_obs_group_index_var(d, a, obs_dim, found, depth + 1)),
+        ExprKind::Call { kernel, args } => {
+            args.iter()
+                .all(|&a| collect_obs_group_index_var(d, a, obs_dim, found, depth + 1))
+                && numenomics_model::parse_user_ode_kernel(&kernel.0)
+                    .and_then(|(_, ode_id)| d.user_ode(ode_id))
+                    .is_none_or(|ode| {
+                        collect_obs_group_index_var(d, ode.rhs, obs_dim, found, depth + 1)
+                    })
+                && numenomics_model::parse_user_algebra_kernel(&kernel.0)
+                    .and_then(|alg_id| d.user_algebra(alg_id))
+                    .is_none_or(|alg| {
+                        collect_obs_group_index_var(d, alg.residual, obs_dim, found, depth + 1)
+                    })
+        }
         ExprKind::Gather { source, index, .. } => {
             if matches!(
                 d.exprs.get(*index).map(|n| &n.kind),

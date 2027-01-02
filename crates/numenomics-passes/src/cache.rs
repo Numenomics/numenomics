@@ -182,6 +182,7 @@ fn source_fingerprint(model: &Model) -> ContentHash {
         factors,
         emits,
         user_odes,
+        user_algebras,
         span,
     } = model;
     let mut enc = CanonicalEncoder::new("numenomics.cache.spans.v1");
@@ -205,6 +206,9 @@ fn source_fingerprint(model: &Model) -> ContentHash {
     enc.write_slice(factors, |e, f| write_span(e, f.span));
     enc.write_slice(emits, |e, em| write_span(e, em.span));
     enc.write_slice(user_odes, |e, ode| write_span(e, ode.span));
+    if !user_algebras.is_empty() {
+        enc.write_slice(user_algebras, |e, alg| write_span(e, alg.span));
+    }
     enc.finish_hash()
 }
 

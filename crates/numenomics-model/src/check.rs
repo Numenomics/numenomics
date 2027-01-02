@@ -12,8 +12,8 @@ use crate::expr::{
     HELMERT_ZERO_MEAN_PRIOR_KERNEL, LinOp, LinalgKernel, Literal, MATRIX_INVERSE_KERNEL, MapOp,
     PARTIAL_CENTER_FWD_KERNEL, PARTIAL_CENTER_PRIOR_KERNEL, QR_THIN_Q_KERNEL, QR_THIN_R_KERNEL,
     SCATTER_KERNEL, ScanOutput, THIN_QR_LOG_ABS_DET_INV_KERNEL, THIN_QR_Q_AST_KERNEL,
-    THIN_QR_R_AST_INV_KERNEL, VEC_LIKE_KERNEL, is_ode_kernel, is_rk45_ode_kernel,
-    parse_user_ode_kernel,
+    THIN_QR_R_AST_INV_KERNEL, VEC_LIKE_KERNEL, is_ode_kernel, ode_kernel_accepts_tol,
+    parse_user_algebra_kernel, parse_user_ode_kernel,
 };
 use crate::factor::{DistFamily, DistModifier, Factor, FactorKind, FactorRole, PotentialRole};
 use crate::model::{Model, VarKind};
@@ -1780,6 +1780,18 @@ impl<'a> Checker<'a> {
                 kernel,
                 stiff,
                 ode_id,
+                args,
+                &arg_tys,
+                stage,
+                span,
+                active_plates,
+            );
+        }
+        if let Some(alg_id) = parse_user_algebra_kernel(kernel) {
+            return self.infer_user_algebra_call(
+                kernel,
+                alg_id,
+                args,
                 &arg_tys,
                 stage,
                 span,
@@ -2211,17 +2223,18 @@ impl<'a> Checker<'a> {
         kernel: &str,
         stiff: bool,
         ode_id: u32,
+        args: &[ExprId],
         arg_tys: &[Ty],
         mut stage: Stage,
         span: SourceSpan,
         active_plates: &[DimId],
     ) -> Ty {
-        if arg_tys.len() != 3 {
+        if arg_tys.len() != 3 && arg_tys.len() != 6 {
             self.err(
                 CheckErrorKind::TypeMismatch,
                 span,
                 format!(
-                    "user ODE kernel `{kernel}` expects 3 arguments (y0, t0, ts), got {}",
+                    "user ODE kernel `{kernel}` expects 3 or 6 arguments (y0, t0, ts[, rtol, atol, max_steps]), got {}",
                     arg_tys.len()
                 ),
             );
@@ -2267,6 +2280,16 @@ impl<'a> Checker<'a> {
                     "user ODE kernel `{kernel}` expects 1D time grid ts, got dims {:?}",
                     arg_tys[2].dims
                 ),
+            );
+        }
+        if arg_tys.len() == 6 {
+            self.check_solver_tolerances(
+                kernel,
+                args,
+                arg_tys,
+                3,
+                ["rtol", "atol", "max_steps"],
+                span,
             );
         }
         let Some(ode) = self.model.user_ode(ode_id).cloned() else {
@@ -2331,6 +2354,173 @@ impl<'a> Checker<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn infer_user_algebra_call(
+        &mut self,
+        kernel: &str,
+        alg_id: u32,
+        args: &[ExprId],
+        arg_tys: &[Ty],
+        mut stage: Stage,
+        span: SourceSpan,
+        active_plates: &[DimId],
+    ) -> Ty {
+        if arg_tys.len() != 1 && arg_tys.len() != 4 {
+            self.err(
+                CheckErrorKind::TypeMismatch,
+                span,
+                format!(
+                    "algebra solver kernel `{kernel}` expects 1 or 4 arguments (y_guess[, rel_tol, f_tol, max_steps]), got {}",
+                    arg_tys.len()
+                ),
+            );
+            return Ty::scalar_real(stage);
+        }
+        for (i, t) in arg_tys.iter().enumerate() {
+            if t.dtype != Dtype::Real && t.dtype != Dtype::Int {
+                self.err(
+                    CheckErrorKind::TypeMismatch,
+                    span,
+                    format!(
+                        "algebra solver kernel `{kernel}` argument {i} must be numeric, got {:?}",
+                        t.dtype
+                    ),
+                );
+            }
+        }
+        if arg_tys[0].dims.len() != 1 {
+            self.err(
+                CheckErrorKind::DimMismatch,
+                span,
+                format!(
+                    "algebra solver kernel `{kernel}` expects 1D initial guess y_guess, got dims {:?}",
+                    arg_tys[0].dims
+                ),
+            );
+        }
+        if arg_tys.len() == 4 {
+            self.check_solver_tolerances(
+                kernel,
+                args,
+                arg_tys,
+                1,
+                ["rel_tol", "f_tol", "max_steps"],
+                span,
+            );
+        }
+        let Some(alg) = self.model.user_algebra(alg_id).cloned() else {
+            self.err(
+                CheckErrorKind::UnknownRef,
+                span,
+                format!(
+                    "algebra solver kernel `{kernel}` references unknown UserAlgebraDef id {alg_id}"
+                ),
+            );
+            return Ty::scalar_real(stage);
+        };
+        if arg_tys[0].dims.len() == 1 && arg_tys[0].dims[0] != alg.state_dim {
+            self.err(
+                CheckErrorKind::DimMismatch,
+                span,
+                format!(
+                    "algebra solver kernel `{kernel}` y_guess dim {:?} does not match residual state dim {:?}",
+                    arg_tys[0].dims[0], alg.state_dim
+                ),
+            );
+        }
+        let res_ty = self.infer_expr(alg.residual, active_plates, false);
+        if res_ty.dtype != Dtype::Real && res_ty.dtype != Dtype::Int {
+            self.err(
+                CheckErrorKind::TypeMismatch,
+                alg.span,
+                format!(
+                    "algebra solver residual `{kernel}` must be numeric, got {:?}",
+                    res_ty.dtype
+                ),
+            );
+        }
+        if res_ty.dims != [alg.state_dim] {
+            self.err(
+                CheckErrorKind::DimMismatch,
+                alg.span,
+                format!(
+                    "algebra solver residual `{kernel}` must have dims [{:?}], got {:?}",
+                    alg.state_dim, res_ty.dims
+                ),
+            );
+        }
+        stage = stage.join(res_ty.stage);
+        let out_dims = if arg_tys[0].dims.len() == 1 {
+            vec![arg_tys[0].dims[0]]
+        } else {
+            Vec::new()
+        };
+        Ty {
+            dtype: Dtype::Real,
+            dims: out_dims,
+            support: Support::Real,
+            stage,
+        }
+    }
+
+    fn check_solver_tolerances(
+        &mut self,
+        kernel: &str,
+        args: &[ExprId],
+        arg_tys: &[Ty],
+        offset: usize,
+        labels: [&str; 3],
+        span: SourceSpan,
+    ) {
+        for (i, label) in labels.iter().enumerate() {
+            let idx = offset + i;
+            if !arg_tys[idx].dims.is_empty() {
+                self.err(
+                    CheckErrorKind::DimMismatch,
+                    span,
+                    format!(
+                        "solver kernel `{kernel}` expects scalar {label}, got dims {:?}",
+                        arg_tys[idx].dims
+                    ),
+                );
+            }
+            if arg_tys[idx].stage > Stage::Data {
+                self.err(
+                    CheckErrorKind::StageViolation,
+                    span,
+                    format!(
+                        "solver kernel `{kernel}` `{label}` must be Stage::Static or Stage::Data, got {:?}",
+                        arg_tys[idx].stage
+                    ),
+                );
+            }
+            if let Some(val) = self.eval_static_scalar_f64(args[idx], 0) {
+                if i < 2 {
+                    if !val.is_finite() || val <= 0.0 {
+                        self.err(
+                            CheckErrorKind::TypeMismatch,
+                            span,
+                            format!(
+                                "solver kernel `{kernel}` `{label}` must be finite and strictly positive, got {val}"
+                            ),
+                        );
+                    }
+                } else {
+                    let max_safe = f64::from(u32::MAX);
+                    if !val.is_finite() || val < 1.0 || val.fract() != 0.0 || val > max_safe {
+                        self.err(
+                            CheckErrorKind::TypeMismatch,
+                            span,
+                            format!(
+                                "solver kernel `{kernel}` `{label}` must be a positive integer >= 1, got {val}"
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn infer_ode_call(
         &mut self,
@@ -2340,7 +2530,7 @@ impl<'a> Checker<'a> {
         stage: Stage,
         span: SourceSpan,
     ) -> Ty {
-        let accepts_tol = is_rk45_ode_kernel(kernel);
+        let accepts_tol = ode_kernel_accepts_tol(kernel);
         if arg_tys.len() != 4 && !(accepts_tol && arg_tys.len() == 7) {
             self.err(
                 CheckErrorKind::TypeMismatch,
@@ -4058,6 +4248,12 @@ where
                     if y0_dims.len() == 1 && ts_dims.len() == 1 {
                         return Ok(vec![ts_dims[0], y0_dims[0]]);
                     }
+                }
+                return Ok(Vec::new());
+            }
+            if parse_user_algebra_kernel(name).is_some() {
+                if let Some(&guess) = args.first() {
+                    return infer_expr_dims(exprs, guess, var_dims);
                 }
                 return Ok(Vec::new());
             }

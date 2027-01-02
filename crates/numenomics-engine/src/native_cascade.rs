@@ -5356,4 +5356,79 @@ model norm_guard_check {
             }
         );
     }
+
+    #[test]
+    fn cascade_samples_nested_algebra_solver_and_stiff_ode_bdf_posterior() {
+        // Nested model: `algebra_solver` solves for equilibrium initial state `y_eq` from
+        // parameters `(a, b)`, and stiff `ode_bdf` integrates a two-pool decay from `y_eq`.
+        let src = r"
+model nested_alg_bdf[seq Time, seq State = 2](
+    y_guess: real[State],
+    t0: real,
+    ts: real[Time],
+    y_obs: real[Time]
+) {
+    a: positive ~ log_normal(1.2, 0.3)
+    b: positive ~ log_normal(-0.5, 0.3)
+    k_fast: positive ~ log_normal(4.0, 0.5)
+    k_slow: positive ~ log_normal(-1.5, 0.4)
+    sigma: positive ~ exponential(2.0)
+
+    y_eq = algebra_solver(y_guess) with |y| {
+        vec_like(y, y[0] * y[0] + y[1] - a, exp(b * y[0]) - y[1] - 0.5)
+    }
+    sol = ode_bdf(y_eq, t0, ts) with |t, s| {
+        vec_like(s, -k_fast * s[0], k_fast * s[0] - k_slow * s[1])
+    }
+    plate i in Time {
+        observe y_obs[i] ~ normal(sol[i, 0] + sol[i, 1], sigma)
+    }
+}
+";
+        let data = json!({
+            "y_guess": [1.2, 1.5],
+            "t0": 0.0,
+            "ts": [0.1, 0.5, 1.5, 3.0],
+            "y_obs": [2.8, 2.5, 2.0, 1.4],
+        });
+        let session = NativeCascadeSession::open_num_source(
+            src,
+            Some("nested_alg_bdf"),
+            &data,
+            CascadeRegime::FullNative,
+        )
+        .expect("open nested_alg_bdf");
+        let run = session
+            .run(&NativeRunConfig {
+                seed: 42,
+                n_chains: 2,
+                draws_per_chain: 80,
+                max_evals: 20_000,
+                threads: Some(1),
+                ..NativeRunConfig::default()
+            })
+            .expect("cascade sample nested_alg_bdf");
+        assert!(
+            !run.abstained,
+            "unexpected abstention: {:?}",
+            run.abstain_reason
+        );
+        let total_draws: usize = run.chains_constrained.iter().map(Vec::len).sum();
+        assert!(total_draws >= 80, "expected >= 80 draws, got {total_draws}");
+        // All 5 parameters (`a`, `b`, `k_fast`, `k_slow`, `sigma`) are strictly positive;
+        // every posterior draw must be finite and positive.
+        assert_eq!(session.param_names().len(), 5);
+        for chain in &run.chains_constrained {
+            for draw in chain {
+                assert_eq!(draw.len(), 5);
+                for (j, &v) in draw.iter().enumerate() {
+                    assert!(
+                        v.is_finite() && v > 0.0,
+                        "bad draw for param[{j}] ({}): {v}",
+                        session.param_names()[j]
+                    );
+                }
+            }
+        }
+    }
 }

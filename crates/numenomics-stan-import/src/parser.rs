@@ -441,10 +441,17 @@ impl Parser {
         ))
     }
 
+    #[allow(clippy::too_many_lines)]
     fn try_parse_pure_fn(&mut self) -> Option<StanFnDef> {
         let fn_line = self.peek().line;
         let (ret_ty, name, params) = self.fn_header()?;
         let mut locals = Vec::new();
+        // Track uninitialized fixed-size 1D vector/array local builders:
+        // `vector[K] z; z[1] = e1; ...; z[K] = eK; return z;`
+        let mut pending_vecs: std::collections::BTreeMap<
+            String,
+            (StanFnParam, bool, Vec<Option<StanExpr>>),
+        > = std::collections::BTreeMap::new();
         let mut ret = None;
         while self.peek().kind != TokenKind::RBrace {
             if self.peek().kind == TokenKind::Eof {
@@ -454,6 +461,23 @@ impl Parser {
                 continue;
             }
             if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "return") {
+                // Flush any completed element-wise vector/array builders before `return`.
+                for (vname, (vty, is_col_vec, slots)) in std::mem::take(&mut pending_vecs) {
+                    let mut elems = Vec::with_capacity(slots.len());
+                    for slot in slots {
+                        elems.push(slot?);
+                    }
+                    let lit = StanExpr::Literal {
+                        elements: elems,
+                        bracketed: is_col_vec,
+                    };
+                    let expr = if is_col_vec {
+                        StanExpr::Transpose(Box::new(lit))
+                    } else {
+                        lit
+                    };
+                    locals.push((vname, Some(vty), expr));
+                }
                 self.advance();
                 let expr = self.parse_expr(0).ok()?;
                 self.expect(&TokenKind::Semi, "`;`").ok()?;
@@ -465,10 +489,10 @@ impl Parser {
                 }
                 break;
             }
-            // Allow only straight-line `T name = expr;` or `name = expr;`.
+            // Allow straight-line `T name = expr;`, `name = expr;`, and fixed-size 1D
+            // `vector[K] z;` / `array[K] real z;` followed by `z[1] = ...; ...; z[K] = ...;`.
             if self.is_type_start() {
                 let decl = self.parse_decl().ok()?;
-                let init = decl.init?;
                 if decl.ty.is_constrained() {
                     return None;
                 }
@@ -476,7 +500,30 @@ impl Parser {
                     base: decl.ty.base,
                     array_rank: decl.ty.array_dims.len(),
                 };
-                locals.push((decl.name, Some(local_ty), init));
+                if let Some(init) = decl.init {
+                    locals.push((decl.name, Some(local_ty), init));
+                } else {
+                    // Uninitialized 1D fixed-size `vector[K]` or `array[K] real`.
+                    let (len_expr, is_col_vec) =
+                        if decl.ty.base == StanBaseType::Vector && decl.ty.array_dims.is_empty() {
+                            (decl.ty.type_dims.first()?, true)
+                        } else if decl.ty.base == StanBaseType::Real
+                            && decl.ty.array_dims.len() == 1
+                            && decl.ty.type_dims.is_empty()
+                        {
+                            (decl.ty.array_dims.first()?, false)
+                        } else {
+                            return None;
+                        };
+                    let StanExpr::Num(StanNum::Int(k)) = len_expr else {
+                        return None;
+                    };
+                    let k_usize = usize::try_from(*k).ok()?;
+                    if k_usize == 0 || k_usize > 256 {
+                        return None;
+                    }
+                    pending_vecs.insert(decl.name, (local_ty, is_col_vec, vec![None; k_usize]));
+                }
             } else if let TokenKind::Ident(lhs) = self.peek().kind.clone()
                 && self.peek_at(1).kind == TokenKind::Eq
             {
@@ -485,6 +532,26 @@ impl Parser {
                 let rhs = self.parse_expr(0).ok()?;
                 self.expect(&TokenKind::Semi, "`;`").ok()?;
                 locals.push((lhs, None, rhs));
+            } else if let TokenKind::Ident(lhs) = self.peek().kind.clone()
+                && self.peek_at(1).kind == TokenKind::LBracket
+                && pending_vecs.contains_key(&lhs)
+            {
+                self.advance(); // ident
+                self.advance(); // `[`
+                let idx_expr = self.parse_expr(0).ok()?;
+                self.expect(&TokenKind::RBracket, "`]`").ok()?;
+                self.expect(&TokenKind::Eq, "`=`").ok()?;
+                let rhs = self.parse_expr(0).ok()?;
+                self.expect(&TokenKind::Semi, "`;`").ok()?;
+                let StanExpr::Num(StanNum::Int(idx_1based)) = idx_expr else {
+                    return None;
+                };
+                let idx0 = usize::try_from(idx_1based - 1).ok()?;
+                let (_, _, slots) = pending_vecs.get_mut(&lhs)?;
+                if idx0 >= slots.len() {
+                    return None;
+                }
+                slots[idx0] = Some(rhs);
             } else {
                 return None;
             }

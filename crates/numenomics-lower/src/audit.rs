@@ -50,7 +50,7 @@ use numenomics_cert::{
 use numenomics_model::{
     Atom, BijectorKind, DimId, DistFamily, EmitDecl, Evidence, ExprId, ExprKind, FactorKind,
     Literal, Model, ODE_RK45_LOTKA_VOLTERRA, Outcome, Posterior as _, Size, Stage, Support, Ty,
-    VarDecl, VarId, VarKind, is_ode_kernel, parse_user_ode_kernel,
+    VarDecl, VarId, VarKind, is_ode_kernel, parse_user_algebra_kernel, parse_user_ode_kernel,
 };
 use numenomics_passes::{
     BoundData, CompiledPlan, CoordinateSpace, HmmMarginalElimination, ReducedPosterior,
@@ -191,11 +191,14 @@ fn factor_ode_rtol(model: &Model, bound: &BoundData) -> Option<f64> {
         match &node.kind {
             ExprKind::Call { kernel, args }
                 if (is_ode_kernel(&kernel.0) && kernel.0 != ODE_RK45_LOTKA_VOLTERRA)
-                    || parse_user_ode_kernel(&kernel.0).is_some() =>
+                    || parse_user_ode_kernel(&kernel.0).is_some()
+                    || parse_user_algebra_kernel(&kernel.0).is_some() =>
             {
                 let explicit_rtol = if parse_user_ode_kernel(&kernel.0).is_some() && args.len() == 6
                 {
                     resolve_const_or_data_f64(model, bound, args[3])
+                } else if parse_user_algebra_kernel(&kernel.0).is_some() && args.len() == 4 {
+                    resolve_const_or_data_f64(model, bound, args[1])
                 } else if is_ode_kernel(&kernel.0) && args.len() == 7 {
                     resolve_const_or_data_f64(model, bound, args[4])
                 } else {
@@ -2863,6 +2866,71 @@ model mm_1d_param[seq Time, seq State = 1, seq Param = 4](
             mm_1d_report.grad_tolerance
         );
         assert_eq!(mm_1d_report.grad_coords_checked, 5);
+    }
+
+    #[test]
+    fn audit_ode_bdf_and_algebra_solver_density_and_grad_parity() {
+        // 1. Stiff user `ode_bdf` (stiff 2-pool + nonlinear Michaelis–Menten).
+        let bdf_src = r"
+model audit_stiff_bdf[seq Time, seq State = 2](
+    y_init: real[State],
+    t0: real,
+    ts: real[Time],
+    obs: real[Time]
+) {
+    k1: positive ~ log_normal(4.0, 0.5)
+    k2: positive ~ log_normal(-2.0, 0.5)
+    sigma: positive ~ exponential(1.0)
+    sol = ode_bdf(y_init, t0, ts) with |t, y| {
+        vec_like(y, -k1 * y[0], k1 * y[0] - k2 * y[1])
+    }
+    plate i in Time {
+        observe obs[i] ~ normal(sol[i, 0] + sol[i, 1], sigma)
+    }
+}
+";
+        let bdf_bound = BoundData::new()
+            .with_dim("Time", 3)
+            .with_reals("y_init", vec![1.0, 0.0])
+            .with_reals("t0", vec![0.0])
+            .with_reals("ts", vec![0.1, 1.0, 5.0])
+            .with_reals("obs", vec![0.95, 0.85, 0.55]);
+        let bdf_report = compile_and_audit(bdf_src, &bdf_bound);
+        assert!(
+            bdf_report.passed && bdf_report.grad_passed,
+            "stiff ode_bdf audit failed: max_diff={}, tol={}, grad_max_diff={}, grad_tol={}",
+            bdf_report.max_diff,
+            bdf_report.tolerance,
+            bdf_report.grad_max_diff,
+            bdf_report.grad_tolerance
+        );
+
+        // 2. Nonlinear multi-parameter `algebra_solver` with exact IFT VJP.
+        let alg_src = r"
+model audit_alg[seq K = 2](y_guess: real[K], y_obs: real[K]) {
+    a: positive ~ log_normal(1.5, 0.5)
+    b: positive ~ log_normal(-0.5, 0.5)
+    sigma: positive ~ exponential(1.0)
+    root = algebra_solver(y_guess) with |y| {
+        vec_like(y, y[0] * y[0] + y[1] - a, exp(b * y[0]) - y[1] - 1.0)
+    }
+    plate k in K {
+        observe y_obs[k] ~ normal(root[k], sigma)
+    }
+}
+";
+        let alg_bound = BoundData::new()
+            .with_reals("y_guess", vec![1.5, 2.0])
+            .with_reals("y_obs", vec![2.0, 1.1]);
+        let alg_report = compile_and_audit(alg_src, &alg_bound);
+        assert!(
+            alg_report.passed && alg_report.grad_passed,
+            "algebra_solver audit failed: max_diff={}, tol={}, grad_max_diff={}, grad_tol={}",
+            alg_report.max_diff,
+            alg_report.tolerance,
+            alg_report.grad_max_diff,
+            alg_report.grad_tolerance
+        );
     }
 
     #[test]

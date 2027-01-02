@@ -531,6 +531,9 @@ fn ensure_frame_preserved(
     if post.user_odes != pre.user_odes {
         return Err(make_err("post.user_odes altered by rewrite".into()));
     }
+    if post.user_algebras != pre.user_algebras {
+        return Err(make_err("post.user_algebras altered by rewrite".into()));
+    }
     match det_vars {
         FrameDetVars::Unchanged => {
             if post.deterministic_vars != pre.deterministic_vars {
@@ -618,6 +621,11 @@ fn collect_expr_vars_inner(
                 && let Some(ode) = d.user_ode(ode_id)
             {
                 collect_expr_vars_inner(d, ode.rhs, out, visited);
+            }
+            if let Some(alg_id) = numenomics_model::parse_user_algebra_kernel(&kernel.0)
+                && let Some(alg) = d.user_algebra(alg_id)
+            {
+                collect_expr_vars_inner(d, alg.residual, out, visited);
             }
         }
         ExprKind::Reduce { arg, .. } => collect_expr_vars_inner(d, *arg, out, visited),
@@ -9359,6 +9367,24 @@ fn verify_helmert_collapse(
             ));
         }
     }
+    for alg in &pre.user_algebras {
+        if expr_refs_var(pre, alg.residual, w.intercept_var)
+            || expr_refs_var(pre, alg.residual, w.group_var)
+        {
+            return Err(invalid(
+                "user algebra residual references collapsed intercept or group variable".into(),
+            ));
+        }
+    }
+    for alg in &post.user_algebras {
+        if expr_refs_var(post, alg.residual, w.intercept_var)
+            || expr_refs_var(post, alg.residual, w.group_var)
+        {
+            return Err(invalid(
+                "post user algebra residual references deleted intercept or group variable".into(),
+            ));
+        }
+    }
     if post.deterministic_vars.len() != pre.deterministic_vars.len() {
         return Err(invalid(
             "deterministic_vars count must be preserved by Helmert collapse".into(),
@@ -10146,6 +10172,20 @@ fn verify_helmert_zero_mean(
         if expr_refs_var(post, ode.rhs, w.group_var) {
             return Err(invalid(
                 "post user ODE RHS references deleted zero-mean group variable".into(),
+            ));
+        }
+    }
+    for alg in &pre.user_algebras {
+        if expr_refs_var(pre, alg.residual, w.group_var) {
+            return Err(invalid(
+                "user algebra residual references collapsed zero-mean group variable".into(),
+            ));
+        }
+    }
+    for alg in &post.user_algebras {
+        if expr_refs_var(post, alg.residual, w.group_var) {
+            return Err(invalid(
+                "post user algebra residual references deleted zero-mean group variable".into(),
             ));
         }
     }

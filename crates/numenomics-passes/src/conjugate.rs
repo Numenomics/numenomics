@@ -1024,9 +1024,21 @@ fn expr_plate_indices_subset(
             .and_then(|v| v.init)
             .is_none_or(|init| expr_plate_indices_subset(d, init, allowed, depth + 1)),
         ExprKind::Atom { .. } => true,
-        ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => args
+        ExprKind::Map { args, .. } => args
             .iter()
             .all(|&a| expr_plate_indices_subset(d, a, allowed, depth + 1)),
+        ExprKind::Call { kernel, args } => {
+            args.iter()
+                .all(|&a| expr_plate_indices_subset(d, a, allowed, depth + 1))
+                && numenomics_model::parse_user_ode_kernel(&kernel.0)
+                    .and_then(|(_, ode_id)| d.user_ode(ode_id))
+                    .is_none_or(|ode| expr_plate_indices_subset(d, ode.rhs, allowed, depth + 1))
+                && numenomics_model::parse_user_algebra_kernel(&kernel.0)
+                    .and_then(|alg_id| d.user_algebra(alg_id))
+                    .is_none_or(|alg| {
+                        expr_plate_indices_subset(d, alg.residual, allowed, depth + 1)
+                    })
+        }
         ExprKind::Gather { source, index, .. } => {
             expr_plate_indices_subset(d, *source, allowed, depth + 1)
                 && expr_plate_indices_subset(d, *index, allowed, depth + 1)

@@ -236,13 +236,25 @@ impl Facts {
                 };
                 result
             }
-            Node::UserOde {
-                y0, t0, ts, rhs, ..
-            } => {
-                self.check(y0)?;
-                self.check(t0)?;
-                self.check(ts)?;
-                self.check(rhs)
+            Node::UserOde(ode) => {
+                self.check(&ode.y0)?;
+                self.check(&ode.t0)?;
+                self.check(&ode.ts)?;
+                if let Some(tol_arr) = &ode.tols {
+                    for te in tol_arr {
+                        self.check(te)?;
+                    }
+                }
+                self.check(&ode.rhs)
+            }
+            Node::UserAlgebra(alg) => {
+                self.check(&alg.y_guess)?;
+                if let Some(tol_arr) = &alg.tols {
+                    for te in tol_arr {
+                        self.check(te)?;
+                    }
+                }
+                self.check(&alg.residual)
             }
             Node::Comp { .. } => refuse(
                 "whole use of a loop-assigned container",
@@ -514,25 +526,59 @@ impl Renderer<'_> {
                     prec::ATOM,
                 )
             }
-            Node::UserOde {
-                y0,
-                t0,
-                ts,
-                time_var,
-                state_var,
-                rhs,
-            } => (
-                format!(
-                    "ode_rk45({}, {}, {}) with |{}, {}| {{ {} }}",
-                    self.value(y0),
-                    self.value(t0),
-                    self.value(ts),
-                    time_var,
-                    state_var,
-                    self.value(rhs)
-                ),
-                prec::ATOM,
-            ),
+            Node::UserOde(ode) => {
+                let kw = match (ode.stiff, ode.tols.is_some()) {
+                    (true, true) => "ode_bdf_tol",
+                    (true, false) => "ode_bdf",
+                    (false, true) => "ode_rk45_tol",
+                    (false, false) => "ode_rk45",
+                };
+                let tol_suffix = match &ode.tols {
+                    Some([rt, at, ms]) => {
+                        format!(
+                            ", {}, {}, {}",
+                            self.value(rt),
+                            self.value(at),
+                            self.value(ms)
+                        )
+                    }
+                    None => String::new(),
+                };
+                (
+                    format!(
+                        "{kw}({}, {}, {}{tol_suffix}) with |{}, {}| {{ {} }}",
+                        self.value(&ode.y0),
+                        self.value(&ode.t0),
+                        self.value(&ode.ts),
+                        ode.time_var,
+                        ode.state_var,
+                        self.value(&ode.rhs)
+                    ),
+                    prec::ATOM,
+                )
+            }
+            Node::UserAlgebra(alg) => {
+                let tol_suffix = match &alg.tols {
+                    Some([rt, ft, ms]) => {
+                        format!(
+                            ", {}, {}, {}",
+                            self.value(rt),
+                            self.value(ft),
+                            self.value(ms)
+                        )
+                    }
+                    None => String::new(),
+                };
+                (
+                    format!(
+                        "algebra_solver({}{tol_suffix}) with |{}| {{ {} }}",
+                        self.value(&alg.y_guess),
+                        alg.state_var,
+                        self.value(&alg.residual)
+                    ),
+                    prec::ATOM,
+                )
+            }
             Node::Cholesky(inner) => (format!("cholesky({})", self.value(inner)), prec::ATOM),
             Node::Flat(_) | Node::Comp { .. } | Node::Slice { .. } => {
                 unreachable!("`Facts::check` refuses this node: {expr:?}")

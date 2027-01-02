@@ -486,9 +486,12 @@ pub enum ExprKind {
         collect_all: bool,
     },
     /// User-defined symbolic ODE solver expression:
-    /// `ode_rk45(y0, t0, ts) with |t, y| { rhs }` or `ode_bdf(y0, t0, ts) with |t, y| { rhs }`.
+    /// `ode_rk45(y0, t0, ts[, rtol, atol, max_steps]) with |t, y| { rhs }`,
+    /// `ode_rk45_tol(y0, t0, ts, rtol, atol, max_steps) with |t, y| { rhs }`,
+    /// `ode_bdf(y0, t0, ts[, rtol, atol, max_steps]) with |t, y| { rhs }`, or
+    /// `ode_bdf_tol(y0, t0, ts, rtol, atol, max_steps) with |t, y| { rhs }`.
     UserOde {
-        /// `true` for stiff `ode_bdf`, `false` for explicit `ode_rk45`.
+        /// `true` for stiff `ode_bdf` / `ode_bdf_tol`, `false` for explicit `ode_rk45` / `ode_rk45_tol`.
         stiff: bool,
         /// Initial state vector expression `y0`.
         y0: Box<Expr>,
@@ -496,12 +499,27 @@ pub enum ExprKind {
         t0: Box<Expr>,
         /// Output time grid expression `ts`.
         ts: Box<Expr>,
+        /// Optional explicit tolerances `[rtol, atol, max_steps]`.
+        tols: Option<[Box<Expr>; 3]>,
         /// Scalar time binder name (`t`).
         time_var: String,
         /// State vector binder name (`y`).
         state_var: String,
         /// Symbolic RHS expression returning `dy/dt`.
         rhs: Box<Expr>,
+    },
+    /// User-defined nonlinear algebraic root-finder expression:
+    /// `algebra_solver(y_guess[, rel_tol, f_tol, max_steps]) with |y| { residual }` or
+    /// `algebra_solver_newton(y_guess[, rel_tol, f_tol, max_steps]) with |y| { residual }`.
+    UserAlgebra {
+        /// Initial guess vector expression `y_guess`.
+        y_guess: Box<Expr>,
+        /// Optional explicit tolerances `[rel_tol, f_tol, max_steps]`.
+        tols: Option<[Box<Expr>; 3]>,
+        /// Unknown vector binder name (`y`).
+        state_var: String,
+        /// Symbolic residual expression returning `F(y)`.
+        residual: Box<Expr>,
     },
     /// Parenthesized expression (preserved for clean precedence formatting).
     Paren(Box<Expr>),

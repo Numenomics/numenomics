@@ -3070,3 +3070,224 @@ model {
         },
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn stan_import_ode_bdf_ode_bdf_tol_integrate_ode_bdf_and_algebra_solver() {
+    use numenomics_model::{Outcome, Posterior};
+    use numenomics_passes::ReducedPosterior;
+    // 1. Modern Stan `ode_bdf` and `ode_bdf_tol` with idiomatic `vector[2] dydt; dydt[1] = ...;`
+    let bdf_modern_stan = r"
+functions {
+  vector two_pool_rhs(real t, vector y, real k1, real k2) {
+    vector[2] dydt;
+    dydt[1] = -k1 * y[1];
+    dydt[2] = k1 * y[1] - k2 * y[2];
+    return dydt;
+  }
+}
+data {
+  int<lower=1> N;
+  array[N] real ts;
+  vector[2] y_init;
+  array[N] real y_obs;
+}
+parameters {
+  real<lower=0> k1;
+  real<lower=0> k2;
+  real<lower=0> sigma;
+}
+transformed parameters {
+  array[N] vector[2] sol = ode_bdf_tol(two_pool_rhs, y_init, 0.0, ts, 1e-10, 1e-12, 100000, k1, k2);
+}
+model {
+  k1 ~ lognormal(4.0, 1.0);
+  k2 ~ lognormal(-2.0, 1.0);
+  sigma ~ exponential(1.0);
+  for (n in 1:N) {
+    y_obs[n] ~ normal(sol[n, 1] + sol[n, 2], sigma);
+  }
+}
+";
+    let imp_bdf = import(bdf_modern_stan);
+    assert!(
+        imp_bdf.num_source.contains("ode_bdf_tol("),
+        "expected ode_bdf_tol in emitted .num:\n{}",
+        imp_bdf.num_source
+    );
+    let ts = vec![0.1, 1.0, 5.0];
+    let y_obs = vec![0.95, 0.85, 0.55];
+    let bound = BoundData::new()
+        .with_dim("N", ts.len())
+        .with_reals("ts", ts.clone())
+        .with_reals("y_init", vec![1.0, 0.0])
+        .with_reals("y_obs", y_obs.clone());
+    let data = DataEnv::new()
+        .with_dim("N", ts.len())
+        .with_reals("ts", ts)
+        .with_reals("y_init", vec![1.0, 0.0])
+        .with_reals("y_obs", y_obs);
+    let plan = compile_plan(&imp_bdf.model, CompileOptions::default()).expect("plan bdf stan");
+    let post = ReducedPosterior::bind(plan, &bound).expect("bind bdf stan");
+    let q = vec![500.0_f64.ln(), 0.05_f64.ln(), 0.2_f64.ln()];
+    let mut grad = vec![0.0; q.len()];
+    let Outcome::Finite(clp) = post.evaluator().value_grad(&q, &mut grad) else {
+        panic!("expected finite compiled lp for imported ode_bdf_tol");
+    };
+    let (_, jac) = post.forward_transform(&q).expect("jac");
+    let draw = post.reconstruct(&q, 0).expect("reconstruct");
+    let Outcome::Finite(rlp) = RefInterpreter::new(&imp_bdf.model).eval_log_density(
+        &data,
+        &ParamEnv {
+            reals: draw.values,
+            discrete: BTreeMap::new(),
+        },
+    ) else {
+        panic!("expected finite ref lp for imported ode_bdf_tol");
+    };
+    assert!(
+        (clp - (rlp + jac)).abs() < 1e-9 * (1.0 + (rlp + jac).abs()),
+        "imported ode_bdf_tol compiled vs ref: {clp:.15} vs {:.15}",
+        rlp + jac
+    );
+    assert!(grad.iter().all(|g| g.is_finite()));
+
+    // 2. Legacy Stan `integrate_ode_bdf`
+    let bdf_legacy_stan = r"
+functions {
+  array[] real decay_rhs(real t, array[] real y, array[] real theta, array[] real x_r, array[] int x_i) {
+    array[1] real dy;
+    dy[1] = -theta[1] * y[1];
+    return dy;
+  }
+}
+data {
+  int<lower=1> N;
+  array[N] real ts;
+  array[1] real y0;
+  array[N] real y_obs;
+}
+parameters {
+  array[1] real<lower=0> theta;
+  real<lower=0> sigma;
+}
+transformed parameters {
+  array[N, 1] real z = integrate_ode_bdf(decay_rhs, y0, 0.0, ts, theta, rep_array(0.0, 0), rep_array(0, 0));
+}
+model {
+  theta[1] ~ lognormal(0.0, 1.0);
+  sigma ~ exponential(1.0);
+  for (n in 1:N) {
+    y_obs[n] ~ normal(z[n, 1], sigma);
+  }
+}
+";
+    let imp_leg = import(bdf_legacy_stan);
+    assert!(
+        imp_leg.num_source.contains("ode_bdf("),
+        "expected ode_bdf in emitted .num:\n{}",
+        imp_leg.num_source
+    );
+    let plan_leg =
+        compile_plan(&imp_leg.model, CompileOptions::default()).expect("plan legacy bdf");
+    let bound_leg = BoundData::new()
+        .with_dim("N", 2)
+        .with_reals("ts", vec![0.5, 1.0])
+        .with_reals("y0", vec![2.0])
+        .with_reals("y_obs", vec![1.2, 0.7]);
+    let post_leg = ReducedPosterior::bind(plan_leg, &bound_leg).expect("bind legacy bdf");
+    let mut g_leg = vec![0.0; 2];
+    assert!(matches!(
+        post_leg
+            .evaluator()
+            .value_grad(&[1.0_f64.ln(), 0.3_f64.ln()], &mut g_leg),
+        Outcome::Finite(_)
+    ));
+
+    // 3. Stan `algebra_solver` & `algebra_solver_newton` round-trip with exact IFT gradient parity!
+    let alg_stan = r"
+functions {
+  vector system(vector y, vector theta, array[] real x_r, array[] int x_i) {
+    vector[2] z;
+    z[1] = y[1] * y[1] + y[2] - theta[1];
+    z[2] = exp(theta[2] * y[1]) - y[2] - 1.0;
+    return z;
+  }
+}
+data {
+  vector[2] y_guess;
+  vector[2] y_obs;
+}
+parameters {
+  vector<lower=0>[2] theta;
+  real<lower=0> sigma;
+}
+transformed parameters {
+  vector[2] y_star = algebra_solver_newton(system, y_guess, theta, rep_array(0.0, 0), rep_array(0, 0), 1e-11, 1e-11, 200);
+}
+model {
+  theta ~ lognormal(0.5, 0.5);
+  sigma ~ exponential(1.0);
+  y_obs ~ normal(y_star, sigma);
+}
+";
+    let imp_alg = import(alg_stan);
+    assert!(
+        imp_alg.num_source.contains("algebra_solver("),
+        "expected algebra_solver in emitted .num:\n{}",
+        imp_alg.num_source
+    );
+    let alg_bound = BoundData::new()
+        .with_reals("y_guess", vec![1.5, 2.0])
+        .with_reals("y_obs", vec![2.0, 1.1]);
+    let alg_data = DataEnv::new()
+        .with_reals("y_guess", vec![1.5, 2.0])
+        .with_reals("y_obs", vec![2.0, 1.1]);
+    let alg_plan = compile_plan(&imp_alg.model, CompileOptions::default()).expect("plan alg stan");
+    let alg_post = ReducedPosterior::bind(alg_plan, &alg_bound).expect("bind alg stan");
+    let q_alg = vec![5.0_f64.ln(), 0.5_f64.ln(), 0.3_f64.ln()];
+    let mut g_alg = vec![0.0; 3];
+    let Outcome::Finite(alg_compiled_lp) = alg_post.evaluator().value_grad(&q_alg, &mut g_alg)
+    else {
+        panic!("expected finite compiled lp for imported algebra_solver_newton");
+    };
+    let (_, alg_jac) = alg_post.forward_transform(&q_alg).expect("alg jac");
+    let alg_draw = alg_post.reconstruct(&q_alg, 0).expect("alg reconstruct");
+    let Outcome::Finite(alg_ref_lp) = RefInterpreter::new(&imp_alg.model).eval_log_density(
+        &alg_data,
+        &ParamEnv {
+            reals: alg_draw.values,
+            discrete: BTreeMap::new(),
+        },
+    ) else {
+        panic!("expected finite ref lp for imported algebra_solver_newton");
+    };
+    assert!(
+        (alg_compiled_lp - (alg_ref_lp + alg_jac)).abs()
+            < 1e-10 * (1.0 + (alg_ref_lp + alg_jac).abs()),
+        "imported algebra_solver compiled vs ref: {alg_compiled_lp:.15} vs {:.15}",
+        alg_ref_lp + alg_jac
+    );
+    // Verify central FD on imported algebra_solver IFT gradient!
+    let mut ev = alg_post.evaluator();
+    let mut dummy = vec![0.0; 3];
+    let h = 1e-6;
+    for i in 0..3 {
+        let mut qp = q_alg.clone();
+        let mut qm = q_alg.clone();
+        qp[i] += h;
+        qm[i] -= h;
+        let (Outcome::Finite(p), Outcome::Finite(m)) = (
+            ev.value_grad(&qp, &mut dummy),
+            ev.value_grad(&qm, &mut dummy),
+        ) else {
+            panic!("alg FD failed");
+        };
+        let fd = (p - m) / (2.0 * h);
+        assert!(
+            (g_alg[i] - fd).abs() < 1e-7 * (1.0 + fd.abs()),
+            "imported algebra_solver grad[{i}]: got={} fd={fd}",
+            g_alg[i]
+        );
+    }
+}

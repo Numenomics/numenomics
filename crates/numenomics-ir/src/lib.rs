@@ -31,6 +31,7 @@
     clippy::type_complexity
 )]
 
+mod algebra_solver;
 mod array_map;
 pub mod compiled_density;
 pub mod density_builder;
@@ -42,6 +43,7 @@ pub mod interval;
 pub mod linalg;
 pub mod model_graph;
 mod ode;
+mod ode_bdf;
 pub mod oracle;
 pub mod planner;
 mod program;
@@ -56,7 +58,10 @@ pub mod wiener;
 pub use compiled_density::{
     CompiledDensity, CompiledDensityStats, CondBranchSummary, DensityScratch,
 };
-pub use density_builder::{BranchCmp, CompiledVectorMap, NativeDensityBuilder, packed_lower_idx};
+pub use density_builder::{
+    BranchCmp, CompiledAlgSystem, CompiledOdeRhs, CompiledVectorMap, NativeDensityBuilder,
+    packed_lower_idx,
+};
 pub use error::{IrError, IrResult};
 pub use funnel_map::{FunnelMap, FunnelMapScratch};
 pub use graph::{FactorGraph, FactorKind, Plate};

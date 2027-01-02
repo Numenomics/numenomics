@@ -5,11 +5,12 @@ use crate::ast::{
     FnStmt, ModelDef, SourceFile, Stmt, SupportSpec, TypeExpr, UnOp,
 };
 use numenomics_model::{
-    Atom, Bounds, DensityKernel, DimId, DimKind, DistFamily, DistModifier, Dtype, ExprId, ExprKind,
-    FactorKind, FactorRole, GpKernel, IndexMap, KernelId, LinOp, LinalgKernel, Literal,
-    MATRIX_INVERSE_KERNEL, MapOp, Model, ODE_BDF_USER_PREFIX, ODE_RK45_USER_PREFIX, PotentialRole,
-    QR_THIN_Q_KERNEL, QR_THIN_R_KERNEL, ReduceOp, SCATTER_KERNEL, ScanOutput, Size, SourceSpan,
-    Stage, Support, Ty, VEC_LIKE_KERNEL, VarId, VarKind, is_ode_kernel, is_rk45_ode_kernel,
+    ALGEBRA_SOLVER_USER_PREFIX, Atom, Bounds, DensityKernel, DimId, DimKind, DistFamily,
+    DistModifier, Dtype, ExprId, ExprKind, FactorKind, FactorRole, GpKernel, IndexMap, KernelId,
+    LinOp, LinalgKernel, Literal, MATRIX_INVERSE_KERNEL, MapOp, Model, ODE_BDF_USER_PREFIX,
+    ODE_RK45_USER_PREFIX, PotentialRole, QR_THIN_Q_KERNEL, QR_THIN_R_KERNEL, ReduceOp,
+    SCATTER_KERNEL, ScanOutput, Size, SourceSpan, Stage, Support, Ty, VEC_LIKE_KERNEL, VarId,
+    VarKind, is_ode_kernel, ode_kernel_accepts_tol, parse_user_algebra_kernel,
     parse_user_ode_kernel,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -657,6 +658,12 @@ impl<'a> Lowerer<'a> {
                             .user_odes
                             .get(ode_id as usize)
                             .is_some_and(|ode| self.expr_has_free_plate_index(ode.rhs, target))
+                    })
+                    || parse_user_algebra_kernel(&kernel.0).is_some_and(|alg_id| {
+                        self.model
+                            .user_algebras
+                            .get(alg_id as usize)
+                            .is_some_and(|alg| self.expr_has_free_plate_index(alg.residual, target))
                     })
             }
             ExprKind::Reduce { arg, .. } => self.expr_has_free_plate_index(*arg, target),
@@ -1810,11 +1817,34 @@ impl<'a> Lowerer<'a> {
                 y0,
                 t0,
                 ts,
+                tols,
                 time_var,
                 state_var,
                 rhs,
             } => self.lower_user_ode(
-                *stiff, y0, t0, ts, time_var, state_var, rhs, expr.span, scope,
+                *stiff,
+                y0,
+                t0,
+                ts,
+                tols.as_ref(),
+                time_var,
+                state_var,
+                rhs,
+                expr.span,
+                scope,
+            ),
+            AstExprKind::UserAlgebra {
+                y_guess,
+                tols,
+                state_var,
+                residual,
+            } => self.lower_user_algebra(
+                y_guess,
+                tols.as_ref(),
+                state_var,
+                residual,
+                expr.span,
+                scope,
             ),
         }
     }
@@ -1826,6 +1856,7 @@ impl<'a> Lowerer<'a> {
         y0: &Expr,
         t0: &Expr,
         ts: &Expr,
+        tols: Option<&[Box<Expr>; 3]>,
         time_var: &str,
         state_var: &str,
         rhs: &Expr,
@@ -1839,6 +1870,15 @@ impl<'a> Lowerer<'a> {
             span: y0.span,
             message: "user ODE initial state `y0` must be a 1D vector".into(),
         })?;
+        let mut args = vec![y0_e.id, init_time_e.id, grid_times_e.id];
+        let mut tol_stage = Stage::Static;
+        if let Some(tol_exprs) = tols {
+            for te in tol_exprs {
+                let lowered = self.lower_expr(te, scope)?;
+                tol_stage = tol_stage.join(lowered.ty.stage);
+                args.push(lowered.id);
+            }
+        }
         let time_vid = self.model.add_var(
             scope.qualify(&format!("ode_{time_var}")),
             VarKind::Local,
@@ -1884,11 +1924,78 @@ impl<'a> Lowerer<'a> {
             .stage
             .join(init_time_e.ty.stage)
             .join(grid_times_e.ty.stage)
+            .join(tol_stage)
             .join(rhs_e.ty.stage);
         Ok(self.push_expr(
             ExprKind::Call {
                 kernel: KernelId::new(kernel_name),
-                args: vec![y0_e.id, init_time_e.id, grid_times_e.id],
+                args,
+            },
+            Ty {
+                dtype: Dtype::Real,
+                dims: out_dims,
+                support: Support::Real,
+                stage,
+            },
+            None,
+            span,
+        ))
+    }
+
+    fn lower_user_algebra(
+        &mut self,
+        y_guess: &Expr,
+        tols: Option<&[Box<Expr>; 3]>,
+        state_var: &str,
+        residual: &Expr,
+        span: SourceSpan,
+        scope: &Scope,
+    ) -> Result<LoweredExpr, LowerError> {
+        let guess_e = self.lower_expr(y_guess, scope)?;
+        let state_dim = *guess_e.ty.dims.first().ok_or_else(|| LowerError {
+            span: y_guess.span,
+            message: "`algebra_solver` initial guess `y_guess` must be a 1D vector".into(),
+        })?;
+        let mut args = vec![guess_e.id];
+        let mut tol_stage = Stage::Static;
+        if let Some(tol_exprs) = tols {
+            for te in tol_exprs {
+                let lowered = self.lower_expr(te, scope)?;
+                tol_stage = tol_stage.join(lowered.ty.stage);
+                args.push(lowered.id);
+            }
+        }
+        let state_vid = self.model.add_var(
+            scope.qualify(&format!("alg_{state_var}")),
+            VarKind::Local,
+            Ty {
+                dtype: Dtype::Real,
+                dims: vec![state_dim],
+                support: Support::Real,
+                stage: Stage::Static,
+            },
+            None,
+            span,
+        );
+        let mut res_scope = scope.clone();
+        res_scope
+            .vars
+            .insert(state_var.to_owned(), Binding::Var(state_vid));
+        let res_e = self.lower_expr(residual, &res_scope)?;
+        let alg_id = self
+            .model
+            .add_user_algebra(state_vid, state_dim, res_e.id, span);
+        let kernel_name = format!("{ALGEBRA_SOLVER_USER_PREFIX}{alg_id}");
+        let out_dims = if guess_e.ty.dims.len() == 1 {
+            vec![guess_e.ty.dims[0]]
+        } else {
+            Vec::new()
+        };
+        let stage = guess_e.ty.stage.join(tol_stage).join(res_e.ty.stage);
+        Ok(self.push_expr(
+            ExprKind::Call {
+                kernel: KernelId::new(kernel_name),
+                args,
             },
             Ty {
                 dtype: Dtype::Real,
@@ -2547,7 +2654,7 @@ impl<'a> Lowerer<'a> {
 
         // Registered ODE solver kernels: `(y0: real[State], t0: real, ts: real[Time], theta: real[Param][, rtol, atol, max_steps]) -> real[Time, State]`
         if is_ode_kernel(name) {
-            let accepts_tol = is_rk45_ode_kernel(name);
+            let accepts_tol = ode_kernel_accepts_tol(name);
             if args.len() != 4 && !(accepts_tol && args.len() == 7) {
                 return Err(LowerError {
                     span,
@@ -3033,6 +3140,7 @@ impl<'a> Lowerer<'a> {
         false
     }
 
+    #[allow(clippy::too_many_lines)]
     fn expr_consumes_tensor(
         &self,
         expr: &'a Expr,
@@ -3128,12 +3236,36 @@ impl<'a> Lowerer<'a> {
                     || self.expr_consumes_tensor(body, file, tensor_names, visited_fns)
             }
             AstExprKind::UserOde {
-                y0, t0, ts, rhs, ..
+                y0,
+                t0,
+                ts,
+                tols,
+                rhs,
+                ..
             } => {
                 self.expr_consumes_tensor(y0, file, tensor_names, visited_fns)
                     || self.expr_consumes_tensor(t0, file, tensor_names, visited_fns)
                     || self.expr_consumes_tensor(ts, file, tensor_names, visited_fns)
+                    || tols.as_ref().is_some_and(|ts_arr| {
+                        ts_arr
+                            .iter()
+                            .any(|e| self.expr_consumes_tensor(e, file, tensor_names, visited_fns))
+                    })
                     || self.expr_consumes_tensor(rhs, file, tensor_names, visited_fns)
+            }
+            AstExprKind::UserAlgebra {
+                y_guess,
+                tols,
+                residual,
+                ..
+            } => {
+                self.expr_consumes_tensor(y_guess, file, tensor_names, visited_fns)
+                    || tols.as_ref().is_some_and(|ts_arr| {
+                        ts_arr
+                            .iter()
+                            .any(|e| self.expr_consumes_tensor(e, file, tensor_names, visited_fns))
+                    })
+                    || self.expr_consumes_tensor(residual, file, tensor_names, visited_fns)
             }
         }
     }
@@ -3741,12 +3873,32 @@ fn expr_references_any(expr: &Expr, names: &BTreeSet<&str>) -> bool {
             expr_references_any(init, names) || expr_references_any(body, names)
         }
         AstExprKind::UserOde {
-            y0, t0, ts, rhs, ..
+            y0,
+            t0,
+            ts,
+            tols,
+            rhs,
+            ..
         } => {
             expr_references_any(y0, names)
                 || expr_references_any(t0, names)
                 || expr_references_any(ts, names)
+                || tols
+                    .as_ref()
+                    .is_some_and(|ts_arr| ts_arr.iter().any(|e| expr_references_any(e, names)))
                 || expr_references_any(rhs, names)
+        }
+        AstExprKind::UserAlgebra {
+            y_guess,
+            tols,
+            residual,
+            ..
+        } => {
+            expr_references_any(y_guess, names)
+                || tols
+                    .as_ref()
+                    .is_some_and(|ts_arr| ts_arr.iter().any(|e| expr_references_any(e, names)))
+                || expr_references_any(residual, names)
         }
     }
 }

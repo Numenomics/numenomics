@@ -25,6 +25,7 @@ mod plan_cache;
 mod plated_guard_hoisting;
 mod positive_scale_normal_guards;
 mod runtime_soundness;
+mod stiff_ode_and_algebra_solver;
 mod user_ode_rk45;
 mod v010_t1_5_bijectors;
 mod v010_t1_6_t1_7_parity;

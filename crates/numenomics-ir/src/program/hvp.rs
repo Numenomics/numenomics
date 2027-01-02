@@ -633,6 +633,8 @@ fn array_map_supports_hvp(map: &ArrayMap) -> bool {
         | ArrayMap::GaussTransport(_)
         | ArrayMap::GaussMarginal(_)
         | ArrayMap::Rk45(_)
+        | ArrayMap::Bdf(_)
+        | ArrayMap::AlgebraSolver(_)
         | ArrayMap::GammaP
         | ArrayMap::GammaQ
         | ArrayMap::LogGammaP

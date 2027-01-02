@@ -1156,6 +1156,11 @@ fn collect_expr_vars_inner(
             {
                 collect_expr_vars_inner(d, ode.rhs, out, visited);
             }
+            if let Some(alg_id) = numenomics_model::parse_user_algebra_kernel(&kernel.0)
+                && let Some(alg) = d.user_algebra(alg_id)
+            {
+                collect_expr_vars_inner(d, alg.residual, out, visited);
+            }
         }
         ExprKind::Reduce { arg, .. } => collect_expr_vars_inner(d, *arg, out, visited),
         ExprKind::Gather { source, index, .. } => {

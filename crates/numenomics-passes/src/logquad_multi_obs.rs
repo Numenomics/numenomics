@@ -795,6 +795,9 @@ fn expr_plate_indices_subset(d: &Density<Constrained>, expr: ExprId, allowed_pla
                     && numenomics_model::parse_user_ode_kernel(&kernel.0)
                         .and_then(|(_, ode_id)| d.user_ode(ode_id))
                         .is_none_or(|ode| walk(d, ode.rhs, allowed_plate, bound, visited_vars))
+                    && numenomics_model::parse_user_algebra_kernel(&kernel.0)
+                        .and_then(|alg_id| d.user_algebra(alg_id))
+                        .is_none_or(|alg| walk(d, alg.residual, allowed_plate, bound, visited_vars))
             }
             ExprKind::Reduce { dims, arg, .. } => {
                 let prev = bound.len();

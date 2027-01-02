@@ -960,6 +960,7 @@ impl Parser {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     fn parse_ident_or_call(&mut self) -> Result<Expr, ParseError> {
         let (first, mut span) = self.expect_ident("identifier")?;
         let mut path = vec![first];
@@ -1011,17 +1012,34 @@ impl Parser {
             }
             let close = self.expect(&TokenKind::RParen, "`)`")?;
             if path.len() == 1
-                && (path[0] == "ode_rk45" || path[0] == "ode_bdf")
+                && matches!(
+                    path[0].as_str(),
+                    "ode_rk45" | "ode_rk45_tol" | "ode_bdf" | "ode_bdf_tol"
+                )
                 && self.eat(&TokenKind::With).is_some()
             {
-                if args.len() != 3 {
+                let requires_tol = path[0].ends_with("_tol");
+                let valid_arity = if requires_tol {
+                    args.len() == 6
+                } else {
+                    args.len() == 3 || args.len() == 6
+                };
+                if !valid_arity {
                     return Err(ParseError::Syntax {
                         span: span.merge(close.span),
-                        message: format!(
-                            "`{}` with RHS closure expects 3 arguments (y0, t0, ts), got {}",
-                            path[0],
-                            args.len()
-                        ),
+                        message: if requires_tol {
+                            format!(
+                                "`{}` with RHS closure expects 6 arguments (y0, t0, ts, rtol, atol, max_steps), got {}",
+                                path[0],
+                                args.len()
+                            )
+                        } else {
+                            format!(
+                                "`{}` with RHS closure expects 3 or 6 arguments (y0, t0, ts[, rtol, atol, max_steps]), got {}",
+                                path[0],
+                                args.len()
+                            )
+                        },
                     });
                 }
                 self.expect(&TokenKind::Pipe, "`|`")?;
@@ -1032,19 +1050,72 @@ impl Parser {
                 self.expect(&TokenKind::LBrace, "`{`")?;
                 let rhs = self.parse_expr()?;
                 let end = self.expect(&TokenKind::RBrace, "`}`")?;
+                let has_tols = args.len() == 6;
                 let mut iter = args.into_iter();
-                let y0 = Box::new(iter.next().expect("checked len 3"));
-                let t0 = Box::new(iter.next().expect("checked len 3"));
-                let ts = Box::new(iter.next().expect("checked len 3"));
+                let y0 = Box::new(iter.next().expect("checked len >= 3"));
+                let t0 = Box::new(iter.next().expect("checked len >= 3"));
+                let ts = Box::new(iter.next().expect("checked len >= 3"));
+                let tols = if has_tols {
+                    Some([
+                        Box::new(iter.next().expect("checked len 6")),
+                        Box::new(iter.next().expect("checked len 6")),
+                        Box::new(iter.next().expect("checked len 6")),
+                    ])
+                } else {
+                    None
+                };
                 return Ok(Expr {
                     kind: ExprKind::UserOde {
-                        stiff: path[0] == "ode_bdf",
+                        stiff: path[0].starts_with("ode_bdf"),
                         y0,
                         t0,
                         ts,
+                        tols,
                         time_var,
                         state_var,
                         rhs: Box::new(rhs),
+                    },
+                    span: span.merge(end.span),
+                });
+            }
+            if path.len() == 1
+                && matches!(path[0].as_str(), "algebra_solver" | "algebra_solver_newton")
+                && self.eat(&TokenKind::With).is_some()
+            {
+                if args.len() != 1 && args.len() != 4 {
+                    return Err(ParseError::Syntax {
+                        span: span.merge(close.span),
+                        message: format!(
+                            "`{}` with residual closure expects 1 or 4 arguments (y_guess[, rel_tol, f_tol, max_steps]), got {}",
+                            path[0],
+                            args.len()
+                        ),
+                    });
+                }
+                self.expect(&TokenKind::Pipe, "`|`")?;
+                let (state_var, _) = self.expect_ident("algebraic unknown variable")?;
+                self.expect(&TokenKind::Pipe, "`|`")?;
+                self.expect(&TokenKind::LBrace, "`{`")?;
+                let residual = self.parse_expr()?;
+                let end = self.expect(&TokenKind::RBrace, "`}`")?;
+                let has_tols = args.len() == 4;
+                let mut iter = args.into_iter();
+                let y_guess = Box::new(iter.next().expect("checked len >= 1"));
+                let tols = if has_tols {
+                    Some([
+                        Box::new(iter.next().expect("checked len 4")),
+                        Box::new(iter.next().expect("checked len 4")),
+                        Box::new(iter.next().expect("checked len 4")),
+                    ])
+                } else {
+                    None
+                };
+                return Ok(Expr {
+                    kind: ExprKind::UserAlgebra {
+                        y_guess,
+                        tols,
+                        state_var,
+                        residual: Box::new(residual),
                     },
                     span: span.merge(end.span),
                 });

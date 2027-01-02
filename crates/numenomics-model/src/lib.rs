@@ -22,14 +22,17 @@ pub use check::{
     expr_uses_plate_index, infer_expr_dims, is_subsequence, project_broadcast_flat_index,
 };
 pub use expr::{
-    Atom, DensityKernel, ExprKind, ExprNode, ExprStore, GpKernel, HELMERT_COLLAPSED_PRIOR_KERNEL,
-    HELMERT_ZERO_MEAN_PRIOR_KERNEL, LinOp, LinalgKernel, Literal, MATRIX_INVERSE_KERNEL, MapOp,
-    ODE_BDF_TWO_POOL, ODE_BDF_USER_PREFIX, ODE_RK45_DEFAULT_ATOL, ODE_RK45_DEFAULT_MAX_STEPS,
-    ODE_RK45_DEFAULT_RTOL, ODE_RK45_LOTKA_VOLTERRA, ODE_RK45_ONE_COMP_MM, ODE_RK45_SIR,
-    ODE_RK45_USER_PREFIX, PARTIAL_CENTER_FWD_KERNEL, PARTIAL_CENTER_PRIOR_KERNEL, PsdStatus,
-    QR_THIN_Q_KERNEL, QR_THIN_R_KERNEL, ReduceOp, SCATTER_KERNEL, ScanOutput,
-    THIN_QR_LOG_ABS_DET_INV_KERNEL, THIN_QR_Q_AST_KERNEL, THIN_QR_R_AST_INV_KERNEL,
-    VEC_LIKE_KERNEL, is_ode_kernel, is_rk45_ode_kernel, parse_user_ode_kernel,
+    ALGEBRA_SOLVER_DEFAULT_F_TOL, ALGEBRA_SOLVER_DEFAULT_MAX_STEPS, ALGEBRA_SOLVER_DEFAULT_REL_TOL,
+    ALGEBRA_SOLVER_USER_PREFIX, Atom, DensityKernel, ExprKind, ExprNode, ExprStore, GpKernel,
+    HELMERT_COLLAPSED_PRIOR_KERNEL, HELMERT_ZERO_MEAN_PRIOR_KERNEL, LinOp, LinalgKernel, Literal,
+    MATRIX_INVERSE_KERNEL, MapOp, ODE_BDF_DEFAULT_ATOL, ODE_BDF_DEFAULT_MAX_STEPS,
+    ODE_BDF_DEFAULT_RTOL, ODE_BDF_TWO_POOL, ODE_BDF_USER_PREFIX, ODE_RK45_DEFAULT_ATOL,
+    ODE_RK45_DEFAULT_MAX_STEPS, ODE_RK45_DEFAULT_RTOL, ODE_RK45_LOTKA_VOLTERRA,
+    ODE_RK45_ONE_COMP_MM, ODE_RK45_SIR, ODE_RK45_USER_PREFIX, PARTIAL_CENTER_FWD_KERNEL,
+    PARTIAL_CENTER_PRIOR_KERNEL, PsdStatus, QR_THIN_Q_KERNEL, QR_THIN_R_KERNEL, ReduceOp,
+    SCATTER_KERNEL, ScanOutput, THIN_QR_LOG_ABS_DET_INV_KERNEL, THIN_QR_Q_AST_KERNEL,
+    THIN_QR_R_AST_INV_KERNEL, VEC_LIKE_KERNEL, is_ode_kernel, is_rk45_ode_kernel,
+    ode_kernel_accepts_tol, parse_user_algebra_kernel, parse_user_ode_kernel,
 };
 pub use factor::{
     BijectorKind, BijectorTerm, Bounds, DistFamily, DistModifier, Factor, FactorKind, FactorRole,
@@ -37,7 +40,8 @@ pub use factor::{
 };
 pub use hash::{CanonicalEncoder, ContentHash};
 pub use model::{
-    Constrained, Density, EmitDecl, Frame, Model, Unconstrained, UserOdeDef, VarDecl, VarKind,
+    Constrained, Density, EmitDecl, Frame, Model, Unconstrained, UserAlgebraDef, UserOdeDef,
+    VarDecl, VarKind,
 };
 pub use outcome::{Caps, Draw, Evaluator, Facts, FaultKind, Layout, Outcome, Posterior, VarLayout};
 pub use rewrite::{Decision, DecisionStatus, Evidence, Kernel, KernelKind, Rewrite, RuleId};

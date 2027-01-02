@@ -253,8 +253,21 @@ fn collect_transitive_param_refs(
                 }
             }
             ExprKind::Atom { .. } => {}
-            ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
+            ExprKind::Map { args, .. } => {
                 stack.extend(args.iter().copied());
+            }
+            ExprKind::Call { kernel, args } => {
+                stack.extend(args.iter().copied());
+                if let Some((_, ode_id)) = numenomics_model::parse_user_ode_kernel(&kernel.0)
+                    && let Some(ode) = model.user_ode(ode_id)
+                {
+                    stack.push(ode.rhs);
+                }
+                if let Some(alg_id) = numenomics_model::parse_user_algebra_kernel(&kernel.0)
+                    && let Some(alg) = model.user_algebra(alg_id)
+                {
+                    stack.push(alg.residual);
+                }
             }
             ExprKind::Reduce { arg, .. } => stack.push(*arg),
             ExprKind::Gather { source, index, .. } => {

@@ -770,6 +770,11 @@ fn expr_reaches_var(
                 {
                     stack.push(ode.rhs);
                 }
+                if let Some(alg_id) = numenomics_model::parse_user_algebra_kernel(&kernel.0)
+                    && let Some(alg) = pre.user_algebra(alg_id)
+                {
+                    stack.push(alg.residual);
+                }
             }
             ExprKind::Reduce { arg, .. } => stack.push(*arg),
             ExprKind::Gather { source, index, .. } => {
@@ -1329,9 +1334,24 @@ fn collect_reachable_exprs(d: &Density<Constrained>) -> BTreeSet<ExprId> {
         };
         match &node.kind {
             ExprKind::Atom { .. } => {}
-            ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
+            ExprKind::Map { args, .. } => {
                 for &a in args {
                     walk(d, a, out);
+                }
+            }
+            ExprKind::Call { kernel, args } => {
+                for &a in args {
+                    walk(d, a, out);
+                }
+                if let Some((_, ode_id)) = numenomics_model::parse_user_ode_kernel(&kernel.0)
+                    && let Some(ode) = d.user_ode(ode_id)
+                {
+                    walk(d, ode.rhs, out);
+                }
+                if let Some(alg_id) = numenomics_model::parse_user_algebra_kernel(&kernel.0)
+                    && let Some(alg) = d.user_algebra(alg_id)
+                {
+                    walk(d, alg.residual, out);
                 }
             }
             ExprKind::Reduce { arg, .. } => walk(d, *arg, out),
@@ -1391,9 +1411,24 @@ fn walk_modifier(d: &Density<Constrained>, m: &DistModifier, out: &mut BTreeSet<
         };
         match &node.kind {
             ExprKind::Atom { .. } => {}
-            ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
+            ExprKind::Map { args, .. } => {
                 for &a in args {
                     walk_e(d, a, out);
+                }
+            }
+            ExprKind::Call { kernel, args } => {
+                for &a in args {
+                    walk_e(d, a, out);
+                }
+                if let Some((_, ode_id)) = numenomics_model::parse_user_ode_kernel(&kernel.0)
+                    && let Some(ode) = d.user_ode(ode_id)
+                {
+                    walk_e(d, ode.rhs, out);
+                }
+                if let Some(alg_id) = numenomics_model::parse_user_algebra_kernel(&kernel.0)
+                    && let Some(alg) = d.user_algebra(alg_id)
+                {
+                    walk_e(d, alg.residual, out);
                 }
             }
             ExprKind::Reduce { arg, .. } => walk_e(d, *arg, out),

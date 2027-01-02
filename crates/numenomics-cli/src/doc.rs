@@ -125,7 +125,8 @@ Tier 2 user-defined extensions:
       return -0.5 * ((y - mu) / s)^2 - log(s)
   }
   sol = ode_rk45(y0, t0, ts) with |t, y| { ... }   Explicit DOPRI5 solver
-  sol = ode_bdf(y0, t0, ts) with |t, y| { ... }    Stiff implicit TR-BDF2 solver",
+  sol = ode_bdf(y0, t0, ts) with |t, y| { ... }    Stiff implicit BDF1–BDF5 solver
+  y   = algebra_solver(y_guess) with |y| { ... }   Nonlinear root-finder with exact IFT VJP",
     },
     DocTopic {
         name: "distributions",
@@ -213,9 +214,13 @@ Built-in math, linalg & density (`*_lpdf`) kernels:
   mv_normal_mix_lpdf(x, log_w, mu, Sigma)
   mv_student_t_mix_lpdf(x, log_w, nu, mu, Sigma)
 
-ODE solvers:
-  Symbolic user RHS: ode_rk45(y0, t0, ts) with |t, y| { ... }   (DOPRI5)
-                     ode_bdf(y0, t0, ts) with |t, y| { ... }    (stiff TR-BDF2)
+ODE & algebraic solvers:
+  Symbolic user RHS: ode_rk45(y0, t0, ts) with |t, y| { ... }           (DOPRI5)
+                     ode_rk45_tol(y0, t0, ts, rt, at, ms) with |t, y| { ... }
+                     ode_bdf(y0, t0, ts) with |t, y| { ... }            (stiff BDF1–BDF5)
+                     ode_bdf_tol(y0, t0, ts, rt, at, ms) with |t, y| { ... }
+                     algebra_solver(y_guess[, rt, ft, ms]) with |y| { ... }
+                     algebra_solver_newton(y_guess[, rt, ft, ms]) with |y| { ... }
   Built-in kernels:  ode_rk45_lotka_volterra, ode_rk45_sir, ode_rk45_one_comp_mm
                        (y0, t0, ts, theta[, rtol, atol, max_steps]),
                      ode_bdf_two_pool(y0, t0, ts, theta)",

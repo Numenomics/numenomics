@@ -777,8 +777,20 @@ pub const ODE_RK45_DEFAULT_MAX_STEPS: usize = 100_000;
 pub const ODE_RK45_SIR: &str = "ode_rk45_sir";
 /// Registered kernel name for Dormand-Prince RK4(5) 1-compartment Michaelis-Menten ODE solver.
 pub const ODE_RK45_ONE_COMP_MM: &str = "ode_rk45_one_comp_mm";
-/// Registered kernel name for stiff TR-BDF2 two-pool soil incubation ODE solver.
+/// Registered kernel name for stiff BDF two-pool soil incubation ODE solver.
 pub const ODE_BDF_TWO_POOL: &str = "ode_bdf_two_pool";
+/// Explicit canonical default relative tolerance (`rtol`) for stiff `ode_bdf` calls.
+pub const ODE_BDF_DEFAULT_RTOL: f64 = 1e-10;
+/// Explicit canonical default absolute tolerance (`atol`) for stiff `ode_bdf` calls.
+pub const ODE_BDF_DEFAULT_ATOL: f64 = 1e-12;
+/// Explicit canonical default per-output-interval step budget (`max_steps`) for stiff `ode_bdf` calls.
+pub const ODE_BDF_DEFAULT_MAX_STEPS: usize = 200_000;
+/// Explicit canonical default relative step tolerance (`rel_tol`) for `algebra_solver` calls.
+pub const ALGEBRA_SOLVER_DEFAULT_REL_TOL: f64 = 1e-10;
+/// Explicit canonical default residual infinity-norm tolerance (`f_tol`) for `algebra_solver` calls.
+pub const ALGEBRA_SOLVER_DEFAULT_F_TOL: f64 = 1e-10;
+/// Explicit canonical default Newton iteration budget (`max_steps`) for `algebra_solver` calls.
+pub const ALGEBRA_SOLVER_DEFAULT_MAX_STEPS: usize = 1_000;
 /// Registered kernel name for constructing a 1D vector matching a template tensor's named dim.
 pub const VEC_LIKE_KERNEL: &str = "vec_like";
 /// Registered kernel name for declarative 1D scatter `scatter(base, indices, values) -> real[N]`.
@@ -809,8 +821,10 @@ pub const PARTIAL_CENTER_FWD_KERNEL: &str = "partial_center.fwd";
 pub const PARTIAL_CENTER_PRIOR_KERNEL: &str = "partial_center.prior";
 /// Kernel name prefix for user-defined explicit RK4(5) symbolic ODE RHS definitions.
 pub const ODE_RK45_USER_PREFIX: &str = "ode_rk45.user:";
-/// Kernel name prefix for user-defined stiff TR-BDF2 symbolic ODE RHS definitions.
+/// Kernel name prefix for user-defined stiff BDF symbolic ODE RHS definitions.
 pub const ODE_BDF_USER_PREFIX: &str = "ode_bdf.user:";
+/// Kernel name prefix for user-defined nonlinear algebraic system definitions (`algebra_solver`).
+pub const ALGEBRA_SOLVER_USER_PREFIX: &str = "algebra_solver.user:";
 
 /// Built-in log-density kernel callable via [`ExprKind::Call`].
 ///
@@ -1221,6 +1235,14 @@ pub fn is_rk45_ode_kernel(name: &str) -> bool {
     )
 }
 
+/// Returns `true` if `name` is one of the registered ODE kernels accepting optional
+/// `(rtol, atol, max_steps)` tolerance arguments in the 7-argument form
+/// `(y0, t0, ts, theta, rtol, atol, max_steps)`.
+#[must_use]
+pub fn ode_kernel_accepts_tol(name: &str) -> bool {
+    is_ode_kernel(name)
+}
+
 /// Parses a user-defined symbolic ODE kernel name (`"ode_rk45.user:<id>"` or `"ode_bdf.user:<id>"`),
 /// returning `(stiff, id)`.
 #[must_use]
@@ -1232,6 +1254,14 @@ pub fn parse_user_ode_kernel(name: &str) -> Option<(bool, u32)> {
     } else {
         None
     }
+}
+
+/// Parses a user-defined algebraic solver kernel name (`"algebra_solver.user:<id>"`),
+/// returning its `id`.
+#[must_use]
+pub fn parse_user_algebra_kernel(name: &str) -> Option<u32> {
+    name.strip_prefix(ALGEBRA_SOLVER_USER_PREFIX)
+        .and_then(|rest| rest.parse::<u32>().ok())
 }
 
 impl ExprKind {
