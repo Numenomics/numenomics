@@ -5,7 +5,7 @@
 use burn::module::Param;
 use burn::nn::{Linear, LinearConfig};
 use burn::prelude::*;
-use burn::tensor::activation::{relu, silu, softmax};
+use burn::tensor::activation::{relu, sigmoid, silu, softmax};
 use serde::{Deserialize, Serialize};
 
 /// Locked power-of-two bucket sizes preventing per-shape CubeCL JIT recompilation on variable-`N` sets.
@@ -75,6 +75,14 @@ const fn default_true() -> bool {
     true
 }
 
+const fn default_sab_heads() -> usize {
+    4
+}
+
+const fn default_ffn_mult() -> usize {
+    4
+}
+
 /// Configuration for [`SetTransformerEncoder`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SetTransformerConfig {
@@ -96,6 +104,38 @@ pub struct SetTransformerConfig {
     /// purely elementwise, preserving exact permutation and bucket-padding invariance).
     #[serde(default = "default_true")]
     pub use_reliability_logit: bool,
+    /// Number of Full Self-Attention Blocks (`Full-SAB` with Pre-RMSNorm, QK-RMSNorm,
+    /// SwiGLU FFN, and gated residuals) applied before pooling (`0` default for lightweight
+    /// DeepSets+PMA; set `2` via [`Self::frontier_full_sab`] for hierarchical/relational sets
+    /// with `L <= 512`).
+    #[serde(default)]
+    pub n_sab_layers: usize,
+    /// Number of attention heads per `Full-SAB` block (`hidden_dim % n_sab_heads == 0`, default `4`).
+    #[serde(default = "default_sab_heads")]
+    pub n_sab_heads: usize,
+    /// SwiGLU FFN expansion multiplier per `Full-SAB` block (default `4`).
+    #[serde(default = "default_ffn_mult")]
+    pub sab_ffn_mult: usize,
+}
+
+impl SetTransformerConfig {
+    /// Frontier 2-layer Full-SAB preset (`d_model=64`, 4-head QK-RMSNorm attention, SwiGLU 4x,
+    /// gated residuals, 8-head GOAT PMA + symmetric stats, `embed_dim=48`) validated on
+    /// variable-`N` hierarchical sets (`L <= 512`).
+    #[must_use]
+    pub const fn frontier_full_sab(item_dim: usize) -> Self {
+        Self {
+            item_dim,
+            hidden_dim: 64,
+            n_pma_heads: 8,
+            embed_dim: 48,
+            use_goat_sink: true,
+            use_reliability_logit: true,
+            n_sab_layers: 2,
+            n_sab_heads: 4,
+            sab_ffn_mult: 4,
+        }
+    }
 }
 
 impl Default for SetTransformerConfig {
@@ -107,6 +147,9 @@ impl Default for SetTransformerConfig {
             embed_dim: 32,
             use_goat_sink: true,
             use_reliability_logit: true,
+            n_sab_layers: 0,
+            n_sab_heads: 4,
+            sab_ffn_mult: 4,
         }
     }
 }
@@ -117,12 +160,168 @@ fn neg_softplus_safe(u: Tensor<3>) -> Tensor<3> {
     sp.neg()
 }
 
-/// Permutation-invariant, count-aware GPU Set Encoder (`phi` + symmetric `min`/`max`/`mean`/`std_safe`
-/// + `K`-head outlier-gated `GOAT` masked softmax PMA + `[log N, 1/sqrt(N)]` -> `rho` bottleneck).
+/// 3D RMSNorm along the trailing feature axis `[B, L, H]`.
+fn rms_norm_3d(x: Tensor<3>, gain: Tensor<1>) -> Tensor<3> {
+    let rms = (x.clone() * x.clone())
+        .mean_dim(2)
+        .add_scalar(1e-6_f32)
+        .sqrt();
+    let g = gain.unsqueeze_dim::<2>(0).unsqueeze_dim::<3>(0);
+    (x / rms) * g
+}
+
+/// 4D QK-RMSNorm along the per-head axis `[B, n_heads, L, d_head]`.
+fn rms_norm_4d(x: Tensor<4>, gain: Tensor<1>) -> Tensor<4> {
+    let rms = (x.clone() * x.clone())
+        .mean_dim(3)
+        .add_scalar(1e-6_f32)
+        .sqrt();
+    let g = gain
+        .unsqueeze_dim::<2>(0)
+        .unsqueeze_dim::<3>(0)
+        .unsqueeze_dim::<4>(0);
+    (x / rms) * g
+}
+
+/// Permutation-equivariant Full Self-Attention Block (`Full-SAB`) with Pre-RMSNorm, QK-RMSNorm,
+/// exact `-inf` padding-key masking, gated residuals, and SwiGLU FFN.
+#[derive(Module, Debug)]
+struct FullSabBlock {
+    attn_norm_gain: Param<Tensor<1>>,
+    q_norm_gain: Param<Tensor<1>>,
+    k_norm_gain: Param<Tensor<1>>,
+    q_proj: Linear,
+    k_proj: Linear,
+    v_proj: Linear,
+    out_proj: Linear,
+    attn_gate: Param<Tensor<1>>,
+    ffn_norm_gain: Param<Tensor<1>>,
+    ffn_w_glu: Linear,
+    ffn_up: Linear,
+    ffn_down: Linear,
+    ffn_res_gate: Param<Tensor<1>>,
+    hidden_dim: usize,
+    n_heads: usize,
+    d_head: usize,
+}
+
+impl FullSabBlock {
+    fn new(hidden_dim: usize, n_heads: usize, ffn_mult: usize, device: &Device) -> Self {
+        assert!(
+            n_heads >= 1 && hidden_dim >= n_heads && hidden_dim.is_multiple_of(n_heads),
+            "FullSabBlock requires hidden_dim ({hidden_dim}) divisible by n_heads ({n_heads}) >= 1"
+        );
+        assert!(ffn_mult >= 1, "FullSabBlock requires ffn_mult >= 1");
+        let d_head = hidden_dim / n_heads;
+        let ffn_dim = hidden_dim * ffn_mult;
+        Self {
+            attn_norm_gain: Param::from_tensor(Tensor::<1>::ones([hidden_dim], device)),
+            q_norm_gain: Param::from_tensor(Tensor::<1>::ones([d_head], device)),
+            k_norm_gain: Param::from_tensor(Tensor::<1>::ones([d_head], device)),
+            q_proj: LinearConfig::new(hidden_dim, hidden_dim).init(device),
+            k_proj: LinearConfig::new(hidden_dim, hidden_dim).init(device),
+            v_proj: LinearConfig::new(hidden_dim, hidden_dim).init(device),
+            out_proj: LinearConfig::new(hidden_dim, hidden_dim).init(device),
+            attn_gate: Param::from_tensor(Tensor::<1>::zeros([hidden_dim], device)),
+            ffn_norm_gain: Param::from_tensor(Tensor::<1>::ones([hidden_dim], device)),
+            ffn_w_glu: LinearConfig::new(hidden_dim, ffn_dim).init(device),
+            ffn_up: LinearConfig::new(hidden_dim, ffn_dim).init(device),
+            ffn_down: LinearConfig::new(ffn_dim, hidden_dim).init(device),
+            ffn_res_gate: Param::from_tensor(Tensor::<1>::zeros([hidden_dim], device)),
+            hidden_dim,
+            n_heads,
+            d_head,
+        }
+    }
+
+    /// Masked permutation-equivariant self-attention + SwiGLU block (`[B, L, H]` -> `[B, L, H]`).
+    ///
+    /// Padded keys receive `-inf` attention logits (zero post-softmax weight) and padded token
+    /// outputs are zeroed after every residual update for exact bucket-padding invariance.
+    fn forward(&self, x: Tensor<3>, valid_f: &Tensor<2>) -> Tensor<3> {
+        let [batch, seq_len, h] = x.dims();
+        assert_eq!(
+            h, self.hidden_dim,
+            "FullSabBlock hidden_dim mismatch: got {h}, expected {}",
+            self.hidden_dim
+        );
+        let nh = self.n_heads;
+        let dh = self.d_head;
+
+        let valid_h = valid_f
+            .clone()
+            .unsqueeze_dim::<3>(2)
+            .expand([batch, seq_len, h]);
+        let pad_h = valid_h.lower_equal_elem(0.5_f32);
+
+        // 1. Pre-RMSNorm + Multi-Head Self-Attention with QK-RMSNorm + Gated Residual
+        let h_attn = rms_norm_3d(x.clone(), self.attn_norm_gain.val());
+        let q = self
+            .q_proj
+            .forward(h_attn.clone())
+            .reshape([batch, seq_len, nh, dh])
+            .swap_dims(1, 2); // [B, nh, L, dh]
+        let k = self
+            .k_proj
+            .forward(h_attn.clone())
+            .reshape([batch, seq_len, nh, dh])
+            .swap_dims(1, 2);
+        let v = self
+            .v_proj
+            .forward(h_attn)
+            .reshape([batch, seq_len, nh, dh])
+            .swap_dims(1, 2);
+
+        let q = rms_norm_4d(q, self.q_norm_gain.val());
+        let k = rms_norm_4d(k, self.k_norm_gain.val());
+
+        let scale = 1.0_f32 / (dh as f32).sqrt();
+        let scores = q.matmul(k.swap_dims(2, 3)).mul_scalar(scale); // [B, nh, L, L]
+
+        let valid_keys = valid_f
+            .clone()
+            .unsqueeze_dim::<3>(1)
+            .unsqueeze_dim::<4>(1)
+            .expand([batch, nh, seq_len, seq_len]);
+        let pad_keys = valid_keys.clone().lower_equal_elem(0.5_f32);
+        let empty_row = valid_f
+            .clone()
+            .sum_dim(1)
+            .lower_equal_elem(0.5_f32)
+            .unsqueeze_dim::<3>(2)
+            .unsqueeze_dim::<4>(3)
+            .expand([batch, nh, seq_len, seq_len]);
+
+        let safe_scores = scores
+            .mask_fill(pad_keys, f32::NEG_INFINITY)
+            .mask_fill(empty_row, 0.0_f32);
+        let attn = softmax(safe_scores, 3) * valid_keys;
+        let ctx = attn.matmul(v).swap_dims(1, 2).reshape([batch, seq_len, h]);
+        let attn_out = self.out_proj.forward(ctx);
+        let a_gate = sigmoid(self.attn_gate.val())
+            .unsqueeze_dim::<2>(0)
+            .unsqueeze_dim::<3>(0);
+        let x = (x + attn_out * a_gate).mask_fill(pad_h.clone(), 0.0_f32);
+
+        // 2. Pre-RMSNorm + SwiGLU FFN + Gated Residual
+        let h_ffn = rms_norm_3d(x.clone(), self.ffn_norm_gain.val());
+        let swiglu = silu(self.ffn_w_glu.forward(h_ffn.clone())) * self.ffn_up.forward(h_ffn);
+        let ffn_out = self.ffn_down.forward(swiglu);
+        let f_gate = sigmoid(self.ffn_res_gate.val())
+            .unsqueeze_dim::<2>(0)
+            .unsqueeze_dim::<3>(0);
+        (x + ffn_out * f_gate).mask_fill(pad_h, 0.0_f32)
+    }
+}
+
+/// Permutation-invariant, count-aware GPU Set Encoder (`phi` + optional `Full-SAB` stack +
+/// symmetric `min`/`max`/`mean`/`std_safe` + `K`-head outlier-gated `GOAT` masked softmax PMA
+/// + `[log N, 1/sqrt(N)]` -> `rho` bottleneck).
 #[derive(Module, Debug)]
 pub struct SetTransformerEncoder {
     phi0: Linear,
     phi1: Linear,
+    sab_blocks: Vec<FullSabBlock>,
     pma_keys: Linear,
     /// Elementwise per-key reliability gate `g_phi(x_i)` (routed strictly to `ScalarOrHead`).
     reliability_gate: Linear,
@@ -144,9 +343,13 @@ impl SetTransformerEncoder {
         let h = cfg.hidden_dim;
         let k = cfg.n_pma_heads.max(1);
         let pooled_dim = (4 + k) * h + 2;
+        let sab_blocks = (0..cfg.n_sab_layers)
+            .map(|_| FullSabBlock::new(h, cfg.n_sab_heads, cfg.sab_ffn_mult, device))
+            .collect();
         Self {
             phi0: LinearConfig::new(cfg.item_dim, h).init(device),
             phi1: LinearConfig::new(h, h).init(device),
+            sab_blocks,
             pma_keys: LinearConfig::new(h, k).init(device),
             reliability_gate: LinearConfig::new(h, k).init(device),
             goat_sink_logits: Param::from_tensor(Tensor::<1>::zeros([k], device)),
@@ -160,10 +363,46 @@ impl SetTransformerEncoder {
         }
     }
 
-    /// Encode per-item token representations `[B, L, H]` before pooling (for cross-attention heads).
+    /// Encode per-item token representations `[B, L, H]` before pooling (for cross-attention heads),
+    /// assuming all `L` tokens are valid. Use [`Self::encode_tokens_masked`] for padded batches.
     pub fn encode_tokens(&self, items: Tensor<3>) -> Tensor<3> {
+        let [batch, seq_len, _] = items.dims();
+        let dev = items.device();
         let h0 = silu(self.phi0.forward(items));
-        self.phi1.forward(h0)
+        let mut emb = self.phi1.forward(h0);
+        if !self.sab_blocks.is_empty() {
+            let valid_all = Tensor::<2>::ones([batch, seq_len], &dev);
+            for sab in &self.sab_blocks {
+                emb = sab.forward(emb, &valid_all);
+            }
+        }
+        emb
+    }
+
+    /// Encode masked per-item token representations `[B, L, H]` with exact padding-key isolation.
+    #[must_use]
+    pub fn encode_tokens_masked(&self, items: Tensor<3>, mask: Tensor<2>) -> Tensor<3> {
+        let (items_clean, valid_f) = self.sanitize_inputs(items, mask);
+        self.encode_tokens_clean(items_clean, &valid_f)
+    }
+
+    fn encode_tokens_clean(&self, items_clean: Tensor<3>, valid_f: &Tensor<2>) -> Tensor<3> {
+        let [batch, seq_len, _] = items_clean.dims();
+        let h = self.hidden_dim;
+        let h0 = silu(self.phi0.forward(items_clean));
+        let mut emb = self.phi1.forward(h0);
+        if !self.sab_blocks.is_empty() {
+            let pad_h = valid_f
+                .clone()
+                .unsqueeze_dim::<3>(2)
+                .expand([batch, seq_len, h])
+                .lower_equal_elem(0.5_f32);
+            emb = emb.mask_fill(pad_h, 0.0_f32);
+            for sab in &self.sab_blocks {
+                emb = sab.forward(emb, valid_f);
+            }
+        }
+        emb
     }
 
     fn sanitize_inputs(&self, items: Tensor<3>, mask: Tensor<2>) -> (Tensor<3>, Tensor<2>) {
@@ -271,7 +510,7 @@ impl SetTransformerEncoder {
     #[must_use]
     pub fn pma_attention_weights(&self, items: Tensor<3>, mask: Tensor<2>) -> Tensor<3> {
         let (items_clean, valid_f) = self.sanitize_inputs(items, mask);
-        let emb = self.encode_tokens(items_clean);
+        let emb = self.encode_tokens_clean(items_clean, &valid_f);
         let (weights, _) = self.pma_weights_and_values(&emb, &valid_f);
         weights
     }
@@ -282,7 +521,7 @@ impl SetTransformerEncoder {
     pub fn pma_pool(&self, items: Tensor<3>, mask: Tensor<2>) -> Tensor<2> {
         let batch = items.dims()[0];
         let (items_clean, valid_f) = self.sanitize_inputs(items, mask);
-        let emb = self.encode_tokens(items_clean);
+        let emb = self.encode_tokens_clean(items_clean, &valid_f);
         let (attn_weights, v_pma) = self.pma_weights_and_values(&emb, &valid_f);
         attn_weights
             .swap_dims(1, 2)
@@ -301,7 +540,7 @@ impl SetTransformerEncoder {
         let k = self.n_pma_heads;
 
         let (items_clean, valid_f) = self.sanitize_inputs(items, mask);
-        let emb = self.encode_tokens(items_clean);
+        let emb = self.encode_tokens_clean(items_clean, &valid_f);
 
         let mask3 = valid_f.clone().unsqueeze_dim::<3>(2);
         let mask3_h = mask3.expand([batch, seq_len, h]);
@@ -379,6 +618,7 @@ mod tests {
                 embed_dim: 12,
                 use_goat_sink,
                 use_reliability_logit,
+                ..SetTransformerConfig::default()
             };
             let enc = SetTransformerEncoder::new(&cfg, &device);
 
@@ -519,6 +759,7 @@ mod tests {
             embed_dim: 12,
             use_goat_sink: true,
             use_reliability_logit: true,
+            ..SetTransformerConfig::default()
         };
         let enc = SetTransformerEncoder::new(&cfg, &device);
         let mut enc_sink_only = enc.clone();
@@ -586,5 +827,170 @@ mod tests {
             max_ratio_diff > 1e-4,
             "per-key reliability logit must alter relative item attention ratios vs sink-only (diff={max_ratio_diff})"
         );
+    }
+
+    #[test]
+    fn frontier_full_sab_is_permutation_bucket_nan_invariant_and_couples_items() {
+        let dev = Device::default().autodiff();
+        let cfg = SetTransformerConfig::frontier_full_sab(3);
+        assert_eq!(cfg.n_sab_layers, 2);
+        assert_eq!(cfg.n_sab_heads, 4);
+        assert_eq!(cfg.n_pma_heads, 8);
+        assert_eq!(cfg.embed_dim, 48);
+        let enc = SetTransformerEncoder::new(&cfg, &dev);
+
+        // Verify SAB 1D norms & residual gates route to ScalarOrHead and 2D dense
+        // projections (including SwiGLU `ffn_w_glu`) route to Matrix2dHidden.
+        for name in [
+            "sab_blocks.0.attn_norm_gain",
+            "sab_blocks.0.q_norm_gain",
+            "sab_blocks.0.k_norm_gain",
+            "sab_blocks.0.attn_gate",
+            "sab_blocks.0.ffn_norm_gain",
+            "sab_blocks.0.ffn_res_gate",
+        ] {
+            assert_eq!(
+                crate::optimizers::classify_param_group(name, 1),
+                crate::optimizers::ParamGroupKind::ScalarOrHead
+            );
+        }
+        for name in [
+            "sab_blocks.0.q_proj.weight",
+            "sab_blocks.0.k_proj.weight",
+            "sab_blocks.0.v_proj.weight",
+            "sab_blocks.0.out_proj.weight",
+            "sab_blocks.0.ffn_w_glu.weight",
+            "sab_blocks.0.ffn_up.weight",
+            "sab_blocks.0.ffn_down.weight",
+        ] {
+            assert_eq!(
+                crate::optimizers::classify_param_group(name, 2),
+                crate::optimizers::ParamGroupKind::Matrix2dHidden
+            );
+        }
+
+        let set_a = [
+            1.0_f32, -0.5, 0.2, -0.4, 1.3, 0.8, 0.1, 0.2, -0.9, 0.6, -0.7, 0.4,
+        ];
+        let set_a_perm = [
+            0.6_f32, -0.7, 0.4, 0.1, 0.2, -0.9, 1.0, -0.5, 0.2, -0.4, 1.3, 0.8,
+        ];
+        let b1 = BucketedSetBatch::pack(&[&set_a], 3);
+        let b2 = BucketedSetBatch::pack(&[&set_a_perm], 3);
+
+        let i1 = Tensor::<1>::from_floats(b1.items.as_slice(), &dev)
+            .reshape([1, b1.bucket_len, 3])
+            .require_grad();
+        let m1 = Tensor::<1>::from_floats(b1.mask.as_slice(), &dev).reshape([1, b1.bucket_len]);
+        let i2 = Tensor::<1>::from_floats(b2.items.as_slice(), &dev).reshape([1, b2.bucket_len, 3]);
+        let m2 = Tensor::<1>::from_floats(b2.mask.as_slice(), &dev).reshape([1, b2.bucket_len]);
+
+        let out1 = enc.forward(i1.clone(), m1.clone());
+        let out2 = enc.forward(i2, m2);
+        let v1: Vec<f32> = out1.clone().into_data().try_to_vec().unwrap();
+        let v2: Vec<f32> = out2.into_data().try_to_vec().unwrap();
+        for (a, b) in v1.iter().zip(v2.iter()) {
+            assert!(
+                (a - b).abs() < 1e-4,
+                "Full-SAB permutation invariance violated: {a} vs {b}"
+            );
+        }
+
+        // Autodiff backward through Full-SAB + QK-RMSNorm + SwiGLU must stay finite on both
+        // padded rows and an all-empty row.
+        let b_with_empty = BucketedSetBatch::pack(&[&set_a, &[]], 3);
+        let i_ad = Tensor::<1>::from_floats(b_with_empty.items.as_slice(), &dev)
+            .reshape([2, b_with_empty.bucket_len, 3])
+            .require_grad();
+        let m_ad = Tensor::<1>::from_floats(b_with_empty.mask.as_slice(), &dev)
+            .reshape([2, b_with_empty.bucket_len]);
+        let out_ad = enc.forward(i_ad.clone(), m_ad);
+        let grads = out_ad.sum().backward();
+        let gi: Vec<f32> = i_ad.grad(&grads).unwrap().into_data().try_to_vec().unwrap();
+        assert!(gi.iter().all(|g| g.is_finite()));
+        // Valid item gradients must be non-zero, while padded/empty slots must have zero gradient
+        assert!(gi[..12].iter().any(|g| g.abs() > 1e-8));
+        assert!(gi[12..].iter().all(|g| g.abs() < 1e-7));
+
+        // Bucket-padding invariance (L = 16 vs L = 32 with NaN/Inf in padded slots) + empty set
+        let dev_plain = Device::default();
+        let enc_plain = SetTransformerEncoder::new(&cfg, &dev_plain);
+        let i1_p = Tensor::<1>::from_floats(b1.items.as_slice(), &dev_plain).reshape([1, 16, 3]);
+        let m1_p = Tensor::<1>::from_floats(b1.mask.as_slice(), &dev_plain).reshape([1, 16]);
+        let v16: Vec<f32> = enc_plain
+            .forward(i1_p.clone(), m1_p.clone())
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+
+        let mut items32 = vec![f32::NAN; 32 * 3];
+        items32[..set_a.len()].copy_from_slice(&set_a);
+        items32[20 * 3] = f32::INFINITY;
+        let mut mask32 = vec![0.0_f32; 32];
+        mask32[..4].fill(1.0);
+        let i32 = Tensor::<1>::from_floats(items32.as_slice(), &dev_plain).reshape([1, 32, 3]);
+        let m32 = Tensor::<1>::from_floats(mask32.as_slice(), &dev_plain).reshape([1, 32]);
+        let v32: Vec<f32> = enc_plain
+            .forward(i32, m32)
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+        for (a, b) in v16.iter().zip(v32.iter()) {
+            assert!(
+                (a - b).abs() < 1e-4,
+                "Full-SAB bucket/NaN-padding invariance violated: {a} vs {b}"
+            );
+        }
+
+        // Empty-set row must produce finite output
+        let empty_out: Vec<f32> = enc_plain
+            .forward(
+                Tensor::<3>::zeros([1, 16, 3], &dev_plain),
+                Tensor::<2>::zeros([1, 16], &dev_plain),
+            )
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+        assert!(empty_out.iter().all(|v| v.is_finite()));
+
+        // Cross-item interaction: perturbing item 1 MUST change item 0's token representation
+        let mut set_b = set_a;
+        set_b[3] += 3.0;
+        let bb = BucketedSetBatch::pack(&[&set_b], 3);
+        let ib = Tensor::<1>::from_floats(bb.items.as_slice(), &dev_plain).reshape([1, 16, 3]);
+        let mb = Tensor::<1>::from_floats(bb.mask.as_slice(), &dev_plain).reshape([1, 16]);
+        let tok_a: Vec<f32> = enc_plain
+            .encode_tokens_masked(i1_p, m1_p)
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+        let tok_b: Vec<f32> = enc_plain
+            .encode_tokens_masked(ib, mb)
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+        let diff_item0: f32 = (0..cfg.hidden_dim)
+            .map(|d| (tok_a[d] - tok_b[d]).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            diff_item0 > 1e-4,
+            "Full-SAB must couple item 0 to item 1, got max diff={diff_item0}"
+        );
+    }
+
+    #[cfg(feature = "wgpu")]
+    #[test]
+    fn frontier_full_sab_runs_on_wgpu() {
+        let dev = Device::default();
+        let cfg = SetTransformerConfig::frontier_full_sab(3);
+        let enc = SetTransformerEncoder::new(&cfg, &dev);
+        let set_a = [1.0_f32, -0.5, 0.2, -0.4, 1.3, 0.8, 0.1, 0.2, -0.9];
+        let b = BucketedSetBatch::pack(&[&set_a], 3);
+        let items =
+            Tensor::<1>::from_floats(b.items.as_slice(), &dev).reshape([1, b.bucket_len, 3]);
+        let mask = Tensor::<1>::from_floats(b.mask.as_slice(), &dev).reshape([1, b.bucket_len]);
+        let out: Vec<f32> = enc.forward(items, mask).into_data().try_to_vec().unwrap();
+        assert_eq!(out.len(), 48);
+        assert!(out.iter().all(|v| v.is_finite()));
     }
 }
