@@ -59,6 +59,26 @@ pub(crate) const MAX_DELTA_E: f64 = 1000.0;
 /// for exact time reversal.
 pub(crate) const MAX_KICK_RAPIDITY: f64 = 16.0;
 
+/// Tolerance on perpendicular norm `‖u_⊥‖` for ULP-rounded exact poles (e.g. `u = [0.6, 0.8]` on
+/// `force = [3.0, 4.0]`), well below `sech(MAX_KICK_RAPIDITY = 16) ≈ 2.25e-7`.
+pub(crate) const POLE_PERP_TOL: f64 = 1e-12;
+
+/// Tolerance on `a_half` / `b_half` for ULP-rounded exact poles, well below `exp(-32) ≈ 1.3e-14`.
+pub(crate) const POLE_HALF_TOL: f64 = 1e-24;
+
+/// Return `true` iff `u` matches `sign * unit_force` within 2 ULP of each non-zero coordinate.
+///
+/// Crucially, coordinates where `unit_force[i] == 0.0` require `u[i] == 0.0` exactly, so a
+/// near-collinear velocity such as `u = (-1, 5e-16, 0, ...)` on `force = (2, 0, 0, ...)` is
+/// NEVER snapped to the pole and is instead rejected by the symmetric rapidity guard.
+#[inline]
+pub(crate) fn is_ulp_pole(u: &[f64], unit_force: &[f64], sign: f64) -> bool {
+    u.iter().zip(unit_force.iter()).all(|(&ui, &ei)| {
+        let target = sign * ei;
+        (ui - target).abs() <= 2.0 * f64::EPSILON * target.abs()
+    })
+}
+
 /// Omelyan–Mryglod–Folk minimal-norm 2nd-order splitting constant (`lambda_c`).
 pub(crate) const LAMBDA_MN2: f64 = 0.193_183_327_503_783_6;
 
@@ -478,20 +498,12 @@ pub(crate) fn isokinetic_kick_from_stats(
             if !a_half.is_finite() || !b_half.is_finite() || !perp_norm.is_finite() {
                 return f64::NAN;
             }
-            if a_half <= 0.0 || b_half <= 0.0 || perp_norm <= 0.0 {
-                let is_pos_pole = u
-                    .iter()
-                    .zip(unit_force.iter())
-                    .all(|(&ui, &ei)| ui - ei == 0.0);
-                let is_neg_pole = !is_pos_pole
-                    && u.iter()
-                        .zip(unit_force.iter())
-                        .all(|(&ui, &ei)| ui + ei == 0.0);
-                if is_pos_pole {
+            if a_half <= POLE_HALF_TOL || b_half <= POLE_HALF_TOL || perp_norm <= POLE_PERP_TOL {
+                if cos_angle > 0.0 && is_ulp_pole(u, unit_force, 1.0) {
                     u.copy_from_slice(unit_force);
                     return -d_minus_1 * delta;
                 }
-                if is_neg_pole {
+                if cos_angle < 0.0 && is_ulp_pole(u, unit_force, -1.0) {
                     for (uj, &ej) in u.iter_mut().zip(unit_force.iter()) {
                         *uj = -ej;
                     }
@@ -640,20 +652,12 @@ pub(crate) fn isokinetic_kick_from_stats(
         if !a_half.is_finite() || !b_half.is_finite() || !perp_norm.is_finite() {
             return f64::NAN;
         }
-        if a_half <= 0.0 || b_half <= 0.0 || perp_norm <= 0.0 {
-            let is_pos_pole = u
-                .iter()
-                .zip(unit_force.iter())
-                .all(|(&ui, &ei)| ui - ei == 0.0);
-            let is_neg_pole = !is_pos_pole
-                && u.iter()
-                    .zip(unit_force.iter())
-                    .all(|(&ui, &ei)| ui + ei == 0.0);
-            if is_pos_pole {
+        if a_half <= POLE_HALF_TOL || b_half <= POLE_HALF_TOL || perp_norm <= POLE_PERP_TOL {
+            if cos_angle > 0.0 && is_ulp_pole(u, unit_force, 1.0) {
                 u.copy_from_slice(unit_force);
                 return -d_minus_1 * delta;
             }
-            if is_neg_pole {
+            if cos_angle < 0.0 && is_ulp_pole(u, unit_force, -1.0) {
                 for (uj, &ej) in u.iter_mut().zip(unit_force.iter()) {
                     *uj = -ej;
                 }

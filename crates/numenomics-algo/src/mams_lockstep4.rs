@@ -21,10 +21,10 @@ use numenomics_core::rng::{PhaseDomain, Philox4x32, Substream};
 
 use crate::mams::{
     DualAveraging, LAMBDA_MN2, MAX_DELTA_E, MAX_KICK_RAPIDITY, MID_MN2, MamsChainOutput,
-    MamsConfig, MamsWorkspace, SlowWindowAction, adapt_n_leapfrog, adapt_refresh_rate,
-    build_warmup_schedule, compute_whitened_rms_radius, draw_unit_sphere,
-    find_reasonable_step_size, initialize_state, isokinetic_kick_from_stats, jitter_even_steps,
-    mn2_macro_steps, partial_spherical_refresh_signed, refresh_trig,
+    MamsConfig, MamsWorkspace, POLE_HALF_TOL, POLE_PERP_TOL, SlowWindowAction, adapt_n_leapfrog,
+    adapt_refresh_rate, build_warmup_schedule, compute_whitened_rms_radius, draw_unit_sphere,
+    find_reasonable_step_size, initialize_state, is_ulp_pole, isokinetic_kick_from_stats,
+    jitter_even_steps, mn2_macro_steps, partial_spherical_refresh_signed, refresh_trig,
 };
 use crate::nuts::{LowRankDiagMetric, PairedMetricAdapter, all_finite, metric_scale_ratio};
 
@@ -33,12 +33,23 @@ use crate::nuts::{LowRankDiagMetric, PairedMetricAdapter, all_finite, metric_sca
 /// `|eta_prime| <= MAX_KICK_RAPIDITY` are always enforced symmetrically.
 const NEAR_POLE_COS_THRESHOLD: f64 = 0.999_999_999_999;
 
-/// Tolerance on perpendicular norm `‖u_⊥‖` for ULP-rounded exact poles (e.g. `u = [0.6, 0.8]` on
-/// `force = [3.0, 4.0]`), well below `sech(MAX_KICK_RAPIDITY = 16) ≈ 2.25e-7`.
-const POLE_PERP_TOL: f64 = 1e-12;
-
-/// Tolerance on `a_half` / `b_half` for ULP-rounded exact poles, well below `exp(-32) ≈ 1.3e-14`.
-const POLE_HALF_TOL: f64 = 1e-24;
+/// Exact upper bound on per-draw gradient/density evaluations across `total_chains` lockstep
+/// lanes for a nominal `n_leapfrog` step count, accounting for `jitter_even_steps`, `MN2`
+/// macro-step rounding, and the end-of-trajectory log-density evaluation.
+#[must_use]
+pub const fn max_lockstep_evals_per_draw(total_chains: usize, n_leapfrog: usize) -> u64 {
+    let half = n_leapfrog / 2;
+    let lo_raw = n_leapfrog.saturating_sub(half);
+    let lo = if lo_raw < 2 { 2 } else { lo_raw };
+    let hi_raw = n_leapfrog.saturating_add(half);
+    let hi = if hi_raw < 2 { 2 } else { hi_raw };
+    let m_min_raw = lo.div_ceil(2);
+    let m_min = if m_min_raw < 1 { 1 } else { m_min_raw };
+    let m_max_raw = hi / 2;
+    let m_max = if m_max_raw < m_min { m_min } else { m_max_raw };
+    let max_l_steps = 2 * m_max;
+    (total_chains as u64).saturating_mul((max_l_steps as u64) + 1)
+}
 
 /// Warmup adaptation mode for lockstep `W = 4` MAMS.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -219,11 +230,11 @@ fn isokinetic_kick_guarded(
     // and `POLE_HALF_TOL = 1e-24` catch ULP-level pole rounding (~1e-15 / ~1e-30) while keeping
     // the `|eta| <= MAX_KICK_RAPIDITY = 16` guard intact (`b_half ~ 1.3e-14`, `perp_norm ~ 2.2e-7`).
     if a_half <= POLE_HALF_TOL || b_half <= POLE_HALF_TOL || perp_norm <= POLE_PERP_TOL {
-        if cos_angle > 0.0 && b_half <= POLE_HALF_TOL {
+        if cos_angle > 0.0 && is_ulp_pole(u, unit_force, 1.0) {
             u.copy_from_slice(unit_force);
             return -d_minus_1 * delta;
         }
-        if cos_angle < 0.0 && a_half <= POLE_HALF_TOL {
+        if cos_angle < 0.0 && is_ulp_pole(u, unit_force, -1.0) {
             for (uj, &ej) in u.iter_mut().zip(unit_force.iter()) {
                 *uj = -ej;
             }
@@ -918,7 +929,8 @@ fn run_frozen_production_4wide<E: Batch4GradEvaluator>(
     chain_ids: [u32; 4],
     ws4: &mut MamsWorkspace4,
     eval_counts: &mut [u64; 4],
-) -> [MamsChainOutput; 4] {
+    should_abort: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Result<[MamsChainOutput; 4], OracleError> {
     let dim = ws4.dim;
     let prod_key = Philox4x32::derive_phase_key(seed, PhaseDomain::Production);
     let mut jitter_rngs: [Substream; 4] =
@@ -929,6 +941,11 @@ fn run_frozen_production_4wide<E: Batch4GradEvaluator>(
     let mut n_divergent = [0_u64; 4];
 
     for draw_idx in 0..n_draws {
+        if should_abort.is_some_and(|f| f()) {
+            return Err(OracleError::DomainError {
+                message: "budget exceeded during lockstep W=4 MAMS production".to_owned(),
+            });
+        }
         let l_steps: [usize; 4] =
             core::array::from_fn(|w| jitter_even_steps(n_leapfrog[w], &mut jitter_rngs[w]));
         let mut step_rngs: [Substream; 4] = core::array::from_fn(|w| {
@@ -966,7 +983,7 @@ fn run_frozen_production_4wide<E: Batch4GradEvaluator>(
     let mut draws_it = draws.into_iter();
     let mut lds_it = log_densities.into_iter();
     let mut metrics_it = metrics.into_iter();
-    core::array::from_fn(|w| {
+    Ok(core::array::from_fn(|w| {
         let accept_rate = if n_draws > 0 {
             (n_accepted[w] as f64) / (n_draws as f64)
         } else {
@@ -983,7 +1000,7 @@ fn run_frozen_production_4wide<E: Batch4GradEvaluator>(
             eval_count: eval_counts[w],
             n_leapfrog: n_leapfrog[w],
         }
-    })
+    }))
 }
 
 /// Run 4 independent Adjusted MAMS chains in lockstep (`W = 4` SIMD) through full independent
@@ -1071,6 +1088,7 @@ fn run_mams_lockstep4_warmup_internal<E: Batch4GradEvaluator>(
     seed: u64,
     chain_ids: [u32; 4],
     warmup_mode: LockstepWarmupMode,
+    should_abort: Option<&(dyn Fn() -> bool + Sync)>,
 ) -> Result<Lockstep4WarmupInternal, OracleError> {
     let dim = eval.dim();
     if dim < 2 {
@@ -1104,6 +1122,12 @@ fn run_mams_lockstep4_warmup_internal<E: Batch4GradEvaluator>(
 
     // 1. Per-lane initialization + initial step-size probe.
     for w in 0..4 {
+        if should_abort.is_some_and(|f| f()) {
+            return Err(OracleError::DomainError {
+                message: "budget exceeded during lockstep W=4 MAMS warmup initialization"
+                    .to_owned(),
+            });
+        }
         let mut init_rng = Substream::from_phase_key(pilot_key, chain_ids[w], 0);
         lp_cur[w] = initialize_state(
             eval,
@@ -1162,6 +1186,11 @@ fn run_mams_lockstep4_warmup_internal<E: Batch4GradEvaluator>(
                     core::array::from_fn(|_| PairedMetricAdapter::new(dim));
 
                 for (step, &action) in schedule.iter().enumerate().take(config.n_warmup) {
+                    if should_abort.is_some_and(|f| f()) {
+                        return Err(OracleError::DomainError {
+                            message: "budget exceeded during lockstep W=4 MAMS warmup".to_owned(),
+                        });
+                    }
                     let mut step_rngs: [Substream; 4] = core::array::from_fn(|w| {
                         Substream::from_phase_key(pilot_key, chain_ids[w], (step + 1) as u64)
                     });
@@ -1313,6 +1342,11 @@ fn run_mams_lockstep4_warmup_internal<E: Batch4GradEvaluator>(
                 let mut shared_inv_mass = vec![1.0_f64; dim];
 
                 for (step, &action) in schedule.iter().enumerate().take(config.n_warmup) {
+                    if should_abort.is_some_and(|f| f()) {
+                        return Err(OracleError::DomainError {
+                            message: "budget exceeded during lockstep W=4 MAMS warmup".to_owned(),
+                        });
+                    }
                     let mut step_rngs: [Substream; 4] = core::array::from_fn(|w| {
                         Substream::from_phase_key(pilot_key, chain_ids[w], (step + 1) as u64)
                     });
@@ -1523,6 +1557,26 @@ pub fn run_mams_lockstep4_warmup<E: Batch4GradEvaluator>(
     seed: u64,
     chain_ids: [u32; 4],
 ) -> Result<MamsLockstep4WarmupState, OracleError> {
+    run_mams_lockstep4_warmup_with_abort(eval, initial_thetas, config, seed, chain_ids, None)
+}
+
+/// Run lockstep `W = 4` MAMS warmup in [`LockstepWarmupMode::SharedSuperchain`] mode with an
+/// optional mid-phase abort predicate (e.g., shared `max_evals` / `max_seconds` deadline).
+///
+/// If `should_abort` returns `true` before initialization or before any warmup step, warmup
+/// aborts cleanly with `Err(OracleError::DomainError { .. })`.
+///
+/// # Errors
+/// Returns [`OracleError`] on invalid configuration, `dim < 2`, dimension mismatch, duplicate
+/// `chain_ids`, failed finite initialization, or mid-phase budget abort.
+pub fn run_mams_lockstep4_warmup_with_abort<E: Batch4GradEvaluator>(
+    eval: &mut E,
+    initial_thetas: [&[f64]; 4],
+    config: &MamsConfig,
+    seed: u64,
+    chain_ids: [u32; 4],
+    should_abort: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Result<MamsLockstep4WarmupState, OracleError> {
     let dim = eval.dim();
     let warm = run_mams_lockstep4_warmup_internal(
         eval,
@@ -1531,6 +1585,7 @@ pub fn run_mams_lockstep4_warmup<E: Batch4GradEvaluator>(
         seed,
         chain_ids,
         LockstepWarmupMode::SharedSuperchain,
+        should_abort,
     )?;
     let thetas: [Vec<f64>; 4] = core::array::from_fn(|w| {
         let mut t = vec![0.0_f64; dim];
@@ -1574,10 +1629,11 @@ pub fn run_mams_lockstep4_with_mode<E: Batch4GradEvaluator>(
         seed,
         chain_ids,
         warmup_mode,
+        None,
     )?;
 
     // 3. Frozen lockstep production phase (exact (\mathbb{E}_L K_L)^{\otimes 4} product invariance).
-    Ok(run_frozen_production_4wide(
+    run_frozen_production_4wide(
         eval,
         &mut warm.lp_cur,
         warm.metrics,
@@ -1590,7 +1646,8 @@ pub fn run_mams_lockstep4_with_mode<E: Batch4GradEvaluator>(
         chain_ids,
         &mut warm.ws4,
         &mut warm.eval_counts,
-    ))
+        None,
+    )
 }
 
 /// Run 4 lockstep `W = 4` MAMS production chains directly under caller-supplied frozen
@@ -1614,6 +1671,43 @@ pub fn run_mams_lockstep4_frozen<E: Batch4GradEvaluator>(
     n_draws: usize,
     seed: u64,
     chain_ids: [u32; 4],
+) -> Result<[MamsChainOutput; 4], OracleError> {
+    run_mams_lockstep4_frozen_with_abort(
+        eval,
+        initial_thetas,
+        metric,
+        step_size,
+        n_leapfrog,
+        refresh_rate,
+        n_draws,
+        seed,
+        chain_ids,
+        None,
+    )
+}
+
+/// Run 4 lockstep `W = 4` MAMS production chains under caller-supplied frozen hyperparameters
+/// with an optional mid-phase abort predicate (e.g., shared `max_evals` / `max_seconds` deadline).
+///
+/// If `should_abort` returns `true` before initialization or before any draw, execution aborts
+/// cleanly with `Err(OracleError::DomainError { .. })` so no truncated/mid-chunk-peeked draws
+/// are ever returned.
+///
+/// # Errors
+/// Returns [`OracleError`] on invalid hyperparameters, `dim < 2`, dimension mismatch, failed
+/// finite initialization, or mid-phase budget abort.
+#[allow(clippy::too_many_arguments)]
+pub fn run_mams_lockstep4_frozen_with_abort<E: Batch4GradEvaluator>(
+    eval: &mut E,
+    initial_thetas: [&[f64]; 4],
+    metric: &LowRankDiagMetric,
+    step_size: f64,
+    n_leapfrog: usize,
+    refresh_rate: f64,
+    n_draws: usize,
+    seed: u64,
+    chain_ids: [u32; 4],
+    should_abort: Option<&(dyn Fn() -> bool + Sync)>,
 ) -> Result<[MamsChainOutput; 4], OracleError> {
     let dim = eval.dim();
     if dim < 2 {
@@ -1655,6 +1749,11 @@ pub fn run_mams_lockstep4_frozen<E: Batch4GradEvaluator>(
     let metrics: [LowRankDiagMetric; 4] = core::array::from_fn(|_| metric.clone());
 
     for w in 0..4 {
+        if should_abort.is_some_and(|f| f()) {
+            return Err(OracleError::DomainError {
+                message: "budget exceeded during lockstep W=4 MAMS initialization".to_owned(),
+            });
+        }
         let mut init_rng = Substream::from_phase_key(pilot_key, chain_ids[w], 0);
         lp_cur[w] = initialize_state(
             eval,
@@ -1674,7 +1773,7 @@ pub fn run_mams_lockstep4_frozen<E: Batch4GradEvaluator>(
     let all_diag = ws4.sync_diag_scales(&metrics);
     let shared_n_leapfrog = n_leapfrog.max(2);
 
-    Ok(run_frozen_production_4wide(
+    run_frozen_production_4wide(
         eval,
         &mut lp_cur,
         metrics,
@@ -1687,7 +1786,8 @@ pub fn run_mams_lockstep4_frozen<E: Batch4GradEvaluator>(
         chain_ids,
         &mut ws4,
         &mut eval_counts,
-    ))
+        should_abort,
+    )
 }
 
 #[cfg(test)]
@@ -2538,7 +2638,9 @@ mod tests {
                 chain_ids,
                 &mut ws4,
                 &mut eval_counts,
+                None,
             )
+            .expect("frozen production without abort succeeds")
         };
 
         let init_a1 = vec![-0.2; dim];
@@ -2767,36 +2869,86 @@ mod tests {
     #[test]
     fn isokinetic_kick_guarded_handles_ulp_rounded_exact_pole() {
         // P2-4 regression: `3.0 * (1.0 / 5.0) = 0.6000000000000001 != 0.6` bitwise.
-        // Positive pole `[0.6, 0.8]` on `force = [3.0, 4.0]` with `delta = 0.1` must return
-        // `log_jac = -(d - 1) * delta = -0.1` and `u' ≈ [0.6, 0.8]`, NOT `NaN`.
+        // Both `delta <= 1.0` (`0.1`) and `delta > 1.0` (`2.0`) must handle ULP-rounded positive
+        // and negative poles without returning `NaN`, across both `dim < 16` (`dim = 2`) and
+        // vectorized `dim >= 16` (`dim = 20`) branches.
         let force = [3.0_f64, 4.0_f64];
         let force_sq = 25.0_f64;
-        let delta = 0.1_f64;
-        let eps = delta / 5.0; // (d - 1) = 1 -> delta = eps * force_norm
-
-        let mut u_pos = [0.6_f64, 0.8_f64];
         let mut unit = [0.0_f64; 2];
-        let lj_pos =
-            isokinetic_kick_guarded(&mut u_pos, &force, &mut unit, force_sq, 5.0, eps, delta);
-        assert!(
-            lj_pos.is_finite(),
-            "positive ULP-rounded pole must not return NaN"
-        );
-        assert!(
-            (lj_pos - (-0.1)).abs() < 1e-12,
-            "expected -0.1, got {lj_pos}"
-        );
-        assert!((u_pos[0] - 0.6).abs() < 1e-12 && (u_pos[1] - 0.8).abs() < 1e-12);
 
-        // Negative pole `[-0.6, -0.8]` must return `+(d - 1) * delta = +0.1` and `u' ≈ [-0.6, -0.8]`.
-        let mut u_neg = [-0.6_f64, -0.8_f64];
-        let lj_neg =
-            isokinetic_kick_guarded(&mut u_neg, &force, &mut unit, force_sq, -5.0, eps, delta);
-        assert!(
-            lj_neg.is_finite(),
-            "negative ULP-rounded pole must not return NaN"
+        for delta in [0.1_f64, 2.0_f64] {
+            let eps = delta / 5.0; // (d - 1) = 1 -> delta = eps * force_norm
+
+            let mut u_pos = [0.6_f64, 0.8_f64];
+            let lj_pos =
+                isokinetic_kick_guarded(&mut u_pos, &force, &mut unit, force_sq, 5.0, eps, delta);
+            assert!(
+                lj_pos.is_finite(),
+                "delta={delta}: positive ULP-rounded pole must not return NaN"
+            );
+            assert!(
+                (lj_pos - (-delta)).abs() < 1e-12,
+                "delta={delta}: expected {}, got {lj_pos}",
+                -delta
+            );
+            assert!((u_pos[0] - 0.6).abs() < 1e-12 && (u_pos[1] - 0.8).abs() < 1e-12);
+
+            let mut u_neg = [-0.6_f64, -0.8_f64];
+            let lj_neg =
+                isokinetic_kick_guarded(&mut u_neg, &force, &mut unit, force_sq, -5.0, eps, delta);
+            assert!(
+                lj_neg.is_finite(),
+                "delta={delta}: negative ULP-rounded pole must not return NaN"
+            );
+            assert!(
+                (lj_neg - delta).abs() < 1e-12,
+                "delta={delta}: expected +{delta}, got {lj_neg}"
+            );
+            assert!((u_neg[0] + 0.6).abs() < 1e-12 && (u_neg[1] + 0.8).abs() < 1e-12);
+        }
+
+        // Vectorized `dim >= 16` branch (`dim = 20`, `delta = 2.0`).
+        let mut force20 = vec![0.0_f64; 20];
+        force20[0] = 3.0;
+        force20[1] = 4.0;
+        let mut unit20 = vec![0.0_f64; 20];
+        let delta20 = 2.0_f64;
+        let eps20 = (delta20 * 19.0) / 5.0;
+
+        let mut u20_pos = vec![0.0_f64; 20];
+        u20_pos[0] = 0.6;
+        u20_pos[1] = 0.8;
+        let lj20_pos = isokinetic_kick_guarded(
+            &mut u20_pos,
+            &force20,
+            &mut unit20,
+            force_sq,
+            5.0,
+            eps20,
+            delta20,
         );
-        assert!((lj_neg - 0.1).abs() < 1e-12, "expected +0.1, got {lj_neg}");
-        assert!((u_neg[0] + 0.6).abs() < 1e-12 && (u_neg[1] + 0.8).abs() < 1e-12);
+        assert!(
+            (lj20_pos - (-19.0 * delta20)).abs() < 1e-11,
+            "dim=20 pos pole: expected {}, got {lj20_pos}",
+            -19.0 * delta20
+        );
+
+        let mut u20_neg = vec![0.0_f64; 20];
+        u20_neg[0] = -0.6;
+        u20_neg[1] = -0.8;
+        let lj20_neg = isokinetic_kick_guarded(
+            &mut u20_neg,
+            &force20,
+            &mut unit20,
+            force_sq,
+            -5.0,
+            eps20,
+            delta20,
+        );
+        assert!(
+            (lj20_neg - (19.0 * delta20)).abs() < 1e-11,
+            "dim=20 neg pole: expected {}, got {lj20_neg}",
+            19.0 * delta20
+        );
     }
 }

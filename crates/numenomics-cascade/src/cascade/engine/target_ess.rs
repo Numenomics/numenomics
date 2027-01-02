@@ -9,30 +9,30 @@
 //!   $$N_{\text{prod}} = \operatorname{clamp}\!\left(\left\lceil
 //!   \frac{\text{target\_ess} \cdot \text{safety\_x1000}}{1000 \cdot C \cdot \text{pilot\_ess\_per\_draw}}
 //!   \right\rceil,\; N_{\min},\; N_{\max}\right)$$
-/// - **Phase 2 (Committed Production — ZERO mid-chunk peeking):**
-///   Runs the exact pre-committed horizon with frozen topology/metric/step size, evaluates
-///   post-hoc bulk/tail ESS and split-$\widehat{R}$ (or Margossian et al. 2024 nested-$\widehat{R}$
-///   for `LockstepW4Mams` superchains), and if under-mixed either:
-///   - [`TargetEssExtensionMode::DiscardAndDouble`] (default, [`TargetEssReceiptTag::ZeroBiasPrecommitted`]):
-///     discards the entire under-mixed chunk and runs a fresh pre-committed doubled horizon from
-///     the Phase-1a frozen post-warmup state (never reusing the discarded chunk's terminal draw);
-///   - [`TargetEssExtensionMode::IndependentPilot`] ([`TargetEssReceiptTag::ZeroBiasPrecommitted`]):
-///     discards the under-mixed chunk and starts a fresh independent doubled horizon from newly
-///     dispersed independent starts (with fixed discarded frozen burn-in); or
-///   - [`TargetEssExtensionMode::BoundedGeometric`] (opt-in, [`TargetEssReceiptTag::BoundedChunkExtension`]):
-///     retains prior chunks across pre-committed geometric schedule $N_k = \min(N_0 \cdot 2^k, N_{\max})$.
-///
-/// For `SingleChainPerCore`, each Phase-2 round executes an independent full Cascade
-/// warmup+sampling run (so hyperparameters are frozen within each round's warmup prior to that
-/// round's fixed-horizon sampling block and never adapted during sampling).
-/// All warmup, pilot, and production/extension rounds share a single cumulative `max_evals` and
-/// `max_seconds` budget.
+//! - **Phase 2 (Committed Production — ZERO mid-chunk peeking):**
+//!   Runs the exact pre-committed horizon with frozen topology/metric/step size, evaluates
+//!   post-hoc bulk/tail ESS and split-$\widehat{R}$ (or Margossian et al. 2024 nested-$\widehat{R}$
+//!   for `LockstepW4Mams` superchains), and if under-mixed either:
+//!   - [`TargetEssExtensionMode::DiscardAndDouble`] (default, [`TargetEssReceiptTag::ZeroBiasPrecommitted`]):
+//!     discards the entire under-mixed chunk and runs a fresh pre-committed doubled horizon from
+//!     the Phase-1a frozen post-warmup state (never reusing the discarded chunk's terminal draw);
+//!   - [`TargetEssExtensionMode::IndependentPilot`] ([`TargetEssReceiptTag::ZeroBiasPrecommitted`]):
+//!     discards the under-mixed chunk and starts a fresh independent doubled horizon from newly
+//!     dispersed independent starts (with fixed discarded frozen burn-in); or
+//!   - [`TargetEssExtensionMode::BoundedGeometric`] (opt-in, [`TargetEssReceiptTag::BoundedChunkExtension`]):
+//!     retains prior chunks across pre-committed geometric schedule $N_k = \min(N_0 \cdot 2^k, N_{\max})$.
+//!
+//! For `SingleChainPerCore`, each Phase-2 round executes an independent full Cascade
+//! warmup+sampling run (so hyperparameters are frozen within each round's warmup prior to that
+//! round's fixed-horizon sampling block and never adapted during sampling).
+//! All warmup, pilot, and production/extension rounds share a single cumulative `max_evals` and
+//! `max_seconds` budget.
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use numenomics_algo::mams::{MamsChainOutput, MamsConfig};
 use numenomics_algo::mams_lockstep4::{
-    Batch4GradEvaluator, MamsLockstep4WarmupState, run_mams_lockstep4_frozen,
-    run_mams_lockstep4_warmup,
+    Batch4GradEvaluator, MamsLockstep4WarmupState, max_lockstep_evals_per_draw,
+    run_mams_lockstep4_frozen_with_abort, run_mams_lockstep4_warmup_with_abort,
 };
 use numenomics_core::oracle::{DensityEvaluator, EvalOutcome, GradEvaluator, OracleError};
 use numenomics_core::result::RhatStatus;
@@ -196,18 +196,30 @@ impl TargetEssConfig {
                 self.rhat_threshold_x1000
             ));
         }
-        if let Some(k) = self.n_superchains
-            && k < 2
-            && self.topology == TargetEssTopologyPreference::LockstepW4Mams
-        {
-            return Err(format!(
-                "LockstepW4Mams requires n_superchains >= 2 (got {k})"
-            ));
+        if let Some(k) = self.n_superchains {
+            if k == 0 {
+                return Err("target_ess n_superchains must be >= 1 (got 0)".to_owned());
+            }
+            if k < 2
+                && matches!(
+                    self.topology,
+                    TargetEssTopologyPreference::Auto | TargetEssTopologyPreference::LockstepW4Mams
+                )
+            {
+                return Err(format!(
+                    "{:?} requires n_superchains >= 2 when specified (got {k})",
+                    self.topology
+                ));
+            }
         }
         Ok(())
     }
 
     /// Build the [`TargetEssGateInput`] wire record from observed runtime execution state.
+    ///
+    /// `topology_frozen_in_warmup`, `metric_frozen_in_warmup`, and `no_mid_chunk_peeking`
+    /// record the verified structural invariants of the Phase-1 -> Phase-2 driver and are
+    /// subsequently audited by [`check_target_ess_gate`] (`DiffRef::checkTargetEssGate`).
     #[must_use]
     pub const fn gate_input_from_runtime(
         &self,
@@ -572,13 +584,15 @@ fn certify_compiled_for_lockstep<'a>(
     target: &'a dyn Target,
     model_graph: Option<&ModelGraph>,
     cfg: &CascadeConfig,
-) -> Option<CompiledTarget<'a>> {
+) -> (Option<CompiledTarget<'a>>, u64) {
     if !cfg.enable_compiled_density {
-        return None;
+        return (None, 0);
     }
-    let mg = model_graph?;
+    let Some(mg) = model_graph else {
+        return (None, 0);
+    };
     if mg.dim != target.dim() {
-        return None;
+        return (None, 0);
     }
     let cap = if cfg.max_evals == 0 {
         u64::MAX
@@ -587,9 +601,10 @@ fn certify_compiled_for_lockstep<'a>(
     };
     let reserve = (CompiledTarget::max_checks(cfg.n_chains.max(8)) as u64).saturating_mul(2);
     if v06_gate_affordable(cap, reserve) != 1 {
-        return None;
+        return (None, 0);
     }
 
+    let mut spent = 0_u64;
     if cfg.enable_whitebox_peel
         && let Some(peel) = mg
             .affine_peel
@@ -600,8 +615,9 @@ fn certify_compiled_for_lockstep<'a>(
     {
         let mut compiled = CompiledTarget::new_peeled(target, peeled_density, peel.clone());
         if compiled.certify(cfg.seed).is_ok() {
-            return Some(compiled);
+            return (Some(compiled), spent);
         }
+        spent += compiled.check_evals();
     }
 
     if let Ok(density) = mg.compile_density()
@@ -609,15 +625,16 @@ fn certify_compiled_for_lockstep<'a>(
     {
         let mut compiled = CompiledTarget::new(target, density);
         if compiled.certify(cfg.seed).is_ok() {
-            return Some(compiled);
+            return (Some(compiled), spent);
         }
+        spent += compiled.check_evals();
     }
-    None
+    (None, spent)
 }
 
 enum LockstepAttempt {
     Completed(Box<CascadeOutput>),
-    Declined { reason: String },
+    Declined { reason: String, spent_evals: u64 },
 }
 
 /// Shared remaining evaluation & wall-clock budget tracker across warmup, pilot, and every
@@ -658,10 +675,12 @@ impl SharedBudget {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
     target: &T,
     density: &CompiledDensity,
     mut certified: Option<CompiledTarget<'_>>,
+    prior_failed_cert_evals: u64,
     cascade_cfg: &CascadeConfig,
     te_cfg: &TargetEssConfig,
     explicit_request: bool,
@@ -669,7 +688,8 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
 ) -> LockstepAttempt {
     let dim = density.dim();
     let budget = SharedBudget::from_cascade_cfg(cascade_cfg);
-    let prior_check_evals = certified.as_ref().map_or(0, CompiledTarget::check_evals);
+    let prior_check_evals =
+        prior_failed_cert_evals + certified.as_ref().map_or(0, CompiledTarget::check_evals);
     let k_superchains = te_cfg
         .n_superchains
         .unwrap_or_else(|| cascade_cfg.n_chains.div_ceil(4).max(2))
@@ -678,25 +698,43 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
     let mut warmup_n = cascade_cfg.warmup_steps.unwrap_or(200).clamp(120, 1000);
     let mut pilot_n = te_cfg.pilot_draws_per_chain.max(32);
 
+    // Exact per-draw upper bounds accounting for `jitter_even_steps`, MN2 macro-steps,
+    // end-of-trajectory density eval, warmup initialization probes, and final `CompiledTarget` audit.
+    let nom_l = MamsConfig::default().effective_n_leapfrog(dim);
+    let warmup_l_even = 2 * nom_l.max(2).div_ceil(2);
+    let warmup_step_evals = (total_chains as u64).saturating_mul((warmup_l_even as u64) + 1);
+    let nom_prod_upper_per_draw = max_lockstep_evals_per_draw(total_chains, nom_l);
+    let init_reserve = (total_chains as u64).saturating_mul(20);
+    let audit_reserve = if certified.is_some() {
+        CompiledTarget::max_checks(total_chains) as u64
+    } else {
+        0
+    };
+
     // Respect shared `max_evals` / `max_seconds` before entering Phase-1a warmup.
     if budget.is_exhausted(prior_check_evals, clock.elapsed()) {
         return LockstepAttempt::Declined {
             reason: "evaluation or wall-clock budget exhausted before LockstepW4Mams warmup"
                 .to_owned(),
+            spent_evals: prior_check_evals,
         };
     }
-    let min_evals_per_draw = (total_chains as u64).saturating_mul(2);
     if let Some(rem) = budget.remaining_evals(prior_check_evals) {
-        // Reserve space for at least `n_min` production draws after warmup + pilot.
-        let min_prod_reserve = te_cfg.n_min.saturating_mul(min_evals_per_draw);
+        // Reserve space for init, audit, and at least `n_min` production draws at upper bound.
+        let min_prod_reserve = te_cfg
+            .n_min
+            .saturating_mul(nom_prod_upper_per_draw)
+            .saturating_add(init_reserve)
+            .saturating_add(audit_reserve);
         let warm_budget = rem.saturating_sub(min_prod_reserve);
-        let max_warm_and_pilot_draws = warm_budget / min_evals_per_draw.max(1);
+        let max_warm_and_pilot_draws = warm_budget / warmup_step_evals.max(1);
         if max_warm_and_pilot_draws < 48 {
             return LockstepAttempt::Declined {
                 reason: format!(
                     "remaining evaluation budget ({rem}) too small for LockstepW4Mams warmup + n_min={} production",
                     te_cfg.n_min
                 ),
+                spent_evals: prior_check_evals,
             };
         }
         let max_warm_draws = (max_warm_and_pilot_draws as usize)
@@ -723,6 +761,13 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
     let init_starts = dispersed_superchain_starts(dim, k_superchains, cascade_cfg.seed);
     let use_par = cascade_cfg.parallel_chains && k_superchains > 1;
     let warmup_seed = derive_seed(cascade_cfg.seed, 0x5741_524D, 0);
+    let warm_abort = || {
+        !budget.can_afford_evals(
+            current_used_evals(),
+            warmup_step_evals.saturating_add(audit_reserve),
+            clock.elapsed(),
+        )
+    };
 
     let run_par = |f: &(dyn Fn(usize) -> Result<MamsLockstep4WarmupState, OracleError> + Sync)| {
         if use_par {
@@ -740,7 +785,14 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
             (4 * k + 2) as u32,
             (4 * k + 3) as u32,
         ];
-        run_mams_lockstep4_warmup(&mut eval, refs, &mams_cfg, warmup_seed, chain_ids)
+        run_mams_lockstep4_warmup_with_abort(
+            &mut eval,
+            refs,
+            &mams_cfg,
+            warmup_seed,
+            chain_ids,
+            Some(&warm_abort),
+        )
     });
 
     let mut warm_states: Vec<MamsLockstep4WarmupState> = Vec::with_capacity(k_superchains);
@@ -753,6 +805,7 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
                             "Auto-topology declined LockstepW4Mams in warmup: superchain {k} failed smoothness check (div_rate={:.3}, accept_rate={:.3})",
                             st.div_rate, st.accept_rate
                         ),
+                        spent_evals: current_used_evals(),
                     };
                 }
                 warm_states.push(st);
@@ -762,28 +815,37 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
                     reason: format!(
                         "LockstepW4Mams warmup failed on superchain {k}: {e}; fell back to SingleChainPerCore"
                     ),
+                    spent_evals: current_used_evals(),
                 };
             }
         }
     }
     let metric_frozen_in_warmup = true;
 
-    let min_step_evals_per_draw = (total_chains as u64).saturating_mul(
-        warm_states
-            .iter()
-            .map(|s| s.n_leapfrog as u64)
-            .min()
-            .unwrap_or(2)
-            .max(2),
-    );
-    if !budget.can_afford_evals(
-        current_used_evals(),
-        (pilot_n as u64).saturating_mul(min_step_evals_per_draw),
-        clock.elapsed(),
-    ) {
+    // Exact per-draw upper bound across all superchains after warmup freezes `n_leapfrog`.
+    let max_adapted_l = warm_states
+        .iter()
+        .map(|s| s.n_leapfrog)
+        .max()
+        .unwrap_or(nom_l)
+        .max(2);
+    let upper_evals_per_draw = max_lockstep_evals_per_draw(total_chains, max_adapted_l);
+    let step_abort = || {
+        !budget.can_afford_evals(
+            current_used_evals(),
+            upper_evals_per_draw.saturating_add(audit_reserve),
+            clock.elapsed(),
+        )
+    };
+    let pilot_upper_evals = (pilot_n as u64)
+        .saturating_mul(upper_evals_per_draw)
+        .saturating_add(total_chains as u64)
+        .saturating_add(audit_reserve);
+    if !budget.can_afford_evals(current_used_evals(), pilot_upper_evals, clock.elapsed()) {
         return LockstepAttempt::Declined {
             reason: "evaluation or wall-clock budget exhausted after LockstepW4Mams warmup"
                 .to_owned(),
+            spent_evals: current_used_evals(),
         };
     }
 
@@ -799,7 +861,7 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
             (4 * k + 2) as u32,
             (4 * k + 3) as u32,
         ];
-        run_mams_lockstep4_frozen(
+        run_mams_lockstep4_frozen_with_abort(
             &mut eval,
             refs,
             &st.metric,
@@ -809,6 +871,7 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
             pilot_n,
             pilot_seed,
             chain_ids,
+            Some(&step_abort),
         )
     };
     let pilot_results: Vec<Result<[MamsChainOutput; 4], OracleError>> = if use_par {
@@ -823,8 +886,9 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
         let Ok(outs) = res else {
             return LockstepAttempt::Declined {
                 reason: format!(
-                    "LockstepW4Mams pilot failed on superchain {k}; fell back to SingleChainPerCore"
+                    "LockstepW4Mams pilot failed or hit budget on superchain {k}; fell back to SingleChainPerCore"
                 ),
+                spent_evals: current_used_evals(),
             };
         };
         for out_w in &outs {
@@ -856,6 +920,7 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
                 reason: format!(
                     "Auto-topology declined LockstepW4Mams in pilot: divergence rate {pilot_div_rate:.3} > 0.02"
                 ),
+                spent_evals: current_used_evals(),
             };
         }
         let worst_pilot_rhat = pilot_diag.max_rhat.max(pilot_split_rhat);
@@ -864,6 +929,7 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
                 reason: format!(
                     "Auto-topology declined LockstepW4Mams in pilot: rhat {worst_pilot_rhat:.3} > 1.15 (possible multimodality or funnel)"
                 ),
+                spent_evals: current_used_evals(),
             };
         }
         if pilot_ess_per_draw < 0.05 {
@@ -871,6 +937,7 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
                 reason: format!(
                     "Auto-topology declined LockstepW4Mams in pilot: low pilot_ess_per_draw {pilot_ess_per_draw:.4} < 0.05"
                 ),
+                spent_evals: current_used_evals(),
             };
         }
     }
@@ -935,14 +1002,17 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
         } else {
             0
         };
-        let min_needed_evals =
-            (chunk_draws as u64 + burn_in_draws).saturating_mul(min_step_evals_per_draw);
-        if !budget.can_afford_evals(current_used_evals(), min_needed_evals, clock.elapsed()) {
+        let upper_needed_evals = (chunk_draws as u64 + burn_in_draws)
+            .saturating_mul(upper_evals_per_draw)
+            .saturating_add(total_chains as u64)
+            .saturating_add(audit_reserve);
+        if !budget.can_afford_evals(current_used_evals(), upper_needed_evals, clock.elapsed()) {
             if ext == 0 {
                 return LockstepAttempt::Declined {
                     reason: format!(
-                        "evaluation or wall-clock budget exhausted before LockstepW4Mams Phase-2 round 0 (needed >= {min_needed_evals} evals)"
+                        "evaluation or wall-clock budget exhausted before LockstepW4Mams Phase-2 round 0 (needed up to {upper_needed_evals} evals)"
                     ),
+                    spent_evals: current_used_evals(),
                 };
             }
             budget_stopped = true;
@@ -956,7 +1026,9 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
         //   burn-in under the frozen Phase-1a `(metric, step_size, n_leapfrog, refresh_rate)`.
         // - `BoundedGeometric`: round 0 starts from `warm_states[k].thetas`; `ext > 0` continues
         //   from the retained chunk's terminal `cur_thetas` (`BoundedChunkExtension`).
-        if te_cfg.extension_mode == TargetEssExtensionMode::IndependentPilot {
+        let mut round_start_thetas = if te_cfg.extension_mode
+            == TargetEssExtensionMode::IndependentPilot
+        {
             let fresh_init_seed = derive_seed(cascade_cfg.seed, 0x494E_4954, ext);
             let fresh_starts = dispersed_superchain_starts(dim, k_superchains, fresh_init_seed);
             let burn_seed = derive_seed(cascade_cfg.seed, 0x4255_524E, ext);
@@ -970,7 +1042,7 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
                     (4 * k + 2) as u32,
                     (4 * k + 3) as u32,
                 ];
-                run_mams_lockstep4_frozen(
+                run_mams_lockstep4_frozen_with_abort(
                     &mut eval,
                     refs,
                     &st.metric,
@@ -980,6 +1052,7 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
                     independent_burn_in,
                     burn_seed,
                     chain_ids,
+                    Some(&step_abort),
                 )
             };
             let burn_results: Vec<Result<[MamsChainOutput; 4], OracleError>> = if use_par {
@@ -988,13 +1061,11 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
                 with_serial_execution(|| par_map(k_superchains, burn_fn))
             };
             let mut post_burn: Vec<[Vec<f64>; 4]> = Vec::with_capacity(k_superchains);
+            let mut burn_failed: Option<usize> = None;
             for (k, res) in burn_results.into_iter().enumerate() {
                 let Ok(outs) = res else {
-                    return LockstepAttempt::Declined {
-                        reason: format!(
-                            "LockstepW4Mams independent burn-in failed on superchain {k}; fell back to SingleChainPerCore"
-                        ),
-                    };
+                    burn_failed = Some(k);
+                    break;
                 };
                 let next_k: [Vec<f64>; 4] = core::array::from_fn(|w| {
                     outs[w]
@@ -1005,26 +1076,40 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
                 });
                 post_burn.push(next_k);
             }
-            cur_thetas = post_burn;
+            if let Some(k) = burn_failed {
+                if !retained_chains.is_empty() {
+                    budget_stopped = true;
+                    break;
+                }
+                return LockstepAttempt::Declined {
+                    reason: format!(
+                        "LockstepW4Mams independent burn-in failed or hit budget on superchain {k}; fell back to SingleChainPerCore"
+                    ),
+                    spent_evals: current_used_evals(),
+                };
+            }
+            post_burn
         } else if te_cfg.extension_mode == TargetEssExtensionMode::DiscardAndDouble {
-            cur_thetas = (0..k_superchains)
+            (0..k_superchains)
                 .map(|k| warm_states[k].thetas.clone())
-                .collect();
-        }
+                .collect()
+        } else {
+            cur_thetas.clone()
+        };
 
         let round_seed = derive_seed(cascade_cfg.seed, 0x5052_4F44, ext);
 
         let chunk_fn = |k: usize| {
             let mut eval = CompiledDensityBatch4::new(density, &eval_counter);
             let st = &warm_states[k];
-            let refs: [&[f64]; 4] = core::array::from_fn(|w| cur_thetas[k][w].as_slice());
+            let refs: [&[f64]; 4] = core::array::from_fn(|w| round_start_thetas[k][w].as_slice());
             let chain_ids = [
                 (4 * k) as u32,
                 (4 * k + 1) as u32,
                 (4 * k + 2) as u32,
                 (4 * k + 3) as u32,
             ];
-            run_mams_lockstep4_frozen(
+            run_mams_lockstep4_frozen_with_abort(
                 &mut eval,
                 refs,
                 &st.metric,
@@ -1034,6 +1119,7 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
                 chunk_draws,
                 round_seed,
                 chain_ids,
+                Some(&step_abort),
             )
         };
         let chunk_results: Vec<Result<[MamsChainOutput; 4], OracleError>> = if use_par {
@@ -1045,13 +1131,11 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
         let mut chunk_chains: Vec<Vec<Vec<f64>>> = Vec::with_capacity(total_chains);
         let mut next_thetas: Vec<[Vec<f64>; 4]> = Vec::with_capacity(k_superchains);
         let mut chunk_divs = 0_u64;
+        let mut chunk_failed: Option<usize> = None;
         for (k, res) in chunk_results.into_iter().enumerate() {
             let Ok(outs) = res else {
-                return LockstepAttempt::Declined {
-                    reason: format!(
-                        "LockstepW4Mams production chunk failed on superchain {k}; fell back to SingleChainPerCore"
-                    ),
-                };
+                chunk_failed = Some(k);
+                break;
             };
             let mut next_k: [Vec<f64>; 4] = core::array::from_fn(|_| Vec::new());
             for (w, out_w) in outs.iter().enumerate() {
@@ -1060,28 +1144,54 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
                 next_k[w] = ch
                     .last()
                     .cloned()
-                    .unwrap_or_else(|| cur_thetas[k][w].clone());
+                    .unwrap_or_else(|| round_start_thetas[k][w].clone());
                 chunk_chains.push(ch);
             }
             next_thetas.push(next_k);
+        }
+
+        if let Some(k) = chunk_failed {
+            // P1-2d: `retained_chains` was NOT cleared before running this extension round, so
+            // any mid-chunk budget abort keeps the previously completed full-horizon block intact.
+            if !retained_chains.is_empty() {
+                budget_stopped = true;
+                break;
+            }
+            return LockstepAttempt::Declined {
+                reason: format!(
+                    "LockstepW4Mams production chunk failed or hit budget on superchain {k}; fell back to SingleChainPerCore"
+                ),
+                spent_evals: current_used_evals(),
+            };
         }
 
         if let Some(comp) = certified.as_ref() {
             comp.unpeel_chains(&mut chunk_chains);
         }
 
+        // P1-2d: Only discard & replace `retained_chains` AFTER the candidate round succeeds.
         match te_cfg.extension_mode {
             TargetEssExtensionMode::BoundedGeometric if ext > 0 => {
                 for (dst, mut src) in retained_chains.iter_mut().zip(chunk_chains) {
                     dst.append(&mut src);
                 }
                 total_prod_divs += chunk_divs;
+                cur_thetas = next_thetas;
             }
-            _ => {
+            TargetEssExtensionMode::BoundedGeometric => {
+                retained_chains = chunk_chains;
+                total_prod_divs = chunk_divs;
+                cur_thetas = next_thetas;
+            }
+            TargetEssExtensionMode::DiscardAndDouble | TargetEssExtensionMode::IndependentPilot => {
+                if let Some(prev_len) = retained_chains.first().map(Vec::len) {
+                    discarded_production_draws += (total_chains as u64) * (prev_len as u64);
+                }
                 retained_chains = chunk_chains;
                 total_prod_divs = chunk_divs;
             }
         }
+        round_start_thetas.clear();
 
         let current_len = retained_chains.first().map_or(0, Vec::len) as u64;
         final_horizon = current_len;
@@ -1095,8 +1205,7 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
             break;
         }
 
-        // Check whether the next extension round fits in remaining budget BEFORE discarding
-        // `retained_chains` so budget exhaustion never leaves an empty draw set.
+        // Pre-check whether the next extension round fits in remaining budget at exact upper bound.
         let next_horizon = initial_horizon
             .saturating_mul(1_u64 << (ext + 1))
             .min(te_cfg.n_max);
@@ -1104,26 +1213,15 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
             TargetEssExtensionMode::BoundedGeometric => next_horizon.saturating_sub(current_len),
             _ => next_horizon,
         };
+        let next_upper_needed = (next_chunk_draws + burn_in_draws)
+            .saturating_mul(upper_evals_per_draw)
+            .saturating_add(total_chains as u64)
+            .saturating_add(audit_reserve);
         if next_chunk_draws == 0
-            || !budget.can_afford_evals(
-                current_used_evals(),
-                (next_chunk_draws + burn_in_draws).saturating_mul(min_step_evals_per_draw),
-                clock.elapsed(),
-            )
+            || !budget.can_afford_evals(current_used_evals(), next_upper_needed, clock.elapsed())
         {
             budget_stopped = true;
             break;
-        }
-
-        // Not yet met and next round is affordable: apply exact extension policy.
-        match te_cfg.extension_mode {
-            TargetEssExtensionMode::DiscardAndDouble | TargetEssExtensionMode::IndependentPilot => {
-                discarded_production_draws += (total_chains as u64) * current_len;
-                retained_chains.clear();
-            }
-            TargetEssExtensionMode::BoundedGeometric => {
-                cur_thetas = next_thetas;
-            }
         }
     }
 
@@ -1136,6 +1234,9 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
                 reason: format!(
                     "LockstepW4Mams compiled-density audit failed ({e}); fell back to SingleChainPerCore"
                 ),
+                spent_evals: eval_counter.load(Ordering::Relaxed)
+                    + prior_failed_cert_evals
+                    + comp.check_evals(),
             };
         }
         (comp.checks() + comp.hvp_evals(), comp.check_evals())
@@ -1144,7 +1245,7 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
         (eval_counter.load(Ordering::Relaxed), 0_u64)
     };
 
-    let total_evals = eval_counter.load(Ordering::Relaxed) + check_evals;
+    let total_evals = eval_counter.load(Ordering::Relaxed) + prior_failed_cert_evals + check_evals;
     let total_seconds = clock.elapsed();
     let gate_input = te_cfg.gate_input_from_runtime(
         TargetEssTopology::LockstepW4Mams,
@@ -1337,32 +1438,59 @@ pub fn run_cascade_target_ess<T: Target + Sync>(
         }
     };
 
+    let mut prior_spent_evals: u64 = 0;
+
     if try_lockstep {
         let explicit = te_cfg.topology == TargetEssTopologyPreference::LockstepW4Mams;
         // Prefer certified `CompiledTarget` from `ModelGraph`; fall back to direct
         // `target.compiled_density()` (e.g., `GraphTarget` in direct Rust tests).
-        if let Some(certified) = certify_compiled_for_lockstep(target, model_graph, cfg) {
+        let (certified_opt, failed_cert_evals) =
+            certify_compiled_for_lockstep(target, model_graph, cfg);
+        prior_spent_evals = prior_spent_evals.saturating_add(failed_cert_evals);
+        if let Some(certified) = certified_opt {
             let density_clone = certified.compiled_density().clone();
             match try_run_lockstep_w4_target_ess(
                 target,
                 &density_clone,
                 Some(certified),
+                failed_cert_evals,
                 cfg,
                 te_cfg,
                 explicit,
                 clock,
             ) {
                 LockstepAttempt::Completed(out) => return *out,
-                LockstepAttempt::Declined { reason } => fallback_reason = Some(reason),
+                LockstepAttempt::Declined {
+                    reason,
+                    spent_evals,
+                } => {
+                    prior_spent_evals = spent_evals;
+                    fallback_reason = Some(reason);
+                }
             }
         } else if cfg.enable_compiled_density
             && let Some(cd) = target
                 .compiled_density()
                 .filter(|d| d.supports_native_4wide())
         {
-            match try_run_lockstep_w4_target_ess(target, cd, None, cfg, te_cfg, explicit, clock) {
+            match try_run_lockstep_w4_target_ess(
+                target,
+                cd,
+                None,
+                failed_cert_evals,
+                cfg,
+                te_cfg,
+                explicit,
+                clock,
+            ) {
                 LockstepAttempt::Completed(out) => return *out,
-                LockstepAttempt::Declined { reason } => fallback_reason = Some(reason),
+                LockstepAttempt::Declined {
+                    reason,
+                    spent_evals,
+                } => {
+                    prior_spent_evals = spent_evals;
+                    fallback_reason = Some(reason);
+                }
             }
         } else {
             fallback_reason = Some(if cfg.enable_compiled_density {
@@ -1392,8 +1520,9 @@ pub fn run_cascade_target_ess<T: Target + Sync>(
     base_cfg.target_ess = None; // Prevent recursion inside `run_cascade_with_model`.
     base_cfg.n_chains = n_chains;
 
-    // Phase 1: Strictly discarded pilot run for deterministic horizon sizing.
-    if budget.is_exhausted(0, clock.elapsed()) {
+    // Phase 1: Strictly discarded pilot run for deterministic horizon sizing, seeded with any
+    // evaluations already spent during a declined LockstepW4Mams attempt (P1-2a).
+    if budget.is_exhausted(prior_spent_evals, clock.elapsed()) {
         return CascadeOutput {
             chains: Vec::new(),
             log_weights: None,
@@ -1405,7 +1534,10 @@ pub fn run_cascade_target_ess<T: Target + Sync>(
             diagnostics: CascadeDiagnostics {
                 dim: target.dim(),
                 output_contract: cfg.output_contract,
+                total_evals: prior_spent_evals,
+                warmup_evals: prior_spent_evals,
                 max_evals: cfg.max_evals as u64,
+                total_seconds: clock.elapsed(),
                 ..CascadeDiagnostics::default()
             },
         };
@@ -1413,16 +1545,26 @@ pub fn run_cascade_target_ess<T: Target + Sync>(
     let mut pilot_cfg = base_cfg.clone();
     pilot_cfg.draws_per_chain = pilot_n;
     pilot_cfg.seed = derive_seed(cfg.seed, 0x5343_5049, 0);
-    if let Some(rem) = budget.remaining_evals(0) {
+    if let Some(rem) = budget.remaining_evals(prior_spent_evals) {
         let pilot_cap = ((rem as f64) * cfg.warmup_frac.clamp(0.10, 0.50)).ceil() as u64;
         pilot_cfg.max_evals = usize::try_from(pilot_cap.max(1).min(rem)).unwrap_or(usize::MAX);
     }
     if let Some(rem_secs) = budget.remaining_seconds(clock.elapsed()) {
-        let pilot_secs = (rem_secs * cfg.warmup_frac.clamp(0.10, 0.50)).max(0.05);
-        pilot_cfg.max_seconds = Some(pilot_secs.min(rem_secs));
+        let pilot_secs = (rem_secs * cfg.warmup_frac.clamp(0.10, 0.50)).min(rem_secs);
+        pilot_cfg.max_seconds = Some(pilot_secs);
     }
-    let pilot_out = run_cascade_with_model(target, model_graph, &pilot_cfg);
+    let mut pilot_out = run_cascade_with_model(target, model_graph, &pilot_cfg);
     if pilot_out.abstained || pilot_out.chains.is_empty() {
+        pilot_out.diagnostics.total_evals = pilot_out
+            .diagnostics
+            .total_evals
+            .saturating_add(prior_spent_evals);
+        pilot_out.diagnostics.warmup_evals = pilot_out
+            .diagnostics
+            .warmup_evals
+            .saturating_add(prior_spent_evals);
+        pilot_out.diagnostics.max_evals = cfg.max_evals as u64;
+        pilot_out.diagnostics.total_seconds = clock.elapsed();
         return pilot_out;
     }
     let pilot_total_draws: usize = pilot_out.chains.iter().map(Vec::len).sum();
@@ -1445,10 +1587,10 @@ pub fn run_cascade_target_ess<T: Target + Sync>(
     let rhat_threshold = te_cfg.rhat_threshold_x1000 as f64 / 1000.0;
 
     // Phase 2: Pre-committed fixed-horizon production chunks (ZERO mid-chunk peeking) sharing
-    // one cumulative `max_evals` / `max_seconds` budget.
+    // one cumulative `max_evals` / `max_seconds` budget (including declined Lockstep evals).
     let mut retained_chains: Vec<Vec<Vec<f64>>> = Vec::new();
     let mut last_out: Option<CascadeOutput> = None;
-    let mut cum_evals = pilot_evals;
+    let mut cum_evals = prior_spent_evals.saturating_add(pilot_evals);
     let mut cum_oracle_evals = pilot_oracle_evals;
     let mut cum_divergent = 0_u64;
     let mut discarded_production_draws = 0_u64;
@@ -1480,7 +1622,7 @@ pub fn run_cascade_target_ess<T: Target + Sync>(
                         output_contract: cfg.output_contract,
                         total_evals: cum_evals,
                         oracle_evals: cum_oracle_evals,
-                        warmup_evals: pilot_evals,
+                        warmup_evals: prior_spent_evals.saturating_add(pilot_evals),
                         max_evals: cfg.max_evals as u64,
                         total_seconds: clock.elapsed(),
                         ..CascadeDiagnostics::default()
@@ -1516,20 +1658,29 @@ pub fn run_cascade_target_ess<T: Target + Sync>(
         prod_cfg.max_seconds = budget.remaining_seconds(clock.elapsed());
 
         let mut out = run_cascade_with_model(target, model_graph, &prod_cfg);
-        cum_evals += out.diagnostics.total_evals;
-        cum_oracle_evals += out.diagnostics.oracle_evals;
+        cum_evals = cum_evals.saturating_add(out.diagnostics.total_evals);
+        cum_oracle_evals = cum_oracle_evals.saturating_add(out.diagnostics.oracle_evals);
 
         if out.abstained || out.chains.is_empty() {
+            // P1-2d: `retained_chains` was NOT cleared before launching this extension round, so
+            // abstaining under a tight remaining budget preserves the previous completed block.
             if last_out.is_some() && !retained_chains.is_empty() {
                 budget_stopped = true;
                 break;
             }
             out.diagnostics.total_evals = cum_evals;
             out.diagnostics.oracle_evals = cum_oracle_evals;
+            out.diagnostics.warmup_evals = out
+                .diagnostics
+                .warmup_evals
+                .saturating_add(prior_spent_evals)
+                .saturating_add(pilot_evals);
             out.diagnostics.max_evals = cfg.max_evals as u64;
+            out.diagnostics.total_seconds = clock.elapsed();
             return out;
         }
 
+        // P1-2d: Only discard & replace `retained_chains` AFTER the candidate round succeeds.
         match te_cfg.extension_mode {
             TargetEssExtensionMode::BoundedGeometric if ext > 0 => {
                 for (dst, src) in retained_chains.iter_mut().zip(out.chains.iter()) {
@@ -1537,7 +1688,14 @@ pub fn run_cascade_target_ess<T: Target + Sync>(
                 }
                 cum_divergent += out.diagnostics.n_divergent;
             }
-            _ => {
+            TargetEssExtensionMode::BoundedGeometric => {
+                retained_chains = std::mem::take(&mut out.chains);
+                cum_divergent = out.diagnostics.n_divergent;
+            }
+            TargetEssExtensionMode::DiscardAndDouble | TargetEssExtensionMode::IndependentPilot => {
+                if let Some(prev_len) = retained_chains.first().map(Vec::len) {
+                    discarded_production_draws += (n_chains as u64) * (prev_len as u64);
+                }
                 retained_chains = std::mem::take(&mut out.chains);
                 cum_divergent = out.diagnostics.n_divergent;
             }
@@ -1556,8 +1714,7 @@ pub fn run_cascade_target_ess<T: Target + Sync>(
             break;
         }
 
-        // Stop before discarding `retained_chains` if budget is exhausted or next BoundedGeometric
-        // delta would be < 2 draws (never exceed `n_max` or drop draws with zero budget left).
+        // Stop if budget is exhausted or next BoundedGeometric delta would be < 2 draws.
         let next_horizon = initial_horizon
             .saturating_mul(1_u64 << (ext + 1))
             .min(te_cfg.n_max);
@@ -1566,14 +1723,6 @@ pub fn run_cascade_target_ess<T: Target + Sync>(
         if bg_cannot_step || budget.is_exhausted(cum_evals, clock.elapsed()) {
             budget_stopped = !bg_cannot_step;
             break;
-        }
-
-        if matches!(
-            te_cfg.extension_mode,
-            TargetEssExtensionMode::DiscardAndDouble | TargetEssExtensionMode::IndependentPilot
-        ) {
-            discarded_production_draws += (n_chains as u64) * current_len;
-            retained_chains.clear();
         }
     }
 
@@ -1624,9 +1773,10 @@ pub fn run_cascade_target_ess<T: Target + Sync>(
     final_out.diagnostics.n_divergent = cum_divergent;
     final_out.diagnostics.total_evals = cum_evals;
     final_out.diagnostics.oracle_evals = cum_oracle_evals;
-    final_out.diagnostics.warmup_evals += pilot_evals;
+    final_out.diagnostics.warmup_evals += prior_spent_evals.saturating_add(pilot_evals);
     final_out.diagnostics.warmup_seconds += pilot_seconds;
     final_out.diagnostics.total_seconds = total_seconds;
+    final_out.diagnostics.max_evals = cfg.max_evals as u64;
     final_out.diagnostics.target_ess_receipt = Some(receipt);
     final_out.diagnostics.notes.push(topology_reason);
     final_out
@@ -1944,11 +2094,94 @@ mod tests {
         assert_eq!(v["expected_admitted"], true);
     }
 
+    struct CountingTarget<T> {
+        inner: T,
+        evals: AtomicU64,
+    }
+
+    impl<T: Target> CountingTarget<T> {
+        fn new(inner: T) -> Self {
+            Self {
+                inner,
+                evals: AtomicU64::new(0),
+            }
+        }
+
+        fn count(&self) -> u64 {
+            self.evals.load(Ordering::Relaxed)
+        }
+    }
+
+    impl<T: Target> Target for CountingTarget<T> {
+        fn dim(&self) -> usize {
+            self.inner.dim()
+        }
+
+        fn log_density(&self, x: &[f64]) -> f64 {
+            self.evals.fetch_add(1, Ordering::Relaxed);
+            self.inner.log_density(x)
+        }
+
+        fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+            self.evals.fetch_add(1, Ordering::Relaxed);
+            self.inner.log_density_grad(x, grad)
+        }
+
+        fn log_density_hvp(&self, x: &[f64], v: &[f64], hvp_out: &mut [f64]) -> Option<f64> {
+            self.evals.fetch_add(1, Ordering::Relaxed);
+            self.inner.log_density_hvp(x, v, hvp_out)
+        }
+
+        fn compiled_density(&self) -> Option<&CompiledDensity> {
+            self.inner.compiled_density()
+        }
+    }
+
+    #[test]
+    fn validate_rejects_invalid_n_superchains_for_auto_and_zero() {
+        for topo in [
+            TargetEssTopologyPreference::Auto,
+            TargetEssTopologyPreference::LockstepW4Mams,
+            TargetEssTopologyPreference::SingleChainPerCore,
+            TargetEssTopologyPreference::GpuManyChain,
+        ] {
+            let cfg_zero = TargetEssConfig {
+                topology: topo,
+                n_superchains: Some(0),
+                ..TargetEssConfig::default()
+            };
+            assert!(
+                cfg_zero.validate().is_err(),
+                "{topo:?} must reject n_superchains=Some(0)"
+            );
+        }
+        for topo in [
+            TargetEssTopologyPreference::Auto,
+            TargetEssTopologyPreference::LockstepW4Mams,
+        ] {
+            let cfg_one = TargetEssConfig {
+                topology: topo,
+                n_superchains: Some(1),
+                ..TargetEssConfig::default()
+            };
+            assert!(
+                cfg_one.validate().is_err(),
+                "{topo:?} must reject n_superchains=Some(1)"
+            );
+        }
+        let cfg_auto_two = TargetEssConfig {
+            topology: TargetEssTopologyPreference::Auto,
+            n_superchains: Some(2),
+            ..TargetEssConfig::default()
+        };
+        assert!(cfg_auto_two.validate().is_ok());
+    }
+
     #[test]
     fn lockstep_fresh_blocks_do_not_reuse_discarded_pilot_or_chunk_terminal_states() {
-        // P1-1 regression: changing `pilot_draws_per_chain` alters pilot terminal states, yet
-        // Phase-2 round 0 with clamped `n_min = n_max = 60` must start from frozen Phase-1a
-        // `warm_states` (NOT pilot terminal draws) and therefore produce bit-identical draws!
+        // P1-1 regression (part A — pilot independence): changing `pilot_draws_per_chain` alters
+        // pilot terminal states, yet Phase-2 round 0 with clamped `n_min = n_max = 60` must start
+        // from frozen Phase-1a `warm_states` (NOT pilot terminal draws) and produce bit-identical draws!
         let gt = build_gaussian_4wide_graph(4);
         let make_cfg = |pilot_draws: usize, mode: TargetEssExtensionMode| CascadeConfig {
             n_chains: 8,
@@ -1988,12 +2221,78 @@ mod tests {
             out_p32.chains[0][0], out_indep.chains[0][0],
             "IndependentPilot must draw freshly dispersed independent starts distinct from warm_states"
         );
+
+        // P1-1 regression (part B — discarded-chunk independence): force an extension (`ext == 1`)
+        // with two different discarded round-0 horizons (`n_min = 60` vs `n_min = 64`, both above
+        // the pilot-sized horizon for `target_ess = 100`, and both clamping to `n_max = 120` on
+        // round 1; strict `rhat_threshold_x1000 = 1001` forces extension on round 0). Because
+        // `DiscardAndDouble` restarts round 1 from frozen Phase-1a `warm_states` rather than the
+        // discarded round-0 terminal draw, the returned round-1 chains must be bit-for-bit identical!
+        let make_ext_cfg = |n_min: u64, mode: TargetEssExtensionMode| CascadeConfig {
+            n_chains: 8,
+            seed: 101,
+            target_ess: Some(TargetEssConfig {
+                target_ess: 100,
+                topology: TargetEssTopologyPreference::LockstepW4Mams,
+                extension_mode: mode,
+                n_min,
+                n_max: 120,
+                max_extensions: 1,
+                safety_x1000: 1000,
+                rhat_threshold_x1000: 1001,
+                n_superchains: Some(2),
+                force_avx2_eligible: true,
+                ..TargetEssConfig::default()
+            }),
+            ..CascadeConfig::default()
+        };
+        let out_ext_a = run_cascade(
+            &gt,
+            &make_ext_cfg(60, TargetEssExtensionMode::DiscardAndDouble),
+        );
+        let out_ext_b = run_cascade(
+            &gt,
+            &make_ext_cfg(64, TargetEssExtensionMode::DiscardAndDouble),
+        );
+        let r_a = out_ext_a.diagnostics.target_ess_receipt.as_ref().unwrap();
+        let r_b = out_ext_b.diagnostics.target_ess_receipt.as_ref().unwrap();
+        assert_eq!(r_a.initial_horizon, 60);
+        assert_eq!(r_b.initial_horizon, 64);
+        assert_eq!(
+            r_a.n_extensions, 1,
+            "expected deterministic extension round 1 (r_a={r_a:?})"
+        );
+        assert_eq!(
+            r_b.n_extensions, 1,
+            "expected deterministic extension round 1 (r_b={r_b:?})"
+        );
+        assert_eq!(r_a.committed_horizon, 120);
+        assert_eq!(r_b.committed_horizon, 120);
+        assert_eq!(r_a.discarded_production_draws, 8 * 60);
+        assert_eq!(r_b.discarded_production_draws, 8 * 64);
+        assert_eq!(
+            out_ext_a.chains, out_ext_b.chains,
+            "DiscardAndDouble round 1 must NOT depend on discarded round-0 terminal state"
+        );
     }
 
     #[test]
     fn shared_budget_max_evals_respected_across_rounds_in_both_topologies() {
-        // P1-2 regression: shared `max_evals` must NOT multiply by extension rounds!
-        let gt = build_gaussian_4wide_graph(4);
+        // P1-2 regression: verify actual target eval counter AND reported `total_evals` across
+        // SingleChainPerCore, LockstepW4Mams, Lockstep->SingleChain fallback, and `max_seconds`
+        // mid-phase abort.
+        let fn_target = CountingTarget::new(FnTarget::new(
+            4,
+            |x: &[f64]| -0.5 * x.iter().map(|v| v * v).sum::<f64>(),
+            |x: &[f64], g: &mut [f64]| {
+                let mut lp = 0.0;
+                for (gi, &xi) in g.iter_mut().zip(x) {
+                    *gi = -xi;
+                    lp -= 0.5 * xi * xi;
+                }
+                lp
+            },
+        ));
         let cap_evals = 2_500_usize;
         let cfg_single = CascadeConfig {
             n_chains: 4,
@@ -2010,15 +2309,22 @@ mod tests {
             }),
             ..CascadeConfig::default()
         };
-        let out_single = run_cascade(&gt, &cfg_single);
+        let out_single = run_cascade(&fn_target, &cfg_single);
+        let actual_single_evals = fn_target.count();
+        assert!(
+            actual_single_evals <= (cap_evals as u64) + 500,
+            "SingleChainPerCore actual target evals ({actual_single_evals}) must share one max_evals={cap_evals} budget across rounds"
+        );
         assert!(
             out_single.diagnostics.total_evals <= (cap_evals as u64) + 500,
-            "SingleChainPerCore must share one max_evals budget across rounds (got {}, cap {})",
-            out_single.diagnostics.total_evals,
-            cap_evals
+            "SingleChainPerCore reported total_evals ({}) exceeded shared budget {cap_evals}",
+            out_single.diagnostics.total_evals
         );
 
-        let lock_cap = 12_000_usize;
+        // LockstepW4Mams: strict `<= lock_cap` with ZERO overshoot slack AND non-empty retention
+        // when extension round 1 stops on budget (P1-2b/c/d).
+        let gt = build_gaussian_4wide_graph(4);
+        let lock_cap = 15_000_usize;
         let cfg_lock = CascadeConfig {
             n_chains: 8,
             seed: 31,
@@ -2038,10 +2344,82 @@ mod tests {
         };
         let out_lock = run_cascade(&gt, &cfg_lock);
         assert!(
-            out_lock.diagnostics.total_evals <= (lock_cap as u64) + 1000,
-            "LockstepW4Mams must respect shared max_evals across warmup/pilot/extensions (got {}, cap {})",
-            out_lock.diagnostics.total_evals,
-            lock_cap
+            !out_lock.abstained && !out_lock.chains.is_empty(),
+            "P1-2d: budget stop on extension must preserve completed round-0 draws"
+        );
+        assert!(
+            out_lock.diagnostics.total_evals <= lock_cap as u64,
+            "LockstepW4Mams must strictly respect max_evals={lock_cap} with zero overshoot (got {})",
+            out_lock.diagnostics.total_evals
+        );
+
+        // P1-2a: Lockstep -> SingleChainPerCore fallback on bimodal 4-wide target must account
+        // for declined Lockstep evals in `diagnostics.total_evals` and seed SingleChain's budget.
+        let bimodal = CountingTarget::new(build_bimodal_4wide_graph(4));
+        let fallback_cap = 18_000_usize;
+        let cfg_fallback = CascadeConfig {
+            n_chains: 4,
+            seed: 11,
+            max_evals: fallback_cap,
+            target_ess: Some(TargetEssConfig {
+                target_ess: 400,
+                topology: TargetEssTopologyPreference::Auto,
+                n_min: 50,
+                n_max: 400,
+                max_extensions: 1,
+                force_avx2_eligible: true,
+                ..TargetEssConfig::default()
+            }),
+            ..CascadeConfig::default()
+        };
+        let out_fb = run_cascade(&bimodal, &cfg_fallback);
+        assert!(
+            out_fb.diagnostics.total_evals > bimodal.count(),
+            "P1-2a: fallback total_evals ({}) must include declined Lockstep compiled evals beyond SingleChain oracle evals ({})",
+            out_fb.diagnostics.total_evals,
+            bimodal.count()
+        );
+        assert!(
+            out_fb.diagnostics.total_evals <= (fallback_cap as u64) + 500,
+            "P1-2a: fallback total_evals ({}) must stay within shared max_evals={fallback_cap}",
+            out_fb.diagnostics.total_evals
+        );
+
+        // P1-2c: `max_seconds = Some(0.001)` must abort mid-phase instead of running 200 full
+        // warmup steps and `n_max = 8000` production draws past a 1ms deadline.
+        let gt_big = build_gaussian_4wide_graph(16);
+        let cfg_deadline = CascadeConfig {
+            n_chains: 8,
+            seed: 77,
+            warmup_steps: Some(800),
+            max_seconds: Some(0.001),
+            target_ess: Some(TargetEssConfig {
+                target_ess: 4000,
+                topology: TargetEssTopologyPreference::LockstepW4Mams,
+                n_min: 50,
+                n_max: 8000,
+                max_extensions: 4,
+                n_superchains: Some(2),
+                force_avx2_eligible: true,
+                ..TargetEssConfig::default()
+            }),
+            ..CascadeConfig::default()
+        };
+        let t0 = std::time::Instant::now();
+        let out_deadline = run_cascade(&gt_big, &cfg_deadline);
+        let elapsed = t0.elapsed().as_secs_f64();
+        assert!(
+            out_deadline.abstained
+                || !out_deadline
+                    .diagnostics
+                    .target_ess_receipt
+                    .as_ref()
+                    .is_some_and(|r| r.target_reached),
+            "1ms deadline must abort before reaching target_ess=4000"
+        );
+        assert!(
+            elapsed < 0.5,
+            "1ms deadline must abort mid-phase promptly (took {elapsed:.3}s)"
         );
     }
 
