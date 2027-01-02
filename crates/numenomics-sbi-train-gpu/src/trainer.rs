@@ -4,12 +4,14 @@
 //! Orchestrates the complete `SbiGpuArtifactRef.lean`-aligned pipeline across `ndarray`, `wgpu`,
 //! and `cuda` backends:
 //! 1. **CPU `f64` shell:** Train-only support bijection (`SupportBoundSpec`), isotropic RMS
-//!    observation scaling (`IsotropicRmsScaler`), and Stage-0 Schur-complement residual transport
-//!    (`Stage0SchurTransport`).
-//! 2. **Hardware-neutral architecture routing:** [`select_gpu_sbi_architecture`] selects
-//!    `GmmCouplingFlow` (`D <= 6`) or `BatchedDualCouplingEnsemble` (`D >= 7`) with cosine-LR
-//!    `AdamW`, inner-validation early stopping / best-checkpoint restore, and convex EM simplex
-//!    stacking.
+//!    observation scaling (`IsotropicRmsScaler`), and LOO-GCV Ridge-Cholesky Stage-0 residual
+//!    transport (`Stage0RidgeTransport`, with `Stage0SchurTransport` retained for arbitrary-mask
+//!    compatibility).
+//! 2. **Hardware-neutral architecture routing:** [`select_gpu_sbi_architecture`] selects an
+//!    `M`-member `GmmCouplingFlow` RQS ensemble (`D <= 6`) or `BatchedDualCouplingEnsemble` with
+//!    exact $O(D)$ `Spin+(D, 1)` `ConformalMobius` and conditional Woodbury `LowRankDiagGaussianBase`
+//!    (`D >= 7`), trained with cosine-LR Cautious-WD `AdamW`, inner-validation early stopping /
+//!    best-checkpoint restore, and convex EM simplex stacking.
 //! 3. **Post-export parity & grad receipts:** Probes `n_probe >= 64` evaluations across active
 //!    Burn `f32`, CPU `f32`, and CPU `f64` runtimes ([`build_log_density_parity_evidence`]) plus
 //!    op-level and full-batch VJP checks ([`build_grad_parity_receipt`]).
@@ -22,6 +24,7 @@ use std::time::Instant;
 use burn::optim::{AdamWConfig, GradientsParams};
 use burn::prelude::*;
 use numenomics_core::rng::{PhaseDomain, Substream};
+use numenomics_core::special::log_sum_exp;
 use numenomics_sbi::SbiError;
 use numenomics_sbi::prism::artifact_v1::{
     ArtifactCapability, ArtifactPayloadV1, GpuArchTier, GraphTopologyKind, NUMSBI_MIN_PROBE_COUNT,
@@ -38,10 +41,10 @@ use crate::batched_ensemble::{
     BatchedDualCouplingConfig, BatchedDualCouplingEnsemble, CpuDualCouplingEnsembleSnapshot,
     IsotropicRmsScaler, fit_log_score_stacking_weights_f64, shifted_softplus_arcsinh_burn,
 };
-use crate::gmm_coupling::{CpuCouplingFlowSnapshot, GmmCouplingConfig, GmmCouplingFlow};
+use crate::gmm_coupling::{BatchedRqsCouplingEnsemble, CpuCouplingFlowSnapshot, GmmCouplingConfig};
 use crate::parity::{build_grad_parity_receipt, build_log_density_parity_evidence};
 use crate::rqs::rqs_forward_burn;
-use crate::stage0_transport::{Stage0SchurTransport, Stage0TransportConfig};
+use crate::stage0_transport::{Stage0RidgeTransport, Stage0SchurTransport};
 
 /// Coordinate support specification matching `apin`'s `ParamBound`.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -282,10 +285,119 @@ pub const fn default_driver_build_id() -> &'static str {
     }
 }
 
+/// Backend-free CPU `f64` Stage-0 residual preprocessor inside [`ExportedDensePosterior`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ExportedStage0 {
+    Ridge(Stage0RidgeTransport),
+    Schur(Stage0SchurTransport),
+}
+
+impl ExportedStage0 {
+    /// Exact `f64` forward whitening `(u, x) -> (z, log |det dz/du|)`.
+    ///
+    /// # Errors
+    /// Returns [`SbiError`] on dimension mismatch or non-finite inputs.
+    pub fn whiten_f64(&self, u: &[f64], x: &[f64]) -> Result<(Vec<f64>, f64), SbiError> {
+        match self {
+            Self::Ridge(r) => r.whiten_f64(u, x),
+            Self::Schur(s) => s.condition_standard_sbi(x)?.whiten_f64(u),
+        }
+    }
+
+    /// Exact `f64` inverse unwhitening `(z, x) -> (u, log |det du/dz|)`.
+    ///
+    /// # Errors
+    /// Returns [`SbiError`] on dimension mismatch or non-finite inputs.
+    pub fn unwhiten_f64(&self, z: &[f64], x: &[f64]) -> Result<(Vec<f64>, f64), SbiError> {
+        match self {
+            Self::Ridge(r) => r.unwhiten_f64(z, x),
+            Self::Schur(s) => s.condition_standard_sbi(x)?.unwhiten_f64(z),
+        }
+    }
+}
+
+/// Backend-free CPU `f64` snapshot of a stacked `M`-member RQS [`GmmCouplingFlow`] ensemble.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CpuRqsEnsembleSnapshot {
+    pub members: Vec<CpuCouplingFlowSnapshot>,
+    pub stack_weights: Vec<f64>,
+}
+
+impl CpuRqsEnsembleSnapshot {
+    /// Exact pure-Rust CPU `f64` stacked mixture `log q(z | cond)`.
+    #[must_use]
+    pub fn log_prob_u_f64(&self, u: &[f64], cond: &[f64]) -> f64 {
+        let w_sum: f64 = self.stack_weights.iter().sum();
+        if !(w_sum > 0.0 && w_sum.is_finite()) {
+            return f64::NEG_INFINITY;
+        }
+        let terms: Vec<f64> = self
+            .members
+            .iter()
+            .zip(self.stack_weights.iter())
+            .map(|(mem, &w)| {
+                if w <= 0.0 {
+                    f64::NEG_INFINITY
+                } else {
+                    (w / w_sum).ln() + mem.log_prob_u_f64(u, cond)
+                }
+            })
+            .collect();
+        log_sum_exp(&terms)
+    }
+
+    /// Intrinsic CPU `f32` stacked mixture `log q(z | cond)` for `ParityEvidence` calibration.
+    #[must_use]
+    pub fn log_prob_u_cpu_f32(&self, u: &[f32], cond: &[f32]) -> f64 {
+        let w_sum: f32 = self.stack_weights.iter().map(|&w| w as f32).sum();
+        if !(w_sum > 0.0 && w_sum.is_finite()) {
+            return f64::NEG_INFINITY;
+        }
+        let terms: Vec<f32> = self
+            .members
+            .iter()
+            .zip(self.stack_weights.iter())
+            .map(|(mem, &w)| {
+                let wf = w as f32;
+                if wf <= 0.0 {
+                    f32::NEG_INFINITY
+                } else {
+                    (wf / w_sum).ln() + (mem.log_prob_u_cpu_f32(u, cond) as f32)
+                }
+            })
+            .collect();
+        let m = terms.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        if !m.is_finite() {
+            return f64::from(m);
+        }
+        let s: f32 = terms.iter().map(|&v| (v - m).exp()).sum();
+        f64::from(m + s.ln())
+    }
+
+    /// Exact pure-Rust CPU `f64` draw from the stacked `M`-member RQS ensemble.
+    #[must_use]
+    pub fn sample_u_f64(&self, cond: &[f64], rng: &mut Substream) -> Vec<f64> {
+        let w_sum: f64 = self.stack_weights.iter().sum();
+        let u = rng.uniform_f64() * w_sum;
+        let mut cdf = 0.0_f64;
+        let mut chosen = self.members.len() - 1;
+        for (mi, &w) in self.stack_weights.iter().enumerate() {
+            cdf += w;
+            if u <= cdf {
+                chosen = mi;
+                break;
+            }
+        }
+        self.members[chosen].sample_u_f64(cond, rng)
+    }
+}
+
 /// Pure-Rust backend-free exported flow variant inside [`ExportedDensePosterior`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ExportedFlowCore {
     GmmRqs(CpuCouplingFlowSnapshot),
+    GmmRqsEnsemble(CpuRqsEnsembleSnapshot),
     DualCouplingEnsemble(CpuDualCouplingEnsembleSnapshot),
 }
 
@@ -296,7 +408,7 @@ pub struct ExportedDensePosterior {
     pub obs_dim: usize,
     pub bounds: Vec<SupportBoundSpec>,
     pub scaler: IsotropicRmsScaler,
-    pub stage0: Stage0SchurTransport,
+    pub stage0: ExportedStage0,
     pub flow: ExportedFlowCore,
 }
 
@@ -315,14 +427,12 @@ impl ExportedDensePosterior {
             return f64::NEG_INFINITY;
         };
         let x = self.scaler.transform_row(y);
-        let Ok(cond) = self.stage0.condition_standard_sbi(&x) else {
-            return f64::NEG_INFINITY;
-        };
-        let Ok((z, ld_stage0)) = cond.whiten_f64(&u) else {
+        let Ok((z, ld_stage0)) = self.stage0.whiten_f64(&u, &x) else {
             return f64::NEG_INFINITY;
         };
         let lp_z = match &self.flow {
             ExportedFlowCore::GmmRqs(snap) => snap.log_prob_u_f64(&z, &x),
+            ExportedFlowCore::GmmRqsEnsemble(ens) => ens.log_prob_u_f64(&z, &x),
             ExportedFlowCore::DualCouplingEnsemble(snap) => snap.log_prob_z_f64(&z, &x),
         };
         lp_z + ld_stage0 + ld_sup
@@ -353,14 +463,14 @@ impl ExportedDensePosterior {
             });
         }
         let x = self.scaler.transform_row(y);
-        let cond = self.stage0.condition_standard_sbi(&x)?;
         let mut draws = Vec::with_capacity(n_draws);
         for _ in 0..n_draws {
             let z = match &self.flow {
                 ExportedFlowCore::GmmRqs(snap) => snap.sample_u_f64(&x, rng),
+                ExportedFlowCore::GmmRqsEnsemble(ens) => ens.sample_u_f64(&x, rng),
                 ExportedFlowCore::DualCouplingEnsemble(snap) => snap.sample_z_f64(&x, rng),
             };
-            let (u, _) = cond.unwhiten_f64(&z)?;
+            let (u, _) = self.stage0.unwhiten_f64(&z, &x)?;
             draws.push(support_inverse_vec(&self.bounds, &u));
         }
         Ok(draws)
@@ -790,24 +900,11 @@ pub fn fit_and_export(
     let scaler = IsotropicRmsScaler::fit_train_only(&y_tr_raw, 100.0);
     let x_tr: Vec<Vec<f64>> = y_tr_raw.iter().map(|r| scaler.transform_row(r)).collect();
 
-    let joint_dim = dataset.param_dim + dataset.obs_dim;
-    let mut joint_flat = Vec::with_capacity(n_tr * joint_dim);
-    for i in 0..n_tr {
-        joint_flat.extend_from_slice(&u_tr[i]);
-        joint_flat.extend_from_slice(&x_tr[i]);
-    }
-    let stage0 = Stage0SchurTransport::fit_train_joint(
-        &joint_flat,
-        n_tr,
-        joint_dim,
-        dataset.param_dim,
-        &Stage0TransportConfig::default(),
-    )?;
+    let stage0 = Stage0RidgeTransport::fit_train_only(&u_tr, &x_tr, 1e-4)?;
 
     let mut z_tr = Vec::with_capacity(n_tr);
     for i in 0..n_tr {
-        let cond = stage0.condition_standard_sbi(&x_tr[i])?;
-        let (z, _) = cond.whiten_f64(&u_tr[i])?;
+        let (z, _) = stage0.whiten_f64(&u_tr[i], &x_tr[i])?;
         z_tr.push(z);
     }
 
@@ -821,8 +918,7 @@ pub fn fit_and_export(
                 }
             })?;
         let x = scaler.transform_row(&dataset.ys[idx]);
-        let cond = stage0.condition_standard_sbi(&x)?;
-        let (z, _) = cond.whiten_f64(&u)?;
+        let (z, _) = stage0.whiten_f64(&u, &x)?;
         z_val.push(z);
         x_val.push(x);
     }
@@ -842,7 +938,21 @@ pub fn fit_and_export(
 
     let ad_dev = device.clone().autodiff();
     let t_start = Instant::now();
-    let bs = opts.batch_size.unwrap_or(plan.batch_size).min(n_tr).max(1);
+    // On GPU backends, use >=128/256 batch size by default to minimize host/VMBus dispatch overhead
+    // while keeping VRAM well below the 8 GB portability ceiling.
+    let default_bs = if matches!(
+        opts.backend,
+        TrainBackendKind::BurnCuda | TrainBackendKind::BurnWgpuVulkan
+    ) {
+        if n_tr >= 2048 {
+            plan.batch_size.max(256)
+        } else {
+            plan.batch_size.max(128)
+        }
+    } else {
+        plan.batch_size
+    };
+    let bs = opts.batch_size.unwrap_or(default_bs).min(n_tr).max(1);
     plan.batch_size = bs;
     let steps_per_epoch = (n_tr / bs).max(1);
     let total_steps = opts.epochs.max(1) * steps_per_epoch;
@@ -875,10 +985,10 @@ pub fn fit_and_export(
         grad_receipt,
     ) = match plan.flow {
         GpuSbiFlowPlan::BatchedRqsSpline {
+            num_members,
             depth,
             hidden_width,
             num_bins,
-            ..
         } => {
             let lr = opts.learning_rate.unwrap_or(2.0e-3);
             let wd = opts.weight_decay.unwrap_or(1.0e-3);
@@ -897,18 +1007,12 @@ pub fn fit_and_export(
                 weight_decay: wd,
                 cautious_weight_decay: true,
             };
-            let mut flow = GmmCouplingFlow::new(&cfg, &ad_dev);
+
+            let mut ens = BatchedRqsCouplingEnsemble::new(&cfg, num_members, opts.seed, &ad_dev);
             let mut optim = AdamWConfig::new()
                 .with_weight_decay(wd)
                 .with_cautious_weight_decay(true)
                 .init();
-            plan.ensemble_members = 1;
-            plan.flow = GpuSbiFlowPlan::BatchedRqsSpline {
-                num_members: 1,
-                depth,
-                hidden_width,
-                num_bins,
-            };
             let mut step_rng = Substream::new(opts.seed, PhaseDomain::Pilot, 0x5251_5342, 0);
             let mut order: Vec<usize> = (0..n_tr).collect();
 
@@ -920,22 +1024,44 @@ pub fn fit_and_export(
                 .iter()
                 .flat_map(|r| r.iter().map(|&v| v as f32))
                 .collect();
-            let tz_val = Tensor::<1>::from_floats(z_val_f32.as_slice(), &ad_dev)
-                .reshape([n_val, dataset.param_dim]);
-            let tx_val = Tensor::<1>::from_floats(x_val_f32.as_slice(), &ad_dev)
-                .reshape([n_val, dataset.obs_dim]);
+            let tz_val_m = Tensor::<1>::from_floats(z_val_f32.as_slice(), &ad_dev)
+                .reshape([1, n_val, dataset.param_dim])
+                .expand([num_members, n_val, dataset.param_dim]);
+            let tx_val_m = Tensor::<1>::from_floats(x_val_f32.as_slice(), &ad_dev)
+                .reshape([1, n_val, dataset.obs_dim])
+                .expand([num_members, n_val, dataset.obs_dim]);
 
-            let eval_val = |m: &GmmCouplingFlow| -> f64 {
-                let lps: Vec<f32> = m
-                    .log_prob_u(tz_val.clone(), tx_val.clone())
+            let eval_val_mat = |m: &BatchedRqsCouplingEnsemble| -> Vec<Vec<f64>> {
+                let flat: Vec<f32> = m
+                    .log_prob_members(tz_val_m.clone(), tx_val_m.clone())
                     .into_data()
                     .try_to_vec()
                     .unwrap();
-                lps.iter().map(|&v| f64::from(v)).sum::<f64>() / (n_val as f64)
+                (0..num_members)
+                    .map(|mi| {
+                        flat[mi * n_val..(mi + 1) * n_val]
+                            .iter()
+                            .map(|&v| f64::from(v))
+                            .collect()
+                    })
+                    .collect()
+            };
+            let uniform_ens_score = |mat: &[Vec<f64>]| -> f64 {
+                let log_inv_m = -(num_members as f64).ln();
+                let mut sum = 0.0_f64;
+                for n in 0..n_val {
+                    let mut m_max = f64::NEG_INFINITY;
+                    for row in mat {
+                        m_max = m_max.max(row[n]);
+                    }
+                    let s: f64 = mat.iter().map(|row| (row[n] - m_max).exp()).sum();
+                    sum += m_max + s.ln() + log_inv_m;
+                }
+                sum / (n_val as f64)
             };
 
-            let mut best_val = eval_val(&flow);
-            let mut best_flow = flow.clone();
+            let mut best_val = uniform_ens_score(&eval_val_mat(&ens));
+            let mut best_ens = ens.clone();
             let mut no_improve = 0_usize;
             let mut step_idx = 0_usize;
             let mut epochs_done = 0_usize;
@@ -951,19 +1077,27 @@ pub fn fit_and_export(
                     Tensor::<1, Int>::from_data(TensorData::new(order_i32, [n_tr]), &ad_dev);
                 for blk in 0..steps_per_epoch {
                     let idx = order_dev.clone().slice(blk * bs..(blk + 1) * bs);
-                    let tz = z_tr_dev.clone().select(0, idx.clone());
-                    let tx = x_tr_dev.clone().select(0, idx);
-                    let loss = flow.log_prob_u(tz, tx).mean().neg();
-                    let grads = GradientsParams::from_grads(loss.backward(), &flow);
+                    let tz_m = z_tr_dev
+                        .clone()
+                        .select(0, idx.clone())
+                        .unsqueeze_dim::<3>(0)
+                        .expand([num_members, bs, dataset.param_dim]);
+                    let tx_m = x_tr_dev
+                        .clone()
+                        .select(0, idx)
+                        .unsqueeze_dim::<3>(0)
+                        .expand([num_members, bs, dataset.obs_dim]);
+                    let loss = ens.log_prob_members(tz_m, tx_m).mean_dim(1).sum().neg();
+                    let grads = GradientsParams::from_grads(loss.backward(), &ens);
                     let cur_lr = cosine_lr(lr, step_idx, total_steps);
-                    flow = optim.step(cur_lr, flow, grads);
+                    ens = optim.step(cur_lr, ens, grads);
                     step_idx += 1;
                 }
                 epochs_done = ep + 1;
-                let v = eval_val(&flow);
+                let v = uniform_ens_score(&eval_val_mat(&ens));
                 if v.is_finite() && v > best_val + 1e-4 {
                     best_val = v;
-                    best_flow = flow.clone();
+                    best_ens = ens.clone();
                     no_improve = 0;
                 } else {
                     no_improve += 1;
@@ -973,7 +1107,33 @@ pub fn fit_and_export(
                 }
             }
 
-            let snap = best_flow.export_cpu_snapshot();
+            let val_mat = eval_val_mat(&best_ens);
+            let stack_w = fit_log_score_stacking_weights_f64(&val_mat, 100);
+            let stack_w_f32: Vec<f32> = stack_w.iter().map(|&w| w as f32).collect();
+            let w_sum_f64: f64 = stack_w.iter().sum();
+            let stacked_val_log_q: f64 = (0..n_val)
+                .map(|i| {
+                    let terms: Vec<f64> = val_mat
+                        .iter()
+                        .zip(stack_w.iter())
+                        .map(|(row, &w)| {
+                            if w <= 0.0 {
+                                f64::NEG_INFINITY
+                            } else {
+                                (w / w_sum_f64).ln() + row[i]
+                            }
+                        })
+                        .collect();
+                    log_sum_exp(&terms)
+                })
+                .sum::<f64>()
+                / (n_val as f64);
+
+            let ens_snap = CpuRqsEnsembleSnapshot {
+                members: best_ens.export_cpu_snapshots(),
+                stack_weights: stack_w.clone(),
+            };
+
             // Parity probe on n_probe = 64 deterministic points
             let zp_f32: Vec<f32> = z_probe
                 .iter()
@@ -983,12 +1143,13 @@ pub fn fit_and_export(
                 .iter()
                 .flat_map(|r| r.iter().map(|&v| v as f32))
                 .collect();
-            let gpu_lp: Vec<f64> = best_flow
-                .log_prob_u(
+            let gpu_lp: Vec<f64> = best_ens
+                .log_prob_stacked(
                     Tensor::<1>::from_floats(zp_f32.as_slice(), &ad_dev)
                         .reshape([n_probe, dataset.param_dim]),
                     Tensor::<1>::from_floats(xp_f32.as_slice(), &ad_dev)
                         .reshape([n_probe, dataset.obs_dim]),
+                    &stack_w_f32,
                 )
                 .into_data()
                 .try_to_vec::<f32>()
@@ -998,74 +1159,84 @@ pub fn fit_and_export(
                 .collect();
             let cpu32_lp: Vec<f64> = (0..n_probe)
                 .map(|i| {
-                    snap.log_prob_u_cpu_f32(
+                    ens_snap.log_prob_u_cpu_f32(
                         &zp_f32[i * dataset.param_dim..(i + 1) * dataset.param_dim],
                         &xp_f32[i * dataset.obs_dim..(i + 1) * dataset.obs_dim],
                     )
                 })
                 .collect();
             let cpu64_lp: Vec<f64> = (0..n_probe)
-                .map(|i| snap.log_prob_u_f64(&z_probe[i], &x_probe[i]))
+                .map(|i| ens_snap.log_prob_u_f64(&z_probe[i], &x_probe[i]))
                 .collect();
             let parity_ev = build_log_density_parity_evidence(&gpu_lp, &cpu32_lp, &cpu64_lp);
 
             let (op_g, op_r) = measure_op_vjp_parity(&ad_dev);
-            let n_l2_chk = snap.blocks[0].l2.bias.len().min(8);
-            let n_base_chk = snap.base_l1.bias.len().min(8);
+            // Select dominant ensemble member (weight >= 1/M) for parameter VJP parity
+            let dom_mi = stack_w
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map_or(0, |(idx, _)| idx);
+            let l2_len = ens_snap.members[dom_mi].blocks[0].l2.bias.len();
+            let base_len = ens_snap.members[dom_mi].base_l1.bias.len();
+            let n_l2_chk = l2_len.min(8);
+            let n_base_chk = base_len.min(8);
             let (bat_g, bat_r) = measure_full_batch_vjp_parity(
                 &ad_dev,
                 &z_probe,
                 &x_probe,
-                |tz, tx| best_flow.log_prob_u(tz, tx),
+                |tz, tx| best_ens.log_prob_stacked(tz, tx, &stack_w_f32),
                 |grads| {
                     let mut out = Vec::with_capacity(n_l2_chk + n_base_chk);
-                    let g_l2 = best_flow
+                    let g_l2 = best_ens
                         .first_block_l2_bias_grad_f64(grads)
                         .expect("missing blocks[0].l2.bias grad");
-                    let g_base = best_flow
+                    let g_base = best_ens
                         .base_l1_bias_grad_f64(grads)
                         .expect("missing base.l1.bias grad");
-                    out.extend_from_slice(&g_l2[..n_l2_chk]);
-                    out.extend_from_slice(&g_base[..n_base_chk]);
+                    out.extend_from_slice(&g_l2[dom_mi * l2_len..dom_mi * l2_len + n_l2_chk]);
+                    out.extend_from_slice(
+                        &g_base[dom_mi * base_len..dom_mi * base_len + n_base_chk],
+                    );
                     out
                 },
-                |z, x| snap.log_prob_u_f64(z, x),
+                |z, x| ens_snap.log_prob_u_f64(z, x),
                 |zs, xs| {
                     let eps = 1e-5_f64;
                     let mut out = Vec::with_capacity(n_l2_chk + n_base_chk);
-                    let mut s_mut = snap.clone();
+                    let mut s_mut = ens_snap.clone();
                     for k in 0..n_l2_chk {
-                        let orig = s_mut.blocks[0].l2.bias[k];
-                        s_mut.blocks[0].l2.bias[k] = orig + eps;
+                        let orig = s_mut.members[dom_mi].blocks[0].l2.bias[k];
+                        s_mut.members[dom_mi].blocks[0].l2.bias[k] = orig + eps;
                         let lp_p: f64 = zs
                             .iter()
                             .zip(xs.iter())
                             .map(|(z, x)| s_mut.log_prob_u_f64(z, x))
                             .sum();
-                        s_mut.blocks[0].l2.bias[k] = orig - eps;
+                        s_mut.members[dom_mi].blocks[0].l2.bias[k] = orig - eps;
                         let lp_m: f64 = zs
                             .iter()
                             .zip(xs.iter())
                             .map(|(z, x)| s_mut.log_prob_u_f64(z, x))
                             .sum();
-                        s_mut.blocks[0].l2.bias[k] = orig;
+                        s_mut.members[dom_mi].blocks[0].l2.bias[k] = orig;
                         out.push((lp_p - lp_m) / (2.0 * eps));
                     }
                     for k in 0..n_base_chk {
-                        let orig = s_mut.base_l1.bias[k];
-                        s_mut.base_l1.bias[k] = orig + eps;
+                        let orig = s_mut.members[dom_mi].base_l1.bias[k];
+                        s_mut.members[dom_mi].base_l1.bias[k] = orig + eps;
                         let lp_p: f64 = zs
                             .iter()
                             .zip(xs.iter())
                             .map(|(z, x)| s_mut.log_prob_u_f64(z, x))
                             .sum();
-                        s_mut.base_l1.bias[k] = orig - eps;
+                        s_mut.members[dom_mi].base_l1.bias[k] = orig - eps;
                         let lp_m: f64 = zs
                             .iter()
                             .zip(xs.iter())
                             .map(|(z, x)| s_mut.log_prob_u_f64(z, x))
                             .sum();
-                        s_mut.base_l1.bias[k] = orig;
+                        s_mut.members[dom_mi].base_l1.bias[k] = orig;
                         out.push((lp_p - lp_m) / (2.0 * eps));
                     }
                     out
@@ -1079,18 +1250,29 @@ pub fn fit_and_export(
                 &bat_r,
                 5.0e-2,
             );
-            let visits = snap.coupling_visits();
+            let visits = ens_snap.members[0].coupling_visits();
             let req_depth = visits.len();
-            let blobs = snap.to_named_tensor_blobs();
+            let mut blobs = Vec::new();
+            blobs.push(NamedTensorBlob {
+                name: "ensemble.stack_weights".to_owned(),
+                shape: vec![stack_w.len()],
+                data: stack_w.clone(),
+            });
+            for (mi, mem) in ens_snap.members.iter().enumerate() {
+                for mut b in mem.to_named_tensor_blobs() {
+                    b.name = format!("m{mi}.{}", b.name);
+                    blobs.push(b);
+                }
+            }
             (
                 GraphTopologyKind::GmmCouplingFlow,
-                ExportedFlowCore::GmmRqs(snap),
+                ExportedFlowCore::GmmRqsEnsemble(ens_snap),
                 visits,
                 req_depth,
                 blobs,
-                vec![1.0],
+                stack_w,
                 epochs_done,
-                best_val,
+                stacked_val_log_q,
                 parity_ev,
                 grad_rec,
             )
@@ -1099,10 +1281,17 @@ pub fn fit_and_export(
             num_members,
             depth,
             hidden_width,
-            ..
+            use_conformal_mobius,
+            use_low_rank_base,
+            low_rank_dim,
         } => {
             let lr = opts.learning_rate.unwrap_or(1.0e-3);
             let wd = opts.weight_decay.unwrap_or(3.0e-3);
+            let eff_low_rank = if use_low_rank_base {
+                low_rank_dim.min(dataset.param_dim)
+            } else {
+                0
+            };
             let cfg = BatchedDualCouplingConfig {
                 num_members,
                 dim: dataset.param_dim,
@@ -1110,6 +1299,9 @@ pub fn fit_and_export(
                 depth,
                 hidden_dim: hidden_width,
                 seed: opts.seed,
+                use_conformal_mobius,
+                mobius_max_ball_norm: 0.85,
+                low_rank_dim: eff_low_rank,
             };
             let mut ens = BatchedDualCouplingEnsemble::new(&cfg, &ad_dev);
             let mut optim = AdamWConfig::new()
@@ -1121,9 +1313,9 @@ pub fn fit_and_export(
                 num_members,
                 depth,
                 hidden_width,
-                use_conformal_mobius: false,
-                use_low_rank_base: false,
-                low_rank_dim: 0,
+                use_conformal_mobius,
+                use_low_rank_base: eff_low_rank > 0,
+                low_rank_dim: eff_low_rank,
             };
             let mut step_rng = Substream::new(opts.seed, PhaseDomain::Pilot, 0x4443_454E, 0);
             let mut order: Vec<usize> = (0..n_tr).collect();
@@ -1261,40 +1453,121 @@ pub fn fit_and_export(
 
             let (op_g, op_r) = measure_op_vjp_parity(&ad_dev);
             let d_param = dataset.param_dim;
-            let n_act_chk = (num_members * d_param).min(8);
+            let dom_mi = stack_w
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map_or(0, |(idx, _)| idx);
+            let n_act_chk = d_param.min(8);
+            let n_mob_chk = if use_conformal_mobius {
+                d_param.min(4)
+            } else {
+                0
+            };
+            let n_base_chk = if eff_low_rank > 0 { d_param.min(4) } else { 0 };
             let (bat_g, bat_r) = measure_full_batch_vjp_parity(
                 &ad_dev,
                 &z_probe,
                 &x_probe,
                 |tz, tx| best_ens.log_prob_stacked(tz, tx, &stack_w_f32),
                 |grads| {
+                    let mut out = Vec::with_capacity(n_act_chk + n_mob_chk + n_base_chk);
                     let g_act = best_ens
                         .first_actnorm_bias_grad_f64(grads)
                         .expect("missing acts[0].bias grad");
-                    g_act[..n_act_chk].to_vec()
+                    out.extend_from_slice(&g_act[dom_mi * d_param..dom_mi * d_param + n_act_chk]);
+                    if n_mob_chk > 0 {
+                        let g_mob = best_ens
+                            .mobius_out_bias_grad_f64(grads)
+                            .expect("missing mobius.mlp.out.bias grad");
+                        out.extend_from_slice(
+                            &g_mob[dom_mi * d_param..dom_mi * d_param + n_mob_chk],
+                        );
+                    }
+                    if n_base_chk > 0 {
+                        let g_base = best_ens
+                            .low_rank_mu_bias_grad_f64(grads)
+                            .expect("missing low_rank_base.out_mu.bias grad");
+                        out.extend_from_slice(
+                            &g_base[dom_mi * d_param..dom_mi * d_param + n_base_chk],
+                        );
+                    }
+                    out
                 },
                 |z, x| snap.log_prob_z_f64(z, x),
                 |zs, xs| {
                     let eps = 1e-5_f64;
-                    let mut out = Vec::with_capacity(n_act_chk);
+                    let mut out = Vec::with_capacity(n_act_chk + n_mob_chk + n_base_chk);
                     let mut s_mut = snap.clone();
-                    for flat_idx in 0..n_act_chk {
-                        let mi = flat_idx / d_param;
-                        let j = flat_idx % d_param;
-                        let orig = s_mut.members[mi].blocks[0].act_bias[j];
-                        s_mut.members[mi].blocks[0].act_bias[j] = orig + eps;
+                    for j in 0..n_act_chk {
+                        let orig = s_mut.members[dom_mi].blocks[0].act_bias[j];
+                        s_mut.members[dom_mi].blocks[0].act_bias[j] = orig + eps;
                         let lp_p: f64 = zs
                             .iter()
                             .zip(xs.iter())
                             .map(|(z, x)| s_mut.log_prob_z_f64(z, x))
                             .sum();
-                        s_mut.members[mi].blocks[0].act_bias[j] = orig - eps;
+                        s_mut.members[dom_mi].blocks[0].act_bias[j] = orig - eps;
                         let lp_m: f64 = zs
                             .iter()
                             .zip(xs.iter())
                             .map(|(z, x)| s_mut.log_prob_z_f64(z, x))
                             .sum();
-                        s_mut.members[mi].blocks[0].act_bias[j] = orig;
+                        s_mut.members[dom_mi].blocks[0].act_bias[j] = orig;
+                        out.push((lp_p - lp_m) / (2.0 * eps));
+                    }
+                    for j in 0..n_mob_chk {
+                        let orig = s_mut.members[dom_mi].mobius.as_ref().unwrap().mlp.out.bias[j];
+                        s_mut.members[dom_mi].mobius.as_mut().unwrap().mlp.out.bias[j] = orig + eps;
+                        let lp_p: f64 = zs
+                            .iter()
+                            .zip(xs.iter())
+                            .map(|(z, x)| s_mut.log_prob_z_f64(z, x))
+                            .sum();
+                        s_mut.members[dom_mi].mobius.as_mut().unwrap().mlp.out.bias[j] = orig - eps;
+                        let lp_m: f64 = zs
+                            .iter()
+                            .zip(xs.iter())
+                            .map(|(z, x)| s_mut.log_prob_z_f64(z, x))
+                            .sum();
+                        s_mut.members[dom_mi].mobius.as_mut().unwrap().mlp.out.bias[j] = orig;
+                        out.push((lp_p - lp_m) / (2.0 * eps));
+                    }
+                    for j in 0..n_base_chk {
+                        let orig = s_mut.members[dom_mi]
+                            .low_rank_base
+                            .as_ref()
+                            .unwrap()
+                            .out_mu
+                            .bias[j];
+                        s_mut.members[dom_mi]
+                            .low_rank_base
+                            .as_mut()
+                            .unwrap()
+                            .out_mu
+                            .bias[j] = orig + eps;
+                        let lp_p: f64 = zs
+                            .iter()
+                            .zip(xs.iter())
+                            .map(|(z, x)| s_mut.log_prob_z_f64(z, x))
+                            .sum();
+                        s_mut.members[dom_mi]
+                            .low_rank_base
+                            .as_mut()
+                            .unwrap()
+                            .out_mu
+                            .bias[j] = orig - eps;
+                        let lp_m: f64 = zs
+                            .iter()
+                            .zip(xs.iter())
+                            .map(|(z, x)| s_mut.log_prob_z_f64(z, x))
+                            .sum();
+                        s_mut.members[dom_mi]
+                            .low_rank_base
+                            .as_mut()
+                            .unwrap()
+                            .out_mu
+                            .bias[j] = orig;
                         out.push((lp_p - lp_m) / (2.0 * eps));
                     }
                     out
@@ -1328,7 +1601,7 @@ pub fn fit_and_export(
 
     let train_wall_s = t_start.elapsed().as_secs_f64();
 
-    // Include CPU f64 preprocessing blobs (scaler + Stage-0) in GraphIr tensors
+    // Include CPU f64 preprocessing blobs (scaler + LOO-GCV Ridge-Cholesky Stage-0) in GraphIr tensors
     blobs.push(NamedTensorBlob {
         name: "preprocess.scaler.mean".to_owned(),
         shape: vec![scaler.mean.len()],
@@ -1340,14 +1613,24 @@ pub fn fit_and_export(
         data: scaler.scale.clone(),
     });
     blobs.push(NamedTensorBlob {
-        name: "preprocess.stage0.mean".to_owned(),
-        shape: vec![stage0.mean.len()],
-        data: stage0.mean.clone(),
+        name: "preprocess.stage0.mean_u".to_owned(),
+        shape: vec![stage0.mean_u.len()],
+        data: stage0.mean_u.clone(),
     });
     blobs.push(NamedTensorBlob {
-        name: "preprocess.stage0.cov".to_owned(),
-        shape: vec![stage0.joint_dim, stage0.joint_dim],
-        data: stage0.cov.clone(),
+        name: "preprocess.stage0.mean_x".to_owned(),
+        shape: vec![stage0.mean_x.len()],
+        data: stage0.mean_x.clone(),
+    });
+    blobs.push(NamedTensorBlob {
+        name: "preprocess.stage0.weight".to_owned(),
+        shape: vec![stage0.obs_dim, stage0.param_dim],
+        data: stage0.weight.clone(),
+    });
+    blobs.push(NamedTensorBlob {
+        name: "preprocess.stage0.chol_lower".to_owned(),
+        shape: vec![stage0.param_dim, stage0.param_dim],
+        data: stage0.chol_lower.clone(),
     });
 
     let posterior = ExportedDensePosterior {
@@ -1355,7 +1638,7 @@ pub fn fit_and_export(
         obs_dim: dataset.obs_dim,
         bounds: dataset.bounds.clone(),
         scaler,
-        stage0,
+        stage0: ExportedStage0::Ridge(stage0),
         flow: flow_core,
     };
     let config_json = serde_json::to_string(&posterior).map_err(|e| SbiError::InvalidConfig {
@@ -1544,15 +1827,17 @@ mod tests {
             epochs: 6,
             patience: 6,
             eval_n_draws: 32,
+            max_vram_mib: 512, // M = 2 RQS ensemble members for fast unit test
             allow_dev_cuda_022: cfg!(feature = "cuda"),
             ..TrainOptions::default()
         };
         let out = fit_and_export(&ds, &opts, &Device::default()).expect("fit_and_export 4D failed");
         assert!(matches!(
             out.report.plan.flow,
-            GpuSbiFlowPlan::BatchedRqsSpline { num_members: 1, .. }
+            GpuSbiFlowPlan::BatchedRqsSpline { num_members: 2, .. }
         ));
-        assert_eq!(out.report.plan.ensemble_members, 1);
+        assert_eq!(out.report.plan.ensemble_members, 2);
+        assert_eq!(out.report.stack_weights.len(), 2);
         assert!(out.report.parity_median_nats < 1e-2);
         assert!(out.report.grad_max_rel_err < 5e-2);
         if !cfg!(feature = "cuda") {
@@ -1562,6 +1847,8 @@ mod tests {
         let json = serde_json::to_string(&out.artifact).unwrap();
         let parsed: NumsbiArtifactV1 = serde_json::from_str(&json).unwrap();
         let post = ExportedDensePosterior::from_numsbi_artifact(&parsed).unwrap();
+        assert!(matches!(post.stage0, ExportedStage0::Ridge(_)));
+        assert!(matches!(post.flow, ExportedFlowCore::GmmRqsEnsemble(_)));
         let lp = post.log_prob_theta_f64(
             &ds.test_thetas.as_ref().unwrap()[0],
             &ds.test_ys.as_ref().unwrap()[0],
@@ -1602,9 +1889,9 @@ mod tests {
             out.report.plan.flow,
             GpuSbiFlowPlan::BatchedDualCoupling {
                 num_members: 2,
-                use_conformal_mobius: false,
-                use_low_rank_base: false,
-                low_rank_dim: 0,
+                use_conformal_mobius: true,
+                use_low_rank_base: true,
+                low_rank_dim: 2,
                 ..
             }
         ));

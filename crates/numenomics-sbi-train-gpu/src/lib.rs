@@ -65,17 +65,17 @@ pub use arch_router::{
 pub use batched_ensemble::{
     BatchedDualCouplingConfig, BatchedDualCouplingEnsemble, CpuCompactMlpMember,
     CpuDualCouplingBlockMember, CpuDualCouplingEnsembleSnapshot, CpuDualCouplingMemberSnapshot,
-    CpuLinearMember, IsotropicRmsScaler, fit_log_score_stacking_weights_f64,
-    scale_shared_context_grad, shifted_softplus_arcsinh_burn,
+    CpuLinearMember, CpuLowRankBaseMember, CpuMobiusMember, IsotropicRmsScaler,
+    fit_log_score_stacking_weights_f64, scale_shared_context_grad, shifted_softplus_arcsinh_burn,
 };
 pub use conformal_mobius::{
     ConformalMobiusConfig, ConformalMobiusLayer, conformal_mobius_forward_burn,
-    conformal_mobius_forward_f64, conformal_mobius_inverse_f64,
+    conformal_mobius_forward_f32, conformal_mobius_forward_f64, conformal_mobius_inverse_f64,
 };
 pub use ema::{EDM2_GAMMA_SHARP, EDM2_GAMMA_SMOOTH, PowerLawEma, edm2_beta};
 pub use gmm_coupling::{
-    CpuCouplingFlowSnapshot, GmmCouplingConfig, GmmCouplingFlow, GmmCouplingTrainReport,
-    fit_gmm_coupling_flow,
+    BatchedRqsCouplingEnsemble, CpuCouplingFlowSnapshot, GmmCouplingConfig, GmmCouplingFlow,
+    GmmCouplingTrainReport, fit_gmm_coupling_flow,
 };
 pub use hierarchical::{HierarchicalFactorizedFlow, HierarchicalFlowConfig};
 pub use huginn_loop::{
@@ -105,11 +105,11 @@ pub use set_transformer::{
 };
 pub use spectral_seq::{SpectralSequenceConfig, SpectralSequenceEncoder};
 pub use stage0_transport::{
-    SchurConditionalTransform, Stage0SchurTransport, Stage0TransportConfig,
+    SchurConditionalTransform, Stage0RidgeTransport, Stage0SchurTransport, Stage0TransportConfig,
 };
 pub use trainer::{
-    ExportedDensePosterior, ExportedFlowCore, FitExportOutput, FitExportReport, HeldoutEvalMetrics,
-    SupportBoundSpec, TrainDataset, TrainOptions, default_driver_build_id, default_gpu_arch,
-    default_train_backend, fit_and_export,
+    CpuRqsEnsembleSnapshot, ExportedDensePosterior, ExportedFlowCore, ExportedStage0,
+    FitExportOutput, FitExportReport, HeldoutEvalMetrics, SupportBoundSpec, TrainDataset,
+    TrainOptions, default_driver_build_id, default_gpu_arch, default_train_backend, fit_and_export,
 };
 pub use uhfm::{UhfmConfig, UhfmFlowMap, UhfmPredictionKind, semigroup_warmup_weight};

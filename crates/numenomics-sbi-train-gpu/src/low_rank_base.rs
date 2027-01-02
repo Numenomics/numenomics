@@ -21,8 +21,8 @@ use numenomics_sbi::SbiError;
 use numenomics_sbi::prism::artifact_v1::ArtifactCapability;
 use serde::{Deserialize, Serialize};
 
-const MIN_DIAG_PREC: f64 = 1e-4;
-const MAX_DIAG_PREC: f64 = 1e4;
+pub(crate) const MIN_DIAG_PREC: f64 = 1e-4;
+pub(crate) const MAX_DIAG_PREC: f64 = 1e4;
 
 /// Configuration for [`LowRankDiagGaussianBase`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -359,7 +359,7 @@ impl LowRankDiagGaussianBase {
 ///
 /// The `clamp_min(1e-7)` guard is strictly a floating-point safety net for `M >= I`; callers must
 /// not reuse this helper on general indefinite matrices.
-fn batched_small_spd_logdet(m_cap: Tensor<3>, r: usize) -> Tensor<1> {
+pub(crate) fn batched_small_spd_logdet(m_cap: Tensor<3>, r: usize) -> Tensor<1> {
     let [batch, _, _] = m_cap.dims();
     let dev = m_cap.device();
     // Store Cholesky columns/entries in a small Rust table of `[B]` tensors (exact autograd!)

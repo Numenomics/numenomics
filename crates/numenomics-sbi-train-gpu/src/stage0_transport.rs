@@ -504,6 +504,390 @@ impl Stage0SchurTransport {
     }
 }
 
+/// Train-only exact analytical LOO-GCV Ridge-Cholesky Stage-0 residual transport `T_0(u | x)`
+/// (`ArtifactCapability::NormalizedPosterior`).
+///
+/// Fits `W* = (X_c^T X_c + lambda* I)^{-1} X_c^T U_c` strictly on `Train` in pure `f64` using
+/// cyclic Jacobi eigendecomposition of `G = (1/N) X_c^T X_c` and closed-form Generalized
+/// Cross-Validation (`GCV(lambda)`) over a scale-invariant log grid plus `lambda = +inf`
+/// (`W = 0`). Automatically solves linear-Gaussian / PDE inverse problems in zero gradient steps
+/// while shrinking `W -> 0` on purely nonlinear tasks (e.g. XOR / SLCP).
+///
+/// Forward whitening: `z = L_res^{-1} (u - mu_u - (x - mu_x) W*)` with exact constant
+/// `log |det J| = -sum_i log L_res[i, i]`.
+/// Inverse mapping:   `u = mu_u + (x - mu_x) W* + L_res z` with exact `log |det J^{-1}| = -log |det J|`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Stage0RidgeTransport {
+    /// Parameter dimension `d_theta >= 1`.
+    pub param_dim: usize,
+    /// Observation dimension `d_obs >= 1`.
+    pub obs_dim: usize,
+    /// Train mean of `u` (`[param_dim]`).
+    pub mean_u: Vec<f64>,
+    /// Train mean of `x` (`[obs_dim]`).
+    pub mean_x: Vec<f64>,
+    /// LOO-GCV Ridge regression weights `W*` (`[obs_dim * param_dim]`, row-major `[obs_dim, param_dim]`).
+    pub weight: Vec<f64>,
+    /// Lower-triangular Cholesky factor `L_res` of residual covariance (`[param_dim * param_dim]`).
+    pub chol_lower: Vec<f64>,
+    /// Exact constant whitening log-determinant `-sum_i log L_res[i, i]`.
+    pub log_det_whiten: f64,
+    /// Selected LOO-GCV ridge penalty (`None` when `lambda = +inf`, i.e., `W* = 0`).
+    pub selected_ridge: Option<f64>,
+}
+
+/// Pure-`f64` cyclic Jacobi eigendecomposition of an `n x n` symmetric matrix `A = V diag(e) V^T`.
+/// Returns `(eigenvalues: [n], eigenvectors_row_major: [n * n])` where column `k` of `V` is the
+/// unit eigenvector for `eigenvalues[k]`.
+fn jacobi_sym_eigen(sym: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
+    let mut a = vec![0.0_f64; n * n];
+    for i in 0..n {
+        for j in 0..=i {
+            let v = 0.5 * (sym[i * n + j] + sym[j * n + i]);
+            a[i * n + j] = v;
+            a[j * n + i] = v;
+        }
+    }
+    let mut v = vec![0.0_f64; n * n];
+    for i in 0..n {
+        v[i * n + i] = 1.0;
+    }
+    let diag_scale = (0..n).map(|i| a[i * n + i].abs()).fold(0.0_f64, f64::max);
+    let tol = (diag_scale * 1e-13).max(1e-30);
+    for _sweep in 0..64 {
+        let mut max_off = 0.0_f64;
+        for p in 0..n {
+            for q in (p + 1)..n {
+                let apq = a[p * n + q];
+                let abs_apq = apq.abs();
+                if abs_apq > max_off {
+                    max_off = abs_apq;
+                }
+                if abs_apq <= tol {
+                    continue;
+                }
+                let app = a[p * n + p];
+                let aqq = a[q * n + q];
+                let tau = (aqq - app) / (2.0 * apq);
+                let t = if tau >= 0.0 {
+                    1.0 / (tau + (1.0 + tau * tau).sqrt())
+                } else {
+                    -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+                };
+                let c = 1.0 / (1.0 + t * t).sqrt();
+                let s = t * c;
+
+                a[p * n + p] = app - t * apq;
+                a[q * n + q] = aqq + t * apq;
+                a[p * n + q] = 0.0;
+                a[q * n + p] = 0.0;
+
+                for k in 0..n {
+                    if k == p || k == q {
+                        continue;
+                    }
+                    let akp = a[k * n + p];
+                    let akq = a[k * n + q];
+                    let np = c * akp - s * akq;
+                    let nq = s * akp + c * akq;
+                    a[k * n + p] = np;
+                    a[p * n + k] = np;
+                    a[k * n + q] = nq;
+                    a[q * n + k] = nq;
+                }
+                for k in 0..n {
+                    let vkp = v[k * n + p];
+                    let vkq = v[k * n + q];
+                    v[k * n + p] = c * vkp - s * vkq;
+                    v[k * n + q] = s * vkp + c * vkq;
+                }
+            }
+        }
+        if max_off <= tol {
+            break;
+        }
+    }
+    let eigs = (0..n).map(|i| a[i * n + i].max(0.0)).collect();
+    (eigs, v)
+}
+
+impl Stage0RidgeTransport {
+    /// Fit LOO-GCV Ridge-Cholesky `T_0(u | x)` strictly on `Train` pairs `(u_rows, x_rows)`.
+    ///
+    /// # Errors
+    /// Returns [`SbiError`] on invalid dimensions, `< 2` rows, non-finite values, or Cholesky failure.
+    pub fn fit_train_only(
+        u_rows: &[Vec<f64>],
+        x_rows: &[Vec<f64>],
+        ridge_floor: f64,
+    ) -> Result<Self, SbiError> {
+        let n = u_rows.len();
+        if n < 2 || x_rows.len() != n {
+            return Err(SbiError::InsufficientData {
+                detail: format!(
+                    "Stage0RidgeTransport requires >= 2 matched rows, got u={n}, x={}",
+                    x_rows.len()
+                ),
+            });
+        }
+        let param_dim = u_rows[0].len();
+        let obs_dim = x_rows[0].len();
+        if param_dim == 0 || obs_dim == 0 {
+            return Err(SbiError::InvalidConfig {
+                detail: format!(
+                    "Stage0RidgeTransport requires param_dim >= 1 and obs_dim >= 1 (got {param_dim}, {obs_dim})"
+                ),
+            });
+        }
+        if !ridge_floor.is_finite() || ridge_floor <= 0.0 {
+            return Err(SbiError::InvalidConfig {
+                detail: format!("invalid ridge_floor={ridge_floor}"),
+            });
+        }
+        for (i, (u, x)) in u_rows.iter().zip(x_rows.iter()).enumerate() {
+            if u.len() != param_dim || x.len() != obs_dim {
+                return Err(SbiError::DimensionMismatch {
+                    expected: param_dim + obs_dim,
+                    actual: u.len() + x.len(),
+                });
+            }
+            if !u.iter().all(|v| v.is_finite()) || !x.iter().all(|v| v.is_finite()) {
+                return Err(SbiError::NumericalFailure {
+                    detail: format!("non-finite entry at row {i} in Stage0RidgeTransport"),
+                });
+            }
+        }
+
+        let inv_n = 1.0 / (n as f64);
+        let mut mean_u = vec![0.0_f64; param_dim];
+        let mut mean_x = vec![0.0_f64; obs_dim];
+        for (u, x) in u_rows.iter().zip(x_rows.iter()) {
+            for j in 0..param_dim {
+                mean_u[j] += u[j] * inv_n;
+            }
+            for i in 0..obs_dim {
+                mean_x[i] += x[i] * inv_n;
+            }
+        }
+
+        // Gram G = (1/N) X_c^T X_c, cross-cov C = (1/N) X_c^T U_c, and tr_uu = (1/N) ||U_c||_F^2
+        let mut gram = vec![0.0_f64; obs_dim * obs_dim];
+        let mut cross = vec![0.0_f64; obs_dim * param_dim];
+        let mut tr_uu = 0.0_f64;
+        let mut dx = vec![0.0_f64; obs_dim];
+        let mut du = vec![0.0_f64; param_dim];
+        for (u, x) in u_rows.iter().zip(x_rows.iter()) {
+            for i in 0..obs_dim {
+                dx[i] = x[i] - mean_x[i];
+            }
+            for j in 0..param_dim {
+                du[j] = u[j] - mean_u[j];
+                tr_uu += du[j] * du[j] * inv_n;
+            }
+            for a in 0..obs_dim {
+                let dxa = dx[a] * inv_n;
+                for b in 0..=a {
+                    gram[a * obs_dim + b] += dxa * dx[b];
+                }
+                for j in 0..param_dim {
+                    cross[a * param_dim + j] += dxa * du[j];
+                }
+            }
+        }
+        for a in 0..obs_dim {
+            for b in 0..a {
+                gram[b * obs_dim + a] = gram[a * obs_dim + b];
+            }
+        }
+
+        let (eigs, vecs) = jacobi_sym_eigen(&gram, obs_dim);
+        let avg_eig = (eigs.iter().sum::<f64>() / (obs_dim as f64)).max(0.0);
+
+        // Project P = V^T C ([obs_dim, param_dim]) and compute row squared norms ||P_k||^2
+        let mut proj = vec![0.0_f64; obs_dim * param_dim];
+        let mut p_norm2 = vec![0.0_f64; obs_dim];
+        for k in 0..obs_dim {
+            let mut n2 = 0.0_f64;
+            for j in 0..param_dim {
+                let mut acc = 0.0_f64;
+                for i in 0..obs_dim {
+                    acc += vecs[i * obs_dim + k] * cross[i * param_dim + j];
+                }
+                proj[k * param_dim + j] = acc;
+                n2 += acc * acc;
+            }
+            p_norm2[k] = n2;
+        }
+
+        // Exact closed-form analytical LOO-GCV over 25-point scale-invariant log grid + W = 0
+        let gcv_zero = tr_uu.max(1e-30);
+        let mut best_gcv = gcv_zero * 0.999; // require >= 0.1% GCV improvement to accept nonzero W
+        let mut selected_ridge: Option<f64> = None;
+        if avg_eig > 1e-24 {
+            for g_idx in 0..25 {
+                let exp10 = -5.0 + 11.0 * (g_idx as f64) / 24.0;
+                let lam = avg_eig * 10.0_f64.powf(exp10);
+                let mut df = 0.0_f64;
+                let mut explained = 0.0_f64;
+                for k in 0..obs_dim {
+                    let ek = eigs[k];
+                    let denom_k = ek + lam;
+                    df += ek / denom_k;
+                    explained += p_norm2[k] * (ek + 2.0 * lam) / (denom_k * denom_k);
+                }
+                let mse = (tr_uu - explained).max(1e-30);
+                let gcv_denom = (1.0 - df / (n as f64)).max(0.05);
+                let gcv = mse / (gcv_denom * gcv_denom);
+                if gcv.is_finite() && gcv < best_gcv {
+                    best_gcv = gcv;
+                    selected_ridge = Some(lam);
+                }
+            }
+        }
+
+        let mut weight = vec![0.0_f64; obs_dim * param_dim];
+        if let Some(lam) = selected_ridge {
+            for i in 0..obs_dim {
+                for j in 0..param_dim {
+                    let mut acc = 0.0_f64;
+                    for k in 0..obs_dim {
+                        acc += vecs[i * obs_dim + k] * (proj[k * param_dim + j] / (eigs[k] + lam));
+                    }
+                    weight[i * param_dim + j] = acc;
+                }
+            }
+        }
+
+        // Empirical residual covariance Sigma_res = cov(U_c - X_c W*) + scale-relative ridge floor
+        let inv_df = 1.0 / ((n - 1) as f64);
+        let mut cov_res = vec![0.0_f64; param_dim * param_dim];
+        let mut res = vec![0.0_f64; param_dim];
+        for (u, x) in u_rows.iter().zip(x_rows.iter()) {
+            for i in 0..obs_dim {
+                dx[i] = x[i] - mean_x[i];
+            }
+            for j in 0..param_dim {
+                let mut pred = mean_u[j];
+                if selected_ridge.is_some() {
+                    for i in 0..obs_dim {
+                        pred += dx[i] * weight[i * param_dim + j];
+                    }
+                }
+                res[j] = u[j] - pred;
+            }
+            for a in 0..param_dim {
+                for b in 0..=a {
+                    cov_res[a * param_dim + b] += res[a] * res[b] * inv_df;
+                }
+            }
+        }
+        let mut avg_var = 0.0_f64;
+        for a in 0..param_dim {
+            avg_var += cov_res[a * param_dim + a];
+            for b in 0..a {
+                cov_res[b * param_dim + a] = cov_res[a * param_dim + b];
+            }
+        }
+        let raw_avg_var = (avg_var / (param_dim as f64)).max(0.0);
+        let scale_ref = if raw_avg_var > 0.0 { raw_avg_var } else { 1.0 };
+        let eff_ridge = (ridge_floor * scale_ref).max(1e-30);
+        for a in 0..param_dim {
+            cov_res[a * param_dim + a] += eff_ridge;
+        }
+
+        let chol_lower = factor_spd_lower(&cov_res, param_dim)?;
+        let log_det_whiten: f64 = -(0..param_dim)
+            .map(|i| chol_lower[i * param_dim + i].ln())
+            .sum::<f64>();
+
+        Ok(Self {
+            param_dim,
+            obs_dim,
+            mean_u,
+            mean_x,
+            weight,
+            chol_lower,
+            log_det_whiten,
+            selected_ridge,
+        })
+    }
+
+    fn conditional_mean(&self, x: &[f64]) -> Result<Vec<f64>, SbiError> {
+        if x.len() != self.obs_dim {
+            return Err(SbiError::DimensionMismatch {
+                expected: self.obs_dim,
+                actual: x.len(),
+            });
+        }
+        if !x.iter().all(|v| v.is_finite()) {
+            return Err(SbiError::NumericalFailure {
+                detail: "non-finite observation x in Stage0RidgeTransport".to_owned(),
+            });
+        }
+        let mut mu = self.mean_u.clone();
+        if self.selected_ridge.is_some() {
+            for (i, (&xi, &mxi)) in x.iter().zip(self.mean_x.iter()).enumerate() {
+                let dxi = xi - mxi;
+                let row = &self.weight[i * self.param_dim..(i + 1) * self.param_dim];
+                for j in 0..self.param_dim {
+                    mu[j] += dxi * row[j];
+                }
+            }
+        }
+        Ok(mu)
+    }
+
+    /// Exact `f64` forward whitening `z = L_res^{-1} (u - mu_u - (x - mu_x) W*)` and `log |det J|`.
+    ///
+    /// # Errors
+    /// Returns [`SbiError`] on dimension mismatch or non-finite inputs.
+    pub fn whiten_f64(&self, u: &[f64], x: &[f64]) -> Result<(Vec<f64>, f64), SbiError> {
+        if u.len() != self.param_dim {
+            return Err(SbiError::DimensionMismatch {
+                expected: self.param_dim,
+                actual: u.len(),
+            });
+        }
+        if !u.iter().all(|v| v.is_finite()) {
+            return Err(SbiError::NumericalFailure {
+                detail: "non-finite u in Stage0RidgeTransport::whiten_f64".to_owned(),
+            });
+        }
+        let mu = self.conditional_mean(x)?;
+        let diff: Vec<f64> = u.iter().zip(mu.iter()).map(|(a, b)| a - b).collect();
+        let z = solve_lower(&self.chol_lower, self.param_dim, &diff);
+        Ok((z, self.log_det_whiten))
+    }
+
+    /// Exact `f64` inverse unwhitening `u = mu_u + (x - mu_x) W* + L_res z` and `log |det J^{-1}|`.
+    ///
+    /// # Errors
+    /// Returns [`SbiError`] on dimension mismatch or non-finite inputs.
+    pub fn unwhiten_f64(&self, z: &[f64], x: &[f64]) -> Result<(Vec<f64>, f64), SbiError> {
+        if z.len() != self.param_dim {
+            return Err(SbiError::DimensionMismatch {
+                expected: self.param_dim,
+                actual: z.len(),
+            });
+        }
+        if !z.iter().all(|v| v.is_finite()) {
+            return Err(SbiError::NumericalFailure {
+                detail: "non-finite z in Stage0RidgeTransport::unwhiten_f64".to_owned(),
+            });
+        }
+        let mut u = self.conditional_mean(x)?;
+        let d = self.param_dim;
+        for i in 0..d {
+            let mut acc = 0.0_f64;
+            for j in 0..=i {
+                acc += self.chol_lower[i * d + j] * z[j];
+            }
+            u[i] += acc;
+        }
+        Ok((u, -self.log_det_whiten))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -603,5 +987,74 @@ mod tests {
                 b
             );
         }
+    }
+
+    #[test]
+    fn stage0_ridge_loo_gcv_recovers_linear_signal_shrinks_nonlinear_and_inverts_exactly() {
+        use numenomics_core::rng::{PhaseDomain, Substream};
+
+        let mut rng = Substream::new(2027_0102, PhaseDomain::Pilot, 0x5249_4447, 0);
+        let n = 400;
+        let d_u = 4;
+        let d_x = 6;
+
+        // 1) Strongly linear inverse problem: u = A x + tiny noise
+        let mut u_lin = Vec::with_capacity(n);
+        let mut x_lin = Vec::with_capacity(n);
+        for _ in 0..n {
+            let x: Vec<f64> = (0..d_x).map(|_| rng.normal_f64()).collect();
+            let u = vec![
+                1.2 * x[0] - 0.5 * x[1] + 0.1 * rng.normal_f64(),
+                -0.8 * x[2] + 0.4 * x[3] + 0.1 * rng.normal_f64(),
+                0.7 * x[4] + 0.3 * x[0] + 0.1 * rng.normal_f64(),
+                -0.6 * x[5] + 0.5 * x[1] + 0.1 * rng.normal_f64(),
+            ];
+            u_lin.push(u);
+            x_lin.push(x);
+        }
+        let t0_lin = Stage0RidgeTransport::fit_train_only(&u_lin, &x_lin, 1e-4).unwrap();
+        assert!(
+            t0_lin.selected_ridge.is_some(),
+            "LOO-GCV should select nonzero ridge weights on linear signal"
+        );
+        // Residual std should be ~0.1 (dramatically shrunk from marginal std ~1.3)
+        for i in 0..d_u {
+            assert!(
+                t0_lin.chol_lower[i * d_u + i] < 0.25,
+                "residual scale should shrink on linear task: {}",
+                t0_lin.chol_lower[i * d_u + i]
+            );
+        }
+        let (z, ld_f) = t0_lin.whiten_f64(&u_lin[0], &x_lin[0]).unwrap();
+        let (u_rec, ld_i) = t0_lin.unwhiten_f64(&z, &x_lin[0]).unwrap();
+        assert!((ld_f + ld_i).abs() < 1e-12);
+        for (a, b) in u_lin[0].iter().zip(u_rec.iter()) {
+            assert!((a - b).abs() < 1e-12);
+        }
+
+        // 2) Purely nonlinear symmetric XOR-like task (zero linear correlation): W should shrink ~0
+        let mut u_xor = Vec::with_capacity(n);
+        let mut x_xor = Vec::with_capacity(n);
+        for _ in 0..n {
+            let x: Vec<f64> = (0..d_x).map(|_| rng.normal_f64()).collect();
+            let u = vec![
+                x[0] * x[1] + 0.2 * rng.normal_f64(),
+                x[2] * x[3] + 0.2 * rng.normal_f64(),
+                x[4] * x[5] + 0.2 * rng.normal_f64(),
+                x[0] * x[5] + 0.2 * rng.normal_f64(),
+            ];
+            u_xor.push(u);
+            x_xor.push(x);
+        }
+        let t0_xor = Stage0RidgeTransport::fit_train_only(&u_xor, &x_xor, 1e-4).unwrap();
+        let max_w = t0_xor
+            .weight
+            .iter()
+            .map(|v| v.abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_w < 0.15,
+            "LOO-GCV should shrink W toward 0 on purely nonlinear XOR signal, max_w={max_w}"
+        );
     }
 }
