@@ -1508,8 +1508,9 @@ impl Translator {
         ))
     }
 
-    /// Translates Stan's `algebra_solver` / `algebra_solver_newton`:
-    /// `(system_fn, y_guess, theta, x_r, x_i[, rel_tol, f_tol, max_steps])`.
+    /// Translates Stan's `algebra_solver` (Powell hybrid) and `algebra_solver_newton`:
+    /// in Stan both functions share the exact 5-arg `(system_fn, y_guess, theta, x_r, x_i)` and
+    /// 8-arg `(..., rel_tol, f_tol, max_steps)` overload signatures.
     #[allow(clippy::too_many_lines)]
     fn algebra_solver_stan(
         &mut self,

@@ -12,7 +12,7 @@ use std::sync::Arc;
 ///
 /// Bump it whenever a change to the pass stack alters the plan, or the reduced posterior bound from
 /// it, for an unchanged model and options.
-pub const COMPILER_ABI_VERSION: u32 = 16;
+pub const COMPILER_ABI_VERSION: u32 = 17;
 
 /// Default number of plans held by a [`PlanCache`].
 pub const DEFAULT_PLAN_CACHE_CAP: usize = 32;

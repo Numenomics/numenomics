@@ -18,7 +18,8 @@ use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_model::{
     Atom, DimId, DimKind, DistFamily, DistModifier, Draw, Dtype, ExprId, ExprKind, Factor,
     FactorId, FactorKind, FactorRole, FaultKind, Literal, Model, Outcome, PotentialRole, ReduceOp,
-    Size, SourceSpan, Support, VarDecl, VarId, VarKind, parse_user_ode_kernel,
+    Size, SourceSpan, Support, VarDecl, VarId, VarKind, parse_user_algebra_kernel,
+    parse_user_ode_kernel,
 };
 use numenomics_ref::tensor::{Scalar, Tensor, compute_strides, unflatten};
 use numenomics_ref::{DataEnv, EvalContext, ParamEnv, RefInterpreter};
@@ -1110,8 +1111,9 @@ pub(crate) fn root_var_id(model: &Model, expr: ExprId) -> Option<VarId> {
     }
 }
 
-/// Direct operand expressions of one node, including those inside a [`LinOp`] or
-/// user-defined symbolic ODE RHS (`UserOdeDef::rhs`).
+/// Direct operand expressions of one node, including those inside a [`LinOp`],
+/// user-defined symbolic ODE RHS (`UserOdeDef::rhs`), or user-defined algebraic
+/// residual (`UserAlgebraDef::residual`).
 pub(crate) fn operands(model: &Model, kind: &ExprKind) -> Vec<ExprId> {
     match kind {
         ExprKind::Atom { .. } => Vec::new(),
@@ -1127,6 +1129,11 @@ pub(crate) fn operands(model: &Model, kind: &ExprKind) -> Vec<ExprId> {
                 && let Some(ode) = model.user_ode(ode_id)
             {
                 out.push(ode.rhs);
+            }
+            if let Some(alg_id) = parse_user_algebra_kernel(&kernel.0)
+                && let Some(alg) = model.user_algebra(alg_id)
+            {
+                out.push(alg.residual);
             }
             out
         }

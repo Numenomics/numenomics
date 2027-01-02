@@ -1393,6 +1393,9 @@ fn expr_plate_indices_subset(d: &Density<Constrained>, expr: ExprId, allowed_pla
                     && numenomics_model::parse_user_ode_kernel(&kernel.0)
                         .and_then(|(_, ode_id)| d.user_ode(ode_id))
                         .is_none_or(|ode| walk(d, ode.rhs, allowed_plate, bound, visited_vars))
+                    && numenomics_model::parse_user_algebra_kernel(&kernel.0)
+                        .and_then(|alg_id| d.user_algebra(alg_id))
+                        .is_none_or(|alg| walk(d, alg.residual, allowed_plate, bound, visited_vars))
             }
             ExprKind::Reduce { dims, arg, .. } => {
                 let prev_len = bound.len();
@@ -4069,6 +4072,9 @@ fn expr_has_plate_index(d: &Density<Constrained>, expr: ExprId) -> bool {
                 || numenomics_model::parse_user_ode_kernel(&kernel.0)
                     .and_then(|(_, ode_id)| d.user_ode(ode_id))
                     .is_some_and(|ode| ode.rhs < expr && expr_has_plate_index(d, ode.rhs))
+                || numenomics_model::parse_user_algebra_kernel(&kernel.0)
+                    .and_then(|alg_id| d.user_algebra(alg_id))
+                    .is_some_and(|alg| alg.residual < expr && expr_has_plate_index(d, alg.residual))
         }
         ExprKind::Reduce { arg, .. } => *arg < expr && expr_has_plate_index(d, *arg),
         ExprKind::Gather { source, index, .. } => {
@@ -4805,6 +4811,9 @@ fn expr_refs_var_inner(
                 || numenomics_model::parse_user_ode_kernel(&kernel.0)
                     .and_then(|(_, ode_id)| d.user_ode(ode_id))
                     .is_some_and(|ode| expr_refs_var_inner(d, ode.rhs, target, visited))
+                || numenomics_model::parse_user_algebra_kernel(&kernel.0)
+                    .and_then(|alg_id| d.user_algebra(alg_id))
+                    .is_some_and(|alg| expr_refs_var_inner(d, alg.residual, target, visited))
         }
         ExprKind::Reduce { arg, .. } => expr_refs_var_inner(d, *arg, target, visited),
         ExprKind::Gather { source, index, .. } => {
@@ -5963,9 +5972,23 @@ fn dynamic_expr_plate_indices_subset(
             .and_then(|v| v.init)
             .is_none_or(|init| dynamic_expr_plate_indices_subset(d, init, allowed, depth + 1)),
         ExprKind::Atom { .. } => true,
-        ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => args
+        ExprKind::Map { args, .. } => args
             .iter()
             .all(|&a| dynamic_expr_plate_indices_subset(d, a, allowed, depth + 1)),
+        ExprKind::Call { kernel, args } => {
+            args.iter()
+                .all(|&a| dynamic_expr_plate_indices_subset(d, a, allowed, depth + 1))
+                && numenomics_model::parse_user_ode_kernel(&kernel.0)
+                    .and_then(|(_, ode_id)| d.user_ode(ode_id))
+                    .is_none_or(|ode| {
+                        dynamic_expr_plate_indices_subset(d, ode.rhs, allowed, depth + 1)
+                    })
+                && numenomics_model::parse_user_algebra_kernel(&kernel.0)
+                    .and_then(|alg_id| d.user_algebra(alg_id))
+                    .is_none_or(|alg| {
+                        dynamic_expr_plate_indices_subset(d, alg.residual, allowed, depth + 1)
+                    })
+        }
         ExprKind::Gather { source, index, .. } => {
             dynamic_expr_plate_indices_subset(d, *source, allowed, depth + 1)
                 && dynamic_expr_plate_indices_subset(d, *index, allowed, depth + 1)
@@ -8039,8 +8062,15 @@ fn expr_has_free_plate_index(d: &Density<Constrained>, expr: ExprId) -> bool {
                 has
             }
             ExprKind::Atom { .. } => false,
-            ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
+            ExprKind::Map { args, .. } => args.iter().any(|&a| walk(d, a, bound, visited)),
+            ExprKind::Call { kernel, args } => {
                 args.iter().any(|&a| walk(d, a, bound, visited))
+                    || numenomics_model::parse_user_ode_kernel(&kernel.0)
+                        .and_then(|(_, ode_id)| d.user_ode(ode_id))
+                        .is_some_and(|ode| walk(d, ode.rhs, bound, visited))
+                    || numenomics_model::parse_user_algebra_kernel(&kernel.0)
+                        .and_then(|alg_id| d.user_algebra(alg_id))
+                        .is_some_and(|alg| walk(d, alg.residual, bound, visited))
             }
             ExprKind::Gather { source, index, .. } => {
                 walk(d, *source, bound, visited) || walk(d, *index, bound, visited)
@@ -14821,6 +14851,169 @@ mod tests {
             .is_err(),
             "verify_non_gaussian_conjugate MUST reject altered post.user_odes"
         );
+
+        // 9b. Mutant: tampered `post.user_algebras` -> REJECTED!
+        let mut alg_tamper_post = post.clone();
+        alg_tamper_post
+            .user_algebras
+            .push(numenomics_model::UserAlgebraDef {
+                id: 0,
+                state_var: VarId(98),
+                state_dim: g_dim,
+                residual: zero,
+                span: sp,
+            });
+        assert!(
+            verify_certificate(
+                &pre,
+                &alg_tamper_post,
+                &seal(
+                    &pre,
+                    &alg_tamper_post,
+                    RULE_CONJUGATE_BETA_BINOMIAL,
+                    THEOREM_CONJUGATE_BETA_BINOMIAL,
+                    valid_w.clone()
+                )
+            )
+            .is_err(),
+            "verify_non_gaussian_conjugate MUST reject altered post.user_algebras"
+        );
+
+        // 9c. Mutant: surviving factor calls `algebra_solver` whose `UserAlgebraDef::residual`
+        //     captures the eliminated variable `p` -> REJECTED (hits `expr_refs_var_inner`)!
+        let mut alg_pre = pre.clone();
+        let alg_call_expr = alg_pre.exprs.push(
+            ExprKind::Call {
+                kernel: KernelId::new(format!("{}0", numenomics_model::ALGEBRA_SOLVER_USER_PREFIX)),
+                args: vec![zero],
+            },
+            sp,
+        );
+        let alg_def = numenomics_model::UserAlgebraDef {
+            id: 0,
+            state_var: VarId(98),
+            state_dim: g_dim,
+            residual: p_ref,
+            span: sp,
+        };
+        alg_pre.user_algebras.push(alg_def);
+        let alg_surviving_factor = Factor {
+            id: FactorId(99),
+            plates: vec![],
+            kind: FactorKind::Potential {
+                expr: alg_call_expr,
+                scope: vec![],
+                role: PotentialRole::Raw,
+            },
+            modifier: None,
+            span: sp,
+        };
+        alg_pre.factors.push(alg_surviving_factor.clone());
+        let mut alg_post = alg_pre.clone();
+        alg_post.state_vars.retain(|v| v.id != p_var);
+        alg_post.factors.retain(|f| f.id == FactorId(99));
+        let alg_y_ref = alg_post.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(y_var),
+                dims: vec![],
+            },
+            sp,
+        );
+        let alg_call_args = vec![alpha_expr, beta_expr, alg_y_ref, n_g];
+        let alg_marg_expr = alg_post.exprs.push(
+            ExprKind::Call {
+                kernel: KernelId(ConjugateFamily::BetaBinomial.marginal_kernel().to_owned()),
+                args: alg_call_args.clone(),
+            },
+            sp,
+        );
+        let alg_recon_expr = alg_post.exprs.push(
+            ExprKind::Call {
+                kernel: KernelId(
+                    ConjugateFamily::BetaBinomial
+                        .reconstruct_kernel()
+                        .to_owned(),
+                ),
+                args: alg_call_args,
+            },
+            sp,
+        );
+        let mut alg_scope = vec![m_var, kappa_var, n_var];
+        alg_scope.sort_unstable();
+        alg_post.factors.push(Factor {
+            id: FactorId(2),
+            plates: vec![],
+            kind: FactorKind::Potential {
+                expr: alg_marg_expr,
+                scope: alg_scope,
+                role: PotentialRole::Raw,
+            },
+            modifier: None,
+            span: sp,
+        });
+        let mut alg_w = valid_w.clone();
+        alg_w.reconstruct_expr = alg_recon_expr;
+        assert!(
+            matches!(
+                verify_certificate(
+                    &alg_pre,
+                    &alg_post,
+                    &seal(
+                        &alg_pre,
+                        &alg_post,
+                        RULE_CONJUGATE_BETA_BINOMIAL,
+                        THEOREM_CONJUGATE_BETA_BINOMIAL,
+                        alg_w
+                    )
+                ),
+                Err(CertError::LeakedVariableReference(v)) if v == p_var
+            ),
+            "verify_non_gaussian_conjugate MUST reject forged cert with LeakedVariableReference when algebra_solver residual captures eliminated p"
+        );
+        // Also verify all 5 plate/var traversal helpers descend into `UserAlgebraDef::residual`.
+        let mut alg_plate_d = alg_pre.clone();
+        let plate_atom = alg_plate_d.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::PlateIndex(g_dim),
+                dims: vec![],
+            },
+            sp,
+        );
+        let alg_plate_call = alg_plate_d.exprs.push(
+            ExprKind::Call {
+                kernel: KernelId::new(format!("{}1", numenomics_model::ALGEBRA_SOLVER_USER_PREFIX)),
+                args: vec![zero],
+            },
+            sp,
+        );
+        alg_plate_d
+            .user_algebras
+            .push(numenomics_model::UserAlgebraDef {
+                id: 1,
+                state_var: VarId(97),
+                state_dim: g_dim,
+                residual: plate_atom,
+                span: sp,
+            });
+        assert!(expr_refs_var(&alg_pre, alg_call_expr, p_var));
+        assert!(expr_has_plate_index(&alg_plate_d, alg_plate_call));
+        assert!(expr_has_free_plate_index(&alg_plate_d, alg_plate_call));
+        assert!(!expr_plate_indices_subset(
+            &alg_plate_d,
+            alg_plate_call,
+            DimId(99)
+        ));
+        assert!(expr_plate_indices_subset(
+            &alg_plate_d,
+            alg_plate_call,
+            g_dim
+        ));
+        assert!(!dynamic_expr_plate_indices_subset(
+            &alg_plate_d,
+            alg_plate_call,
+            None,
+            0
+        ));
 
         // 10. [Hostile Gate P0-4] Mutant: signed-zero `+0.0` -> `-0.0` mutation in `post.exprs` -> REJECTED!
         let mut neg_zero_post = post.clone();

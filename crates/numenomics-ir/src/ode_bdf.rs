@@ -369,7 +369,11 @@ impl Bdf {
     /// Integrates `y(ts)` into `out` and (when `n_sens() > 0`) writes its exact sensitivity
     /// Jacobian `d y(ts) / d(active_inputs)` into `work[..n_out * n_sens]`.
     pub(crate) fn solve(&self, arg: &[f64], out: &mut [f64], work: &mut [f64]) -> bool {
-        if !self.validate_params() || arg.len() < self.n_in() || arg.iter().any(|x| !x.is_finite())
+        if !self.validate_params()
+            || arg.len() < self.n_in()
+            || out.len() < self.n_out()
+            || work.len() < self.n_work()
+            || arg[..self.n_in()].iter().any(|x| !x.is_finite())
         {
             return false;
         }
@@ -852,11 +856,15 @@ impl Bdf {
     /// Reverse-mode VJP: `g_in[active] += J^T g_out`.
     pub(crate) fn vjp(&self, work: &[f64], g_out: &[f64], g_in: &mut [f64]) {
         let ns = self.n_sens();
-        if ns == 0 {
+        if ns == 0
+            || work.len() < self.n_work()
+            || g_out.len() < self.n_out()
+            || g_in.len() < self.n_in()
+        {
             return;
         }
         let active = &mut g_in[if self.active[0] { 0 } else { self.n_states }..][..ns];
-        for (o, &g) in g_out.iter().enumerate() {
+        for (o, &g) in g_out[..self.n_out()].iter().enumerate() {
             if g != 0.0 {
                 for (a, s) in active.iter_mut().zip(&work[o * ns..][..ns]) {
                     *a += g * s;
@@ -1357,5 +1365,39 @@ mod tests {
         let mut dout = vec![0.0; decay.n_out()];
         let mut dwork = vec![0.0; decay.n_work()];
         assert!(!decay.solve(&[1.0, 100.0], &mut dout, &mut dwork));
+
+        // Short output/work buffers fail closed without panicking.
+        let mut empty_out = Vec::new();
+        let mut empty_work = Vec::new();
+        assert!(!decay.solve(&[1.0, 1.0], &mut empty_out, &mut dwork));
+        assert!(!decay.solve(&[1.0, 1.0], &mut dout, &mut empty_work));
+        let mut g_in = vec![0.0; 2];
+        decay.vjp(&empty_work, &empty_out, &mut g_in);
+
+        // Pre-compiled active-flag mismatch rejected by bdf_compiled.
+        let mut outer = NativeDensityBuilder::over_reals(1);
+        let p_slot = Expr::slot(0);
+        let rhs_inactive = {
+            let rhs_b = NativeDensityBuilder::over_reals(3);
+            let dz = -(Expr::slot(2) * Expr::slot(1));
+            rhs_b
+                .finish_ode_rhs_bdf(1, 1, [false, false], &[dz])
+                .expect("compile inactive bdf rhs")
+        };
+        assert!(
+            outer
+                .bdf_compiled(
+                    0.0,
+                    vec![1.0],
+                    1e-8,
+                    1e-10,
+                    100,
+                    &[Expr::c(1.0)],
+                    &[p_slot],
+                    rhs_inactive,
+                )
+                .is_err(),
+            "bdf_compiled must reject active-flag mismatch"
+        );
     }
 }

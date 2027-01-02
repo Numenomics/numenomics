@@ -143,6 +143,8 @@ impl CompiledVectorMap {
 pub struct CompiledOdeRhs {
     pub(crate) n_states: usize,
     pub(crate) n_params: usize,
+    pub(crate) compiled_active: [bool; 2],
+    pub(crate) has_state_jacobian: bool,
     pub(crate) program: Program,
     pub(crate) derivatives: Vec<u32>,
     pub(crate) jacobian: RhsJacobian,
@@ -155,6 +157,7 @@ pub struct CompiledOdeRhs {
 pub struct CompiledAlgSystem {
     pub(crate) n_unknowns: usize,
     pub(crate) n_params: usize,
+    pub(crate) compiled_active_params: bool,
     pub(crate) program: Program,
     pub(crate) residuals: Vec<u32>,
     pub(crate) jacobian: RhsJacobian,
@@ -1050,6 +1053,17 @@ impl NativeDensityBuilder {
             z0.iter().any(|e| e.as_const().is_none()),
             theta.iter().any(|e| e.as_const().is_none()),
         ];
+        if !rhs.has_state_jacobian {
+            return Err(
+                "bdf_compiled requires state Jacobian compiled via finish_ode_rhs_bdf".to_owned(),
+            );
+        }
+        if rhs.compiled_active != active {
+            return Err(format!(
+                "bdf_compiled active flags mismatch: rhs compiled for {:?}, call has {active:?}",
+                rhs.compiled_active
+            ));
+        }
         let ode = Bdf {
             n_states,
             n_params,
@@ -1109,6 +1123,12 @@ impl NativeDensityBuilder {
             return Err("algebra_solver_compiled max_steps must be >= 1".to_owned());
         }
         let active_params = theta.iter().any(|e| e.as_const().is_none());
+        if system.compiled_active_params != active_params {
+            return Err(format!(
+                "algebra_solver_compiled active_params mismatch: system compiled for {}, call has {active_params}",
+                system.compiled_active_params
+            ));
+        }
         let alg = AlgebraSolver {
             n_unknowns,
             n_params,
@@ -1172,6 +1192,8 @@ impl NativeDensityBuilder {
             return Ok(CompiledOdeRhs {
                 n_states,
                 n_params,
+                compiled_active: active,
+                has_state_jacobian: false,
                 program,
                 derivatives,
                 jacobian: RhsJacobian::Symbolic(Vec::new()),
@@ -1215,6 +1237,8 @@ impl NativeDensityBuilder {
             Ok(CompiledOdeRhs {
                 n_states,
                 n_params,
+                compiled_active: active,
+                has_state_jacobian: active[0] || active[1],
                 program,
                 derivatives,
                 jacobian: RhsJacobian::Symbolic(jacobian),
@@ -1225,6 +1249,8 @@ impl NativeDensityBuilder {
             Ok(CompiledOdeRhs {
                 n_states,
                 n_params,
+                compiled_active: active,
+                has_state_jacobian: active[0] || active[1],
                 program,
                 derivatives,
                 jacobian: RhsJacobian::ReverseAd,
@@ -1304,6 +1330,8 @@ impl NativeDensityBuilder {
             Ok(CompiledOdeRhs {
                 n_states,
                 n_params,
+                compiled_active: active,
+                has_state_jacobian: true,
                 program,
                 derivatives,
                 jacobian: RhsJacobian::Symbolic(jacobian),
@@ -1314,6 +1342,8 @@ impl NativeDensityBuilder {
             Ok(CompiledOdeRhs {
                 n_states,
                 n_params,
+                compiled_active: active,
+                has_state_jacobian: true,
                 program,
                 derivatives,
                 jacobian: RhsJacobian::ReverseAd,
@@ -1392,6 +1422,7 @@ impl NativeDensityBuilder {
             Ok(CompiledAlgSystem {
                 n_unknowns,
                 n_params,
+                compiled_active_params: active_params,
                 program,
                 residuals,
                 jacobian: RhsJacobian::Symbolic(jacobian),
@@ -1402,6 +1433,7 @@ impl NativeDensityBuilder {
             Ok(CompiledAlgSystem {
                 n_unknowns,
                 n_params,
+                compiled_active_params: active_params,
                 program,
                 residuals,
                 jacobian: RhsJacobian::ReverseAd,

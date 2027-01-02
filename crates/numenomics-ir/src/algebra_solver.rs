@@ -232,6 +232,7 @@ impl AlgebraSolver {
         if !self.validate_params()
             || arg.len() < self.n_in()
             || out.len() < self.n_out()
+            || work.len() < self.n_work()
             || arg[..self.n_in()].iter().any(|x| !x.is_finite())
         {
             return false;
@@ -408,7 +409,12 @@ impl AlgebraSolver {
     /// `g_theta -= J_theta(y*, theta)^T (J_y(y*, theta)^T)^{-1} g_out`,
     /// while `g_y_guess += 0` (the locally unique root is independent of `y_guess`).
     pub(crate) fn vjp(&self, work: &[f64], g_out: &[f64], g_in: &mut [f64]) {
-        if !self.active_params || self.n_params == 0 {
+        if !self.active_params
+            || self.n_params == 0
+            || work.len() < self.n_work()
+            || g_out.len() < self.n_out()
+            || g_in.len() < self.n_in()
+        {
             return;
         }
         let n = self.n_unknowns;
@@ -666,5 +672,30 @@ mod tests {
             &[Expr::slot(0) * Expr::slot(0) * Expr::slot(0) - Expr::c(1000.0)],
         );
         assert!(!slow.solve(&[0.1], &mut out, &mut []));
+
+        // 6. Short output/work buffers fail closed without panicking.
+        let mut empty_out = Vec::new();
+        let mut empty_work = Vec::new();
+        assert!(!lin.solve(&[0.0, 2.0], &mut empty_out, &mut lwork));
+        assert!(!lin.solve(&[0.0, 2.0], &mut out, &mut empty_work));
+        let mut g_in = vec![0.0; 2];
+        lin.vjp(&empty_work, &empty_out, &mut g_in);
+
+        // 7. Pre-compiled active_params mismatch rejected by algebra_solver_compiled.
+        let mut outer = NativeDensityBuilder::over_reals(1);
+        let p_slot = Expr::slot(0);
+        let sys_inactive = {
+            let sys_b = NativeDensityBuilder::over_reals(2);
+            let res = Expr::slot(0) - Expr::slot(1);
+            sys_b
+                .finish_algebra_system(1, 1, false, &[res])
+                .expect("compile inactive system")
+        };
+        assert!(
+            outer
+                .algebra_solver_compiled(1e-10, 1e-10, 50, &[Expr::c(1.0)], &[p_slot], sys_inactive)
+                .is_err(),
+            "algebra_solver_compiled must reject active_params mismatch"
+        );
     }
 }
