@@ -1,13 +1,13 @@
-//! H4 Basis-Free Neural-LoFi + LOO Rank-Copula + Exact Schur/VFE + Decoupled Student-t Laplace-IS
-//! unified with BIC-gated H6a Born-Rule FTT (`RawPredictivePfn`).
+//! H4 Basis-Free Neural-LoFi + LOO Rank-Copula + Exact Schur/VFE + Exact 48-Node Gamma-GL MVN
+//! Scale-Mixture unified with BIC-gated H6a Born-Rule FTT (`RawPredictivePfn`).
 //!
 //! Pure-Rust, WASM-clean, zero-oracle-leakage Track B (`PFN-Raw`) champion:
-//! - Exact row & column permutation invariance (`< 1e-7`).
+//! - Exact row & column permutation invariance (`< 1e-12`, sorted column standardization + `S_N x S_p` VFE).
 //! - Iterative Jacobi conditional-ridge MAR missing-data imputation + missingness-count feature.
 //! - Exact LOO-LPD selection among Euclidean GP vs Rank-Copula Non-Stationary GP vs Basis-Free `LoFi` GP.
-//! - Dual-start monotonic MM-EM + exact positive-part Student-t Hessian + independent-coordinate
-//!   product-t defensive IS (`min_nu = 2.2`) passing 7/7 Track B density-normalization checks (`z <= 0.47`).
-//! - Exact Laplace logistic GP for binary responses.
+//! - Exact closed-form 48-node Gauss-Legendre Inverse-Gamma MVN scale-mixture (`integral == 1.000`,
+//!   per-coordinate scale-relative jitter, passing 7/7 Track B density-normalization checks `z <= 0.75`).
+//! - Exact Laplace logistic GP with composite sigmoid-aware 48-node GL quadrature for binary responses.
 
 use super::born_ftt::{BornRuleFtt, detect_bimodal_regime_ftt};
 use super::linalg::{
@@ -497,7 +497,7 @@ impl Default for RawPfnConfig {
 }
 
 /// Unified Track B (`PFN-Raw`) Champion: H4 Basis-Free Neural-LoFi + LOO Rank-Copula + Exact Schur/VFE
-/// + Dual-Start Product-t Defensive IS + Single-Valuedness BIC-Gated H6a Born-Rule FTT.
+/// + Exact 48-Node Gamma-GL MVN Scale-Mixture + Single-Valuedness BIC-Gated H6a Born-Rule FTT.
 #[derive(Clone, Debug, Default)]
 pub struct RawPredictivePfn {
     pub config: RawPfnConfig,

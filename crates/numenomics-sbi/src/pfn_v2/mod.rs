@@ -12,8 +12,8 @@
 //!   calibration via `conformal_rank`). [`BaggedMartingalePosterior`] provides a prior-free /
 //!   extreme-outlier `PosteriorSampler` fallback (H5).
 //! - **Track B (`PFN-Raw`):** [`RawPredictivePfn`] unifies H4 basis-free Neural-LoFi + LOO
-//!   Rank-Copula + exact Schur/VFE + dual-start positive-part Student-t Hessian product-t
-//!   defensive IS with a strictly BIC-gated H6a [`BornRuleFtt`] multimodal projective head.
+//!   Rank-Copula + exact Schur/VFE + exact 48-node Gamma-GL MVN scale-mixture with a strictly
+//!   BIC-gated H6a [`BornRuleFtt`] multimodal projective head.
 
 #![allow(
     clippy::cast_precision_loss,
