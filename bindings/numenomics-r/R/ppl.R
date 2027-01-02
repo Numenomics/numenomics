@@ -767,6 +767,12 @@ explain_num <- function(x, data = NULL, model = NULL, optimize = 6L) {
 #' @param seed Deterministic root PRNG seed (default `42`).
 #' @param mode Inference mode: `"cascade"` (default), `"nuts"`, `"pathfinder"`,
 #'   `"laplace"`, or `"optimize"`.
+#' @param target_ess Optional target effective sample size (`>= 100`, Cascade mode only)
+#'   enabling adaptive-horizon sampling.
+#' @param target_ess_mode Optional `target_ess` extension mode
+#'   (`"discard-and-double"`, `"independent-pilot"`, or `"bounded-geometric"`).
+#' @param topology Optional execution topology preference
+#'   (`"auto"`, `"single-chain"`, `"lockstep-w4"`, or `"gpu-many-chain"`).
 #' @return An S3 object of class `"numfit"` (`schema_version = "numfit/v1"`).
 #' @export
 sample_num <- function(
@@ -777,7 +783,10 @@ sample_num <- function(
     warmup = 200L,
     draws = 200L,
     seed = 42,
-    mode = "cascade") {
+    mode = "cascade",
+    target_ess = NULL,
+    target_ess_mode = NULL,
+    topology = NULL) {
   mode_str <- tolower(trimws(as.character(mode)[[1L]]))
   if (!(mode_str %in% c("cascade", "nuts", "pathfinder", "laplace", "optimize", "map"))) {
     stop(
@@ -785,6 +794,26 @@ sample_num <- function(
       "` (expected \"cascade\", \"nuts\", \"pathfinder\", \"laplace\", or \"optimize\")",
       call. = FALSE
     )
+  }
+  has_te_opts <- !is.null(target_ess) || !is.null(target_ess_mode) || !is.null(topology)
+  native_mode_arg <- if (has_te_opts) {
+    opts <- list(mode = mode_str)
+    if (!is.null(target_ess)) {
+      te_num <- suppressWarnings(as.numeric(target_ess)[[1L]])
+      if (is.na(te_num) || !is.finite(te_num) || te_num < 0 || te_num != floor(te_num)) {
+        stop("`target_ess` must be a finite non-negative integer", call. = FALSE)
+      }
+      opts$target_ess <- as.integer(te_num)
+    }
+    if (!is.null(target_ess_mode)) {
+      opts$target_ess_mode <- as.character(target_ess_mode)[[1L]]
+    }
+    if (!is.null(topology)) {
+      opts$topology <- as.character(topology)[[1L]]
+    }
+    as.character(.num_to_json(opts))
+  } else {
+    mode_str
   }
   src <- .num_as_source(x)
   mname <- .num_infer_model_name(x, model)
@@ -797,14 +826,14 @@ sample_num <- function(
       src,
       data_json,
       mname,
-      mode_str,
+      native_mode_arg,
       as.integer(chains),
       as.integer(warmup),
       as.integer(draws),
       as.numeric(seed)
     )
     .num_wrap_numfit(raw_json)
-  } else if (!is.null(fn) && identical(mode_str, "cascade")) {
+  } else if (!is.null(fn) && identical(mode_str, "cascade") && !has_te_opts) {
     raw_json <- fn(
       src,
       data_json,
@@ -832,6 +861,15 @@ sample_num <- function(
       "--seed", .num_fmt_seed(seed),
       "--save-fit", ff
     )
+    if (!is.null(target_ess)) {
+      args <- c(args, "--target-ess", as.character(as.integer(target_ess)[[1L]]))
+    }
+    if (!is.null(target_ess_mode)) {
+      args <- c(args, "--target-ess-mode", as.character(target_ess_mode)[[1L]])
+    }
+    if (!is.null(topology)) {
+      args <- c(args, "--topology", as.character(topology)[[1L]])
+    }
     if (!is.null(mname)) args <- c(args, "--model", mname)
     .num_run_cli(args)
     load_numfit(ff)

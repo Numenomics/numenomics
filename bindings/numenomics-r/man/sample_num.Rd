@@ -12,13 +12,16 @@ sample_num(
   warmup = 200L,
   draws = 200L,
   seed = 42,
-  mode = "cascade"
+  mode = "cascade",
+  target_ess = NULL,
+  target_ess_mode = NULL,
+  topology = NULL
 )
 }
 \arguments{
 \item{x}{A \code{numenomics_model} or a \code{.num} character string.}
 
-\item{data}{Named list of bound data and dimension sizes.}
+\item{data}{Named list of bound data and dimension sizes, or a \code{data.frame}/\code{tibble}.}
 
 \item{model}{Optional entry model name.}
 
@@ -32,6 +35,15 @@ sample_num(
 
 \item{mode}{Inference mode: \code{"cascade"} (default), \code{"nuts"}, \code{"pathfinder"},
 \code{"laplace"}, or \code{"optimize"}.}
+
+\item{target_ess}{Optional target effective sample size (\code{>= 100}, Cascade mode only)
+enabling adaptive-horizon sampling.}
+
+\item{target_ess_mode}{Optional \code{target_ess} extension mode
+(\code{"discard-and-double"}, \code{"independent-pilot"}, or \code{"bounded-geometric"}).}
+
+\item{topology}{Optional execution topology preference
+(\code{"auto"}, \code{"single-chain"}, \code{"lockstep-w4"}, or \code{"gpu-many-chain"}).}
 }
 \value{
 An S3 object of class \code{"numfit"} (\code{schema_version = "numfit/v1"}).

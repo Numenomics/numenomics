@@ -8,12 +8,11 @@
 use extendr_api::prelude::*;
 use numenomics_lower::workflow::{
     audit_json, check_json, explain_json, format_source_str, import_stan_binding_json,
-    laplace_json, loo_compare_json, loo_json, optimize_json, pathfinder_json, predict_json,
-    priorsense_json, sample_json, sbc_json,
+    laplace_json, loo_compare_json, loo_json, optimize_json, parse_sample_mode_and_options,
+    pathfinder_json, predict_json, priorsense_json, sample_json, sbc_json,
 };
 use numenomics_lower::{
-    InferenceMode, PplLaplaceOptions, PplOptimizeOptions, PplPathfinderOptions, SampleConfig,
-    SampleOptions,
+    PplLaplaceOptions, PplOptimizeOptions, PplPathfinderOptions, SampleConfig, SampleOptions,
 };
 
 fn nullable_str(value: Nullable<&str>) -> Option<&str> {
@@ -119,13 +118,14 @@ pub fn numenomics_ppl_sample_with_mode(
     draws: i32,
     seed: f64,
 ) -> extendr_api::Result<String> {
-    let inf_mode = InferenceMode::parse(mode).map_err(Error::Other)?;
     let n_chains =
         usize::try_from(chains).map_err(|_| Error::Other("chains must be >= 1".to_owned()))?;
     let n_warmup =
         usize::try_from(warmup).map_err(|_| Error::Other("warmup must be >= 0".to_owned()))?;
     let n_draws =
-        usize::try_from(draws).map_err(|_| Error::Other("draws must be >= 1".to_owned()))?;
+        usize::try_from(draws).map_err(|_| Error::Other("draws must be >= 0".to_owned()))?;
+    let (inf_mode, target_ess, target_ess_config) =
+        parse_sample_mode_and_options(mode, n_draws).map_err(Error::Other)?;
     let seed_u = validate_seed(seed)?;
     let sample_opts = SampleOptions {
         n_chains,
@@ -133,8 +133,8 @@ pub fn numenomics_ppl_sample_with_mode(
         n_draws,
         seed: seed_u,
         mode: inf_mode,
-        target_ess: None,
-        target_ess_config: None,
+        target_ess,
+        target_ess_config,
     };
     sample_json(source, data_json, nullable_str(model), &sample_opts)
         .map_err(|e| Error::Other(e.into_message()))

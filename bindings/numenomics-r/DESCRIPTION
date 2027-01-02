@@ -27,6 +27,7 @@ Suggests:
     bridgestan,
     brms,
     cmdstanr,
+    rethinking,
     rstan,
     testthat (>= 3.0.0)
 Additional_repositories: https://roualdes.github.io/bridgestan/R
