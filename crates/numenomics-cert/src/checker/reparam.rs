@@ -18,7 +18,7 @@ use numenomics_model::{
     PotentialRole, ReduceOp, Stage, Support, THIN_QR_LOG_ABS_DET_INV_KERNEL, THIN_QR_Q_AST_KERNEL,
     THIN_QR_R_AST_INV_KERNEL, VarId, VarKind,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[allow(clippy::too_many_lines)]
 pub(super) fn verify_non_center(
@@ -747,18 +747,52 @@ pub(super) fn verify_thin_qr(
             "beta_var must be unconstrained Param Real[pred_dim]".into(),
         ));
     }
-    let design = pre
-        .data_vars
-        .iter()
-        .find(|v| v.id == w.design_var)
-        .ok_or_else(|| invalid("design_var not found in pre.data_vars".into()))?;
-    if design.ty.dtype != Dtype::Real
-        || !matches!(design.ty.stage, Stage::Static | Stage::Data)
-        || design.ty.dims.as_slice() != [w.obs_dim, w.pred_dim]
-    {
-        return Err(invalid(
-            "design_var must be Stage::Data Real[obs_dim, pred_dim]".into(),
-        ));
+    let expected_design_dims = if w.transposed {
+        [w.pred_dim, w.obs_dim]
+    } else {
+        [w.obs_dim, w.pred_dim]
+    };
+    let data_design = pre.data_vars.iter().find(|v| v.id == w.design_var);
+    let det_design = pre.deterministic_vars.iter().find(|v| v.id == w.design_var);
+    match (data_design, det_design) {
+        (Some(design), None) => {
+            if design.kind != VarKind::Data
+                || design.ty.dtype != Dtype::Real
+                || !matches!(design.ty.stage, Stage::Static | Stage::Data)
+                || design.ty.dims.as_slice() != expected_design_dims
+            {
+                return Err(invalid(
+                    "data design_var must be Stage::Data Real with expected 2D dims".into(),
+                ));
+            }
+        }
+        (None, Some(design)) => {
+            if design.kind != VarKind::Deterministic
+                || design.ty.dtype != Dtype::Real
+                || !matches!(design.ty.stage, Stage::Static | Stage::Data)
+                || design.ty.dims.as_slice() != expected_design_dims
+                || design.init.is_none()
+            {
+                return Err(invalid(
+                    "deterministic design_var must be Stage::Data Real with expected 2D dims and initializer".into(),
+                ));
+            }
+            if !is_strictly_data_det_var(pre, w.design_var) {
+                return Err(invalid(
+                    "deterministic design_var must have strictly Stage::Data transitive dependencies (zero parameter/draw/free-plate/cyclic refs)".into(),
+                ));
+            }
+        }
+        (Some(_), Some(_)) => {
+            return Err(invalid(
+                "design_var collides between pre.data_vars and pre.deterministic_vars".into(),
+            ));
+        }
+        (None, None) => {
+            return Err(invalid(
+                "design_var not found in pre.data_vars or pre.deterministic_vars".into(),
+            ));
+        }
     }
     if support_bounds_ref_var(pre, w.beta_var) {
         return Err(CertError::LeakedVariableReference(w.beta_var));
@@ -818,25 +852,35 @@ pub(super) fn verify_thin_qr(
     }
 
     // 3. Verify `q_ast_expr` and `r_ast_inv_expr`.
-    if !is_single_var_kernel_call(post, w.q_ast_expr, THIN_QR_Q_AST_KERNEL, w.design_var) {
+    if !is_design_kernel_call(
+        post,
+        w.q_ast_expr,
+        THIN_QR_Q_AST_KERNEL,
+        w.design_var,
+        w.transposed,
+    ) {
         return Err(invalid(
-            "q_ast_expr must call thin_qr.q_ast(design_var)".into(),
+            "q_ast_expr must call thin_qr.q_ast(X_eff) matching design_var and transposed flag"
+                .into(),
         ));
     }
-    if !is_single_var_kernel_call(
+    if !is_design_kernel_call(
         post,
         w.r_ast_inv_expr,
         THIN_QR_R_AST_INV_KERNEL,
         w.design_var,
+        w.transposed,
     ) {
         return Err(invalid(
-            "r_ast_inv_expr must call thin_qr.r_ast_inv(design_var)".into(),
+            "r_ast_inv_expr must call thin_qr.r_ast_inv(X_eff) matching design_var and transposed flag"
+                .into(),
         ));
     }
 
-    // 4. Verify every rewritten site `(pre_e, post_e)` is `X @ beta -> Q_ast @ theta`,
-    //    `sum(X * beta, P) -> Q_ast @ theta`, `dot(X[i], beta) -> dot(Q_ast[i], theta)`, or
-    //    `sum(X[i] * beta) -> dot(Q_ast[i], theta)`.
+    // 4. Verify every rewritten site `(pre_e, post_e)` is `X_eff @ beta -> Q_ast @ theta`,
+    //    `sum(X_eff * beta, P) -> Q_ast @ theta`, `dot(X_eff[i], beta) -> dot(Q_ast[i], theta)`,
+    //    or `sum(X_eff[i] * beta) -> dot(Q_ast[i], theta)` (supporting both `[N, P]` and transposed
+    //    `[P, N]` orientations).
     if w.rewritten_sites.is_empty() {
         return Err(invalid(
             "rewritten_sites must contain at least one X @ beta site".into(),
@@ -844,31 +888,36 @@ pub(super) fn verify_thin_qr(
     }
     let mut subst = BTreeMap::new();
     for &(pre_e, post_e) in &w.rewritten_sites {
-        let pre_design_ref = match pre.exprs.get(pre_e).map(|n| &n.kind) {
-            Some(ExprKind::Contract { inputs, .. }) => inputs.iter().find_map(|&(e, _)| {
-                if is_direct_var_ref(pre, e, w.design_var) {
-                    Some(e)
-                } else if let Some(ExprKind::Gather { source, .. }) =
-                    pre.exprs.get(e).map(|n| &n.kind)
-                    && is_direct_var_ref(pre, *source, w.design_var)
-                {
-                    Some(*source)
-                } else {
-                    None
-                }
-            }),
-            _ => None,
-        };
-        let pre_matvec = pre_design_ref
-            .is_some_and(|design_ref| is_matvec_contract(pre, pre_e, design_ref, w.beta_var))
-            || is_matvec_sum_mul_var(pre, pre_e, w.design_var, w.pred_dim, w.beta_var);
-        let pre_row_idx = pre_design_ref
-            .and_then(|design_ref| {
-                is_row_dot_contract(pre, pre_e, design_ref, w.obs_dim, w.beta_var)
-            })
-            .or_else(|| {
-                is_row_sum_mul_var(pre, pre_e, w.design_var, w.obs_dim, w.pred_dim, w.beta_var)
-            });
+        let pre_matvec = is_matvec_contract_var(pre, pre_e, w.design_var, w.beta_var, w.transposed)
+            || is_matvec_sum_mul_var(
+                pre,
+                pre_e,
+                w.design_var,
+                w.obs_dim,
+                w.pred_dim,
+                w.beta_var,
+                w.transposed,
+            );
+        let pre_row_idx = is_row_dot_contract_var(
+            pre,
+            pre_e,
+            w.design_var,
+            w.obs_dim,
+            w.pred_dim,
+            w.beta_var,
+            w.transposed,
+        )
+        .or_else(|| {
+            is_row_sum_mul_var(
+                pre,
+                pre_e,
+                w.design_var,
+                w.obs_dim,
+                w.pred_dim,
+                w.beta_var,
+                w.transposed,
+            )
+        });
         let valid_matvec =
             pre_matvec && is_matvec_contract(post, post_e, w.q_ast_expr, w.theta_var);
         let valid_row_dot = match (
@@ -908,6 +957,11 @@ pub(super) fn verify_thin_qr(
                 "existing deterministic variable metadata altered during thin-QR".into(),
             ));
         }
+        if pre_d.id == w.design_var && pre_d.init != post_d.init {
+            return Err(invalid(
+                "deterministic design_var initializer must remain unchanged during thin-QR".into(),
+            ));
+        }
         match (pre_d.init, post_d.init) {
             (None, None) => {}
             (Some(a), Some(b)) if exprs_match_with_subst(pre, post, a, b, &subst) => {}
@@ -937,7 +991,7 @@ pub(super) fn verify_thin_qr(
     };
     if !is_matvec_contract(post, beta_init, w.r_ast_inv_expr, w.theta_var) {
         return Err(invalid(
-            "deterministic beta binding init must equal `thin_qr.r_ast_inv(X) @ theta`".into(),
+            "deterministic beta binding init must equal `thin_qr.r_ast_inv(X_eff) @ theta`".into(),
         ));
     }
 
@@ -974,15 +1028,16 @@ pub(super) fn verify_thin_qr(
         } if jac_f.plates.is_empty()
             && jac_f.modifier.is_none()
             && scope.as_slice() == [w.design_var]
-            && is_single_var_kernel_call(
+            && is_design_kernel_call(
                 post,
                 *expr,
                 THIN_QR_LOG_ABS_DET_INV_KERNEL,
                 w.design_var,
+                w.transposed,
             ) => {}
         _ => {
             return Err(invalid(
-                "jacobian_factor_id must be unmodified plate-free Potential(thin_qr.log_abs_det_inv(X))"
+                "jacobian_factor_id must be unmodified plate-free Potential(thin_qr.log_abs_det_inv(X_eff))"
                     .into(),
             ));
         }
@@ -990,18 +1045,308 @@ pub(super) fn verify_thin_qr(
     Ok(())
 }
 
-fn is_single_var_kernel_call(
+/// Transitively verifies inside the TCB that deterministic variable `root_var` depends strictly
+/// on `Stage::Static | Stage::Data` inputs (zero `state_vars`, zero unknown vars, zero `_rng`
+/// calls, zero unbound `PlateIndex`, and acyclic deterministic bindings).
+#[allow(clippy::too_many_lines)]
+fn is_strictly_data_det_var(d: &Density<Constrained>, root_var: VarId) -> bool {
+    fn check_det_var(
+        d: &Density<Constrained>,
+        vid: VarId,
+        active_dets: &mut Vec<VarId>,
+        verified_dets: &mut BTreeSet<VarId>,
+    ) -> bool {
+        if verified_dets.contains(&vid) {
+            return true;
+        }
+        if active_dets.contains(&vid) {
+            return false;
+        }
+        if d.state_vars.iter().any(|v| v.id == vid) || d.data_vars.iter().any(|v| v.id == vid) {
+            return false;
+        }
+        let Some(dv) = d.deterministic_vars.iter().find(|v| v.id == vid) else {
+            return false;
+        };
+        if dv.kind != VarKind::Deterministic || !matches!(dv.ty.stage, Stage::Static | Stage::Data)
+        {
+            return false;
+        }
+        let Some(init) = dv.init else {
+            return false;
+        };
+        active_dets.push(vid);
+        let mut bound_plates = Vec::new();
+        let mut bound_vars = Vec::new();
+        let mut seen_exprs = BTreeSet::new();
+        let ok = check_expr(
+            d,
+            init,
+            &mut bound_plates,
+            &mut bound_vars,
+            active_dets,
+            verified_dets,
+            &mut seen_exprs,
+        );
+        active_dets.pop();
+        if ok {
+            verified_dets.insert(vid);
+        }
+        ok
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn check_expr(
+        d: &Density<Constrained>,
+        expr: ExprId,
+        bound_plates: &mut Vec<DimId>,
+        bound_vars: &mut Vec<VarId>,
+        active_dets: &mut Vec<VarId>,
+        verified_dets: &mut BTreeSet<VarId>,
+        seen_exprs: &mut BTreeSet<ExprId>,
+    ) -> bool {
+        if bound_plates.is_empty() && bound_vars.is_empty() && !seen_exprs.insert(expr) {
+            return true;
+        }
+        let Some(node) = d.exprs.get(expr) else {
+            return false;
+        };
+        match &node.kind {
+            ExprKind::Atom {
+                atom: Atom::Const(_) | Atom::Fill { .. },
+                ..
+            } => true,
+            ExprKind::Atom {
+                atom: Atom::PlateIndex(dim),
+                ..
+            } => bound_plates.contains(dim),
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            } => {
+                if bound_vars.contains(vid) {
+                    return true;
+                }
+                if d.state_vars.iter().any(|v| v.id == *vid) {
+                    return false;
+                }
+                if let Some(dv) = d.data_vars.iter().find(|v| v.id == *vid) {
+                    return dv.kind == VarKind::Data
+                        && matches!(dv.ty.stage, Stage::Static | Stage::Data);
+                }
+                check_det_var(d, *vid, active_dets, verified_dets)
+            }
+            ExprKind::Map { args, .. } => args.iter().all(|&a| {
+                check_expr(
+                    d,
+                    a,
+                    bound_plates,
+                    bound_vars,
+                    active_dets,
+                    verified_dets,
+                    seen_exprs,
+                )
+            }),
+            ExprKind::Reduce { dims, arg, .. } => {
+                let prev = bound_plates.len();
+                bound_plates.extend_from_slice(dims);
+                let mut inner_seen = BTreeSet::new();
+                let ok = check_expr(
+                    d,
+                    *arg,
+                    bound_plates,
+                    bound_vars,
+                    active_dets,
+                    verified_dets,
+                    &mut inner_seen,
+                );
+                bound_plates.truncate(prev);
+                ok
+            }
+            ExprKind::Gather { source, index, .. } => {
+                check_expr(
+                    d,
+                    *source,
+                    bound_plates,
+                    bound_vars,
+                    active_dets,
+                    verified_dets,
+                    seen_exprs,
+                ) && check_expr(
+                    d,
+                    *index,
+                    bound_plates,
+                    bound_vars,
+                    active_dets,
+                    verified_dets,
+                    seen_exprs,
+                )
+            }
+            ExprKind::Contract { inputs, .. } => inputs.iter().all(|&(e, _)| {
+                check_expr(
+                    d,
+                    e,
+                    bound_plates,
+                    bound_vars,
+                    active_dets,
+                    verified_dets,
+                    seen_exprs,
+                )
+            }),
+            ExprKind::Scan {
+                seq_dim,
+                init,
+                carry_var,
+                body,
+                ..
+            } => {
+                if !check_expr(
+                    d,
+                    *init,
+                    bound_plates,
+                    bound_vars,
+                    active_dets,
+                    verified_dets,
+                    seen_exprs,
+                ) {
+                    return false;
+                }
+                bound_plates.push(*seq_dim);
+                bound_vars.push(*carry_var);
+                let mut inner_seen = BTreeSet::new();
+                let ok = check_expr(
+                    d,
+                    *body,
+                    bound_plates,
+                    bound_vars,
+                    active_dets,
+                    verified_dets,
+                    &mut inner_seen,
+                );
+                bound_vars.pop();
+                bound_plates.pop();
+                ok
+            }
+            ExprKind::Call { kernel, args } => {
+                if kernel.0.ends_with("_rng") {
+                    return false;
+                }
+                if !args.iter().all(|&a| {
+                    check_expr(
+                        d,
+                        a,
+                        bound_plates,
+                        bound_vars,
+                        active_dets,
+                        verified_dets,
+                        seen_exprs,
+                    )
+                }) {
+                    return false;
+                }
+                if let Some((_, ode_id)) = numenomics_model::parse_user_ode_kernel(&kernel.0) {
+                    let Some(ode) = d.user_ode(ode_id) else {
+                        return false;
+                    };
+                    let mut ode_plates = Vec::new();
+                    let mut ode_vars = vec![ode.time_var, ode.state_var];
+                    let mut ode_seen = BTreeSet::new();
+                    if !check_expr(
+                        d,
+                        ode.rhs,
+                        &mut ode_plates,
+                        &mut ode_vars,
+                        active_dets,
+                        verified_dets,
+                        &mut ode_seen,
+                    ) {
+                        return false;
+                    }
+                }
+                if let Some(alg_id) = numenomics_model::parse_user_algebra_kernel(&kernel.0) {
+                    let Some(alg) = d.user_algebra(alg_id) else {
+                        return false;
+                    };
+                    let mut alg_plates = Vec::new();
+                    let mut alg_vars = vec![alg.state_var];
+                    let mut alg_seen = BTreeSet::new();
+                    if !check_expr(
+                        d,
+                        alg.residual,
+                        &mut alg_plates,
+                        &mut alg_vars,
+                        active_dets,
+                        verified_dets,
+                        &mut alg_seen,
+                    ) {
+                        return false;
+                    }
+                }
+                true
+            }
+            ExprKind::LinOp(lo) => {
+                let mut exprs = Vec::new();
+                lo.collect_exprs(&mut exprs);
+                exprs.into_iter().all(|e| {
+                    check_expr(
+                        d,
+                        e,
+                        bound_plates,
+                        bound_vars,
+                        active_dets,
+                        verified_dets,
+                        seen_exprs,
+                    )
+                })
+            }
+        }
+    }
+
+    let mut active_dets = Vec::new();
+    let mut verified_dets = BTreeSet::new();
+    check_det_var(d, root_var, &mut active_dets, &mut verified_dets)
+}
+
+fn is_transpose_of_var(d: &Density<Constrained>, expr: ExprId, var: VarId) -> bool {
+    matches!(
+        d.exprs.get(expr).map(|n| &n.kind),
+        Some(ExprKind::Contract { inputs, output })
+            if inputs.len() == 1
+                && inputs[0].1.len() == 2
+                && output.len() == 2
+                && inputs[0].1[0] != inputs[0].1[1]
+                && output[0] == inputs[0].1[1]
+                && output[1] == inputs[0].1[0]
+                && is_direct_var_ref(d, inputs[0].0, var)
+    )
+}
+
+fn is_design_matrix_expr(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    design_var: VarId,
+    transposed: bool,
+) -> bool {
+    if transposed {
+        is_transpose_of_var(d, expr, design_var)
+    } else {
+        is_direct_var_ref(d, expr, design_var)
+    }
+}
+
+fn is_design_kernel_call(
     d: &Density<Constrained>,
     expr: ExprId,
     expected_kernel: &str,
-    expected_var: VarId,
+    design_var: VarId,
+    transposed: bool,
 ) -> bool {
     matches!(
         d.exprs.get(expr).map(|n| &n.kind),
         Some(ExprKind::Call { kernel, args })
             if kernel.0 == expected_kernel
                 && args.len() == 1
-                && is_direct_var_ref(d, args[0], expected_var)
+                && is_design_matrix_expr(d, args[0], design_var, transposed)
     )
 }
 
@@ -1030,8 +1375,46 @@ fn is_matvec_contract(
     check_pair(&inputs[0], &inputs[1]) || check_pair(&inputs[1], &inputs[0])
 }
 
-/// Returns `true` iff `expr` is provably scalar (0-dimensional) so `Gather { source: X, axis: 0, index: expr }`
-/// selects a single 1D row of `X` (`real[P]`) rather than a 2D batch slice (`real[M, P]`).
+fn is_matvec_contract_var(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    design_var: VarId,
+    vec_var: VarId,
+    transposed: bool,
+) -> bool {
+    let Some(ExprKind::Contract { inputs, output }) = d.exprs.get(expr).map(|n| &n.kind) else {
+        return false;
+    };
+    if inputs.len() != 2 || output.len() != 1 {
+        return false;
+    }
+    let out_lbl = output[0];
+    let check_pair = |(m_e, m_lbls): &(ExprId, Vec<u8>), (v_e, v_lbls): &(ExprId, Vec<u8>)| {
+        if !is_direct_var_ref(d, *v_e, vec_var)
+            || m_lbls.len() != 2
+            || v_lbls.len() != 1
+            || m_lbls[0] == m_lbls[1]
+        {
+            return false;
+        }
+        if transposed {
+            // `beta @ Xc` (contracting axis 0 = pred_dim, keeping axis 1 = obs_dim)
+            // or `transpose(Xc) @ beta` (contracting axis 1 = pred_dim, keeping axis 0 = obs_dim).
+            (is_direct_var_ref(d, *m_e, design_var)
+                && m_lbls[0] == v_lbls[0]
+                && m_lbls[1] == out_lbl)
+                || (is_transpose_of_var(d, *m_e, design_var)
+                    && m_lbls[0] == out_lbl
+                    && m_lbls[1] == v_lbls[0])
+        } else {
+            is_direct_var_ref(d, *m_e, design_var) && m_lbls[0] == out_lbl && m_lbls[1] == v_lbls[0]
+        }
+    };
+    check_pair(&inputs[0], &inputs[1]) || check_pair(&inputs[1], &inputs[0])
+}
+
+/// Returns `true` iff `expr` is provably scalar (0-dimensional) so `Gather { source: X, axis, index: expr }`
+/// selects a single 1D row of `X_eff` (`real[P]`) rather than a 2D batch slice (`real[M, P]`).
 fn is_scalar_gather_index(d: &Density<Constrained>, expr: ExprId, depth: usize) -> bool {
     if depth > 64 {
         return false;
@@ -1087,6 +1470,36 @@ fn is_scalar_gather_index(d: &Density<Constrained>, expr: ExprId, depth: usize) 
     }
 }
 
+fn match_design_row_gather(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    design_var: VarId,
+    obs_dim: DimId,
+    pred_dim: DimId,
+    transposed: bool,
+) -> Option<ExprId> {
+    let ExprKind::Gather {
+        source,
+        dim,
+        axis,
+        index,
+    } = &d.exprs.get(expr)?.kind
+    else {
+        return None;
+    };
+    if *dim != obs_dim || !is_scalar_gather_index(d, *index, 0) {
+        return None;
+    }
+    if transposed {
+        let direct_axis = usize::from(pred_dim == obs_dim);
+        let direct_match = *axis == direct_axis && is_direct_var_ref(d, *source, design_var);
+        let transpose_match = *axis == 0 && is_transpose_of_var(d, *source, design_var);
+        (direct_match || transpose_match).then_some(*index)
+    } else {
+        (*axis == 0 && is_direct_var_ref(d, *source, design_var)).then_some(*index)
+    }
+}
+
 fn is_row_dot_contract(
     d: &Density<Constrained>,
     expr: ExprId,
@@ -1122,12 +1535,41 @@ fn is_row_dot_contract(
     check_pair(&inputs[0], &inputs[1]).or_else(|| check_pair(&inputs[1], &inputs[0]))
 }
 
+fn is_row_dot_contract_var(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    design_var: VarId,
+    obs_dim: DimId,
+    pred_dim: DimId,
+    vec_var: VarId,
+    transposed: bool,
+) -> Option<ExprId> {
+    let ExprKind::Contract { inputs, output } = &d.exprs.get(expr)?.kind else {
+        return None;
+    };
+    if inputs.len() != 2 || !output.is_empty() {
+        return None;
+    }
+    let check_pair = |(r_e, r_lbls): &(ExprId, Vec<u8>), (v_e, v_lbls): &(ExprId, Vec<u8>)| {
+        if r_lbls.len() != 1 || v_lbls.len() != 1 || r_lbls[0] != v_lbls[0] {
+            return None;
+        }
+        if !is_direct_var_ref(d, *v_e, vec_var) {
+            return None;
+        }
+        match_design_row_gather(d, *r_e, design_var, obs_dim, pred_dim, transposed)
+    };
+    check_pair(&inputs[0], &inputs[1]).or_else(|| check_pair(&inputs[1], &inputs[0]))
+}
+
 fn is_matvec_sum_mul_var(
     d: &Density<Constrained>,
     expr: ExprId,
     design_var: VarId,
+    obs_dim: DimId,
     pred_dim: DimId,
     vec_var: VarId,
+    transposed: bool,
 ) -> bool {
     let Some(ExprKind::Reduce {
         op: ReduceOp::Sum,
@@ -1150,8 +1592,16 @@ fn is_matvec_sum_mul_var(
     if args.len() != 2 {
         return false;
     }
-    (is_direct_var_ref(d, args[0], design_var) && is_direct_var_ref(d, args[1], vec_var))
-        || (is_direct_var_ref(d, args[1], design_var) && is_direct_var_ref(d, args[0], vec_var))
+    let is_design = |e: ExprId| {
+        if transposed {
+            obs_dim != pred_dim
+                && (is_direct_var_ref(d, e, design_var) || is_transpose_of_var(d, e, design_var))
+        } else {
+            is_direct_var_ref(d, e, design_var)
+        }
+    };
+    (is_design(args[0]) && is_direct_var_ref(d, args[1], vec_var))
+        || (is_design(args[1]) && is_direct_var_ref(d, args[0], vec_var))
 }
 
 fn is_row_sum_mul_var(
@@ -1161,6 +1611,7 @@ fn is_row_sum_mul_var(
     obs_dim: DimId,
     pred_dim: DimId,
     vec_var: VarId,
+    transposed: bool,
 ) -> Option<ExprId> {
     let ExprKind::Reduce {
         op: ReduceOp::Sum,
@@ -1187,20 +1638,7 @@ fn is_row_sum_mul_var(
         if !is_direct_var_ref(d, v_e, vec_var) {
             return None;
         }
-        match &d.exprs.get(r_e)?.kind {
-            ExprKind::Gather {
-                source,
-                dim,
-                axis: 0,
-                index,
-            } if is_direct_var_ref(d, *source, design_var)
-                && *dim == obs_dim
-                && is_scalar_gather_index(d, *index, 0) =>
-            {
-                Some(*index)
-            }
-            _ => None,
-        }
+        match_design_row_gather(d, r_e, design_var, obs_dim, pred_dim, transposed)
     };
     check_pair(args[0], args[1]).or_else(|| check_pair(args[1], args[0]))
 }

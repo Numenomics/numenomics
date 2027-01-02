@@ -181,7 +181,7 @@ impl LowerCtx<'_> {
             ));
         }
         let ode_def = self
-            .model
+            .density
             .user_ode(ode_id)
             .cloned()
             .ok_or_else(|| format!("missing UserOdeDef id {ode_id} for `{kernel}`"))?;
@@ -276,7 +276,6 @@ impl LowerCtx<'_> {
         let n_params = captured.len();
         let mut rhs_ctx = Self {
             density: self.density,
-            model: self.model,
             dim_sizes: self.dim_sizes,
             builder: self.child_builder(1 + n_states + n_params),
             vars: rhs_vars,
@@ -374,7 +373,7 @@ impl LowerCtx<'_> {
             ));
         }
         let alg_def = self
-            .model
+            .density
             .user_algebra(alg_id)
             .cloned()
             .ok_or_else(|| format!("missing UserAlgebraDef id {alg_id} for `{kernel}`"))?;
@@ -458,7 +457,6 @@ impl LowerCtx<'_> {
         let n_params = captured.len();
         let mut res_ctx = Self {
             density: self.density,
-            model: self.model,
             dim_sizes: self.dim_sizes,
             builder: self.child_builder(n_unknowns + n_params),
             vars: res_vars,

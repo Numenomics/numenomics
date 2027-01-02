@@ -2273,6 +2273,7 @@ model probe[N, P, M](X: real[N, P], g: index[N][M], y: real[M]) {
             design_var,
             obs_dim,
             pred_dim,
+            transposed: false,
             q_ast_expr,
             r_ast_inv_expr,
             jacobian_factor_id: jac_fid,

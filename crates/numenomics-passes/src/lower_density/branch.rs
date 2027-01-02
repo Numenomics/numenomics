@@ -116,7 +116,7 @@ impl LowerCtx<'_> {
                     );
                 }
                 if let Some((_, ode_id)) = numenomics_model::parse_user_ode_kernel(&kernel.0)
-                    && let Some(ode) = self.model.user_ode(ode_id)
+                    && let Some(ode) = self.density.user_ode(ode_id)
                 {
                     let ins_t = shadowed_vars.insert(ode.time_var);
                     let ins_y = shadowed_vars.insert(ode.state_var);
@@ -138,7 +138,7 @@ impl LowerCtx<'_> {
                     }
                 }
                 if let Some(alg_id) = numenomics_model::parse_user_algebra_kernel(&kernel.0)
-                    && let Some(alg) = self.model.user_algebra(alg_id)
+                    && let Some(alg) = self.density.user_algebra(alg_id)
                 {
                     let ins_y = shadowed_vars.insert(alg.state_var);
                     let mut res_visited = BTreeSet::new();
@@ -347,7 +347,6 @@ impl LowerCtx<'_> {
         let n_cap = captured.len();
         let then_ctx = Self {
             density: self.density,
-            model: self.model,
             dim_sizes: self.dim_sizes,
             builder: self.child_builder(n_cap),
             vars: remapped_vars.clone(),
@@ -369,7 +368,6 @@ impl LowerCtx<'_> {
         };
         let else_ctx = Self {
             density: self.density,
-            model: self.model,
             dim_sizes: self.dim_sizes,
             builder: self.child_builder(n_cap),
             vars: remapped_vars,
