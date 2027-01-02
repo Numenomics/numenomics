@@ -245,12 +245,7 @@ numenomics import-stan my_model.stan -o my_model.num
 numenomics explain my_model.num --data data.json
 numenomics audit my_model.num --data data.json --receipt --json
 
-# 2. Run Cascade directly against a BridgeStan-compiled .so oracle:
-cargo run --profile dist -p numenomics-engine --bin stan_bench -- \
-  --engine cascade --stan-lib my_model_model.so --stan-data data.json \
-  --n-chains 4 --n-draws 1000 --seed 42 --json-out cascade_draws.json
-
-# 3a. Probe unconstrained log-density & gradient parity at points in probes.json
+# 2a. Probe unconstrained log-density & gradient parity at points in probes.json
 #     (JSON array `[[q...], ...]`; exits after emitting the probe report so you can
 #     compare against BridgeStan, or use `apin/scripts/check_stan_model.py --stan
 #     my_model.stan --data my_data.json` for 1-command automated parity + CmdStan comparison):
@@ -258,7 +253,7 @@ cargo run --profile dist -p numenomics-engine --bin num_bench -- \
   --stan-import my_model.stan --data data.json \
   --probe-parity probes.json --json-out parity_probes.json
 
-# 3b. Sample directly with the zero-stanc native importer (without --probe-parity):
+# 2b. Sample directly with the zero-stanc native importer (without --probe-parity):
 cargo run --profile dist -p numenomics-engine --bin num_bench -- \
   --stan-import my_model.stan --data data.json \
   --n-chains 4 --n-draws 1000 --seed 42 --json-out native_draws.json
