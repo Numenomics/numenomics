@@ -159,6 +159,9 @@ model logreg6[N, P](
         target_ess: 400,
         topology: TargetEssTopologyPreference::Auto,
         extension_mode: TargetEssExtensionMode::DiscardAndDouble,
+        // Unbiased independent post-commit draw across 6 parameters uses an explicit 1.6x
+        // pre-commit safety margin to clear `min_ess >= 400` deterministically across CPU FMA rounding.
+        safety_x1000: 1600,
         n_superchains: Some(2),
         force_avx2_eligible: true,
         ..TargetEssConfig::default()

@@ -559,9 +559,22 @@ test_that("numenomics_ulam_fit rejects warmup > iter unconditionally and handles
     iter = 100L,
     warmup = 100L,
     seed = 42,
-    target_ess_mode = "bounded-geometric"
+    target_ess_mode = "independent-pilot"
   )
   expect_true(is.list(attr(fit_mode_only, "numenomics_fit")$target_ess_receipt))
+
+  # SingleChainPerCore (dim=3 < 4 / chains=2L) + BoundedGeometric must fail closed explicitly
+  expect_error(
+    numenomics_ulam_fit(
+      shell,
+      chains = 2L,
+      iter = 100L,
+      warmup = 100L,
+      seed = 42,
+      target_ess_mode = "bounded-geometric"
+    ),
+    "BoundedGeometric"
+  )
 
   fit_topo_only <- numenomics_ulam_fit(
     shell,

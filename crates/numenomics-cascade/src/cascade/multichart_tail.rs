@@ -881,11 +881,20 @@ pub fn d_log_skew_tilt_dg(delta: f64, g: f64) -> f64 {
 /// `p_keep(g) = 0.5 * (delta + 2 * (1 - delta) * sigmoid(2 / (1 - delta) * g))`
 /// matching `V011CirculantSkewT.lean` (`skewSignFlipKeepProb`).
 ///
-/// Returns `f64::NAN` if `delta` is non-finite or outside `[0, 1)`, or if `g` is non-finite.
+/// Matches [`log_skew_tilt`]: rejects only invalid `delta` (`!delta.is_finite()` or outside
+/// `[0, 1)`) or `g.is_nan()` (returning `f64::NAN`), while returning exact limits
+/// `1.0 - 0.5 * delta` for `g = +inf` and `0.5 * delta` for `g = -inf` so undamped (`gamma = 0`)
+/// extreme tail overflows preserve exact IMH detailed balance.
 #[inline]
 pub fn skew_sign_flip_keep_prob(delta: f64, g: f64) -> f64 {
-    if !delta.is_finite() || !(0.0..1.0).contains(&delta) || !g.is_finite() {
+    if !delta.is_finite() || !(0.0..1.0).contains(&delta) || g.is_nan() {
         return f64::NAN;
+    }
+    if g == f64::INFINITY {
+        return 1.0 - 0.5 * delta;
+    }
+    if g == f64::NEG_INFINITY {
+        return 0.5 * delta;
     }
     let one_minus = 1.0 - delta;
     let z = (2.0 / one_minus) * g;
@@ -1792,13 +1801,19 @@ impl StudentTComponent {
                 }
                 let mut g = tilt.damped_g(z, r2);
                 let p_keep = tilt.keep_prob_from_g(g);
-                if rng.uniform_f64() >= p_keep {
-                    for ui in z.iter_mut() {
-                        *ui = -*ui;
+                if !p_keep.is_finite() {
+                    // Fail closed: never compare `rng >= NaN` (which is unconditionally `false`
+                    // and would silently break sign-flip IMH detailed balance).
+                    lp = f64::NAN;
+                } else {
+                    if rng.uniform_f64() >= p_keep {
+                        for ui in z.iter_mut() {
+                            *ui = -*ui;
+                        }
+                        g = -g;
                     }
-                    g = -g;
+                    lp += tilt.log_tilt_from_g(g);
                 }
-                lp += tilt.log_tilt_from_g(g);
                 if let Some((scale, _)) = &self.diag {
                     for (((xi, &s), &ui), &c) in
                         x_out.iter_mut().zip(scale).zip(z.iter()).zip(&self.center)
@@ -4877,7 +4892,8 @@ mod tests {
 
     #[test]
     fn skew_cubic_tilt_public_api_hardening_and_extreme_u_1e150_no_nan() {
-        // 1. `skew_sign_flip_keep_prob` returns NaN instead of panicking on invalid inputs.
+        // 1. `skew_sign_flip_keep_prob` returns NaN instead of panicking on invalid inputs,
+        //    and matches `log_skew_tilt` on `g = ±inf` (`1 - delta/2` and `delta/2`).
         for &(delta, g) in &[
             (1.5_f64, 0.0),
             (-0.1, 0.0),
@@ -4885,8 +4901,6 @@ mod tests {
             (f64::NAN, 0.0),
             (f64::INFINITY, 0.0),
             (0.08, f64::NAN),
-            (0.08, f64::INFINITY),
-            (0.08, f64::NEG_INFINITY),
         ] {
             assert!(
                 skew_sign_flip_keep_prob(delta, g).is_nan(),
@@ -4894,6 +4908,8 @@ mod tests {
             );
         }
         assert!((skew_sign_flip_keep_prob(0.08, 0.0) - 0.5).abs() < 1e-15);
+        assert!((skew_sign_flip_keep_prob(0.08, f64::INFINITY) - 0.96).abs() < 1e-15);
+        assert!((skew_sign_flip_keep_prob(0.08, f64::NEG_INFINITY) - 0.04).abs() < 1e-15);
 
         // 2. Overflow-checked triple count and constructors never wrap/panic on huge `dim`.
         assert_eq!(SkewCubicTilt::checked_num_packed_triples(usize::MAX), None);
@@ -4980,6 +4996,60 @@ mod tests {
             !g_undamped.iter().any(|x| x.is_nan()),
             "undamped zero-contour grad contained NaN: {g_undamped:?}"
         );
+    }
+
+    #[test]
+    fn skew_sign_flip_keep_prob_inf_nan_and_undamped_extreme_u_detailed_balance() {
+        // P1-3 regression: `skew_sign_flip_keep_prob` must match `log_skew_tilt` on `±inf`
+        // (returning `1 - 0.5 * delta` and `0.5 * delta`), reject `NaN`, and preserve exact
+        // IMH detailed balance when `gamma == 0.0` overflows `c_3(u)` to `±inf`.
+        for &delta in &[0.0_f64, 0.08, 0.25, 0.99] {
+            let p_pos = skew_sign_flip_keep_prob(delta, f64::INFINITY);
+            let p_neg = skew_sign_flip_keep_prob(delta, f64::NEG_INFINITY);
+            assert!(
+                (p_pos - (1.0 - 0.5 * delta)).abs() < 1e-15,
+                "delta={delta}: expected +inf -> {}, got {p_pos}",
+                1.0 - 0.5 * delta
+            );
+            assert!(
+                (p_neg - 0.5 * delta).abs() < 1e-15,
+                "delta={delta}: expected -inf -> {}, got {p_neg}",
+                0.5 * delta
+            );
+            assert!((p_pos + p_neg - 1.0).abs() < 1e-15);
+            assert!(skew_sign_flip_keep_prob(delta, f64::NAN).is_nan());
+            if delta > 0.0 {
+                // Exact match with `0.5 * exp(log_skew_tilt(delta, ±inf))`.
+                assert!((p_pos - 0.5 * log_skew_tilt(delta, f64::INFINITY).exp()).abs() < 1e-14);
+                assert!(
+                    (p_neg - 0.5 * log_skew_tilt(delta, f64::NEG_INFINITY).exp()).abs() < 1e-14
+                );
+            }
+        }
+
+        // Undamped (`gamma == 0.0`) cubic jet at extreme `||u|| = 1e150`: `damped_g` overflows
+        // `c_3(u)` to `±inf`, and `keep_prob_from_g` must stay finite and match `log_tilt_from_g`.
+        let tilt = SkewCubicTilt::from_packed_tensor(
+            2,
+            &[6.0, 0.0, 0.0, 0.0], // c_3(u) = u_0^3
+            DEFAULT_SKEW_TILT_DELTA,
+            0.0,
+        )
+        .unwrap();
+        let u_pos = [1e150_f64, 0.0];
+        let u_neg = [-1e150_f64, 0.0];
+        let g_pos = tilt.damped_g(&u_pos, dot(&u_pos, &u_pos));
+        let g_neg = tilt.damped_g(&u_neg, dot(&u_neg, &u_neg));
+        assert_eq!(g_pos, f64::INFINITY);
+        assert_eq!(g_neg, f64::NEG_INFINITY);
+
+        let p_pos = tilt.keep_prob_from_g(g_pos);
+        let p_neg = tilt.keep_prob_from_g(g_neg);
+        assert!(p_pos.is_finite() && p_neg.is_finite());
+        assert!((p_pos - (1.0 - 0.5 * DEFAULT_SKEW_TILT_DELTA)).abs() < 1e-15);
+        assert!((p_neg - 0.5 * DEFAULT_SKEW_TILT_DELTA).abs() < 1e-15);
+        assert!((p_pos - 0.5 * tilt.log_tilt_from_g(g_pos).exp()).abs() < 1e-14);
+        assert!((p_neg - 0.5 * tilt.log_tilt_from_g(g_neg).exp()).abs() < 1e-14);
     }
 
     #[test]

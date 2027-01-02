@@ -330,6 +330,14 @@ impl PairedMetricAdapter {
         &self.pos_hist[..self.hist_len]
     }
 
+    pub(crate) fn pos_mean(&self) -> &[f64] {
+        &self.pos.mean
+    }
+
+    pub(crate) const fn pos_count(&self) -> usize {
+        self.pos.n
+    }
+
     pub(crate) fn grad_hist(&self) -> &[Vec<f64>] {
         &self.grad_hist[..self.hist_len]
     }
