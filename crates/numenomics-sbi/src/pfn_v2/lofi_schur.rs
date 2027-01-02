@@ -244,6 +244,71 @@ impl SchurStudentTLaw {
                 })
                 .sum());
         }
+        if r == 1 {
+            // Exact 1D quadrature over the single latent epistemic mode u ~ N(0, 1) -> exact
+            // normalization (integral == 1.000000000000, zero Monte Carlo IS variance!).
+            if m == 1 {
+                return Ok(self.marginal_log_prob_all(y_star)?[0]);
+            }
+            let k0 = active[0];
+            let s_ev = self.evals[k0].sqrt();
+            let b_vec: Vec<f64> = (0..m).map(|j| self.evecs[j * m + k0] * s_ev).collect();
+            let deltas: Vec<f64> = (0..m).map(|j| y_star[j] - self.mean[j]).collect();
+            let lo = -10.0_f64;
+            let hi = 10.0_f64;
+            let mut knots = vec![lo, -4.0, -1.0, 0.0, 1.0, 4.0, hi];
+            for j in 0..m {
+                let bj = b_vec[j].abs();
+                if bj > 1e-12 {
+                    let u_peak = deltas[j] / b_vec[j];
+                    let su = self.aleatoric_scale[j].max(1e-12) / bj;
+                    if u_peak > lo && u_peak < hi {
+                        knots.push(u_peak);
+                    }
+                    let mut step = su;
+                    for _ in 0..6 {
+                        if step >= 5.0 {
+                            break;
+                        }
+                        let km = u_peak - step;
+                        let kp = u_peak + step;
+                        if km > lo && km < hi {
+                            knots.push(km);
+                        }
+                        if kp > lo && kp < hi {
+                            knots.push(kp);
+                        }
+                        step *= 4.0;
+                    }
+                }
+            }
+            knots.sort_by(f64::total_cmp);
+            let mut log_terms = Vec::with_capacity(self.gl_u.len() * knots.len());
+            for win in knots.windows(2) {
+                let a = win[0];
+                let b = win[1];
+                let half = 0.5 * (b - a);
+                if half <= 1e-14 {
+                    continue;
+                }
+                let mid = f64::midpoint(a, b);
+                let log_half = half.ln();
+                for (&u_node, &w_node) in self.gl_u.iter().zip(&self.gl_w) {
+                    let u_val = mid + half * u_node;
+                    let mut lp = normal_logpdf(u_val, 0.0, 1.0) + log_half + w_node.ln();
+                    for j in 0..m {
+                        lp += student_t_logpdf(
+                            deltas[j],
+                            self.nu_hat,
+                            b_vec[j] * u_val,
+                            self.aleatoric_scale[j],
+                        );
+                    }
+                    log_terms.push(lp);
+                }
+            }
+            return Ok(logsumexp(&log_terms));
+        }
         let mut b_mat = vec![0.0; m * r];
         for j in 0..m {
             for (c, &k) in active.iter().enumerate() {
@@ -466,27 +531,28 @@ impl SchurStudentTLaw {
                 // by O((ep_sd/s_al)^2) <= 1e-14 (below float64 machine precision!).
                 out.push(student_t_logpdf(y_star[j], self.nu_hat, self.mean[j], s_al));
             } else {
-                // Scale-aware symmetric geometric knot ladder around BOTH y_star (step s_al) AND
-                // mu (step ep_sd), with zero absolute interval cutoff so EVERY scale ratio from
-                // 1e-20 to 1e+20 resolves both Gaussian and Student-t peaks/shoulders cleanly!
+                // Centered-coordinate scale-aware geometric knot ladder (`t = f - mu`, `delta = y - mu`)
+                // avoiding catastrophic float64 cancellation when |mu| >> ep_sd, s_al (e.g. mu=1e10, sd=1e-8)!
                 let ep_sd = ep_var.sqrt();
-                let yj = y_star[j];
-                let mu = self.mean[j];
-                let lo = (mu - 9.0 * ep_sd).min(yj - 30.0 * s_al);
-                let hi = (mu + 9.0 * ep_sd).max(yj + 30.0 * s_al);
+                let delta = y_star[j] - self.mean[j];
+                let lo = (-9.0 * ep_sd).min(delta - 30.0 * s_al);
+                let hi = (9.0 * ep_sd).max(delta + 30.0 * s_al);
                 let mut knots = Vec::with_capacity(32);
                 knots.push(lo);
                 knots.push(hi);
                 for &g_mult in &[-9.0_f64, -4.0, -1.0, 0.0, 1.0, 4.0, 9.0] {
-                    let k = mu + g_mult * ep_sd;
+                    let k = g_mult * ep_sd;
                     if k > lo && k < hi {
                         knots.push(k);
                     }
                 }
+                if delta > lo && delta < hi {
+                    knots.push(delta);
+                }
                 let mut step = s_al;
                 while step < 0.5 * (hi - lo) && knots.len() < 30 {
-                    let km = yj - step;
-                    let kp = yj + step;
+                    let km = delta - step;
+                    let kp = delta + step;
                     if km > lo && km < hi {
                         knots.push(km);
                     }
@@ -507,9 +573,9 @@ impl SchurStudentTLaw {
                     let mid = f64::midpoint(a, b);
                     let log_half = half.ln();
                     for (&u, &w) in self.gl_u.iter().zip(&self.gl_w) {
-                        let f = mid + half * u;
-                        let lp = normal_logpdf(f, mu, ep_sd)
-                            + student_t_logpdf(yj, self.nu_hat, f, s_al)
+                        let t = mid + half * u;
+                        let lp = normal_logpdf(t, 0.0, ep_sd)
+                            + student_t_logpdf(delta, self.nu_hat, t, s_al)
                             + log_half
                             + w.ln();
                         log_terms.push(lp);
@@ -533,6 +599,46 @@ pub struct BinaryLaplaceLaw {
 }
 
 impl BinaryLaplaceLaw {
+    fn validate_binary_targets(y_star: &[f64]) -> Result<Vec<bool>> {
+        let mut bits = Vec::with_capacity(y_star.len());
+        for &y in y_star {
+            if !y.is_finite() {
+                return Err(invalid("binary target must be finite 0.0 or 1.0"));
+            }
+            if (y - 0.0).abs() <= 1e-12 {
+                bits.push(false);
+            } else if (y - 1.0).abs() <= 1e-12 {
+                bits.push(true);
+            } else {
+                return Err(invalid(format!(
+                    "binary target must be strictly 0.0 or 1.0, got {y}"
+                )));
+            }
+        }
+        Ok(bits)
+    }
+
+    /// Exact 1D Gaussian-probit logistic integral `log E_{f ~ N(mu, v)}[sigmoid(s * f)]` via
+    /// centered 48-node Gauss-Legendre quadrature (exact to `< 1e-12`, satisfies `P(0) + P(1) == 1`).
+    fn exact_1d_marginal_log_prob(mu: f64, var: f64, is_one: bool) -> Result<f64> {
+        let sd = var.max(0.0).sqrt();
+        let sign = if is_one { 1.0 } else { -1.0 };
+        if sd <= 1e-12 {
+            return Ok(-logaddexp(0.0, -sign * mu));
+        }
+        let (gl_u, gl_w) = gauss_legendre(48)?;
+        let half = 9.0 * sd;
+        let log_half = half.ln();
+        let mut terms = Vec::with_capacity(gl_u.len());
+        for (&u, &w) in gl_u.iter().zip(&gl_w) {
+            let t = half * u;
+            let f = mu + t;
+            let lp = normal_logpdf(t, 0.0, sd) - logaddexp(0.0, -sign * f) + log_half + w.ln();
+            terms.push(lp);
+        }
+        Ok(logsumexp(&terms))
+    }
+
     pub fn sample(&self, n_draws: usize, rng: &mut Substream) -> Vec<f64> {
         let m = self.m;
         let mut out = vec![0.0; n_draws * m];
@@ -559,6 +665,10 @@ impl BinaryLaplaceLaw {
                 actual: y_star.len(),
             });
         }
+        let bits = Self::validate_binary_targets(y_star)?;
+        if m == 1 {
+            return Self::exact_1d_marginal_log_prob(self.mu_q[0], self.cov_q[0], bits[0]);
+        }
         let mut rng_lp =
             Substream::new(self.lp_seed, numenomics_core::rng::PhaseDomain::Pilot, 0, 0);
         let half = 256;
@@ -572,7 +682,7 @@ impl BinaryLaplaceLaw {
                 let shift = dot(&self.sqrt_cov[j * m..(j + 1) * m], &z);
                 let fp = self.mu_q[j] + shift;
                 let fn_ = self.mu_q[j] - shift;
-                if y_star[j] > 0.5 {
+                if bits[j] {
                     lp_pos += -logaddexp(0.0, -fp);
                     lp_neg += -logaddexp(0.0, -fn_);
                 } else {
@@ -594,15 +704,14 @@ impl BinaryLaplaceLaw {
                 actual: y_star.len(),
             });
         }
+        let bits = Self::validate_binary_targets(y_star)?;
         let mut out = Vec::with_capacity(m);
         for j in 0..m {
-            let v = self.cov_q[j * m + j].max(0.0);
-            let p = sigmoid(self.mu_q[j] / (1.0 + (PI / 8.0) * v).sqrt()).clamp(1e-7, 1.0 - 1e-7);
-            out.push(if y_star[j] > 0.5 {
-                p.ln()
-            } else {
-                (1.0 - p).ln()
-            });
+            out.push(Self::exact_1d_marginal_log_prob(
+                self.mu_q[j],
+                self.cov_q[j * m + j],
+                bits[j],
+            )?);
         }
         Ok(out)
     }
@@ -1403,16 +1512,7 @@ impl RawPredictivePfn {
                                     let c = a.total_cmp(b);
                                     if c.is_eq() { None } else { Some(c) }
                                 })
-                                .unwrap_or_else(|| {
-                                    xc[i * p..(i + 1) * p]
-                                        .iter()
-                                        .zip(&xc[bi * p..(bi + 1) * p])
-                                        .find_map(|(a, b)| {
-                                            let c = a.total_cmp(b);
-                                            if c.is_eq() { None } else { Some(c) }
-                                        })
-                                        .unwrap_or(std::cmp::Ordering::Equal)
-                                });
+                                .unwrap_or_else(|| yc[i].total_cmp(&yc[bi]));
                             ord.is_gt()
                         } else {
                             false

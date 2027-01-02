@@ -190,6 +190,7 @@ impl BornRuleFtt {
             };
 
             // Absorb L = R_t^T (rl x r_new) into cores[j - 1] (r_prev, k_deg, rl) -> (r_prev, k_deg, r_new)
+            // and rescale to O(1) so long trains (e.g. m=512 cores [1,1,1,1]) never accumulate 2^m overflow!
             let prev = &cores[j - 1];
             let r_prev = prev.r_left;
             let mut new_data_prev = vec![0.0; r_prev * k_deg * r_new];
@@ -203,6 +204,16 @@ impl BornRuleFtt {
                         new_data_prev[(a * k_deg + k) * r_new + b_new] = s;
                     }
                 }
+            }
+            let max_prev = new_data_prev
+                .iter()
+                .map(|x| x.abs())
+                .fold(0.0_f64, f64::max);
+            if !(max_prev > 0.0 && max_prev.is_finite()) {
+                return Err(invalid("degenerate zero-norm BornRuleFtt"));
+            }
+            for x in &mut new_data_prev {
+                *x /= max_prev;
             }
             cores[j - 1] = FttCore {
                 r_left: r_prev,

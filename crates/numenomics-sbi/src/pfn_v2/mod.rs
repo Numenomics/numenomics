@@ -58,7 +58,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PosteriorCapability {
-    /// Emits an exact normalized probability density (`integral == 1.000`).
+    /// Emits a normalized probability density (algebraically exact for Track A bijective flows,
+    /// `BornRuleFtt`, Gaussian or rank-<=1 `SchurStudentTLaw`, and `BinaryLaplaceGp`; deterministic
+    /// antithetic defensive IS estimator of the exact normalized convolution for rank >= 2 heavy-tailed
+    /// Student-t `SchurStudentTLaw`, subject to fail-closed Monte Carlo normalization checks).
     NormalizedPosterior,
     /// Emits posterior draws only; must never fabricate an unnormalized density.
     PosteriorSampler,

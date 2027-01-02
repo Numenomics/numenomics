@@ -1168,3 +1168,114 @@ fn regression_round4_all_six_counterexamples() {
     assert!(law_ftt.marginal_log_prob_all(&[0.0]).is_err());
     assert!(law_ftt.marginal_log_prob_all(&[0.0, 1.0]).is_ok());
 }
+
+#[test]
+fn regression_round5_all_five_counterexamples() {
+    // 1. P0 #1: m=1 (r=1) SchurStudentTLaw joint_log_prob integrates to exact 1.000000
+    // (old Monte Carlo IS gave 1.01710371 on [-8, 8] for ep_sd=1, s_al=0.1, nu=2.2, seed=42!)
+    let law_1d =
+        SchurStudentTLaw::new(vec![0.0], vec![1.0], vec![0.1], 2.2, 1.0, 384, 42).expect("law1d");
+    let (u_gl, w_gl) = gauss_legendre(48).expect("gl48");
+    let knots = [-8.0_f64, -2.0, -0.5, 0.5, 2.0, 8.0];
+    let mut mass_1d = 0.0;
+    for win in knots.windows(2) {
+        let half = 0.5 * (win[1] - win[0]);
+        let mid = f64::midpoint(win[0], win[1]);
+        for (&u, &w) in u_gl.iter().zip(&w_gl) {
+            let y = mid + half * u;
+            mass_1d += law_1d.joint_log_prob(&[y]).expect("jlp1d").exp() * half * w;
+        }
+    }
+    assert!(
+        (mass_1d - 1.0).abs() < 5e-4,
+        "m=1 SchurStudentTLaw mass over [-8,8] must be ~1.000, got {mass_1d:.8}"
+    );
+    assert!(
+        (law_1d.joint_log_prob(&[0.3]).unwrap() - law_1d.marginal_log_prob_all(&[0.3]).unwrap()[0])
+            .abs()
+            < 1e-12
+    );
+
+    // 2. P0 #2: 512 rank-1 cores [1,1,1,1] must not overflow during QR absorption!
+    let cores_512: Vec<FttCore> = (0..512)
+        .map(|_| FttCore {
+            r_left: 1,
+            k_deg: 4,
+            r_right: 1,
+            data: vec![1.0, 1.0, 1.0, 1.0],
+        })
+        .collect();
+    let ftt_512 = BornRuleFtt::new(cores_512, vec![0.0; 512], vec![1.0; 512], 0.0)
+        .expect("512 cores [1,1,1,1] must not overflow");
+    assert!(
+        ftt_512
+            .joint_log_prob(&vec![0.0; 512])
+            .expect("jlp512")
+            .is_finite()
+    );
+
+    // 3. P1 #3: VFE column-permutation invariance on X=[[1,-1],[-1,1]], y=[1,-1], query=[1,-1]
+    let cfg_vfe = RawPfnConfig {
+        enable_bimodal_ftt_gate: false,
+        vfe_threshold: 1,
+        vfe_landmarks: 1,
+        ..RawPfnConfig::default()
+    };
+    let pfn_vfe = RawPredictivePfn::new(cfg_vfe);
+    let req_orig = VisiblePredictiveRequest {
+        n_context: 2,
+        m_queries: 1,
+        p_dim: 2,
+        x_ctx: &[1.0, -1.0, -1.0, 1.0],
+        y_ctx: &[1.0, -1.0],
+        x_query: &[1.0, -1.0],
+        binary: false,
+        x_ctx_mask: None,
+        x_query_mask: None,
+    };
+    let req_swap = VisiblePredictiveRequest {
+        n_context: 2,
+        m_queries: 1,
+        p_dim: 2,
+        x_ctx: &[-1.0, 1.0, 1.0, -1.0],
+        y_ctx: &[1.0, -1.0],
+        x_query: &[-1.0, 1.0],
+        binary: false,
+        x_ctx_mask: None,
+        x_query_mask: None,
+    };
+    let l1 = pfn_vfe.fit_law(&req_orig, 7).expect("l1");
+    let l2 = pfn_vfe.fit_law(&req_swap, 7).expect("l2");
+    assert!(
+        (l1.joint_log_prob(&[0.5]).unwrap() - l2.joint_log_prob(&[0.5]).unwrap()).abs() < 1e-10,
+        "VFE tie-breaking must be strictly column-permutation invariant"
+    );
+
+    // 4. P1 #4: Centered quadrature at mu=y=1e10, ep_sd=s_al=1e-8, nu=2.2 -> exact 24,413,247.75!
+    let law_far = SchurStudentTLaw::new(vec![1e10], vec![1e-16], vec![1e-8], 2.2, 1e-8, 128, 17)
+        .expect("law_far");
+    let p_far = law_far.marginal_log_prob_all(&[1e10]).expect("m_far")[0].exp();
+    assert!(
+        (p_far - 24_413_247.75).abs() / 24_413_247.75 < 1e-5,
+        "centered quadrature at mu=1e10 mismatch: got {p_far:.2}, expected 24413247.75"
+    );
+
+    // 5. P1 #5: BinaryLaplaceLaw rejects non-binary targets AND agrees identically on m=1 joint/marginal!
+    let bin = BinaryLaplaceLaw {
+        m: 1,
+        mu_q: vec![0.4],
+        cov_q: vec![1.5],
+        sqrt_cov: vec![1.5_f64.sqrt()],
+        lp_seed: 17,
+    };
+    assert!(bin.joint_log_prob(&[0.3]).is_err());
+    assert!(bin.marginal_log_prob_all(&[2.0]).is_err());
+    let j1 = bin.joint_log_prob(&[1.0]).expect("j1");
+    let j0 = bin.joint_log_prob(&[0.0]).expect("j0");
+    let m1 = bin.marginal_log_prob_all(&[1.0]).expect("m1")[0];
+    assert!((j1 - m1).abs() < 1e-12, "m=1 binary joint != marginal");
+    assert!(
+        (j1.exp() + j0.exp() - 1.0).abs() < 1e-12,
+        "binary probabilities must sum to 1.0"
+    );
+}
