@@ -138,6 +138,11 @@ impl Ty {
         self.index(0, None)
     }
 
+    /// The type after removing `axis`.
+    pub(crate) fn remove_axis(&self, axis: usize) -> Self {
+        self.index(axis, None)
+    }
+
     /// Replaces `axis` with `new_dim` (public wrapper for slices).
     pub(crate) fn replace_axis(&self, axis: usize, new_dim: &Dim) -> Self {
         self.index(axis, Some(new_dim))

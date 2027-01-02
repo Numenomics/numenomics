@@ -1,5 +1,6 @@
 use super::syntax::{
-    check_index_plus_eq_loop_reads, for_each_decl, is_one, is_two, literal_int_index, redeclared,
+    check_index_plus_eq_loop_reads, check_loop_indexed_writes, for_each_decl, is_one, is_two,
+    literal_int_index, redeclared,
 };
 use super::{Block, Emitter, Factor, LeafKind, Res, Role, check_name};
 use crate::ast::{StanExpr, StanStmt};
@@ -49,7 +50,7 @@ impl Emitter {
                             .and_then(|rhs| Expr::bin(BinOp::Add, prev, rhs).map_err(|r| r.at(*line)))
                             .and_then(|v| assign(&meta.ty, v).map_err(|r| r.at(*line)))
                             .and_then(|v| {
-                                let range = self.enforced_range(&meta.decl, &v)?;
+                                let range = self.maybe_enforced_range(&meta.decl, &v, rest)?;
                                 Ok((v, range))
                             });
                         match res {
@@ -78,7 +79,7 @@ impl Emitter {
                 indices,
                 value,
                 line,
-            } => self.index_plus_eq(target, indices, value, *line),
+            } => self.index_plus_eq(target, indices, value, *line, rest),
             StanStmt::Sample {
                 target,
                 dist,
@@ -134,7 +135,7 @@ impl Emitter {
                 then_body,
                 else_body,
                 line,
-            } => self.if_stmt(cond, then_body, else_body, *line),
+            } => self.if_stmt(cond, then_body, else_body, *line, rest),
             StanStmt::Return { line, .. } => {
                 refuse("return", "`return` is only valid inside `functions {}`")
                     .map_err(|r| r.at(*line))
@@ -164,6 +165,7 @@ impl Emitter {
         then_body: &[StanStmt],
         else_body: &[StanStmt],
         line: usize,
+        rest: &[StanStmt],
     ) -> Res<()> {
         let at = |r: Refusal| r.at(line);
         let cond_expr = self.scope.condition(cond, line)?;
@@ -202,24 +204,34 @@ impl Emitter {
         let names_before = self.scope.names.clone();
         let meta_before = self.locals_meta.clone();
 
-        let run_branch =
-            |this: &mut Self, guard: Expr, body: &[StanStmt]| -> Res<BTreeMap<String, Expr>> {
-                let mut branch_locals = BTreeSet::new();
-                for stmt in body {
-                    if let StanStmt::Decl(d) = stmt {
-                        branch_locals.insert(d.name.clone());
-                    }
+        let run_branch = |this: &mut Self,
+                          guard: Expr,
+                          body: &[StanStmt]|
+         -> Res<BTreeMap<String, Expr>> {
+            let mut branch_locals = BTreeSet::new();
+            for stmt in body {
+                if let StanStmt::Decl(d) = stmt {
+                    branch_locals.insert(d.name.clone());
                 }
-                this.if_guards.push(guard);
-                let res = this.statements(body);
-                this.if_guards.pop();
-                let mut updates = BTreeMap::new();
-                if res.is_ok() {
-                    for (name, before) in &names_before {
-                        if branch_locals.contains(name) {
-                            continue;
+            }
+            this.if_guards.push(guard);
+            let res = this.statements(body);
+            this.if_guards.pop();
+            let mut updates = BTreeMap::new();
+            if res.is_ok() {
+                for (name, before) in &names_before {
+                    if branch_locals.contains(name) {
+                        continue;
+                    }
+                    match (before, this.scope.names.get(name)) {
+                        (_, Some(Name::LoopElement { .. })) => {
+                            return refuse(
+                                    format!("conditional indexed assignment to {name}"),
+                                    "assign every element unconditionally in the loop, or use `cond ? a : b`",
+                                )
+                                .map_err(at);
                         }
-                        if let Some(Name::Value(after_val)) = this.scope.names.get(name) {
+                        (_, Some(Name::Value(after_val))) => {
                             let changed = match before {
                                 Name::Value(prev_val) => prev_val != after_val,
                                 Name::Declared { .. } => true,
@@ -229,16 +241,18 @@ impl Emitter {
                                 updates.insert(name.clone(), after_val.clone());
                             }
                         }
+                        _ => {}
                     }
                 }
-                let (left, kept) = std::mem::take(&mut this.partial)
-                    .into_iter()
-                    .partition(|(name, _)| branch_locals.contains(name));
-                this.partial = kept;
-                res?;
-                left.iter().try_for_each(|p| this.check_read(p))?;
-                Ok(updates)
-            };
+            }
+            let (left, kept) = std::mem::take(&mut this.partial)
+                .into_iter()
+                .partition(|(name, _)| branch_locals.contains(name));
+            this.partial = kept;
+            res?;
+            left.iter().try_for_each(|p| this.check_read(p))?;
+            Ok(updates)
+        };
 
         let then_updates = run_branch(self, cond_expr.clone(), then_body)?;
         self.scope.names = names_before.clone();
@@ -300,7 +314,7 @@ impl Emitter {
                 continue;
             };
             let merged = assign(&ty, merged).map_err(at)?;
-            let range = self.enforced_range(&decl, &merged)?;
+            let range = self.maybe_enforced_range(&decl, &merged, rest)?;
             if let Some(ver) = next_ver {
                 let ssa_name = self.fresh_ssa_name(&name, ver);
                 self.bind_as(&name, &ssa_name, merged, range, line);
@@ -366,6 +380,18 @@ impl Emitter {
             )
             .map_err(at);
         }
+        let loop_read_errors = check_loop_indexed_writes(body, var);
+        if self.block == Block::GeneratedQuantities {
+            for (bad_var, err) in loop_read_errors {
+                self.scope.names.insert(bad_var.clone(), Name::Refused(err));
+                self.locals_meta.remove(&bad_var);
+                self.scope.rng_gq_vars.remove(&bad_var);
+                self.scope.rng_local_vars.remove(&bad_var);
+                self.scope.rng_local_consumed.remove(&bad_var);
+            }
+        } else if let Some((_, err)) = loop_read_errors.into_iter().next() {
+            return Err(err);
+        }
         check_index_plus_eq_loop_reads(body)?;
         let plate = Plate {
             var: var.to_owned(),
@@ -375,7 +401,7 @@ impl Emitter {
             .scope
             .names
             .insert(var.to_owned(), Name::Value(Expr::plate(&plate)));
-        let frame = self.new_frame(plate);
+        let frame = self.new_frame(plate.clone());
         self.loops.push(frame);
         let result = if self.block == Block::GeneratedQuantities {
             for (idx, stmt) in body.iter().enumerate() {
@@ -400,10 +426,12 @@ impl Emitter {
             .into_iter()
             .partition(|(name, _)| locals.contains(name));
         self.partial = kept;
-        let result = result.and_then(|()| {
-            let left: Vec<(String, usize)> = left;
-            left.iter().try_for_each(|p| self.check_read(p))
-        });
+        let result = result
+            .and_then(|()| {
+                let left: Vec<(String, usize)> = left;
+                left.iter().try_for_each(|p| self.check_read(p))
+            })
+            .and_then(|()| self.finalize_loop_elements(&plate, rest));
         match shadowed {
             Some(previous) => self.scope.names.insert(var.to_owned(), previous),
             None => self.scope.names.remove(var),

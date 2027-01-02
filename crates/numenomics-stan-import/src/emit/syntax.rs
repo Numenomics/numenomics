@@ -42,65 +42,616 @@ pub(super) fn has_unsupported_writes(name: &str, stmts: &[StanStmt]) -> bool {
 }
 
 /// Checks whether every write to `name` in `stmts` is a supported SSA local update:
-/// - whole-variable assignment (`x = expr`) or whole `x += expr` at the same nesting level
-///   (including inside data-constant `if`/`else` branches),
-/// - 1D scatter assignment (`x[idx] = val`) when `rank_one && initialized`, or
-/// - full-loop indexed additive update (`for (...) x[n] += expr`) when `initialized`.
+/// - at the declaration's own loop depth (`enclosing_loops.is_empty()`):
+///   - whole-variable assignment (`x = expr`) or `x += expr` (once assigned),
+///   - 1D scatter assignment (`x[idx] = val`) when `rank == 1 && assigned`, or
+///   - updates inside top-level `if`/`else` branches (validated by `if_stmt`);
+/// - inside one or more nested `for` loops (`!enclosing_loops.is_empty()`):
+///   - elementwise `Assign` (`x[i]` / `x[i, j]`) or `IndexPlusEq` (`x[i] += ...`)
+///     whose indices are plain identifiers matching a permutation of `enclosing_loops`
+///     (with `len <= rank`), never inside `if` or `Unsupported` blocks.
 pub(super) fn all_writes_are_mutable_local(
     name: &str,
-    rank_one: bool,
+    rank: usize,
     initialized: bool,
     stmts: &[StanStmt],
 ) -> bool {
+    fn check(
+        name: &str,
+        rank: usize,
+        assigned: &mut bool,
+        enclosing_loops: &mut Vec<String>,
+        stmts: &[StanStmt],
+    ) -> bool {
+        for stmt in stmts {
+            match stmt {
+                StanStmt::Assign {
+                    target, indices, ..
+                } if target == name => {
+                    if enclosing_loops.is_empty() {
+                        let scatter_ok = rank == 1
+                            && *assigned
+                            && matches!(indices.as_slice(), [StanIndex::At(_)]);
+                        if !indices.is_empty() && !scatter_ok {
+                            return false;
+                        }
+                        *assigned = true;
+                    } else {
+                        let Some(idx_vars) = plain_ident_indices(indices) else {
+                            return false;
+                        };
+                        if idx_vars.len() > rank
+                            || !matches_loop_permutation(&idx_vars, enclosing_loops)
+                        {
+                            return false;
+                        }
+                        *assigned = true;
+                    }
+                }
+                StanStmt::VarPlusEq { name: target, .. } if target == name => {
+                    if !enclosing_loops.is_empty() || !*assigned {
+                        return false;
+                    }
+                }
+                StanStmt::IndexPlusEq {
+                    target, indices, ..
+                } if target == name => {
+                    if enclosing_loops.is_empty() || !*assigned {
+                        return false;
+                    }
+                    let Some(idx_vars) = plain_ident_indices(indices) else {
+                        return false;
+                    };
+                    if idx_vars.len() > rank
+                        || !matches_loop_permutation(&idx_vars, enclosing_loops)
+                    {
+                        return false;
+                    }
+                }
+                StanStmt::For {
+                    var, start, body, ..
+                } => {
+                    let w = Writes::of(name, body);
+                    if w.total() > 0 {
+                        if !is_one(start) {
+                            return false;
+                        }
+                        enclosing_loops.push(var.clone());
+                        let ok = check(name, rank, assigned, enclosing_loops, body);
+                        enclosing_loops.pop();
+                        if !ok {
+                            return false;
+                        }
+                    }
+                }
+                StanStmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    let w_then = Writes::of(name, then_body).total();
+                    let w_else = Writes::of(name, else_body).total();
+                    if w_then + w_else > 0 {
+                        // Conditional indexed updates inside a loop are always refused.
+                        if !enclosing_loops.is_empty() {
+                            return false;
+                        }
+                        let mut then_assigned = *assigned;
+                        let mut else_assigned = *assigned;
+                        if !check(name, rank, &mut then_assigned, enclosing_loops, then_body)
+                            || !check(name, rank, &mut else_assigned, enclosing_loops, else_body)
+                        {
+                            return false;
+                        }
+                        *assigned = then_assigned && else_assigned;
+                    }
+                }
+                StanStmt::Unsupported { body, .. } if Writes::of(name, body).total() > 0 => {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+    let mut assigned = initialized;
+    let mut enclosing_loops = Vec::new();
+    check(name, rank, &mut assigned, &mut enclosing_loops, stmts)
+}
+
+fn matches_loop_permutation(idx_vars: &[&str], enclosing_loops: &[String]) -> bool {
+    if idx_vars.len() != enclosing_loops.len() {
+        return false;
+    }
+    let idx_set: BTreeSet<&str> = idx_vars.iter().copied().collect();
+    let loop_set: BTreeSet<&str> = enclosing_loops.iter().map(String::as_str).collect();
+    idx_set.len() == idx_vars.len() && idx_set == loop_set
+}
+
+/// Checks loop-iteration independence for every non-local container written via indexed
+/// `Assign` or `IndexPlusEq` inside a `for (loop_var in 1:D)` body.
+///
+/// For any outer variable `target` written inside `body` with `loop_var` as a plain index on
+/// axis `k`, every write to `target` in `body` must index axis `k` with `loop_var`, and every
+/// read of `target` anywhere in `body` (before, during, or after the writes) must also index
+/// axis `k` with `loop_var` (never bare `target`, never `target[loop_var - 1]`, etc.).
+///
+/// Returns `(target, error)` pairs for any violations so non-GQ blocks can fail immediately
+/// while `generated quantities` can taint only the offending variables.
+pub(super) fn check_loop_indexed_writes(
+    body: &[StanStmt],
+    loop_var: &str,
+) -> Vec<(String, StanImportError)> {
+    let mut local_decls = BTreeSet::new();
+    for_each_decl(body, &mut |d| {
+        local_decls.insert(d.name.clone());
+    });
+    let mut writes: std::collections::BTreeMap<&str, Vec<(&[StanIndex], usize)>> =
+        std::collections::BTreeMap::new();
+    collect_indexed_writes(body, &local_decls, &mut writes);
+
+    let mut errors = Vec::new();
+    for (target, target_writes) in writes {
+        // Find whether any write uses `loop_var` directly as a plain index on some axis.
+        let mut expected_axis: Option<usize> = None;
+        let mut consistent = true;
+        let mut bad_line = 0usize;
+        for &(indices, line) in &target_writes {
+            let mut matching_axes = indices.iter().enumerate().filter_map(|(axis, idx)| {
+                matches!(idx, StanIndex::At(e) if matches!(strip_parens(e), StanExpr::Ident(id) if id == loop_var))
+                    .then_some(axis)
+            });
+            match (matching_axes.next(), matching_axes.next()) {
+                (Some(axis), None) => match expected_axis {
+                    None => expected_axis = Some(axis),
+                    Some(prev) if prev == axis => {}
+                    Some(_) => {
+                        consistent = false;
+                        bad_line = line;
+                        break;
+                    }
+                },
+                (Some(_), Some(_)) => {
+                    // Diagonal write like `A[i, i] = ...` is never a full-slice update.
+                    consistent = false;
+                    bad_line = line;
+                    break;
+                }
+                (None, _) => {
+                    if expected_axis.is_some() {
+                        consistent = false;
+                        bad_line = line;
+                        break;
+                    }
+                }
+            }
+        }
+        let Some(axis) = expected_axis else {
+            continue;
+        };
+        if !consistent {
+            errors.push((
+                target.to_owned(),
+                Refusal::new(
+                    format!("mismatched loop index on {target}"),
+                    format!(
+                        "all writes to `{target}` inside `for ({loop_var} in ...)` must target the exact same index `{loop_var}` on axis {}",
+                        axis + 1
+                    ),
+                )
+                .at(bad_line),
+            ));
+            continue;
+        }
+        if let Some(read_line) = stmts_have_disallowed_axis_read(body, target, axis, loop_var) {
+            errors.push((
+                target.to_owned(),
+                Refusal::new(
+                    format!("cross-iteration read of {target}"),
+                    format!(
+                        "inside `for ({loop_var} in ...)`, `{target}` is updated at `{loop_var}` and cannot be read whole or at a different index"
+                    ),
+                )
+                .at(read_line),
+            ));
+        }
+    }
+    errors
+}
+
+fn collect_indexed_writes<'a>(
+    stmts: &'a [StanStmt],
+    local_decls: &BTreeSet<String>,
+    out: &mut std::collections::BTreeMap<&'a str, Vec<(&'a [StanIndex], usize)>>,
+) {
     for stmt in stmts {
         match stmt {
             StanStmt::Assign {
-                target, indices, ..
-            } if target == name => {
-                let scatter_ok =
-                    rank_one && initialized && matches!(indices.as_slice(), [StanIndex::At(_)]);
-                if !indices.is_empty() && !scatter_ok {
-                    return false;
-                }
+                target,
+                indices,
+                line,
+                ..
+            } if !indices.is_empty() && !local_decls.contains(target) => {
+                out.entry(target.as_str())
+                    .or_default()
+                    .push((indices.as_slice(), *line));
             }
-            StanStmt::VarPlusEq { name: target, .. } if target == name => {
-                if !initialized {
-                    return false;
-                }
+            StanStmt::IndexPlusEq {
+                target,
+                indices,
+                line,
+                ..
+            } if !local_decls.contains(target) => {
+                out.entry(target.as_str())
+                    .or_default()
+                    .push((indices.as_slice(), *line));
             }
-            StanStmt::IndexPlusEq { target, .. } if target == name => {
-                // `IndexPlusEq` is valid inside a `for` loop, not at top level without a loop.
-                return false;
-            }
-            StanStmt::For { body, .. } => {
-                let w = Writes::of(name, body);
-                if w.total() > 0
-                    && !(initialized
-                        && w.assigned == 0
-                        && w.accumulated == 0
-                        && w.index_accumulated > 0)
-                {
-                    return false;
-                }
+            StanStmt::For { body, .. } | StanStmt::Unsupported { body, .. } => {
+                collect_indexed_writes(body, local_decls, out);
             }
             StanStmt::If {
                 then_body,
                 else_body,
                 ..
             } => {
-                if !all_writes_are_mutable_local(name, rank_one, initialized, then_body)
-                    || !all_writes_are_mutable_local(name, rank_one, initialized, else_body)
-                {
-                    return false;
-                }
-            }
-            StanStmt::Unsupported { body, .. } if Writes::of(name, body).total() > 0 => {
-                return false;
+                collect_indexed_writes(then_body, local_decls, out);
+                collect_indexed_writes(else_body, local_decls, out);
             }
             _ => {}
         }
     }
-    true
+}
+
+fn indices_have_disallowed_axis_read(
+    indices: &[StanIndex],
+    target: &str,
+    axis: usize,
+    loop_var: &str,
+) -> bool {
+    indices.iter().any(|idx| match idx {
+        StanIndex::At(e) => expr_has_disallowed_axis_read(e, target, axis, loop_var),
+        StanIndex::Range { start, end } => {
+            start
+                .as_ref()
+                .is_some_and(|e| expr_has_disallowed_axis_read(e, target, axis, loop_var))
+                || end
+                    .as_ref()
+                    .is_some_and(|e| expr_has_disallowed_axis_read(e, target, axis, loop_var))
+        }
+        StanIndex::All => false,
+    })
+}
+
+fn expr_has_disallowed_axis_read(
+    expr: &StanExpr,
+    target: &str,
+    axis: usize,
+    loop_var: &str,
+) -> bool {
+    match expr {
+        StanExpr::Ident(id) => id == target,
+        StanExpr::Num(_) => false,
+        StanExpr::Unary { expr, .. } | StanExpr::Paren(expr) | StanExpr::Transpose(expr) => {
+            expr_has_disallowed_axis_read(expr, target, axis, loop_var)
+        }
+        StanExpr::Binary { lhs, rhs, .. } => {
+            expr_has_disallowed_axis_read(lhs, target, axis, loop_var)
+                || expr_has_disallowed_axis_read(rhs, target, axis, loop_var)
+        }
+        StanExpr::Call { args, .. } | StanExpr::Literal { elements: args, .. } => args
+            .iter()
+            .any(|a| expr_has_disallowed_axis_read(a, target, axis, loop_var)),
+        StanExpr::DistCall { value, args, .. } => {
+            expr_has_disallowed_axis_read(value, target, axis, loop_var)
+                || args
+                    .iter()
+                    .any(|a| expr_has_disallowed_axis_read(a, target, axis, loop_var))
+        }
+        StanExpr::Index { base, indices } => {
+            if matches!(strip_parens(base), StanExpr::Ident(id) if id == target) {
+                let matches_axis = matches!(
+                    indices.get(axis),
+                    Some(StanIndex::At(e)) if matches!(strip_parens(e), StanExpr::Ident(id) if id == loop_var)
+                );
+                !matches_axis || indices_have_disallowed_axis_read(indices, target, axis, loop_var)
+            } else {
+                expr_has_disallowed_axis_read(base, target, axis, loop_var)
+                    || indices_have_disallowed_axis_read(indices, target, axis, loop_var)
+            }
+        }
+        StanExpr::Ternary {
+            cond,
+            then,
+            otherwise,
+        } => {
+            expr_has_disallowed_axis_read(cond, target, axis, loop_var)
+                || expr_has_disallowed_axis_read(then, target, axis, loop_var)
+                || expr_has_disallowed_axis_read(otherwise, target, axis, loop_var)
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn stmts_have_disallowed_axis_read(
+    stmts: &[StanStmt],
+    target: &str,
+    axis: usize,
+    loop_var: &str,
+) -> Option<usize> {
+    for stmt in stmts {
+        match stmt {
+            StanStmt::Decl(decl) => {
+                if decl
+                    .init
+                    .as_ref()
+                    .is_some_and(|e| expr_has_disallowed_axis_read(e, target, axis, loop_var))
+                    || decl
+                        .ty
+                        .all_dims()
+                        .into_iter()
+                        .any(|e| expr_has_disallowed_axis_read(e, target, axis, loop_var))
+                    || [&decl.ty.constraint.lower, &decl.ty.constraint.upper]
+                        .into_iter()
+                        .flatten()
+                        .any(|e| expr_has_disallowed_axis_read(e, target, axis, loop_var))
+                {
+                    return Some(decl.line);
+                }
+            }
+            StanStmt::Assign {
+                indices,
+                value,
+                line,
+                ..
+            } => {
+                if expr_has_disallowed_axis_read(value, target, axis, loop_var)
+                    || indices_have_disallowed_axis_read(indices, target, axis, loop_var)
+                {
+                    return Some(*line);
+                }
+            }
+            StanStmt::Sample {
+                target: sample_target,
+                args,
+                trunc,
+                line,
+                ..
+            } => {
+                if expr_has_disallowed_axis_read(sample_target, target, axis, loop_var)
+                    || args
+                        .iter()
+                        .any(|a| expr_has_disallowed_axis_read(a, target, axis, loop_var))
+                    || trunc.as_ref().is_some_and(|t| {
+                        [&t.lower, &t.upper]
+                            .into_iter()
+                            .flatten()
+                            .any(|e| expr_has_disallowed_axis_read(e, target, axis, loop_var))
+                    })
+                {
+                    return Some(*line);
+                }
+            }
+            StanStmt::CheckGrainsize { expr, line }
+            | StanStmt::TargetPlusEq { expr, line }
+            | StanStmt::VarPlusEq { expr, line, .. }
+            | StanStmt::Return { expr, line } => {
+                if expr_has_disallowed_axis_read(expr, target, axis, loop_var) {
+                    return Some(*line);
+                }
+            }
+            StanStmt::IndexPlusEq {
+                target: upd,
+                indices,
+                value,
+                line,
+            } => {
+                if expr_has_disallowed_axis_read(value, target, axis, loop_var)
+                    || (upd != target
+                        && indices_have_disallowed_axis_read(indices, target, axis, loop_var))
+                {
+                    return Some(*line);
+                }
+            }
+            StanStmt::For {
+                start,
+                end,
+                body,
+                line,
+                ..
+            } => {
+                if expr_has_disallowed_axis_read(start, target, axis, loop_var)
+                    || expr_has_disallowed_axis_read(end, target, axis, loop_var)
+                {
+                    return Some(*line);
+                }
+                if let Some(bad) = stmts_have_disallowed_axis_read(body, target, axis, loop_var) {
+                    return Some(bad);
+                }
+            }
+            StanStmt::If {
+                cond,
+                then_body,
+                else_body,
+                line,
+            } => {
+                if expr_has_disallowed_axis_read(cond, target, axis, loop_var) {
+                    return Some(*line);
+                }
+                if let Some(bad) =
+                    stmts_have_disallowed_axis_read(then_body, target, axis, loop_var)
+                {
+                    return Some(bad);
+                }
+                if let Some(bad) =
+                    stmts_have_disallowed_axis_read(else_body, target, axis, loop_var)
+                {
+                    return Some(bad);
+                }
+            }
+            StanStmt::Unsupported { body, .. } => {
+                if let Some(bad) = stmts_have_disallowed_axis_read(body, target, axis, loop_var) {
+                    return Some(bad);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn count_ident_in_expr(expr: &StanExpr, name: &str) -> usize {
+    match expr {
+        StanExpr::Ident(id) => usize::from(id == name),
+        StanExpr::Num(_) => 0,
+        StanExpr::Unary { expr, .. } | StanExpr::Paren(expr) | StanExpr::Transpose(expr) => {
+            count_ident_in_expr(expr, name)
+        }
+        StanExpr::Binary { lhs, rhs, .. } => {
+            count_ident_in_expr(lhs, name) + count_ident_in_expr(rhs, name)
+        }
+        StanExpr::Call { args, .. } | StanExpr::Literal { elements: args, .. } => {
+            args.iter().map(|a| count_ident_in_expr(a, name)).sum()
+        }
+        StanExpr::DistCall { value, args, .. } => {
+            count_ident_in_expr(value, name)
+                + args
+                    .iter()
+                    .map(|a| count_ident_in_expr(a, name))
+                    .sum::<usize>()
+        }
+        StanExpr::Index { base, indices } => {
+            count_ident_in_expr(base, name) + count_ident_in_indices(indices, name)
+        }
+        StanExpr::Ternary {
+            cond,
+            then,
+            otherwise,
+        } => {
+            count_ident_in_expr(cond, name)
+                + count_ident_in_expr(then, name)
+                + count_ident_in_expr(otherwise, name)
+        }
+    }
+}
+
+fn count_ident_in_indices(indices: &[StanIndex], name: &str) -> usize {
+    indices
+        .iter()
+        .map(|idx| match idx {
+            StanIndex::At(e) => count_ident_in_expr(e, name),
+            StanIndex::Range { start, end } => {
+                start.as_ref().map_or(0, |e| count_ident_in_expr(e, name))
+                    + end.as_ref().map_or(0, |e| count_ident_in_expr(e, name))
+            }
+            StanIndex::All => 0,
+        })
+        .sum()
+}
+
+/// Counts syntactic reads of `target` in `stmts` prior to the next statement that overwrites
+/// `target`. Used to hoist a loop-local `Node::Local` when an intermediate SSA element value is
+/// read two or more times, preventing exponential expression blowup without cluttering single-use
+/// link chains (`p[i] = a + b * x[i]; p[i] = inv_logit(p[i]);`).
+pub(super) fn count_ident_reads_before_overwrite(target: &str, stmts: &[StanStmt]) -> usize {
+    fn walk(target: &str, stmts: &[StanStmt]) -> (usize, bool) {
+        let mut total = 0usize;
+        for stmt in stmts {
+            match stmt {
+                StanStmt::Decl(d) => {
+                    if let Some(init) = &d.init {
+                        total = total.saturating_add(count_ident_in_expr(init, target));
+                    }
+                    if d.name == target {
+                        return (total, true);
+                    }
+                }
+                StanStmt::Assign {
+                    target: t,
+                    indices,
+                    value,
+                    ..
+                } => {
+                    total = total.saturating_add(count_ident_in_expr(value, target));
+                    if t == target {
+                        return (total, true);
+                    }
+                    total = total.saturating_add(count_ident_in_indices(indices, target));
+                }
+                StanStmt::IndexPlusEq {
+                    target: t,
+                    indices,
+                    value,
+                    ..
+                } => {
+                    total = total.saturating_add(count_ident_in_expr(value, target));
+                    if t == target {
+                        total = total.saturating_add(1);
+                        return (total, true);
+                    }
+                    total = total.saturating_add(count_ident_in_indices(indices, target));
+                }
+                StanStmt::VarPlusEq { name: t, expr, .. } => {
+                    total = total.saturating_add(count_ident_in_expr(expr, target));
+                    if t == target {
+                        total = total.saturating_add(1);
+                        return (total, true);
+                    }
+                }
+                StanStmt::Sample {
+                    target: st,
+                    args,
+                    trunc,
+                    ..
+                } => {
+                    total = total.saturating_add(count_ident_in_expr(st, target));
+                    for a in args {
+                        total = total.saturating_add(count_ident_in_expr(a, target));
+                    }
+                    if let Some(tr) = trunc {
+                        for e in [&tr.lower, &tr.upper].into_iter().flatten() {
+                            total = total.saturating_add(count_ident_in_expr(e, target));
+                        }
+                    }
+                }
+                StanStmt::TargetPlusEq { expr, .. }
+                | StanStmt::CheckGrainsize { expr, .. }
+                | StanStmt::Return { expr, .. } => {
+                    total = total.saturating_add(count_ident_in_expr(expr, target));
+                }
+                StanStmt::For {
+                    start, end, body, ..
+                } => {
+                    total = total
+                        .saturating_add(count_ident_in_expr(start, target))
+                        .saturating_add(count_ident_in_expr(end, target));
+                    let (inner, overwritten) = walk(target, body);
+                    if inner > 0 {
+                        total = total.saturating_add(inner.saturating_mul(2));
+                    }
+                    if overwritten {
+                        return (total, true);
+                    }
+                }
+                StanStmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    total = total.saturating_add(count_ident_in_expr(cond, target));
+                    let (ct, ot) = walk(target, then_body);
+                    let (ce, oe) = walk(target, else_body);
+                    total = total.saturating_add(ct).saturating_add(ce);
+                    if ot && oe {
+                        return (total, true);
+                    }
+                }
+                StanStmt::Unsupported { .. } => {}
+            }
+        }
+        (total, false)
+    }
+
+    walk(target, stmts).0
 }
 
 /// Extracts `rhs` from `name = name + rhs` or `name = rhs + name` (when `rhs` does not mention `name`).
