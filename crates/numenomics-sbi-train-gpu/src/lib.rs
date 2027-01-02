@@ -9,7 +9,9 @@
 //! - [`gmm_coupling`]: Conditional Student-$t$/GMM base + RQS coupling flow (`NormalizedPosterior`).
 //! - [`jet_vit`]: `Jet` cross-attention coupling flow over [`ConditioningRep::TokenSequence`] (`NormalizedPosterior`).
 //! - [`hierarchical`]: Batched `[B * J]` weight-shared two-level flow (`NormalizedPosterior`).
-//! - [`set_transformer`]: Length-bucketed count-aware `SetTransformerEncoder`.
+//! - [`set_transformer`]: Length-bucketed count-aware `SetTransformerEncoder` with outlier-gated
+//!   `GOAT` sink lane, per-key reliability logit, and bounded value projections.
+//! - [`spectral_seq`]: Masked 1D spectral Conv + `FNSE` lag channels + `SWA(w, 4)` sequence encoder.
 //! - [`uhfm`]: JVP-free conditional flow map (`PosteriorSampler`, `Velocity` & `EndpointX` with
 //!   collapse-guarded curriculum warmup).
 //! - [`orthogonal_basis`]: Fixed real orthonormal DCT-II / IDCT-II basis (`Q^T Q = I`, `log|det Q| = 0`).
@@ -31,6 +33,7 @@ pub mod parity;
 pub mod robust_dense;
 pub mod rqs;
 pub mod set_transformer;
+pub mod spectral_seq;
 pub mod uhfm;
 
 pub use ema::{EDM2_GAMMA_SHARP, EDM2_GAMMA_SMOOTH, PowerLawEma, edm2_beta};
@@ -56,4 +59,5 @@ pub use rqs::{rqs_forward_1d_f32, rqs_forward_burn, rqs_inverse_burn, rqs_params
 pub use set_transformer::{
     BucketedSetBatch, SET_BUCKETS, SetTransformerConfig, SetTransformerEncoder, bucket_set_len,
 };
+pub use spectral_seq::{SpectralSequenceConfig, SpectralSequenceEncoder};
 pub use uhfm::{UhfmConfig, UhfmFlowMap, UhfmPredictionKind, semigroup_warmup_weight};

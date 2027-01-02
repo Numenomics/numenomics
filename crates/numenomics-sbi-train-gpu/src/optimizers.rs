@@ -47,6 +47,7 @@ pub fn classify_param_group(name: &str, rank: usize) -> ParamGroupKind {
         || low.contains("gmm")
         || low.contains("conv")
         || low.contains("gate")
+        || low.contains("sink")
         || low.contains("made")
         || low.contains("masked")
         || low.ends_with("l2.weight")

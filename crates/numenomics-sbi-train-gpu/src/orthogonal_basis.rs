@@ -11,6 +11,7 @@
 use std::f64::consts::PI;
 
 use burn::prelude::*;
+use numenomics_sbi::prism::support::ParamSupport;
 
 /// Fixed real orthonormal Type-II Discrete Cosine Transform basis `Q in O(d)`.
 ///
@@ -127,6 +128,98 @@ impl OrthonormalDctBasis {
         let q = self.q_tensor(&v.device());
         v.matmul(q)
     }
+
+    /// Exact forward scoring map enforcing strict unconstrained ordering:
+    /// `theta -> w = B^{-1}(theta) -> v = Q w`, returning `(v, log |det J_{B^{-1}}(theta)|)`
+    /// (since `log |det Q| = 0` identically).
+    ///
+    /// Fails closed on dimension mismatch, invalid support specification, non-finite inputs, or
+    /// any out-of-support / saturated coordinate.
+    ///
+    /// # Errors
+    /// Returns a diagnostic message if validation fails or any coordinate saturates.
+    pub fn theta_to_basis_f64(
+        &self,
+        theta: &[f64],
+        supports: &[ParamSupport],
+    ) -> Result<(Vec<f64>, f64), String> {
+        if theta.len() != self.dim || supports.len() != self.dim {
+            return Err(format!(
+                "dimension mismatch: basis={}, theta={}, supports={}",
+                self.dim,
+                theta.len(),
+                supports.len()
+            ));
+        }
+        let mut w = Vec::with_capacity(self.dim);
+        let mut log_det_b_inv = 0.0_f64;
+        for (j, (&th, sup)) in theta.iter().zip(supports.iter()).enumerate() {
+            sup.validate()
+                .map_err(|e| format!("invalid support at dim {j}: {e}"))?;
+            let (wj, ldj, sat) = sup.theta_to_w_checked(th);
+            if sat || !wj.is_finite() || !ldj.is_finite() {
+                return Err(format!(
+                    "coordinate {j} out of support or saturated during B^-1(theta)"
+                ));
+            }
+            w.push(wj);
+            log_det_b_inv += ldj;
+        }
+        let v = self.forward_unconstrained_f64(&w);
+        if !log_det_b_inv.is_finite() || !v.iter().all(|x| x.is_finite()) {
+            return Err("non-finite result in OrthonormalDctBasis::theta_to_basis_f64".to_string());
+        }
+        Ok((v, log_det_b_inv))
+    }
+
+    /// Exact inverse sampling map enforcing strict unconstrained ordering:
+    /// `v -> w = Q^T v -> theta = B(w)`, returning `(theta, log |det J_B(w)|)`
+    /// (since `log |det Q^T| = 0` identically).
+    ///
+    /// Fails closed on dimension mismatch, invalid support specification, non-finite inputs, or
+    /// any boundary-saturated coordinate.
+    ///
+    /// # Errors
+    /// Returns a diagnostic message if validation fails or any coordinate saturates.
+    pub fn basis_to_theta_f64(
+        &self,
+        v: &[f64],
+        supports: &[ParamSupport],
+    ) -> Result<(Vec<f64>, f64), String> {
+        if v.len() != self.dim || supports.len() != self.dim {
+            return Err(format!(
+                "dimension mismatch: basis={}, v={}, supports={}",
+                self.dim,
+                v.len(),
+                supports.len()
+            ));
+        }
+        if !v.iter().all(|x| x.is_finite()) {
+            return Err("non-finite basis vector in basis_to_theta_f64".to_string());
+        }
+        let w = self.inverse_unconstrained_f64(v);
+        if !w.iter().all(|x| x.is_finite()) {
+            return Err("non-finite unconstrained vector after Q^T v".to_string());
+        }
+        let mut theta = Vec::with_capacity(self.dim);
+        let mut log_det_b = 0.0_f64;
+        for (j, (&wj, sup)) in w.iter().zip(supports.iter()).enumerate() {
+            sup.validate()
+                .map_err(|e| format!("invalid support at dim {j}: {e}"))?;
+            let (th, ldj, sat) = sup.w_to_theta_checked(wj);
+            if sat || !th.is_finite() || !ldj.is_finite() {
+                return Err(format!(
+                    "coordinate {j} saturated or rounded onto support boundary during B(w)"
+                ));
+            }
+            theta.push(th);
+            log_det_b += ldj;
+        }
+        if !log_det_b.is_finite() {
+            return Err("non-finite log-Jacobian in basis_to_theta_f64".to_string());
+        }
+        Ok((theta, log_det_b))
+    }
 }
 
 #[cfg(test)]
@@ -220,5 +313,55 @@ mod tests {
             .fold(0.0_f32, f32::max);
         let rt_tol = if cfg!(feature = "cuda") { 5e-3 } else { 1e-4 };
         assert!(max_err < rt_tol, "Burn DCT roundtrip max_err={max_err}");
+    }
+
+    #[test]
+    fn dct_ii_enforces_strict_unconstrained_support_ordering_and_fails_closed() {
+        let basis = OrthonormalDctBasis::new(4);
+        let supports = [
+            ParamSupport::Bounded { lo: -1.0, hi: 2.0 },
+            ParamSupport::LowerBounded { lo: 0.0 },
+            ParamSupport::UpperBounded { hi: 5.0 },
+            ParamSupport::Unbounded,
+        ];
+        let theta = [0.25_f64, 1.75, 3.2, -2.5];
+        let (v, ld_fwd) = basis
+            .theta_to_basis_f64(&theta, &supports)
+            .expect("strictly interior theta must succeed");
+        let (theta_rec, ld_inv) = basis
+            .basis_to_theta_f64(&v, &supports)
+            .expect("inverse from interior basis point must succeed");
+        for (a, b) in theta.iter().zip(theta_rec.iter()) {
+            assert!(
+                (a - b).abs() < 1e-12,
+                "theta roundtrip mismatch: {a} vs {b}"
+            );
+        }
+        assert!(
+            (ld_fwd + ld_inv).abs() < 1e-11,
+            "forward + inverse log-Jacobian must cancel (log|det Q|=0): fwd={ld_fwd}, inv={ld_inv}"
+        );
+
+        // Out-of-support theta (boundary/outside) and non-finite/saturating basis points fail closed
+        assert!(
+            basis
+                .theta_to_basis_f64(&[-1.0, 1.0, 3.0, 0.0], &supports)
+                .is_err()
+        );
+        assert!(
+            basis
+                .theta_to_basis_f64(&[0.25, -0.1, 3.0, 0.0], &supports)
+                .is_err()
+        );
+        assert!(
+            basis
+                .basis_to_theta_f64(&[f64::NAN, 0.0, 0.0, 0.0], &supports)
+                .is_err()
+        );
+        assert!(
+            basis
+                .basis_to_theta_f64(&[1e4, 0.0, 0.0, 0.0], &supports)
+                .is_err()
+        );
     }
 }
