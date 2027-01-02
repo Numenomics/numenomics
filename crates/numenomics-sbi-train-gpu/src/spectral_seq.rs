@@ -468,6 +468,15 @@ impl SpectralSequenceEncoder {
         Some(vals.into_iter().map(f64::from).collect())
     }
 
+    /// Extract exact Burn autodiff gradient of early input convolution `conv0.bias` so end-to-end
+    /// VJP parity exercises gradients through `Conv1d`, `SWA` attention, and `rho` layers.
+    #[must_use]
+    pub fn conv0_bias_grad_f64(&self, grads: &burn::tensor::Gradients) -> Option<Vec<f64>> {
+        let g = self.conv0.bias.as_ref()?.grad(grads)?;
+        let vals: Vec<f32> = g.into_data().try_to_vec().ok()?;
+        Some(vals.into_iter().map(f64::from).collect())
+    }
+
     /// Export backend-free CPU `f64` snapshot for portable `.numsbi/v1` deployment & parity checks.
     #[must_use]
     pub fn export_cpu_snapshot(&self) -> CpuSpectralSequenceSnapshot {

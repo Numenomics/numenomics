@@ -33,6 +33,12 @@ pub enum ParamGroupKind {
     ScalarOrHead,
 }
 
+/// Minimum Frobenius norm required before Polar Express Newton–Schulz normalization runs.
+/// Matrices (or individual batched slices) with `||G||_F <= MUON_MIN_FROB_NORM` emit an exact
+/// zero update so dead, masked, or FP32-denormal gradient matrices can never be amplified into
+/// unit singular values.
+pub const MUON_MIN_FROB_NORM: f32 = 1e-9;
+
 /// Classify a named parameter tensor into its optimizer group.
 #[must_use]
 pub fn classify_param_group(name: &str, rank: usize) -> ParamGroupKind {
@@ -50,6 +56,11 @@ pub fn classify_param_group(name: &str, rank: usize) -> ParamGroupKind {
         || low.contains("sink")
         || low.contains("made")
         || low.contains("masked")
+        || low.contains("head")
+        || low.contains("cond_mod")
+        || low.contains("act_")
+        || low.contains("pos_emb")
+        || low.ends_with(".w3")
         || low.ends_with("l2.weight")
     {
         ParamGroupKind::ScalarOrHead
@@ -99,13 +110,34 @@ pub fn polar_express_muon_update(g: Tensor<2>, n_steps: usize) -> Tensor<2> {
     let mut x = if transpose { g.transpose() } else { g };
     let [rows, cols] = x.dims();
 
-    // Spectral-safe Frobenius normalization with `1.01` cushion against overshoot
-    let frob = (x.clone() * x.clone()).sum().sqrt().clamp_min(1e-7);
+    // Branchless non-finite (NaN / ±Inf / overflow) + zero/tiny-norm guard (zero host syncs)
+    let nonfinite = x.clone().is_nan().bool_or(x.clone().is_inf());
+    let has_nonfinite = nonfinite.clone().float().sum().greater_elem(0.0); // [1]
+    let x_clean = x.mask_fill(nonfinite, 0.0);
+    let frob_raw = (x_clean.clone() * x_clean.clone()).sum().sqrt(); // [1]
+    let frob_finite = frob_raw
+        .clone()
+        .is_nan()
+        .bool_or(frob_raw.clone().is_inf())
+        .bool_not();
+    let is_active = frob_raw
+        .clone()
+        .greater_elem(MUON_MIN_FROB_NORM)
+        .bool_and(frob_finite)
+        .bool_and(has_nonfinite.bool_not());
+    let active_mask = is_active
+        .clone()
+        .float()
+        .unsqueeze_dim::<2>(0)
+        .expand([rows, cols]);
+    let frob = frob_raw
+        .mask_fill(is_active.bool_not(), 1.0)
+        .clamp_min(MUON_MIN_FROB_NORM);
     let scale_f = frob
         .mul_scalar(1.01)
         .unsqueeze_dim::<2>(0)
         .expand([rows, cols]);
-    x = x / scale_f;
+    x = (x_clean / scale_f) * active_mask;
 
     // Fast initial lift (Keller Jordan quintic) followed by exact cubic-convergent quintic
     // Newton–Schulz `(1.875, -1.25, 0.375)` polishing singular values tightly onto `1.0`
@@ -144,11 +176,33 @@ pub fn batched_polar_express_muon_update(g: Tensor<3>, n_steps: usize) -> Tensor
     let mut x = if transpose { g.swap_dims(1, 2) } else { g };
     let [_, rows, cols] = x.dims();
 
-    // Per-slice Frobenius normalization `[G, 1, 1]` with `1.01` spectral cushion
-    let sq = x.clone() * x.clone();
-    let frob = sq.sum_dim(2).sum_dim(1).sqrt().clamp_min(1e-7); // [G, 1, 1]
+    // Per-slice branchless non-finite (NaN / ±Inf / overflow) + tiny-norm guard (`[G, 1, 1]`)
+    let nonfinite = x.clone().is_nan().bool_or(x.clone().is_inf());
+    let has_nonfinite = nonfinite
+        .clone()
+        .float()
+        .sum_dim(2)
+        .sum_dim(1)
+        .greater_elem(0.0); // [G, 1, 1]
+    let x_clean = x.mask_fill(nonfinite, 0.0);
+    let sq = x_clean.clone() * x_clean.clone();
+    let frob_raw = sq.sum_dim(2).sum_dim(1).sqrt(); // [G, 1, 1]
+    let frob_finite = frob_raw
+        .clone()
+        .is_nan()
+        .bool_or(frob_raw.clone().is_inf())
+        .bool_not();
+    let is_active = frob_raw
+        .clone()
+        .greater_elem(MUON_MIN_FROB_NORM)
+        .bool_and(frob_finite)
+        .bool_and(has_nonfinite.bool_not());
+    let active_mask = is_active.clone().float().expand([groups, rows, cols]);
+    let frob = frob_raw
+        .mask_fill(is_active.bool_not(), 1.0)
+        .clamp_min(MUON_MIN_FROB_NORM);
     let scale_f = frob.mul_scalar(1.01).expand([groups, rows, cols]);
-    x = x / scale_f;
+    x = (x_clean / scale_f) * active_mask;
 
     let steps = n_steps.clamp(1, 7);
     let lift_steps = steps.saturating_sub(2);
@@ -1120,6 +1174,134 @@ mod tests {
                 ..PsgdKronConfig::default()
             },
             &dev,
+        );
+    }
+
+    #[test]
+    fn polar_express_muon_guards_zero_tiny_noise_and_preserves_dead_rows() {
+        let dev = Device::default();
+
+        // 1) Zero-init output heads, AdaLN-Zero cond_mod, ActNorm, and pos_emb stay ScalarOrHead
+        for protected in [
+            "tarflow.b0.head.weight",
+            "tarflow.b0.l0.cond_mod.weight",
+            "dual.net1.w3",
+            "acts.0.act_log_scale",
+            "tarflow.b0.pos_emb",
+        ] {
+            assert_eq!(
+                classify_param_group(protected, 2),
+                ParamGroupKind::ScalarOrHead,
+                "{protected} must route to ScalarOrHead"
+            );
+        }
+
+        // 2) Exact zero matrix emits exact zero update (no NaN / Inf)
+        let z = Tensor::<2>::zeros([8, 12], &dev);
+        let uz: Vec<f32> = polar_express_muon_update(z, 5)
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+        assert!(uz.iter().all(|&v| v == 0.0));
+
+        // 3) Tiny FP32 dust matrix (||G||_F = 1e-10 <= MUON_MIN_FROB_NORM) emits exact zero (no unit-SV blowup!)
+        let dust_vals: Vec<f32> = (0..96).map(|i| ((i as f32) - 48.0) * 1e-12_f32).collect();
+        let dust = Tensor::<1>::from_floats(dust_vals.as_slice(), &dev).reshape([8, 12]);
+        let ud: Vec<f32> = polar_express_muon_update(dust.clone(), 5)
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+        assert!(
+            ud.iter().all(|&v| v == 0.0),
+            "tiny-norm dust gradient must emit exact 0.0, got max={}",
+            ud.iter().map(|v| v.abs()).fold(0.0_f32, f32::max)
+        );
+
+        // 4) Batched [2, 8, 12]: slice 0 active rank-1 with dead rows 4..8, slice 1 tiny dust
+        let mut active_vals = vec![0.0_f32; 8 * 12];
+        for r in 0..4 {
+            for c in 0..12 {
+                active_vals[r * 12 + c] = ((r + 1) as f32) * (((c as f32) - 5.5) * 0.2);
+            }
+        }
+        let mut stack_vals = active_vals;
+        stack_vals.extend_from_slice(&dust_vals);
+        let batched = Tensor::<1>::from_floats(stack_vals.as_slice(), &dev).reshape([2, 8, 12]);
+        let ub: Vec<f32> = batched_polar_express_muon_update(batched, 5)
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+        // Slice 0 active rows nonzero, dead rows 4..8 exact zero (< 1e-7)
+        let active_max = ub[..4 * 12].iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
+        let dead_max = ub[4 * 12..8 * 12]
+            .iter()
+            .map(|v| v.abs())
+            .fold(0.0_f32, f32::max);
+        assert!(active_max > 0.1, "active rank-1 rows must remain nonzero");
+        assert!(
+            dead_max < 1e-7,
+            "dead rows in rank-1 matrix must remain zero, got {dead_max:.3e}"
+        );
+        // Slice 1 (tiny dust) stays exact zero independently of slice 0!
+        assert!(
+            ub[8 * 12..].iter().all(|&v| v == 0.0),
+            "tiny-dust batched slice must stay exact 0.0"
+        );
+
+        // 5) Non-finite (NaN / Inf) inputs emit exact finite zero without leaking NaN
+        let bad_nan = Tensor::<1>::from_floats(
+            [
+                1.0_f32,
+                f32::NAN,
+                0.5,
+                -0.2,
+                0.3,
+                0.1,
+                -0.4,
+                0.2,
+                0.0,
+                0.1,
+                0.2,
+                0.3,
+            ]
+            .as_slice(),
+            &dev,
+        )
+        .reshape([3, 4]);
+        let upd_nan: Vec<f32> = polar_express_muon_update(bad_nan, 5)
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+        assert!(
+            upd_nan.iter().all(|&v| v == 0.0),
+            "NaN matrix must emit exact 0.0: {upd_nan:?}"
+        );
+        let bad_inf = Tensor::<1>::from_floats(
+            [
+                f32::INFINITY,
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+            ]
+            .as_slice(),
+            &dev,
+        )
+        .reshape([4, 3]); // Also exercises tall-matrix transpose path
+        let upd_inf: Vec<f32> = polar_express_muon_update(bad_inf, 5)
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+        assert!(
+            upd_inf.iter().all(|&v| v == 0.0),
+            "Inf matrix must emit exact 0.0: {upd_inf:?}"
         );
     }
 }

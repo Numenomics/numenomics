@@ -33,8 +33,13 @@ use crate::tarflow::default_tarflow_patch_dim;
 pub const RQS_SPLINE_MAX_DIM: usize = 6;
 
 /// Dimension threshold above which dense tasks route to [`GpuSbiFlowPlan::TarFlowCausal`]
-/// (patch-causal Transformer normalizing flow) when a clean patch divisor exists.
+/// (patch-causal Transformer normalizing flow) or [`GpuSbiFlowPlan::SpectralMultiscale`]
+/// (when a 2D spatial grid is declared).
 pub const TARFLOW_MIN_DIM: usize = 128;
+
+/// Dimension threshold above which 2D spatial-grid dense tasks route to
+/// [`GpuSbiFlowPlan::SpectralMultiscale`] (real-arithmetic 2D DCT-II + 3-band flow).
+pub const SPECTRAL_MULTISCALE_MIN_DIM: usize = 128;
 
 /// Default portable VRAM ceiling in MiB (`<= 8 GB` consumer GPU / Apple Silicon / `wgpu` budget).
 pub const DEFAULT_PORTABLE_MAX_VRAM_MIB: usize = 8192;
@@ -122,6 +127,15 @@ pub enum GpuSbiFlowPlan {
         n_blocks: usize,
         n_layers: usize,
     },
+    /// Portable real-arithmetic 2D DCT-II spectral encoder + coarse-to-fine 3-band multiscale
+    /// flow for high-dimensional (`theta_dim >= 128`) 2D spatial fields.
+    SpectralMultiscale {
+        grid_h: usize,
+        grid_w: usize,
+        num_members: usize,
+        enc_dim: usize,
+        hidden_width: usize,
+    },
 }
 
 /// Input specification for [`select_gpu_sbi_architecture`].
@@ -135,6 +149,10 @@ pub struct GpuSbiRoutingRequest {
     pub modality: GpuSbiObsModality,
     /// Maximum portable VRAM budget in MiB (default `8192`, must be `>= 256`).
     pub max_vram_mib: usize,
+    /// Optional 2D spatial field shape `(grid_h, grid_w)` for dense spatial inverse problems
+    /// (`grid_h >= 4`, `grid_w >= 4`, `grid_h * grid_w == theta_dim`).
+    #[serde(default)]
+    pub spatial_grid: Option<(usize, usize)>,
 }
 
 impl GpuSbiRoutingRequest {
@@ -146,7 +164,15 @@ impl GpuSbiRoutingRequest {
             n_sim,
             modality,
             max_vram_mib: DEFAULT_PORTABLE_MAX_VRAM_MIB,
+            spatial_grid: None,
         }
+    }
+
+    /// Attach a 2D spatial grid `(grid_h, grid_w)` for high-D spatial field routing.
+    #[must_use]
+    pub const fn with_spatial_grid(mut self, grid_h: usize, grid_w: usize) -> Self {
+        self.spatial_grid = Some((grid_h, grid_w));
+        self
     }
 }
 
@@ -185,9 +211,16 @@ pub fn select_gpu_sbi_architecture(req: GpuSbiRoutingRequest) -> GpuSbiArchitect
     let batch_size = if req.n_sim <= 2_000 { 32 } else { 64 };
     let scale_encoder_grad = ensemble_members > 1;
 
+    let is_valid_spatial = req.modality == GpuSbiObsModality::Dense
+        && req.theta_dim >= SPECTRAL_MULTISCALE_MIN_DIM
+        && matches!(
+            req.spatial_grid,
+            Some((gh, gw)) if gh >= 4 && gw >= 4 && gh.checked_mul(gw) == Some(req.theta_dim)
+        );
+
     let encoder = match req.modality {
         GpuSbiObsModality::Dense => GpuSbiEncoderPlan::IsotropicRmsAndStage0 {
-            use_stage0_ridge: true,
+            use_stage0_ridge: !is_valid_spatial,
             outlier_ratio_threshold_x100: 10_000, // 100.0x max-to-median std ratio fallback
         },
         GpuSbiObsModality::ExchangeableSet => GpuSbiEncoderPlan::FrontierFullSabSet {
@@ -222,6 +255,20 @@ pub fn select_gpu_sbi_architecture(req: GpuSbiRoutingRequest) -> GpuSbiArchitect
             hidden_width: 96,
             num_bins: 8,
         }
+    } else if is_valid_spatial {
+        let (grid_h, grid_w) = req.spatial_grid.unwrap();
+        let (num_members, enc_dim, hidden_width) = if req.max_vram_mib < 1024 {
+            (1, 64, 64)
+        } else {
+            (2, 128, 128)
+        };
+        GpuSbiFlowPlan::SpectralMultiscale {
+            grid_h,
+            grid_w,
+            num_members,
+            enc_dim,
+            hidden_width,
+        }
     } else if req.modality == GpuSbiObsModality::Dense && req.theta_dim >= TARFLOW_MIN_DIM {
         if let Some(patch_dim) = default_tarflow_patch_dim(req.theta_dim) {
             let d_model = if req.theta_dim > 256 { 160 } else { 128 };
@@ -255,10 +302,10 @@ pub fn select_gpu_sbi_architecture(req: GpuSbiRoutingRequest) -> GpuSbiArchitect
         }
     };
 
-    let eff_members = if matches!(flow, GpuSbiFlowPlan::TarFlowCausal { .. }) {
-        1
-    } else {
-        ensemble_members
+    let eff_members = match flow {
+        GpuSbiFlowPlan::TarFlowCausal { .. } => 1,
+        GpuSbiFlowPlan::SpectralMultiscale { num_members, .. } => num_members,
+        _ => ensemble_members,
     };
 
     GpuSbiArchitecturePlan {
@@ -467,6 +514,64 @@ mod tests {
             assert_eq!(p.ensemble_members, 1);
             assert_eq!(p.capability, ArtifactCapability::NormalizedPosterior);
         }
+
+        // Spatial 2D grid routing (D >= 128 -> SpectralMultiscale, no Stage-0 Ridge mixing)
+        let p_sp = select_gpu_sbi_architecture(
+            GpuSbiRoutingRequest::new(512, 10_000, GpuSbiObsModality::Dense)
+                .with_spatial_grid(16, 32),
+        );
+        assert_eq!(
+            p_sp.encoder,
+            GpuSbiEncoderPlan::IsotropicRmsAndStage0 {
+                use_stage0_ridge: false,
+                outlier_ratio_threshold_x100: 10_000,
+            }
+        );
+        assert_eq!(
+            p_sp.flow,
+            GpuSbiFlowPlan::SpectralMultiscale {
+                grid_h: 16,
+                grid_w: 32,
+                num_members: 2,
+                enc_dim: 128,
+                hidden_width: 128,
+            }
+        );
+        assert_eq!(p_sp.ensemble_members, 2);
+
+        // Tight VRAM scales SpectralMultiscale down cleanly to M = 1, enc_dim = 64
+        let mut req_tight = GpuSbiRoutingRequest::new(128, 5_000, GpuSbiObsModality::Dense)
+            .with_spatial_grid(8, 16);
+        req_tight.max_vram_mib = 512;
+        let p_sp_tight = select_gpu_sbi_architecture(req_tight);
+        assert_eq!(
+            p_sp_tight.flow,
+            GpuSbiFlowPlan::SpectralMultiscale {
+                grid_h: 8,
+                grid_w: 16,
+                num_members: 1,
+                enc_dim: 64,
+                hidden_width: 64,
+            }
+        );
+        assert_eq!(p_sp_tight.ensemble_members, 1);
+
+        // Mismatched grid falls back to TarFlowCausal (with Stage-0 Ridge active)
+        let p_mismatch = select_gpu_sbi_architecture(
+            GpuSbiRoutingRequest::new(256, 10_000, GpuSbiObsModality::Dense)
+                .with_spatial_grid(8, 16),
+        );
+        assert!(matches!(
+            p_mismatch.flow,
+            GpuSbiFlowPlan::TarFlowCausal { .. }
+        ));
+        assert!(matches!(
+            p_mismatch.encoder,
+            GpuSbiEncoderPlan::IsotropicRmsAndStage0 {
+                use_stage0_ridge: true,
+                ..
+            }
+        ));
     }
 
     #[test]
