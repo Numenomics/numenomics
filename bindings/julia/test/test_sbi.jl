@@ -93,4 +93,51 @@
         ],
         "obs" => [0.0, 0.0],
     ))
+
+    # sbi-policy/v1 verification and 3-tier escalation routing
+    p1 = sbi_escalate(; ood_rejected = false, has_explicit_likelihood = true, psis_k_hat = 0.30)
+    @test p1["schema"] == "sbi-policy/v1"
+    @test p1["kind"] == "escalation"
+    @test p1["route"] == "accept_amortized"
+    @test sbi_verify_policy(p1; raise_on_reject = true)["status"] == "ACCEPTED"
+
+    p15 = sbi_escalate(; ood_rejected = false, has_explicit_likelihood = true, psis_k_hat = 0.60)
+    @test p15["route"] == "psis_reweight"
+    @test sbi_verify_policy(p15; raise_on_reject = true)["status"] == "ACCEPTED"
+
+    p2 = sbi_escalate(;
+        ood_rejected = false,
+        has_explicit_likelihood = true,
+        psis_k_hat = 0.85,
+        target_is_heavy_tailed = true,
+        base_is_heavy_tailed = true,
+    )
+    @test p2["route"] == "escalate_mcmc_smc"
+    @test sbi_verify_policy(p2; raise_on_reject = true)["status"] == "ACCEPTED"
+
+    p3 = sbi_escalate(; ood_rejected = true, has_explicit_likelihood = false, tsnpe_defensive_beta = 0.15)
+    @test p3["route"] == "tsnpe_defensive_round"
+    @test sbi_verify_policy(p3; raise_on_reject = true)["status"] == "ACCEPTED"
+
+    bad_cmf = Dict(
+        "schema" => "sbi-policy/v1",
+        "kind" => "non_fm",
+        "method" => "conditional_mean_flow",
+        "claimed_capability" => "normalized_posterior",
+        "base_head_normalized" => false,
+        "psis_gate_enabled" => false,
+        "base_kl_nats_x100" => 0,
+        "max_hybrid_kl_nats_x100" => 200,
+        "target_is_multimodal_bayesian" => false,
+    )
+    rec_bad = sbi_verify_policy(bad_cmf)
+    @test rec_bad["status"] == "REJECTED"
+    @test rec_bad["errors"][1]["code"] == "NONFM_CMF_MUST_BE_SAMPLER"
+    @test_throws ErrorException sbi_verify_policy(bad_cmf; raise_on_reject = true)
+
+    @test sbi_verify_policy("{broken")["errors"][1]["code"] == "POLICY_INVALID_JSON"
+    @test sbi_verify_policy("[]")["errors"][1]["code"] == "POLICY_INVALID_KIND"
+    @test_throws ArgumentError sbi_escalate(; ood_rejected = false, has_explicit_likelihood = true, psis_k_hat = NaN)
+    @test_throws ArgumentError sbi_escalate(; ood_rejected = false, has_explicit_likelihood = true, psis_k_hat = true)
+    @test_throws ErrorException sbi_escalate(; ood_rejected = true, has_explicit_likelihood = false, tsnpe_defensive_beta = 0.0)
 end

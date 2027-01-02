@@ -212,3 +212,101 @@ sbi_compare <- function(models, obs, alpha_ood = 0.05, seed = 42, epochs = NULL,
     simplifyVector = TRUE
   )
 }
+
+.sbi_resolve_policy_json <- function(policy) {
+  if (is.list(policy)) {
+    return(.sbi_to_json(policy, auto_unbox = TRUE))
+  }
+  if (is.character(policy) && length(policy) == 1L && !is.na(policy)) {
+    trimmed <- trimws(policy)
+    if (!startsWith(trimmed, "{") && !startsWith(trimmed, "[") && file.exists(policy)) {
+      return(paste(readLines(policy, warn = FALSE), collapse = "\n"))
+    }
+    return(policy)
+  }
+  stop("policy must be a named list, `sbi-policy/v1` JSON string, or file path", call. = FALSE)
+}
+
+.sbi_check_scalar_bool <- function(val, name) {
+  if (!is.logical(val) || length(val) != 1L || is.na(val)) {
+    stop(sprintf("field `%s` must be a non-NA scalar logical", name), call. = FALSE)
+  }
+  val
+}
+
+#' Verify an `sbi-policy/v1` (`non_fm` or `escalation`) descriptor offline
+#'
+#' @param policy A named list, `sbi-policy/v1` JSON string, or path to a JSON file.
+#' @param raise_on_reject If `TRUE`, raise an error when verification fails (default `FALSE`).
+#' @return A list with `status` (`"ACCEPTED"` or `"REJECTED"`), `schema`, `kind`, and `errors`.
+#' @export
+sbi_verify_policy <- function(policy, raise_on_reject = FALSE) {
+  .sbi_check_scalar_bool(raise_on_reject, "raise_on_reject")
+  raw <- .sbi_resolve_policy_json(policy)
+  rec <- jsonlite::fromJSON(.num_unwrap_native(numenomics_sbi_verify_policy(raw)), simplifyVector = FALSE)
+  if (isTRUE(raise_on_reject) && !identical(rec$status, "ACCEPTED")) {
+    errs <- rec$errors
+    detail <- if (length(errs) > 0L) {
+      paste(vapply(errs, function(e) sprintf("[%s] %s", e$code, e$message), character(1)), collapse = "; ")
+    } else {
+      "policy rejected"
+    }
+    stop(sprintf("policy failed `sbi-policy/v1` verification: %s", detail), call. = FALSE)
+  }
+  rec
+}
+
+#' Compute a verified 3-tier `sbi-policy/v1` (`kind = "escalation"`) routing policy
+#'
+#' @param ood_rejected Scalar logical: whether OOD screening rejected the observation.
+#' @param has_explicit_likelihood Scalar logical: whether an explicit likelihood is available.
+#' @param psis_k_hat Optional finite scalar numeric Vehtari PSIS k-hat diagnostic.
+#' @param transport_frozen_before_sampling Scalar logical (default `TRUE`).
+#' @param target_is_heavy_tailed Scalar logical (default `FALSE`).
+#' @param base_is_heavy_tailed Scalar logical (default `FALSE`).
+#' @param bridge_cross_fitted Scalar logical (default `TRUE`).
+#' @param tsnpe_defensive_beta Finite scalar numeric defensive prior mixture weight in `(0, 1]` (default `0.10`).
+#' @param require_exact_asymptotics Scalar logical (default `FALSE`).
+#' @return Verified `sbi-policy/v1` (`kind = "escalation"`) list.
+#' @export
+sbi_escalate <- function(
+  ood_rejected,
+  has_explicit_likelihood,
+  psis_k_hat = NULL,
+  transport_frozen_before_sampling = TRUE,
+  target_is_heavy_tailed = FALSE,
+  base_is_heavy_tailed = FALSE,
+  bridge_cross_fitted = TRUE,
+  tsnpe_defensive_beta = 0.10,
+  require_exact_asymptotics = FALSE
+) {
+  req <- list(
+    ood_rejected = .sbi_check_scalar_bool(ood_rejected, "ood_rejected"),
+    has_explicit_likelihood = .sbi_check_scalar_bool(has_explicit_likelihood, "has_explicit_likelihood"),
+    transport_frozen_before_sampling = .sbi_check_scalar_bool(
+      transport_frozen_before_sampling,
+      "transport_frozen_before_sampling"
+    ),
+    target_is_heavy_tailed = .sbi_check_scalar_bool(target_is_heavy_tailed, "target_is_heavy_tailed"),
+    base_is_heavy_tailed = .sbi_check_scalar_bool(base_is_heavy_tailed, "base_is_heavy_tailed"),
+    bridge_cross_fitted = .sbi_check_scalar_bool(bridge_cross_fitted, "bridge_cross_fitted"),
+    require_exact_asymptotics = .sbi_check_scalar_bool(
+      require_exact_asymptotics,
+      "require_exact_asymptotics"
+    )
+  )
+  if (!is.null(psis_k_hat)) {
+    if (!is.numeric(psis_k_hat) || length(psis_k_hat) != 1L || !is.finite(psis_k_hat)) {
+      stop("field `psis_k_hat` must be a finite scalar numeric", call. = FALSE)
+    }
+    req$psis_k_hat <- as.numeric(psis_k_hat)
+  }
+  if (!is.numeric(tsnpe_defensive_beta) || length(tsnpe_defensive_beta) != 1L || !is.finite(tsnpe_defensive_beta)) {
+    stop("field `tsnpe_defensive_beta` must be a finite scalar numeric", call. = FALSE)
+  }
+  req$tsnpe_defensive_beta <- as.numeric(tsnpe_defensive_beta)
+  jsonlite::fromJSON(
+    .num_unwrap_native(numenomics_sbi_escalate(.sbi_to_json(req, auto_unbox = TRUE))),
+    simplifyVector = TRUE
+  )
+}

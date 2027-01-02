@@ -741,6 +741,30 @@ int numenomics_sbi_compare_json(
     NumenomicsError **out_err
 );
 
+/*
+ * Verify an `sbi-policy/v1` (`non_fm` or `escalation`) policy JSON descriptor
+ * offline, writing a structured receipt JSON (`status`, `schema`, `kind`,
+ * `errors`) to `*out_receipt_json` (caller frees via `numenomics_string_free`).
+ * Returns `NUMENOMICS_OK` when ACCEPTED, `NUMENOMICS_ERR_INVALID_ARG` when
+ * REJECTED (still populating `*out_receipt_json`).
+ */
+int numenomics_sbi_verify_policy_json(
+    const char *policy_json,
+    char **out_receipt_json,
+    NumenomicsError **out_err
+);
+
+/*
+ * Compute a verified 3-tier `sbi-policy/v1` (`kind = "escalation"`) routing
+ * policy JSON from diagnostics (`ood_rejected`, `has_explicit_likelihood`,
+ * optional `psis_k_hat`, and tail/freeze/bridge/beta guards).
+ */
+int numenomics_sbi_escalate_json(
+    const char *request_json,
+    char **out_json,
+    NumenomicsError **out_err
+);
+
 void numenomics_prism_free(NumenomicsPrismModel *model);
 
 /* ========================================================================= */

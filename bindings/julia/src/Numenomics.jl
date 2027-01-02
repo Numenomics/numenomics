@@ -91,7 +91,9 @@ export NumenomicsOracleHandle,
        sbi_log_prob,
        sbi_prior_shift,
        sbi_diagnose,
-       sbi_compare
+       sbi_compare,
+       sbi_verify_policy,
+       sbi_escalate
 
 # ============================================================================
 # Library Discovery

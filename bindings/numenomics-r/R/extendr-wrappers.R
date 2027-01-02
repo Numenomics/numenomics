@@ -149,3 +149,11 @@ numenomics_sbi_diagnose <- function(artifact_json, obs_json) {
 numenomics_sbi_compare <- function(request_json) {
   .Call(wrap__numenomics_sbi_compare, request_json)
 }
+
+numenomics_sbi_verify_policy <- function(policy_json) {
+  .Call(wrap__numenomics_sbi_verify_policy, policy_json)
+}
+
+numenomics_sbi_escalate <- function(request_json) {
+  .Call(wrap__numenomics_sbi_escalate, request_json)
+}
