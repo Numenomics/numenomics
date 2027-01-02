@@ -119,7 +119,7 @@ pub use numenomics_ir::ModelGraph;
 pub use plan::{
     AblatablePass, AblatedPasses, CompileOptions, CompiledPlan, CoordinateSpace, PassError,
     PlanCertificateStep, compile_black_box, compile_plan, compile_plan_for_data,
-    compile_plan_with_data,
+    compile_plan_with_data, dim_equality_guards, propagate_dim_equality_guards,
 };
 pub use provenance::{audit_normalization_provenance, audit_normalization_provenance_with_data};
 pub use runtime::{

@@ -14,7 +14,7 @@ use numenomics_model::{
     DimId, DistFamily, Dtype, FactorKind, FactorRole, Model, Size, SourceSpan, Stage, Support,
     VarDecl, VarId, VarKind,
 };
-use numenomics_passes::BoundData;
+use numenomics_passes::{BoundData, propagate_dim_equality_guards};
 use numenomics_ref::ParamEnv;
 use numenomics_ref::math::sigmoid;
 use numenomics_ref::tensor::{Scalar, Tensor, compute_strides, unflatten};
@@ -1770,6 +1770,13 @@ fn is_dynamic_dim_name(model: &Model, name: &str) -> bool {
     })
 }
 
+fn static_dim_size(model: &Model, name: &str) -> Option<usize> {
+    model.dims.iter().find_map(|d| match d.size {
+        Size::Static(n) if d.name == name => Some(n),
+        _ => None,
+    })
+}
+
 fn json_as_usize(val: &Value, ctx: &str) -> Result<usize, String> {
     let raw = val
         .as_u64()
@@ -2038,28 +2045,7 @@ pub fn parse_bound_data_value(val: &Value, model: &Model) -> Result<BoundData, S
         .ok_or_else(|| "JSON data root must be an object".to_owned())?;
 
     let mut bound = BoundData::new();
-
-    if let Some(dims_val) = obj.get("dims") {
-        let dims_obj = dims_val
-            .as_object()
-            .ok_or_else(|| "JSON field `dims` must be an object".to_owned())?;
-        for (name, size_val) in dims_obj {
-            let size = json_as_usize(size_val, &format!("dims.{name}"))?;
-            bound.dim_sizes.insert(name.clone(), size);
-        }
-    }
-
-    // Bind top-level dynamic dimension scalars first so nested array shapes can be
-    // validated against all declared dimensions regardless of JSON key order.
-    for (key, item) in obj {
-        if key == "dims" {
-            continue;
-        }
-        if item.is_number() && is_dynamic_dim_name(model, key) && model.var_by_name(key).is_none() {
-            let size = json_as_usize(item, key)?;
-            bound.dim_sizes.insert(key.clone(), size);
-        }
-    }
+    parse_explicit_dim_scalars(obj, model, &mut bound.dim_sizes)?;
 
     let mut effective_dims = bound.dim_sizes.clone();
 
@@ -2090,7 +2076,9 @@ pub fn parse_bound_data_value(val: &Value, model: &Model) -> Result<BoundData, S
                 }
             }
             Value::Number(_) => {
-                if is_dynamic_dim_name(model, key) && model.var_by_name(key).is_none() {
+                if (is_dynamic_dim_name(model, key) || static_dim_size(model, key).is_some())
+                    && model.var_by_name(key).is_none()
+                {
                     continue;
                 }
                 if is_int_like {
@@ -2114,8 +2102,61 @@ pub fn parse_bound_data_value(val: &Value, model: &Model) -> Result<BoundData, S
         }
     }
 
+    propagate_dim_equality_guards(model, &mut effective_dims)?;
     bound.dim_sizes = effective_dims;
     Ok(bound)
+}
+
+/// Validates and binds explicit `"dims"` entries and top-level dimension scalars before
+/// tensor-shape validation so static specializations and cross-key conflicts fail fast.
+fn parse_explicit_dim_scalars(
+    obj: &serde_json::Map<String, Value>,
+    model: &Model,
+    dim_sizes: &mut BTreeMap<String, usize>,
+) -> Result<(), String> {
+    if let Some(dims_val) = obj.get("dims") {
+        let dims_obj = dims_val
+            .as_object()
+            .ok_or_else(|| "JSON field `dims` must be an object".to_owned())?;
+        for (name, size_val) in dims_obj {
+            let size = json_as_usize(size_val, &format!("dims.{name}"))?;
+            if let Some(expected) = static_dim_size(model, name) {
+                if size != expected {
+                    return Err(format!(
+                        "static dimension `{name}` has fixed size {expected}, but JSON `dims.{name}` supplied {size}"
+                    ));
+                }
+                continue;
+            }
+            dim_sizes.insert(name.clone(), size);
+        }
+    }
+    for (key, item) in obj {
+        if key == "dims" || !item.is_number() || model.var_by_name(key).is_some() {
+            continue;
+        }
+        if let Some(expected) = static_dim_size(model, key) {
+            let size = json_as_usize(item, key)?;
+            if size != expected {
+                return Err(format!(
+                    "static dimension `{key}` has fixed size {expected}, but JSON `{key}` supplied {size}"
+                ));
+            }
+            continue;
+        }
+        if is_dynamic_dim_name(model, key) {
+            let size = json_as_usize(item, key)?;
+            if let Some(&prev) = dim_sizes.get(key)
+                && prev != size
+            {
+                return Err(format!(
+                    "dimension `{key}` conflict: JSON `dims.{key}` = {prev}, but top-level `{key}` = {size}"
+                ));
+            }
+            dim_sizes.insert(key.clone(), size);
+        }
+    }
+    Ok(())
 }
 
 fn parse_json_tensor_bool_or_i64(val: &Value, ctx: &str) -> Result<(Vec<i64>, Vec<usize>), String> {

@@ -49,8 +49,9 @@ use numenomics_cert::{
 };
 use numenomics_model::{
     Atom, BijectorKind, BijectorTerm, CheckError, Constrained, ContentHash, Decision,
-    DecisionStatus, Density, DimId, Evidence, ExprId, ExprKind, KernelKind, LinOp, Literal, MapOp,
-    Model, Rewrite, RuleId, Size, Support, Unconstrained, VarId, check_model,
+    DecisionStatus, Density, DimId, Evidence, ExprId, ExprKind, FactorKind, KernelKind, LinOp,
+    Literal, MapOp, Model, ReduceOp, Rewrite, RuleId, Size, Support, Unconstrained, VarId,
+    check_model,
 };
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -3652,12 +3653,193 @@ pub(crate) fn resolve_dim_len_checked(
         .dim(dim_id)
         .ok_or_else(|| format!("unknown dimension {dim_id:?}"))?;
     match &d.size {
-        Size::Static(n) => Ok(*n),
+        Size::Static(n) => {
+            if let Some(&provided) = dim_sizes.get(&d.name)
+                && provided != *n
+            {
+                return Err(format!(
+                    "static dimension `{}` has fixed size {n}, but bound data supplied {provided}",
+                    d.name
+                ));
+            }
+            Ok(*n)
+        }
         Size::Dynamic(name) => dim_sizes
             .get(name)
             .copied()
             .ok_or_else(|| format!("missing concrete size for dynamic dimension `{name}`")),
     }
+}
+
+fn is_dynamic_dim_name(model: &Model, name: &str) -> bool {
+    model.dims.iter().any(|d| match &d.size {
+        Size::Dynamic(dyn_name) => dyn_name == name || d.name == name,
+        Size::Static(_) => false,
+    })
+}
+
+fn static_dim_size(model: &Model, name: &str) -> Option<usize> {
+    model.dims.iter().find_map(|d| match d.size {
+        Size::Static(n) if d.name == name => Some(n),
+        _ => None,
+    })
+}
+
+fn is_const_unit_or_zero(model: &Model, id: ExprId, expected_one: bool) -> bool {
+    let Some(node) = model.exprs.get(id) else {
+        return false;
+    };
+    let expected_f = if expected_one { 1.0 } else { 0.0 };
+    let expected_i = i64::from(expected_one);
+    match &node.kind {
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Real(v)),
+            dims,
+        } if dims.is_empty() => (*v - expected_f).abs() == 0.0,
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Int(v)),
+            dims,
+        } if dims.is_empty() => *v == expected_i,
+        _ => false,
+    }
+}
+
+fn extract_dim_size_id(model: &Model, id: ExprId) -> Option<DimId> {
+    let ExprKind::Reduce {
+        op: ReduceOp::Sum,
+        arg,
+        dims,
+    } = &model.exprs.get(id)?.kind
+    else {
+        return None;
+    };
+    let [dim_id] = dims.as_slice() else {
+        return None;
+    };
+    let ExprKind::Atom {
+        atom: Atom::Fill { value },
+        dims: fill_dims,
+    } = &model.exprs.get(*arg)?.kind
+    else {
+        return None;
+    };
+    let is_one = matches!(value, Literal::Real(v) if (*v - 1.0).abs() == 0.0)
+        || matches!(value, Literal::Int(1));
+    (is_one && fill_dims.as_slice() == [*dim_id]).then_some(*dim_id)
+}
+
+/// Extracts zero-parameter, plate-free `sum(ones(D1)) == sum(ones(D2))` dimension-equality
+/// guards attached to `model` (e.g. from unified `data` dimensions in imported Stan models).
+#[must_use]
+pub fn dim_equality_guards(model: &Model) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    for factor in &model.factors {
+        if !factor.plates.is_empty() {
+            continue;
+        }
+        let FactorKind::Potential { expr, scope, .. } = &factor.kind else {
+            continue;
+        };
+        if !scope.is_empty() {
+            continue;
+        }
+        let Some(ExprKind::Map {
+            op: MapOp::Log,
+            args: log_args,
+        }) = model.exprs.get(*expr).map(|n| &n.kind)
+        else {
+            continue;
+        };
+        let [sel_id] = log_args.as_slice() else {
+            continue;
+        };
+        let Some(ExprKind::Map {
+            op: MapOp::Select,
+            args: sel_args,
+        }) = model.exprs.get(*sel_id).map(|n| &n.kind)
+        else {
+            continue;
+        };
+        let [cond_id, one_id, zero_id] = sel_args.as_slice() else {
+            continue;
+        };
+        if !is_const_unit_or_zero(model, *one_id, true)
+            || !is_const_unit_or_zero(model, *zero_id, false)
+        {
+            continue;
+        }
+        let Some(ExprKind::Map {
+            op: MapOp::Eq,
+            args: eq_args,
+        }) = model.exprs.get(*cond_id).map(|n| &n.kind)
+        else {
+            continue;
+        };
+        let [lhs_id, rhs_id] = eq_args.as_slice() else {
+            continue;
+        };
+        let (Some(d1), Some(d2)) = (
+            extract_dim_size_id(model, *lhs_id),
+            extract_dim_size_id(model, *rhs_id),
+        ) else {
+            continue;
+        };
+        if let (Some(dim1), Some(dim2)) = (model.dim(d1), model.dim(d2))
+            && dim1.name != dim2.name
+        {
+            pairs.push((dim1.name.clone(), dim2.name.clone()));
+        }
+    }
+    pairs
+}
+
+/// Validates and propagates zero-parameter `sum(ones(D1)) == sum(ones(D2))` dim guards across
+/// `dim_sizes` so conflicting unified data dimensions fail immediately at bind time and omitted
+/// alias dimensions inherit their canonical peer's size.
+///
+/// # Errors
+/// Returns an error string when two guarded dimensions have conflicting concrete sizes.
+pub fn propagate_dim_equality_guards(
+    model: &Model,
+    dim_sizes: &mut BTreeMap<String, usize>,
+) -> Result<(), String> {
+    let eq_guards = dim_equality_guards(model);
+    if eq_guards.is_empty() {
+        return Ok(());
+    }
+    for _ in 0..=eq_guards.len() {
+        let mut changed = false;
+        for (d1, d2) in &eq_guards {
+            let s1 = dim_sizes
+                .get(d1)
+                .copied()
+                .or_else(|| static_dim_size(model, d1));
+            let s2 = dim_sizes
+                .get(d2)
+                .copied()
+                .or_else(|| static_dim_size(model, d2));
+            match (s1, s2) {
+                (Some(a), Some(b)) if a != b => {
+                    return Err(format!(
+                        "dimension `{d1}` ({a}) must equal dimension `{d2}` ({b})"
+                    ));
+                }
+                (Some(a), None) if is_dynamic_dim_name(model, d2) => {
+                    dim_sizes.insert(d2.clone(), a);
+                    changed = true;
+                }
+                (None, Some(b)) if is_dynamic_dim_name(model, d1) => {
+                    dim_sizes.insert(d1.clone(), b);
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn apply_pass6_bijectors(

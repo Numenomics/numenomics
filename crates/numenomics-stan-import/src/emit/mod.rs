@@ -410,11 +410,25 @@ pub(crate) fn emit_num(
     let referenced = referenced_dims(program);
     let is_int = |d: &&StanDecl| d.ty.base == StanBaseType::Int && d.ty.is_scalar();
     for decl in program.data.iter().filter(is_int) {
+        let lower = decl
+            .ty
+            .constraint
+            .lower
+            .as_ref()
+            .and_then(|e| dims.raw_form_of(e))
+            .and_then(|f| f.as_constant());
+        let upper = decl
+            .ty
+            .constraint
+            .upper
+            .as_ref()
+            .and_then(|e| dims.raw_form_of(e))
+            .and_then(|f| f.as_constant());
         if referenced.contains(&decl.name) {
             check_name(&decl.name).map_err(|r| r.at(decl.line))?;
-            dims.add_data_dim(&decl.name);
+            dims.add_data_dim_with_bounds(&decl.name, lower, upper);
         } else {
-            dims.add_int_data(&decl.name);
+            dims.add_int_data_with_bounds(&decl.name, lower, upper);
         }
     }
     for decl in &program.data {
@@ -423,7 +437,7 @@ pub(crate) fn emit_num(
             && decl.ty.array_dims.len() == 1
         {
             let static_len = dims
-                .form_of(&decl.ty.array_dims[0])
+                .raw_form_of(&decl.ty.array_dims[0])
                 .and_then(|f| f.as_constant());
             dims.add_int_data_array(&decl.name, static_len);
         }
@@ -445,6 +459,8 @@ pub(crate) fn emit_num(
             dims.add_alias(&decl.name, init);
         }
     }
+    crate::unify::unify_program(program, &mut dims)?;
+    let unification_warnings = dims.unification_warnings();
 
     let mut model_accumulators = BTreeSet::new();
     for_each_decl(&program.transformed_parameters, &mut |decl| {
@@ -509,7 +525,7 @@ pub(crate) fn emit_num(
         residuals: BTreeMap::new(),
         inferred_dim_eqs: BTreeMap::new(),
         omitted: Vec::new(),
-        warnings: Vec::new(),
+        warnings: unification_warnings,
     };
     let data = emitter.data(&program.data);
     emitter.statements(&program.transformed_data)?;

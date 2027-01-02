@@ -48,7 +48,8 @@ impl Emitter {
                 && let Some(StanExpr::Ident(upper)) = &bounds.upper
                 && self.scope.dims.is_data_dim(upper)
             {
-                self.category_dims.insert(name.clone(), upper.clone());
+                let canon = self.scope.dims.canonical_dim(upper);
+                self.category_dims.insert(name.clone(), canon);
             }
         }
         out
