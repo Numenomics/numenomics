@@ -884,6 +884,11 @@ class NumFit:
         val = self._payload.get("hessian_regularized")
         return None if val is None else bool(val)
 
+    @property
+    def target_ess_receipt(self) -> dict[str, Any] | None:
+        val = self._payload.get("target_ess_receipt")
+        return dict(val) if isinstance(val, dict) else None
+
     def to_dict(self) -> dict[str, Any]:
         """Return the underlying `numfit/v1` JSON-compatible dictionary."""
         return dict(self._payload)
@@ -1135,6 +1140,9 @@ def _cli_sample(
     seed: int,
     *,
     mode: str = "cascade",
+    target_ess: int | None = None,
+    target_ess_mode: str | None = None,
+    topology: str | None = None,
 ) -> NumFit:
     with tempfile.TemporaryDirectory() as tmp:
         src_path = Path(tmp) / "model.num"
@@ -1160,6 +1168,12 @@ def _cli_sample(
             "--save-fit",
             str(fit_path),
         ]
+        if target_ess is not None:
+            args.extend(["--target-ess", str(int(target_ess))])
+        if target_ess_mode is not None:
+            args.extend(["--target-ess-mode", str(target_ess_mode)])
+        if topology is not None:
+            args.extend(["--topology", str(topology)])
         if model_name:
             args.extend(["--model", model_name])
         _run_cli(args)
@@ -1532,9 +1546,16 @@ def sample_num(
     draws: int = 200,
     seed: int = 42,
     mode: str = "cascade",
+    target_ess: int | None = None,
+    target_ess_mode: str | None = None,
+    topology: str | None = None,
 ) -> NumFit:
     """Compile, certify, and sample/approximate a `.num` model (`mode='cascade'` [default],
-    `'nuts'`, `'pathfinder'`, `'laplace'`, or `'optimize'`), returning a `NumFit`."""
+    `'nuts'`, `'pathfinder'`, `'laplace'`, or `'optimize'`), returning a `NumFit`.
+
+    Passing `target_ess=400` (with optional `target_ess_mode` and `topology`) enables the
+    zero-bias adaptive-horizon & auto-topology engine (`#392` Part 2).
+    """
     norm_mode = mode.strip().lower()
     if norm_mode not in _VALID_INFERENCE_MODES:
         raise ValueError(
@@ -1545,14 +1566,42 @@ def sample_num(
     data_json = json.dumps(bound_data)
     native = _native_module()
     if native is not None and hasattr(native, "ppl_sample"):
-        fit_json = native.ppl_sample(
-            source, data_json, mname, chains, warmup, draws, seed, norm_mode
-        )
+        if target_ess is None and target_ess_mode is None and topology is None:
+            fit_json = native.ppl_sample(
+                source, data_json, mname, chains, warmup, draws, seed, norm_mode
+            )
+        else:
+            fit_json = native.ppl_sample(
+                source,
+                data_json,
+                mname,
+                chains,
+                warmup,
+                draws,
+                seed,
+                norm_mode,
+                None if target_ess is None else int(target_ess),
+                target_ess_mode,
+                topology,
+            )
         return _attach_tabular_encodings(NumFit.from_json(fit_json), group_enc, dim_enc)
     fit = _cli_sample(
-        source, bound_data, mname, chains, warmup, draws, seed, mode=norm_mode
+        source,
+        bound_data,
+        mname,
+        chains,
+        warmup,
+        draws,
+        seed,
+        mode=norm_mode,
+        target_ess=target_ess,
+        target_ess_mode=target_ess_mode,
+        topology=topology,
     )
     return _attach_tabular_encodings(fit, group_enc, dim_enc)
+
+
+sample = sample_num
 
 
 def optimize_num(

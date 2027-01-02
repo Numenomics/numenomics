@@ -122,7 +122,7 @@ const COMMANDS: &[CommandHelp] = &[
     CommandHelp {
         name: "sample",
         about: "Draw from the posterior (Cascade by default)",
-        synopsis: "<file.num> --data <data.json|csv|tsv|parquet> [--model <name>] [--ablate-pass <name>] [--engine cascade|nuts|pathfinder|laplace|optimize] [--mode cascade|nuts|pathfinder|laplace|optimize] [--chains N] [--warmup N] [--draws N] [--seed S] [--save-fit <path.numfit>] [--plan-json] [--json]",
+        synopsis: "<file.num> --data <data.json|csv|tsv|parquet> [--model <name>] [--ablate-pass <name>] [--engine cascade|nuts|pathfinder|laplace|optimize] [--mode cascade|nuts|pathfinder|laplace|optimize] [--chains N] [--warmup N] [--draws N] [--target-ess N] [--target-ess-mode discard-and-double|independent-pilot|bounded-geometric] [--topology auto|single-chain|lockstep-w4|gpu-many-chain] [--seed S] [--save-fit <path.numfit>] [--plan-json] [--json]",
         options: &[
             DATA,
             MODEL,
@@ -138,6 +138,18 @@ const COMMANDS: &[CommandHelp] = &[
             CHAINS,
             WARMUP,
             DRAWS,
+            (
+                "--target-ess <N>",
+                "Enable zero-bias adaptive-horizon sampling targeting min ESS >= N (>= 100, e.g. 400)",
+            ),
+            (
+                "--target-ess-mode <mode>",
+                "Extension mode for --target-ess: discard-and-double (default), independent-pilot, or bounded-geometric",
+            ),
+            (
+                "--topology <topo>",
+                "Execution topology for --target-ess: auto (default), single-chain, lockstep-w4, or gpu-many-chain",
+            ),
             SEED,
             (
                 "--save-fit <path.numfit>",

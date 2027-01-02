@@ -203,13 +203,29 @@ fn isokinetic_kick_guarded(
     let a_half = 0.25 * sum_plus_sq;
     let b_half = 0.25 * sum_minus_sq;
     let perp_norm = perp_sq.sqrt();
-    if !a_half.is_finite()
-        || !b_half.is_finite()
-        || !perp_norm.is_finite()
-        || a_half <= 0.0
-        || b_half <= 0.0
-        || perp_norm <= 0.0
-    {
+    if !a_half.is_finite() || !b_half.is_finite() || !perp_norm.is_finite() {
+        return f64::NAN;
+    }
+    let d_minus_1 = (dim - 1) as f64;
+    if a_half <= 0.0 || b_half <= 0.0 || perp_norm <= 0.0 {
+        let is_pos_pole = u
+            .iter()
+            .zip(unit_force.iter())
+            .all(|(&ui, &ei)| ui - ei == 0.0);
+        let is_neg_pole = !is_pos_pole
+            && u.iter()
+                .zip(unit_force.iter())
+                .all(|(&ui, &ei)| ui + ei == 0.0);
+        if is_pos_pole {
+            u.copy_from_slice(unit_force);
+            return -d_minus_1 * delta;
+        }
+        if is_neg_pole {
+            for (uj, &ej) in u.iter_mut().zip(unit_force.iter()) {
+                *uj = -ej;
+            }
+            return d_minus_1 * delta;
+        }
         return f64::NAN;
     }
     let eta_start = 0.5 * (a_half / b_half).ln();
@@ -221,7 +237,6 @@ fn isokinetic_kick_guarded(
     {
         return f64::NAN;
     }
-    let d_minus_1 = (dim - 1) as f64;
     let c_prime = eta_prime.tanh();
     let s_prime = 1.0 / eta_prime.cosh();
     let scale_perp = s_prime / perp_norm;
@@ -1002,17 +1017,66 @@ pub fn run_mams_lockstep4<E: Batch4GradEvaluator>(
 /// frozen and every transition preserves exact $K^{\otimes 4}$ product invariance.
 ///
 /// # Errors
-/// Returns [`OracleError`] on invalid configuration, `dim < 2`, dimension mismatch, or failed
-/// finite initialization.
+/// Frozen superchain warmup state returned by [`run_mams_lockstep4_warmup`], ready to launch
+/// zero-warmup frozen production chunks via [`run_mams_lockstep4_frozen`].
+#[derive(Clone, Debug)]
+pub struct MamsLockstep4WarmupState {
+    /// Shared adapted diagonal-plus-low-rank metric frozen across all 4 lanes.
+    pub metric: LowRankDiagMetric,
+    /// Shared adapted step size frozen across all 4 lanes.
+    pub step_size: f64,
+    /// Shared adapted nominal leapfrog/MN2 step count frozen across all 4 lanes.
+    pub n_leapfrog: usize,
+    /// Shared adapted partial velocity refresh rate frozen across all 4 lanes.
+    pub refresh_rate: f64,
+    /// Terminal warmed-up positions for the 4 lanes.
+    pub thetas: [Vec<f64>; 4],
+    /// Divergence rate across the terminal diagnostic warmup window in `[0, 1]`.
+    pub div_rate: f64,
+    /// Mean Metropolis acceptance rate across the terminal diagnostic warmup window in `[0, 1]`.
+    pub accept_rate: f64,
+    /// Total oracle evaluations consumed per lane during warmup.
+    pub eval_counts: [u64; 4],
+}
+
+impl MamsLockstep4WarmupState {
+    /// Self-certifying geometric health check indicating whether warmup was smooth and
+    /// well-conditioned for lockstep `W = 4` MAMS production sampling.
+    #[must_use]
+    pub fn is_smooth_for_lockstep(&self) -> bool {
+        self.step_size.is_finite()
+            && self.step_size > 0.0
+            && self.refresh_rate.is_finite()
+            && self.refresh_rate >= 0.0
+            && self.div_rate.is_finite()
+            && self.accept_rate.is_finite()
+            && self.div_rate <= 0.02
+            && self.accept_rate >= 0.45
+    }
+}
+
+struct Lockstep4WarmupInternal {
+    lp_cur: [f64; 4],
+    metrics: [LowRankDiagMetric; 4],
+    all_diag: bool,
+    eps: [f64; 4],
+    adapted_ls: [usize; 4],
+    refresh_rate: [f64; 4],
+    ws4: MamsWorkspace4,
+    eval_counts: [u64; 4],
+    div_rate: f64,
+    accept_rate: f64,
+}
+
 #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
-pub fn run_mams_lockstep4_with_mode<E: Batch4GradEvaluator>(
+fn run_mams_lockstep4_warmup_internal<E: Batch4GradEvaluator>(
     eval: &mut E,
     initial_thetas: [&[f64]; 4],
     config: &MamsConfig,
     seed: u64,
     chain_ids: [u32; 4],
     warmup_mode: LockstepWarmupMode,
-) -> Result<[MamsChainOutput; 4], OracleError> {
+) -> Result<Lockstep4WarmupInternal, OracleError> {
     let dim = eval.dim();
     if dim < 2 {
         return Err(OracleError::DomainError {
@@ -1080,6 +1144,9 @@ pub fn run_mams_lockstep4_with_mode<E: Batch4GradEvaluator>(
 
     let mut r_eff = [1.0_f64; 4];
     let mut has_slow_spread = [false; 4];
+    let mut diag_steps = 0_u64;
+    let mut diag_divs = 0_u64;
+    let mut diag_accept_sum = 0.0_f64;
 
     // 2. Lockstep warmup phase.
     if config.n_warmup > 0 {
@@ -1110,7 +1177,9 @@ pub fn run_mams_lockstep4_with_mode<E: Batch4GradEvaluator>(
                             eval.log_density_grad_4wide(&ws4.theta_cur, &mut ws4.grad_prop);
                         for w in 0..4 {
                             eval_counts[w] += 1;
-                            if lps_sync[w].is_finite() {
+                            if lps_sync[w].is_finite()
+                                && (0..dim).all(|j| ws4.grad_prop[j][w].is_finite())
+                            {
                                 lp_cur[w] = lps_sync[w];
                                 for j in 0..dim {
                                     ws4.grad_cur[j][w] = ws4.grad_prop[j][w];
@@ -1132,6 +1201,14 @@ pub fn run_mams_lockstep4_with_mode<E: Batch4GradEvaluator>(
                         &mut ws4,
                         &mut eval_counts,
                     );
+
+                    if step >= diag_start {
+                        diag_steps += 4;
+                        for w in 0..4 {
+                            diag_divs += u64::from(divergent[w]);
+                            diag_accept_sum += accept_probs[w];
+                        }
+                    }
 
                     if in_slow_window {
                         for w in 0..4 {
@@ -1251,7 +1328,9 @@ pub fn run_mams_lockstep4_with_mode<E: Batch4GradEvaluator>(
                             eval.log_density_grad_4wide(&ws4.theta_cur, &mut ws4.grad_prop);
                         for w in 0..4 {
                             eval_counts[w] += 1;
-                            if lps_sync[w].is_finite() {
+                            if lps_sync[w].is_finite()
+                                && (0..dim).all(|j| ws4.grad_prop[j][w].is_finite())
+                            {
                                 lp_cur[w] = lps_sync[w];
                                 for j in 0..dim {
                                     ws4.grad_cur[j][w] = ws4.grad_prop[j][w];
@@ -1273,6 +1352,14 @@ pub fn run_mams_lockstep4_with_mode<E: Batch4GradEvaluator>(
                         &mut ws4,
                         &mut eval_counts,
                     );
+
+                    if step >= diag_start {
+                        diag_steps += 4;
+                        for w in 0..4 {
+                            diag_divs += u64::from(divergent[w]);
+                            diag_accept_sum += accept_probs[w];
+                        }
+                    }
 
                     if in_slow_window {
                         for (w, &div_w) in divergent.iter().enumerate() {
@@ -1403,20 +1490,106 @@ pub fn run_mams_lockstep4_with_mode<E: Batch4GradEvaluator>(
         }
     }
 
-    // 3. Frozen lockstep production phase (exact (\mathbb{E}_L K_L)^{\otimes 4} product invariance).
-    Ok(run_frozen_production_4wide(
-        eval,
-        &mut lp_cur,
+    let div_rate = if diag_steps > 0 {
+        diag_divs as f64 / diag_steps as f64
+    } else {
+        0.0
+    };
+    let accept_rate = if diag_steps > 0 {
+        diag_accept_sum / diag_steps as f64
+    } else {
+        config.target_accept
+    };
+
+    Ok(Lockstep4WarmupInternal {
+        lp_cur,
         metrics,
         all_diag,
         eps,
         adapted_ls,
         refresh_rate,
+        ws4,
+        eval_counts,
+        div_rate,
+        accept_rate,
+    })
+}
+
+/// Run lockstep `W = 4` MAMS warmup in [`LockstepWarmupMode::SharedSuperchain`] mode and return
+/// the frozen shared superchain hyperparameters and terminal lane positions.
+///
+/// # Errors
+/// Returns [`OracleError`] on invalid configuration, `dim < 2`, dimension mismatch, duplicate
+/// `chain_ids`, or failed finite initialization.
+pub fn run_mams_lockstep4_warmup<E: Batch4GradEvaluator>(
+    eval: &mut E,
+    initial_thetas: [&[f64]; 4],
+    config: &MamsConfig,
+    seed: u64,
+    chain_ids: [u32; 4],
+) -> Result<MamsLockstep4WarmupState, OracleError> {
+    let dim = eval.dim();
+    let warm = run_mams_lockstep4_warmup_internal(
+        eval,
+        initial_thetas,
+        config,
+        seed,
+        chain_ids,
+        LockstepWarmupMode::SharedSuperchain,
+    )?;
+    let thetas: [Vec<f64>; 4] = core::array::from_fn(|w| {
+        let mut t = vec![0.0_f64; dim];
+        MamsWorkspace4::unpack_lane(&warm.ws4.theta_cur, w, &mut t);
+        t
+    });
+    Ok(MamsLockstep4WarmupState {
+        metric: warm.metrics[0].clone(),
+        step_size: warm.eps[0],
+        n_leapfrog: warm.adapted_ls[0],
+        refresh_rate: warm.refresh_rate[0],
+        thetas,
+        div_rate: warm.div_rate,
+        accept_rate: warm.accept_rate,
+        eval_counts: warm.eval_counts,
+    })
+}
+
+/// Run 4 lockstep `W = 4` MAMS chains with explicit [`LockstepWarmupMode`].
+///
+/// # Errors
+/// Returns [`OracleError`] on invalid configuration, `dim < 2`, dimension mismatch, or failed
+/// finite initialization.
+pub fn run_mams_lockstep4_with_mode<E: Batch4GradEvaluator>(
+    eval: &mut E,
+    initial_thetas: [&[f64]; 4],
+    config: &MamsConfig,
+    seed: u64,
+    chain_ids: [u32; 4],
+    warmup_mode: LockstepWarmupMode,
+) -> Result<[MamsChainOutput; 4], OracleError> {
+    let mut warm = run_mams_lockstep4_warmup_internal(
+        eval,
+        initial_thetas,
+        config,
+        seed,
+        chain_ids,
+        warmup_mode,
+    )?;
+
+    // 3. Frozen lockstep production phase (exact (\mathbb{E}_L K_L)^{\otimes 4} product invariance).
+    Ok(run_frozen_production_4wide(
+        eval,
+        &mut warm.lp_cur,
+        warm.metrics,
+        warm.all_diag,
+        warm.eps,
+        warm.adapted_ls,
+        warm.refresh_rate,
         config.n_draws,
         seed,
         chain_ids,
-        &mut ws4,
-        &mut eval_counts,
+        &mut warm.ws4,
+        &mut warm.eval_counts,
     ))
 }
 
@@ -1499,7 +1672,7 @@ pub fn run_mams_lockstep4_frozen<E: Batch4GradEvaluator>(
         MamsWorkspace4::pack_lane(&mut ws4.u_cur, w, &scalar_ws.u_cur);
     }
     let all_diag = ws4.sync_diag_scales(&metrics);
-    let shared_n_leapfrog = 2 * mn2_macro_steps(n_leapfrog.max(2));
+    let shared_n_leapfrog = n_leapfrog.max(2);
 
     Ok(run_frozen_production_4wide(
         eval,

@@ -61,9 +61,10 @@ pub use diffref::{
     ESS_ASIS_SHARPNESS_THRESHOLD_X1000, EXACT_NORM_CERT_V1_SCHEMA, EssAsisGateInput, GpKernelKind,
     HelmertCollapseInput, HelmertCollapseVerdict, KroneckerGpInput, PartialCenteringInput,
     RedrawFamily, SAMPLER_GATES_DIFF_V1_SCHEMA, STRUCTURAL_DIFF_V1_SCHEMA, SamplerGateDiffBatch,
-    SamplerGateDiffCase, SelectedKernel, StructuralDiffBatch, StructuralDiffCase, ThinQrInput,
-    WALNUTS_DIFF_V1_SCHEMA, WalnutsDiffBatch, WalnutsDiffCase, WalnutsStepVerdict,
-    spec_conformance,
+    SamplerGateDiffCase, SelectedKernel, StructuralDiffBatch, StructuralDiffCase,
+    TargetEssExtensionMode, TargetEssGateInput, TargetEssReceiptTag, TargetEssTopology,
+    ThinQrInput, WALNUTS_DIFF_V1_SCHEMA, WalnutsDiffBatch, WalnutsDiffCase, WalnutsStepVerdict,
+    check_target_ess_gate, classify_target_ess_receipt_tag, spec_conformance,
 };
 pub use fp::FpRewriteRule;
 pub use plan_v3::{

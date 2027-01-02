@@ -41,12 +41,13 @@ use numenomics_cert::{
 use numenomics_lower::{
     AUDIT_TOL, DEFAULT_POWER_SCALE_ALPHA, EngineMeta, InferenceMode, LooResult, NumFit,
     OutputContract, PplLaplaceOptions, PplOptimizeOptions, PplPathfinderOptions, PredictKind,
-    SampleConfig, SbcConfig, SbcMode, TabularTable, attach_emits, audit_plan,
+    SampleConfig, SampleOptions, SbcConfig, SbcMode, TabularTable, TargetEssConfig,
+    TargetEssExtensionMode, TargetEssTopologyPreference, attach_emits, audit_plan,
     bind_tabular_to_predict_data, compute_loo, laplace_posterior, loo_compare, max_discrepancy,
     normalize_explain_dim_header, optimize_posterior, parse_bound_data_str, parse_bound_data_value,
     parse_loo_result_value, parse_named_loos_value, pathfinder_posterior, power_scale_sensitivity,
-    predict_with_kind, replay_plan_certificates, sample_reduced_posterior, stacking_weights,
-    try_count_reduced_coords, try_count_state_coords, with_charts,
+    predict_with_kind, replay_plan_certificates, sample_reduced_posterior_with_options,
+    stacking_weights, try_count_reduced_coords, try_count_state_coords, with_charts,
 };
 use numenomics_model::{DecisionStatus, FileId, Model, VarKind, check_model};
 use numenomics_passes::{
@@ -226,6 +227,12 @@ pub struct SampleArgs {
     pub warmup: Option<usize>,
     /// Post-warmup draws per chain.
     pub draws: Option<usize>,
+    /// Optional target effective sample size (`--target-ess <N>`, `>= 100`).
+    pub target_ess: Option<u64>,
+    /// Optional `target_ess` extension mode (`--target-ess-mode discard-and-double|independent-pilot|bounded-geometric`).
+    pub target_ess_mode: Option<TargetEssExtensionMode>,
+    /// Optional execution topology preference (`--topology auto|single-chain|lockstep-w4|gpu-many-chain`).
+    pub topology: Option<TargetEssTopologyPreference>,
     /// Base PRNG seed.
     pub seed: Option<u64>,
     /// Optional path to write a self-contained `.numfit` JSON artifact.
@@ -1824,6 +1831,29 @@ pub(crate) fn sample_model_json_with_fit_mode_and_options(
     ),
     String,
 > {
+    let mut sample_opts = SampleOptions::from(config.clone());
+    sample_opts.mode = mode;
+    sample_model_json_with_sample_options(model, num_source, bound, &sample_opts, compile_opts)
+}
+
+#[allow(clippy::too_many_lines)]
+fn sample_model_json_with_sample_options(
+    model: &Model,
+    num_source: &str,
+    bound: &BoundData,
+    sample_opts: &SampleOptions,
+    compile_opts: CompileOptions,
+) -> Result<
+    (
+        String,
+        numenomics_lower::SampleOutput,
+        u128,
+        Value,
+        NumFit,
+        EngineMeta,
+    ),
+    String,
+> {
     let t0 = Instant::now();
     let plan =
         compile_plan_for_data(model, compile_opts, Some(bound)).map_err(|e| e.to_string())?;
@@ -1838,17 +1868,9 @@ pub(crate) fn sample_model_json_with_fit_mode_and_options(
     let local_compile_us = t0.elapsed().as_micros();
 
     let (mut output, meta) =
-        sample_reduced_posterior(&posterior, Some(bound), config, &model.name, mode)?;
-    let effective_cfg = if mode == InferenceMode::Optimize {
-        SampleConfig {
-            n_chains: 1,
-            n_warmup: 0,
-            n_draws: 1,
-            seed: config.seed,
-        }
-    } else {
-        config.clone()
-    };
+        sample_reduced_posterior_with_options(&posterior, Some(bound), sample_opts, &model.name)?;
+    let base_cfg = sample_opts.to_sample_config();
+    let effective_cfg = meta.effective_sample_config(&base_cfg);
     let emit_warnings = attach_emits(model, bound, &effective_cfg, &mut output)?;
     let compile_us = if output.compile_us > 0 {
         output.compile_us
@@ -1884,6 +1906,9 @@ pub(crate) fn sample_model_json_with_fit_mode_and_options(
         "sample_ms": sample_ms_u64,
         "summaries": num_fit.summaries,
     });
+    if let Some(ref receipt) = meta.target_ess_receipt {
+        doc["target_ess_receipt"] = json!(receipt);
+    }
     if let Some(n_evals) = meta.n_evals {
         doc["n_evals"] = json!(n_evals);
     }
@@ -1932,6 +1957,7 @@ fn count_verified_certificates(plan: &CompiledPlan) -> Result<usize, String> {
     replay_plan_certificates(plan).map(|(replayed, _)| replayed.len())
 }
 
+#[allow(clippy::too_many_lines)]
 fn cmd_sample(args: &SampleArgs) -> Result<String, String> {
     let raw_src = read_source(&args.file)?;
     let model = compile_text(
@@ -1968,20 +1994,35 @@ fn cmd_sample(args: &SampleArgs) -> Result<String, String> {
     let bound = loaded.bound;
 
     let defaults = SampleConfig::default();
-    let config = SampleConfig {
+    let target_ess_config =
+        if args.target_ess.is_some() || args.target_ess_mode.is_some() || args.topology.is_some() {
+            let mut te = TargetEssConfig::with_target_ess(args.target_ess.unwrap_or(400));
+            if let Some(m) = args.target_ess_mode {
+                te.extension_mode = m;
+            }
+            if let Some(t) = args.topology {
+                te.topology = t;
+            }
+            Some(te)
+        } else {
+            None
+        };
+    let sample_opts = SampleOptions {
         n_chains: args.chains.unwrap_or(defaults.n_chains),
         n_warmup: args.warmup.unwrap_or(defaults.n_warmup),
         n_draws: args.draws.unwrap_or(defaults.n_draws),
         seed: args.seed.unwrap_or(defaults.seed),
+        mode: args.mode,
+        target_ess: args.target_ess,
+        target_ess_config,
     };
 
     let (model_hash_hex, output, compile_us, mut doc, num_fit, meta) =
-        sample_model_json_with_fit_mode_and_options(
+        sample_model_json_with_sample_options(
             &model,
             &raw_src,
             &bound,
-            &config,
-            args.mode,
+            &sample_opts,
             CompileOptions::default().with_ablated_passes(args.ablated),
         )?;
     let num_fit = num_fit.with_tabular_encodings(loaded.group_encodings, loaded.dim_encodings);
@@ -2021,6 +2062,26 @@ fn cmd_sample(args: &SampleArgs) -> Result<String, String> {
         "Compile: {compile_us} µs  |  Sample: {} ms",
         output.sample_ms
     );
+    if let Some(receipt) = meta.target_ess_receipt.as_ref() {
+        let rhat_label = if receipt.used_nested_rhat {
+            "nested-Rhat"
+        } else {
+            "Rhat"
+        };
+        let _ = writeln!(
+            out,
+            "Target ESS: {} ({})  |  Topology: {}  |  Horizon: {} ({} ext)  |  min_ess: {:.1}  |  max_{}: {:.4}  |  Reached: {}",
+            receipt.target_ess,
+            receipt.receipt_tag.to_wire(),
+            receipt.chosen_topology.to_wire(),
+            receipt.committed_horizon,
+            receipt.n_extensions,
+            receipt.achieved_min_ess,
+            rhat_label,
+            receipt.achieved_max_rhat,
+            receipt.target_reached
+        );
+    }
     if let Some(fit_path) = &args.save_fit {
         let _ = writeln!(out, "Saved fit: {}", fit_path.display());
     }
@@ -3532,6 +3593,9 @@ fn parse_sample(args: &[String]) -> Result<SampleArgs, String> {
     let mut chains: Option<usize> = None;
     let mut warmup: Option<usize> = None;
     let mut draws: Option<usize> = None;
+    let mut target_ess: Option<u64> = None;
+    let mut target_ess_mode: Option<TargetEssExtensionMode> = None;
+    let mut topology: Option<TargetEssTopologyPreference> = None;
     let mut seed: Option<u64> = None;
     let mut save_fit: Option<PathBuf> = None;
     let mut plan_json = false;
@@ -3561,6 +3625,15 @@ fn parse_sample(args: &[String]) -> Result<SampleArgs, String> {
             warmup = Some(parse_usize_flag("--warmup", val)?);
         } else if let Some(val) = consume_flag_value(args, &mut i, "--draws")? {
             draws = Some(parse_usize_flag("--draws", val)?);
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--target-ess")? {
+            target_ess = Some(
+                val.parse()
+                    .map_err(|_| format!("invalid `--target-ess` value `{val}`"))?,
+            );
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--target-ess-mode")? {
+            target_ess_mode = Some(TargetEssExtensionMode::parse_flexible(val)?);
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--topology")? {
+            topology = Some(TargetEssTopologyPreference::parse_flexible(val)?);
         } else if let Some(val) = consume_flag_value(args, &mut i, "--seed")? {
             seed = Some(
                 val.parse()
@@ -3594,6 +3667,9 @@ fn parse_sample(args: &[String]) -> Result<SampleArgs, String> {
         chains,
         warmup,
         draws,
+        target_ess,
+        target_ess_mode,
+        topology,
         seed,
         save_fit,
         plan_json,
@@ -4884,6 +4960,80 @@ model schools[School, Obs](
                 "expected unseen level error for {cmd:?}, got: {err}"
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sample_target_ess_400_cli_smoke_test() {
+        let dir = std::env::temp_dir().join(format!(
+            "numenomics_target_ess_cli_smoke_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let model_path = dir.join("gauss.num");
+        let data_path = dir.join("data.json");
+        let fit_path = dir.join("fit.numfit");
+        fs::write(
+            &model_path,
+            r"
+model gauss_te[N](y: real[N]) {
+    mu: real ~ normal(0.0, 5.0)
+    sigma: positive ~ half_normal(2.0)
+    plate i in N {
+        observe y[i] ~ normal(mu, sigma)
+    }
+}
+",
+        )
+        .expect("write model");
+        fs::write(
+            &data_path,
+            r#"{"N": 6, "y": [1.9, 2.1, 2.0, 1.8, 2.2, 2.05]}"#,
+        )
+        .expect("write data");
+
+        let argv: Vec<String> = [
+            "sample",
+            model_path.to_str().unwrap(),
+            "--data",
+            data_path.to_str().unwrap(),
+            "--target-ess",
+            "400",
+            "--target-ess-mode",
+            "discard-and-double",
+            "--topology",
+            "auto",
+            "--seed",
+            "42",
+            "--save-fit",
+            fit_path.to_str().unwrap(),
+            "--json",
+        ]
+        .iter()
+        .map(|v| (*v).to_owned())
+        .collect();
+        let out_str = run_cli(&argv).expect("CLI --target-ess 400 must succeed");
+
+        let doc: Value = serde_json::from_str(&out_str).expect("parse JSON output");
+        assert_eq!(doc["ok"], Value::Bool(true));
+        let receipt = &doc["target_ess_receipt"];
+        assert_eq!(receipt["target_ess"], json!(400));
+        assert_eq!(receipt["receipt_tag"], json!("ZeroBiasPrecommitted"));
+        assert_eq!(receipt["gate_passed"], json!(true));
+        assert_eq!(receipt["target_reached"], json!(true));
+        assert!(
+            receipt["achieved_min_ess"].as_f64().unwrap_or(0.0) >= 400.0,
+            "expected achieved_min_ess >= 400, got {receipt}"
+        );
+        assert!(
+            receipt["achieved_max_rhat"].as_f64().unwrap_or(99.0) <= 1.01,
+            "expected achieved_max_rhat <= 1.01, got {receipt}"
+        );
+
+        let saved_fit = NumFit::load(&fit_path).expect("reload saved .numfit");
+        assert!(saved_fit.target_ess_receipt.is_some());
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -249,6 +249,10 @@ pub struct NativeRunConfig {
     pub with_evidence: bool,
     /// Optional forced Cascade kernel (for matched-sampler ablations).
     pub force_kernel: Option<numenomics_cascade::cascade::engine::CascadeKernel>,
+    /// Optional target effective sample size (`>= 100`, e.g. `Some(400)`).
+    pub target_ess: Option<u64>,
+    /// Optional full `target_ess` adaptive-horizon & auto-topology configuration.
+    pub target_ess_config: Option<numenomics_cascade::TargetEssConfig>,
 }
 
 impl Default for NativeRunConfig {
@@ -264,6 +268,26 @@ impl Default for NativeRunConfig {
             parallel_chains: None,
             with_evidence: false,
             force_kernel: None,
+            target_ess: None,
+            target_ess_config: None,
+        }
+    }
+}
+
+impl NativeRunConfig {
+    /// Resolve the effective [`numenomics_cascade::TargetEssConfig`] when `target_ess` or
+    /// `target_ess_config` is set.
+    #[must_use]
+    pub fn effective_target_ess_config(&self) -> Option<numenomics_cascade::TargetEssConfig> {
+        match (&self.target_ess_config, self.target_ess) {
+            (Some(cfg), Some(ess)) => {
+                let mut merged = cfg.clone();
+                merged.target_ess = ess;
+                Some(merged)
+            }
+            (Some(cfg), None) => Some(cfg.clone()),
+            (None, Some(ess)) => Some(numenomics_cascade::TargetEssConfig::with_target_ess(ess)),
+            (None, None) => None,
         }
     }
 }
@@ -1315,9 +1339,13 @@ impl NativeCascadeSession {
         // Structurally general 1D collapsed-core exact TV=0 squeeze rejection + certified
         // `[log Z_lb, log Z_ub]` enclosure (Pass 4 collapsed 1D scale core or 2D with
         // 1D Gaussian-conjugate global location `mu`).
+        let effective_target_ess = cfg.effective_target_ess_config();
         let mut squeeze_fallback_note: Option<String> = None;
         let mut squeeze_spent_evals: u64 = 0;
-        if let Some((spec, hierarchy, probe_evals)) = self.prepare_verified_collapsed_core_1d(cfg) {
+        if effective_target_ess.is_none()
+            && let Some((spec, hierarchy, probe_evals)) =
+                self.prepare_verified_collapsed_core_1d(cfg)
+        {
             match self.run_exact_collapsed_core_1d(
                 &spec,
                 &hierarchy,
@@ -1371,6 +1399,7 @@ impl NativeCascadeSession {
             output_contract,
             force_kernel: cfg.force_kernel,
             require_certified_lift: model_graph.is_some(),
+            target_ess: effective_target_ess,
             ..CascadeConfig::default()
         };
 
@@ -1632,9 +1661,13 @@ impl NativeCascadeSession {
             return self.run_exact_zero_dim_flat(cfg, n_chains, draws_per_chain, &model_hash);
         }
 
+        let effective_target_ess = cfg.effective_target_ess_config();
         let mut squeeze_fallback_note: Option<String> = None;
         let mut squeeze_spent_evals: u64 = 0;
-        if let Some((spec, hierarchy, probe_evals)) = self.prepare_verified_collapsed_core_1d(cfg) {
+        if effective_target_ess.is_none()
+            && let Some((spec, hierarchy, probe_evals)) =
+                self.prepare_verified_collapsed_core_1d(cfg)
+        {
             match self.run_exact_collapsed_core_1d_flat(
                 &spec,
                 &hierarchy,
@@ -1687,6 +1720,7 @@ impl NativeCascadeSession {
             output_contract,
             force_kernel: cfg.force_kernel,
             require_certified_lift: model_graph.is_some(),
+            target_ess: effective_target_ess,
             ..CascadeConfig::default()
         };
 

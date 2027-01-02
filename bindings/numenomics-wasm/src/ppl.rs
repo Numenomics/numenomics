@@ -3045,6 +3045,7 @@ fn build_in_memory_fit(
         hessian_regularized: None,
         group_encodings: BTreeMap::new(),
         dim_encodings: BTreeMap::new(),
+        target_ess_receipt: None,
     })
 }
 
@@ -3112,6 +3113,7 @@ fn build_in_memory_fit_from_flat(
         hessian_regularized: None,
         group_encodings: BTreeMap::new(),
         dim_encodings: BTreeMap::new(),
+        target_ess_receipt: None,
     }
 }
 

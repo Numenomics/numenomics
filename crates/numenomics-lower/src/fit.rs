@@ -166,6 +166,9 @@ pub struct NumFit {
     /// tabular fitting (`label = dim_encodings[Dim][id]`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub dim_encodings: BTreeMap<String, Vec<String>>,
+    /// Soundness & convergence receipt when `target_ess` adaptive-horizon sampling ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_ess_receipt: Option<numenomics_cascade::TargetEssReceipt>,
 }
 
 impl NumFit {
@@ -200,6 +203,11 @@ impl NumFit {
         self.converged = meta.converged;
         self.hessian_method.clone_from(&meta.hessian_method);
         self.hessian_regularized = meta.hessian_regularized;
+        self.target_ess_receipt.clone_from(&meta.target_ess_receipt);
+        if let Some(receipt) = meta.target_ess_receipt.as_ref() {
+            self.chains = receipt.n_chains;
+            self.draws_per_chain = usize::try_from(receipt.committed_horizon).unwrap_or(usize::MAX);
+        }
         self
     }
 
@@ -315,6 +323,7 @@ impl NumFit {
             hessian_regularized: None,
             group_encodings: BTreeMap::new(),
             dim_encodings: BTreeMap::new(),
+            target_ess_receipt: None,
         };
         fit.refresh_summary_moments();
         Ok(fit)

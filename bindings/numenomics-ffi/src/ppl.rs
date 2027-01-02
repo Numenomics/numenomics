@@ -15,11 +15,12 @@ use std::time::Instant;
 
 use numenomics_lower::{
     InferenceMode, LooResult, NumFit, PosteriorSbcConfig, PplLaplaceOptions, PplOptimizeOptions,
-    PplPathfinderOptions, PredictData, PredictKind, SampleConfig, SbcConfig, SbcMode, attach_emits,
+    PplPathfinderOptions, PredictData, PredictKind, SampleConfig, SampleOptions, SbcConfig,
+    SbcMode, TargetEssConfig, TargetEssExtensionMode, TargetEssTopologyPreference, attach_emits,
     audit_plan, compute_loo, laplace_posterior, loo_compare, normalize_explain_dim_header,
     optimize_posterior, parse_bound_data_str, parse_named_loos_str, pathfinder_posterior,
     power_scale_sensitivity, predict_with_kind, replay_plan_certificates, run_posterior_sbc,
-    run_sbc, sample_reduced_posterior, stacking_weights, try_count_reduced_coords,
+    run_sbc, sample_reduced_posterior_with_options, stacking_weights, try_count_reduced_coords,
     try_count_state_coords,
 };
 use numenomics_model::{DecisionStatus, Model, Outcome, Support, VarKind};
@@ -724,9 +725,70 @@ pub unsafe extern "C" fn numenomics_ppl_sample_with_mode(
             Ok(m) => m.unwrap_or("cascade"),
             Err((code, msg)) => return write_error(out_err, code, msg),
         };
-        let inf_mode = match InferenceMode::parse(mode_str) {
-            Ok(m) => m,
-            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e),
+        let (inf_mode, target_ess, target_ess_config) = if mode_str.trim_start().starts_with('{') {
+            let parsed: Value = match serde_json::from_str(mode_str) {
+                Ok(v) => v,
+                Err(e) => {
+                    return write_error(
+                        out_err,
+                        NUMENOMICS_ERR_INVALID_ARG,
+                        format!("invalid JSON options in `mode`: {e}"),
+                    );
+                }
+            };
+            let Some(obj) = parsed.as_object() else {
+                return write_error(
+                    out_err,
+                    NUMENOMICS_ERR_INVALID_ARG,
+                    "`mode` JSON options must be an object".to_owned(),
+                );
+            };
+            let m_str = obj.get("mode").and_then(Value::as_str).unwrap_or("cascade");
+            let parsed_mode = match InferenceMode::parse(m_str) {
+                Ok(m) => m,
+                Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e),
+            };
+            let target_ess = obj.get("target_ess").and_then(Value::as_u64);
+            let te_mode = match obj
+                .get("target_ess_mode")
+                .and_then(Value::as_str)
+                .map(TargetEssExtensionMode::parse_flexible)
+                .transpose()
+            {
+                Ok(m) => m,
+                Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e),
+            };
+            let te_topo = match obj
+                .get("topology")
+                .and_then(Value::as_str)
+                .map(TargetEssTopologyPreference::parse_flexible)
+                .transpose()
+            {
+                Ok(t) => t,
+                Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e),
+            };
+            let te_cfg = if target_ess.is_some() || te_mode.is_some() || te_topo.is_some() {
+                let mut cfg = TargetEssConfig::with_target_ess(target_ess.unwrap_or(400));
+                if let Some(m) = te_mode {
+                    cfg.extension_mode = m;
+                }
+                if let Some(t) = te_topo {
+                    cfg.topology = t;
+                }
+                if let Err(e) = cfg.validate() {
+                    return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e);
+                }
+                Some(cfg)
+            } else {
+                None
+            };
+            (parsed_mode, target_ess, te_cfg)
+        } else {
+            let parsed_mode = match InferenceMode::parse(mode_str) {
+                Ok(m) => m,
+                Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e),
+            };
+            (parsed_mode, None, None)
         };
 
         let canonical = match format_source(src) {
@@ -756,27 +818,26 @@ pub unsafe extern "C" fn numenomics_ppl_sample_with_mode(
             Ok(p) => p,
             Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e),
         };
-        let cfg = SampleConfig {
+        let sample_opts = SampleOptions {
             n_chains: chains,
             n_warmup: warmup,
             n_draws: draws,
             seed,
+            mode: inf_mode,
+            target_ess,
+            target_ess_config,
         };
-        let (mut output, meta) =
-            match sample_reduced_posterior(&posterior, Some(&bound), &cfg, &m.name, inf_mode) {
-                Ok(pair) => pair,
-                Err(e) => return write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e),
-            };
-        let effective_cfg = if inf_mode == InferenceMode::Optimize {
-            SampleConfig {
-                n_chains: 1,
-                n_warmup: 0,
-                n_draws: 1,
-                seed,
-            }
-        } else {
-            cfg
+        let (mut output, meta) = match sample_reduced_posterior_with_options(
+            &posterior,
+            Some(&bound),
+            &sample_opts,
+            &m.name,
+        ) {
+            Ok(pair) => pair,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e),
         };
+        let base_cfg = sample_opts.to_sample_config();
+        let effective_cfg = meta.effective_sample_config(&base_cfg);
         if let Err(e) = attach_emits(&m, &bound, &effective_cfg, &mut output) {
             return write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e);
         }

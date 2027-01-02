@@ -1017,6 +1017,7 @@ fn kernel_short(k: Option<CascadeKernel>) -> &'static str {
         Some(CascadeKernel::FrozenStudentImh) => "FrozenStudentImh",
         Some(CascadeKernel::SqueezeRejection1D) => "SqueezeRejection1D",
         Some(CascadeKernel::EssAsis) => "EssAsis",
+        Some(CascadeKernel::LockstepW4Mams) => "LockstepW4Mams",
         None => "None",
     }
 }

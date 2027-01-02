@@ -35,11 +35,13 @@ use numenomics_lower::fit::parse_json_tensor_f64;
 use numenomics_lower::{
     DEFAULT_POWER_SCALE_ALPHA, InferenceMode, LooResult, NumFit, PointwiseLogLik,
     PosteriorSbcConfig, PplLaplaceOptions, PplOptimizeOptions, PplPathfinderOptions, PredictData,
-    PredictKind, SampleConfig, SbcConfig, SbcMode, attach_emits, audit_plan, compute_loo,
+    PredictKind, SampleConfig, SampleOptions, SbcConfig, SbcMode, TargetEssConfig,
+    TargetEssExtensionMode, TargetEssTopologyPreference, attach_emits, audit_plan, compute_loo,
     laplace_posterior, loo_compare, normalize_explain_dim_header, optimize_posterior,
     parse_bound_data_str, parse_named_loos_str, pathfinder_posterior, power_scale_sensitivity,
     predict_with_kind, replay_plan_certificates, run_posterior_sbc, run_sbc,
-    sample_reduced_posterior, stacking_weights, try_count_reduced_coords, try_count_state_coords,
+    sample_reduced_posterior_with_options, stacking_weights, try_count_reduced_coords,
+    try_count_state_coords,
 };
 use numenomics_model::{DecisionStatus, FactorKind, FactorRole, Model, Outcome, VarKind};
 use numenomics_passes::{
@@ -773,8 +775,12 @@ fn ppl_normalized_explain_text(plan: &CompiledPlan, bound: &BoundData) -> String
 
 /// Compile, certify, and sample/approximate a `.num` model (`mode = "cascade"` [default],
 /// `"nuts"`, `"pathfinder"`, `"laplace"`, or `"optimize"`), returning a `numfit/v1` JSON artifact.
+///
+/// Optional `target_ess` (`>= 100`, e.g. `400`), `target_ess_mode` (`"discard-and-double"` |
+/// `"independent-pilot"` | `"bounded-geometric"`), and `topology` (`"auto"` | `"single-chain"` |
+/// `"lockstep-w4"` | `"gpu-many-chain"`) enable `#392` Part 2 zero-bias adaptive-horizon sampling.
 #[pyfunction]
-#[pyo3(signature = (source, data_json, model=None, chains=4, warmup=200, draws=200, seed=42, mode="cascade"))]
+#[pyo3(signature = (source, data_json, model=None, chains=4, warmup=200, draws=200, seed=42, mode="cascade", target_ess=None, target_ess_mode=None, topology=None))]
 #[allow(clippy::too_many_arguments)]
 fn ppl_sample(
     py: Python<'_>,
@@ -786,8 +792,33 @@ fn ppl_sample(
     draws: usize,
     seed: u64,
     mode: &str,
+    target_ess: Option<u64>,
+    target_ess_mode: Option<&str>,
+    topology: Option<&str>,
 ) -> PyResult<String> {
     let inf_mode = InferenceMode::parse(mode).map_err(PyValueError::new_err)?;
+    let parsed_te_mode = target_ess_mode
+        .map(TargetEssExtensionMode::parse_flexible)
+        .transpose()
+        .map_err(PyValueError::new_err)?;
+    let parsed_topo = topology
+        .map(TargetEssTopologyPreference::parse_flexible)
+        .transpose()
+        .map_err(PyValueError::new_err)?;
+    let target_ess_config =
+        if target_ess.is_some() || parsed_te_mode.is_some() || parsed_topo.is_some() {
+            let mut te = TargetEssConfig::with_target_ess(target_ess.unwrap_or(400));
+            if let Some(m) = parsed_te_mode {
+                te.extension_mode = m;
+            }
+            if let Some(t) = parsed_topo {
+                te.topology = t;
+            }
+            te.validate().map_err(PyValueError::new_err)?;
+            Some(te)
+        } else {
+            None
+        };
     py.detach(|| {
         let canonical = format_source(source).map_err(|e| PyValueError::new_err(e.to_string()))?;
         let m = compile_source(&canonical, &ModuleRegistry::new(), model)
@@ -800,25 +831,20 @@ fn ppl_sample(
         let model_hash = plan.model_hash.to_hex();
         let dim_sizes = bound.dim_sizes.clone();
         let posterior = ReducedPosterior::bind(plan, &bound).map_err(PyValueError::new_err)?;
-        let cfg = SampleConfig {
+        let sample_opts = SampleOptions {
             n_chains: chains,
             n_warmup: warmup,
             n_draws: draws,
             seed,
+            mode: inf_mode,
+            target_ess,
+            target_ess_config,
         };
         let (mut output, meta) =
-            sample_reduced_posterior(&posterior, Some(&bound), &cfg, &m.name, inf_mode)
+            sample_reduced_posterior_with_options(&posterior, Some(&bound), &sample_opts, &m.name)
                 .map_err(PyRuntimeError::new_err)?;
-        let effective_cfg = if inf_mode == InferenceMode::Optimize {
-            SampleConfig {
-                n_chains: 1,
-                n_warmup: 0,
-                n_draws: 1,
-                seed,
-            }
-        } else {
-            cfg
-        };
+        let base_cfg = sample_opts.to_sample_config();
+        let effective_cfg = meta.effective_sample_config(&base_cfg);
         attach_emits(&m, &bound, &effective_cfg, &mut output).map_err(PyRuntimeError::new_err)?;
         let fit = NumFit::from_sample_result(
             m.name,

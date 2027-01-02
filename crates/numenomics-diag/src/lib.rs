@@ -8,12 +8,16 @@ use numenomics_core::special::normal_quantile;
 
 pub mod cascade_audit;
 pub mod ess;
+pub mod nested_rhat;
 pub mod psis;
 pub mod rhat;
 mod split;
 pub mod straggler;
 pub mod workspace;
 
+pub use nested_rhat::{
+    NestedRhatResult, nested_rhat, nested_rhat_from_chains, nested_rhat_untransformed,
+};
 pub use workspace::{DiagnosticWorkspace, ParamDiagnostics};
 
 /// Average-rank (midrank) Blom normal scores `Phi^{-1}((r - 3/8) / (N + 1/4))` of the values in

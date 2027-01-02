@@ -262,6 +262,22 @@ impl<'a> CompiledTarget<'a> {
         self.offset
     }
 
+    /// Underlying certified [`CompiledDensity`].
+    pub(crate) const fn compiled_density(&self) -> &CompiledDensity {
+        &self.density
+    }
+
+    /// Map chains from peeled `u`-space back to original `z`-space when affine peeling is active.
+    pub(crate) fn unpeel_chains(&self, chains: &mut [Vec<Vec<f64>>]) {
+        if let Some(peel) = &self.peel {
+            for ch in chains.iter_mut() {
+                for draw in ch.iter_mut() {
+                    *draw = peel_u_to_z(peel, draw);
+                }
+            }
+        }
+    }
+
     /// Oracle calls spent so far on comparisons.
     pub(crate) const fn checks(&self) -> u64 {
         self.checks
