@@ -2871,77 +2871,107 @@ int main(void) {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // 2. On Unix, build the cdylib into the workspace target directory (reusing
-    //    compiled dependencies and CI rust-cache instead of rebuilding the full
-    //    workspace from scratch) and link the exact `cdylib` path reported by
-    //    Cargo's `compiler-artifact` JSON output (immune to stale libraries and
-    //    `CARGO_BUILD_TARGET` path layout differences).
+    // 2. On Unix, resolve the `numenomics_ffi` cdylib and link + execute the C11
+    //    smoke program against it:
+    //    - Prefer an explicit `NUMENOMICS_FFI_CDYLIB_PATH` (set in CI after a
+    //      pre-build step so `cargo test` never spawns a nested `cargo build`).
+    //    - Otherwise fall back to `cargo build -p numenomics-ffi --lib` while
+    //      aligning `CARGO_PROFILE_DEV_*` with the active test profile so Cargo
+    //      reuses already-compiled workspace `.rlib` dependencies instead of
+    //      rebuilding the workspace under unoptimized `profile.dev`.
     #[cfg(unix)]
     {
-        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
-        let mut cmd = Command::new(cargo);
-        cmd.args([
-            "build",
-            "-p",
-            "numenomics-ffi",
-            "--lib",
-            "--message-format=json",
-        ]);
-        if cfg!(not(debug_assertions)) {
-            cmd.arg("--release");
-        }
-        let build_out = cmd
-            .current_dir(&manifest_dir)
-            .output()
-            .expect("build numenomics-ffi cdylib");
-        assert!(
-            build_out.status.success(),
-            "cargo build -p numenomics-ffi failed:\nstderr: {}",
-            String::from_utf8_lossy(&build_out.stderr)
-        );
-
-        let cdylib_ext = if cfg!(target_os = "macos") {
-            "dylib"
+        let lib_file = if let Some(env_path) =
+            std::env::var_os("NUMENOMICS_FFI_CDYLIB_PATH").filter(|v| !v.is_empty())
+        {
+            let p = PathBuf::from(env_path);
+            assert!(
+                p.is_file(),
+                "NUMENOMICS_FFI_CDYLIB_PATH does not point to an existing file: {}",
+                p.display()
+            );
+            p
         } else {
-            "so"
-        };
-        let mut lib_file: Option<std::path::PathBuf> = None;
-        for line in String::from_utf8_lossy(&build_out.stdout).lines() {
-            let Ok(msg) = serde_json::from_str::<serde_json::Value>(line) else {
-                continue;
-            };
-            if msg.get("reason").and_then(|v| v.as_str()) != Some("compiler-artifact") {
-                continue;
+            let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+            let mut cmd = Command::new(cargo);
+            cmd.args([
+                "build",
+                "-p",
+                "numenomics-ffi",
+                "--lib",
+                "--message-format=json",
+            ]);
+            if cfg!(not(debug_assertions)) {
+                cmd.arg("--release");
+            } else {
+                // Mirror active test profile settings onto `profile.dev` when unset
+                // so Cargo shares compiled workspace `.rlib`s with `cargo test`
+                // (workspace `[profile.test]` defaults to `opt-level = 2`).
+                if std::env::var_os("CARGO_PROFILE_DEV_OPT_LEVEL").is_none() {
+                    let opt = std::env::var("CARGO_PROFILE_TEST_OPT_LEVEL")
+                        .unwrap_or_else(|_| "2".to_owned());
+                    cmd.env("CARGO_PROFILE_DEV_OPT_LEVEL", opt);
+                }
+                if std::env::var_os("CARGO_PROFILE_DEV_CODEGEN_UNITS").is_none()
+                    && let Ok(cgu) = std::env::var("CARGO_PROFILE_TEST_CODEGEN_UNITS")
+                {
+                    cmd.env("CARGO_PROFILE_DEV_CODEGEN_UNITS", cgu);
+                }
+                if std::env::var_os("CARGO_PROFILE_DEV_DEBUG").is_none()
+                    && let Ok(dbg) = std::env::var("CARGO_PROFILE_TEST_DEBUG")
+                {
+                    cmd.env("CARGO_PROFILE_DEV_DEBUG", dbg);
+                }
             }
-            let target = msg.get("target");
-            let is_ffi = target.and_then(|t| t.get("name")).and_then(|v| v.as_str())
-                == Some("numenomics_ffi");
-            let has_cdylib = target
-                .and_then(|t| t.get("crate_types"))
-                .and_then(|v| v.as_array())
-                .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some("cdylib")));
-            if is_ffi
-                && has_cdylib
-                && let Some(filenames) = msg.get("filenames").and_then(|v| v.as_array())
-            {
-                for f in filenames {
-                    if let Some(s) = f.as_str() {
-                        let p = PathBuf::from(s);
-                        if p.extension().and_then(|e| e.to_str()) == Some(cdylib_ext) {
-                            lib_file = Some(p);
-                            break;
+            let build_out = cmd
+                .current_dir(&manifest_dir)
+                .output()
+                .expect("build numenomics-ffi cdylib");
+            assert!(
+                build_out.status.success(),
+                "cargo build -p numenomics-ffi failed:\nstderr: {}",
+                String::from_utf8_lossy(&build_out.stderr)
+            );
+
+            let cdylib_ext = if cfg!(target_os = "macos") {
+                "dylib"
+            } else {
+                "so"
+            };
+            let mut found: Option<PathBuf> = None;
+            for line in String::from_utf8_lossy(&build_out.stdout).lines() {
+                let Ok(msg) = serde_json::from_str::<serde_json::Value>(line) else {
+                    continue;
+                };
+                if msg.get("reason").and_then(|v| v.as_str()) != Some("compiler-artifact") {
+                    continue;
+                }
+                let target = msg.get("target");
+                let is_ffi = target.and_then(|t| t.get("name")).and_then(|v| v.as_str())
+                    == Some("numenomics_ffi");
+                let has_cdylib = target
+                    .and_then(|t| t.get("crate_types"))
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some("cdylib")));
+                if is_ffi
+                    && has_cdylib
+                    && let Some(filenames) = msg.get("filenames").and_then(|v| v.as_array())
+                {
+                    for f in filenames {
+                        if let Some(s) = f.as_str() {
+                            let p = PathBuf::from(s);
+                            if p.extension().and_then(|e| e.to_str()) == Some(cdylib_ext) {
+                                found = Some(p);
+                                break;
+                            }
                         }
                     }
                 }
             }
-        }
-        let lib_file =
-            lib_file.expect("cargo compiler-artifact did not report numenomics_ffi cdylib");
-        assert!(
-            lib_file.is_file(),
-            "reported cdylib missing at {}",
-            lib_file.display()
-        );
+            let p = found.expect("cargo compiler-artifact did not report numenomics_ffi cdylib");
+            assert!(p.is_file(), "reported cdylib missing at {}", p.display());
+            p
+        };
         let lib_dir = lib_file.parent().expect("cdylib parent dir");
         let bin_path = tmp_dir.join("mams_smoke");
         let link = Command::new("cc")

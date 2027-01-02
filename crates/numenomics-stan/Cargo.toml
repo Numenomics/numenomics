@@ -13,6 +13,11 @@ authors.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[[bin]]
+name = "numenomics-stan-worker"
+path = "src/bin/numenomics-stan-worker.rs"
+test = false
+
 [dependencies]
 numenomics-core = { version = "0.10.0", path = "../numenomics-core" }
 libloading.workspace = true

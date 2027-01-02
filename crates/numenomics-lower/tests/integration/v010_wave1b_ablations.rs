@@ -62,10 +62,274 @@ fn summary_by_name<'a>(out: &'a SampleOutput, name: &str) -> &'a numenomics_lowe
 }
 
 // ============================================================================
+// 0. FAST 1-SEED PR CI CORRECTNESS REGRESSION (AUDIT + SAMPLING SMOKE)
+// ============================================================================
+
+#[test]
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+fn wave1b_and_wave1c_audit_and_single_seed_regression() {
+    let fast_cfg = SampleConfig {
+        n_chains: 2,
+        n_warmup: 150,
+        n_draws: 150,
+        seed: SEEDS[0],
+    };
+
+    // 1. Thin-QR correlated linear regression.
+    let qr_src = r#"
+module ablation.thin_qr
+
+model corr_linreg[N, P](X: real[N, P], y: real[N]) {
+    alpha: real ~ normal(0.0, 5.0)
+    beta: real[P] ~ normal(0.0, 3.0)
+    sigma: positive ~ exponential(1.0)
+    eta = X @ beta
+    plate i in N {
+        observe y[i] ~ student_t(5.0, alpha + eta[i], sigma)
+    }
+}
+"#;
+    let qr_model = parse_model(qr_src, "corr_linreg");
+    let n = 40usize;
+    let p = 4usize;
+    let rho = 0.99_f64;
+    let scale = (1.0 - rho * rho).sqrt();
+    let true_beta = [1.2, -0.9, 0.7, -0.5];
+    let mut x = vec![0.0_f64; n * p];
+    let mut y = vec![0.0_f64; n];
+    let mut rng_state = 0x5EED_CAFE_BABE_1234_u64;
+    let mut next_unit = || {
+        rng_state = rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = rng_state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        ((z >> 11) as f64) * (1.0 / ((1u64 << 53) as f64)) * 2.0 - 1.0
+    };
+    for i in 0..n {
+        let t = (i as f64 + 0.5) / (n as f64);
+        let base = (2.0 * PI * t).sin() + 0.35 * (4.0 * t).cos();
+        let mut lin = 0.5;
+        for j in 0..p {
+            let jitter = next_unit() + next_unit() + next_unit();
+            let val = if j == 0 {
+                base
+            } else {
+                rho * base + scale * jitter
+            };
+            x[i * p + j] = val;
+            lin += val * true_beta[j];
+        }
+        y[i] = lin + 0.35 * ((i as f64) * 1.37).sin();
+    }
+    let qr_bound = BoundData::new()
+        .with_dim("N", n)
+        .with_dim("P", p)
+        .with_reals("X", x.clone())
+        .with_reals("y", y.clone());
+    let qr_plan =
+        compile_plan_with_data(&qr_model, CompileOptions::default(), &qr_bound).expect("qr plan");
+    assert_eq!(qr_plan.thin_qr_rewrites.len(), 1);
+    let qr_report = audit_plan(&qr_plan, &qr_bound).expect("thin-QR audit_plan");
+    assert!(qr_report.passed && qr_report.max_diff < 1e-11);
+    assert!(qr_report.grad_passed && qr_report.grad_max_diff < 1e-8);
+    let qr_post = ReducedPosterior::bind(qr_plan, &qr_bound).expect("bind qr");
+    let qr_out = sample_posterior(&qr_post, &fast_cfg, "thin_qr_fast").expect("sample qr");
+    assert_eq!(qr_out.divergences, 0);
+    assert!(summary_by_name(&qr_out, "beta[0]").mean.is_finite());
+
+    // 2A. Helmert collapse (strong data -> centered u_zs) + G=1 edge case.
+    let helmert_src = r#"
+module ablation.helmert
+
+model weak_hier_intercept[G, N](group: index[G][N], y: real[N]) {
+    mu: real ~ normal(0.0, 20.0)
+    sigma: positive ~ half_normal(4.0)
+    plate g in G {
+        u[g]: real ~ normal(0.0, sigma)
+    }
+    plate i in N {
+        observe y[i] ~ student_t(6.0, mu + u[group[i]], 0.1)
+    }
+}
+"#;
+    let h_model = parse_model(helmert_src, "weak_hier_intercept");
+    let g_count = 6usize;
+    let mut group = Vec::new();
+    let mut hy = Vec::new();
+    for g in 0..g_count {
+        let u_true = 2.4 * ((g as f64) - 2.5) / 2.2;
+        for k in 0..10 {
+            group.push(g);
+            let eps = 0.1 * (((k * 17 + g * 31 + 7) as f64 * 0.73).sin());
+            hy.push(1.2 + u_true + eps);
+        }
+    }
+    let h_bound = BoundData::new()
+        .with_dim("G", g_count)
+        .with_dim("N", hy.len())
+        .with_indices("group", &group)
+        .with_reals("y", hy);
+    let hc_plan =
+        compile_plan_with_data(&h_model, CompileOptions::default(), &h_bound).expect("hc plan");
+    assert_eq!(hc_plan.helmert_collapses.len(), 1);
+    assert!(!hc_plan.helmert_collapses[0].non_centered_zs);
+    let hc_report = audit_plan(&hc_plan, &h_bound).expect("Helmert audit_plan");
+    assert!(hc_report.passed && hc_report.max_diff < 1e-11);
+    assert!(hc_report.grad_passed && hc_report.grad_max_diff < 5e-6);
+    let hc_post = ReducedPosterior::bind(hc_plan, &h_bound).expect("bind hc");
+    let hc_out = sample_posterior(&hc_post, &fast_cfg, "helmert_fast").expect("sample hc");
+    assert!(summary_by_name(&hc_out, "mu").mean.is_finite());
+
+    let g1_bound = BoundData::new()
+        .with_dim("G", 1)
+        .with_dim("N", 4)
+        .with_indices("group", &[0, 0, 0, 0])
+        .with_reals("y", vec![1.0, 1.1, 0.9, 1.2]);
+    let g1_plan = compile_plan(&h_model, CompileOptions::default()).expect("g1 plan");
+    let g1_audit = audit_plan(&g1_plan, &g1_bound).expect("G=1 Helmert audit_plan");
+    assert!(g1_audit.passed && g1_audit.max_diff < 1e-11);
+
+    // 2B. Data-informed partial centering.
+    let pc_src = r#"
+module ablation.partial_center
+
+model hetero_hier[G, N](group: index[G][N], y: int[N]) {
+    mu: real ~ normal(0.0, 5.0)
+    tau: positive ~ half_normal(1.5)
+    plate g in G {
+        theta[g]: real ~ normal(mu, tau)
+    }
+    plate i in N {
+        observe y[i] ~ bernoulli_logit(theta[group[i]])
+    }
+}
+"#;
+    let pc_model = parse_model(pc_src, "hetero_hier");
+    let mut pc_group = Vec::new();
+    let mut pc_y = Vec::new();
+    for g in 0..g_count {
+        let cnt = if g < 2 { 20 } else { 4 };
+        for k in 0..cnt {
+            pc_group.push(g);
+            let p_true = 1.0 / (1.0 + (-(-0.4 + 0.35 * (g as f64 - 2.5))).exp());
+            let u_det = ((k * 17 + g * 31 + 7) % 100) as f64 / 100.0;
+            pc_y.push(i64::from(u_det < p_true));
+        }
+    }
+    let pc_bound = BoundData::new()
+        .with_dim("G", g_count)
+        .with_dim("N", pc_y.len())
+        .with_indices("group", &pc_group)
+        .with_ints("y", pc_y);
+    let pc_plan =
+        compile_plan_with_data(&pc_model, CompileOptions::default(), &pc_bound).expect("pc plan");
+    assert_eq!(pc_plan.partial_centerings.len(), 1);
+    let pc_report = audit_plan(&pc_plan, &pc_bound).expect("PartialCenter audit_plan");
+    assert!(pc_report.passed && pc_report.max_diff < 1e-11);
+    assert!(pc_report.grad_passed && pc_report.grad_max_diff < 1e-8);
+    let pc_post = ReducedPosterior::bind(pc_plan, &pc_bound).expect("bind pc");
+    let pc_out = sample_posterior(&pc_post, &fast_cfg, "partial_center_fast").expect("sample pc");
+    assert!(summary_by_name(&pc_out, "mu").mean.is_finite());
+
+    // 3. Kronecker 2D GP (audit + fast Kronecker sampling without dense O(N^3) baseline).
+    let kron_src = r#"
+module ablation.kronecker_gp
+
+model spatio_temporal_gp[N1, N2](x1: real[N1], x2: real[N2], y: real[N1, N2]) {
+    a1: positive ~ half_normal(2.0)
+    l1: positive ~ half_normal(2.0)
+    l2: positive ~ half_normal(2.0)
+    sigma: positive ~ exponential(1.0)
+    k1 = matern32(x1, a1, l1) + diag(1e-5, N1)
+    k2 = matern52(x2, 1.0, l2) + diag(1e-5, N2)
+    k_cov = kron(k1, k2) + diag(sigma * sigma, N1, N2)
+    observe y ~ mv_normal(0.0, k_cov)
+}
+"#;
+    let kron_model = parse_model(kron_src, "spatio_temporal_gp");
+    let n1 = 6usize;
+    let n2 = 6usize;
+    let x1: Vec<f64> = (0..n1).map(|i| i as f64 * 0.6).collect();
+    let x2: Vec<f64> = (0..n2).map(|j| j as f64 * 0.5).collect();
+    let mut ky = vec![0.0_f64; n1 * n2];
+    for i in 0..n1 {
+        for j in 0..n2 {
+            let f_true = 1.2 * (0.9 * x1[i]).sin() * (0.8 * x2[j]).cos();
+            let noise = 0.25 * ((i * 11 + j * 17 + 3) as f64 * 0.71).sin();
+            ky[i * n2 + j] = f_true + noise;
+        }
+    }
+    let kron_bound = BoundData::new()
+        .with_dim("N1", n1)
+        .with_dim("N2", n2)
+        .with_reals("x1", x1)
+        .with_reals("x2", x2)
+        .with_reals("y", ky);
+    let kron_plan = compile_plan(&kron_model, CompileOptions::default()).expect("kron plan");
+    assert_eq!(kron_plan.kronecker_gp_eliminations.len(), 1);
+    let kron_report = audit_plan(&kron_plan, &kron_bound).expect("Kronecker GP audit_plan");
+    assert!(kron_report.passed && kron_report.max_diff < 1e-11);
+    assert!(kron_report.grad_passed && kron_report.grad_max_diff < 1e-8);
+    let kron_post = ReducedPosterior::bind(kron_plan, &kron_bound).expect("bind kron");
+    let kron_out = sample_posterior(&kron_post, &fast_cfg, "kron_gp_fast").expect("sample kron");
+    assert_eq!(kron_out.divergences, 0);
+    assert!(summary_by_name(&kron_out, "a1").mean.is_finite());
+
+    // 4. Wave 1C Thin-QR on `potential += normal_lpdf` (vectorized + plated dot).
+    let pot_cases: [(&str, &str); 2] = [
+        (
+            "pot_vec_linreg",
+            r#"
+module ablation.thin_qr_pot_vec
+
+model pot_vec_linreg[N, P](X: real[N, P], y: real[N]) {
+    alpha: real ~ flat()
+    beta: real[P] ~ flat()
+    sigma: positive ~ exponential(1.0)
+    potential(alpha, beta, sigma) += normal_lpdf(alpha, 0.0, 5.0)
+        + normal_lpdf(beta, 0.0, 3.0)
+        + normal_lpdf(y, alpha + X @ beta, sigma)
+}
+"#,
+        ),
+        (
+            "pot_dot_linreg",
+            r#"
+module ablation.thin_qr_pot_dot
+
+model pot_dot_linreg[N, P](X: real[N, P], y: real[N]) {
+    alpha: real ~ normal(0.0, 5.0)
+    beta: real[P] ~ normal(0.0, 3.0)
+    sigma: positive ~ exponential(1.0)
+    plate i in N {
+        potential(alpha, beta, sigma) += normal_lpdf(y[i], alpha + dot(X[i], beta), sigma)
+    }
+}
+"#,
+        ),
+    ];
+    for (name, src) in pot_cases {
+        let model = parse_model(src, name);
+        let plan =
+            compile_plan_with_data(&model, CompileOptions::default(), &qr_bound).expect("qr plan");
+        assert_eq!(plan.thin_qr_rewrites.len(), 1);
+        let report = audit_plan(&plan, &qr_bound).expect("thin-QR potential audit_plan");
+        assert!(report.passed && report.max_diff < 1e-11);
+        assert!(report.grad_passed && report.grad_max_diff < 1e-7);
+        let post = ReducedPosterior::bind(plan, &qr_bound).expect("bind qr pot");
+        let out = sample_posterior(&post, &fast_cfg, name).expect("sample qr pot");
+        assert_eq!(out.divergences, 0);
+        assert!(summary_by_name(&out, "beta[0]").mean.is_finite());
+    }
+}
+
+// ============================================================================
 // 1. CORRELATED REGRESSION: THIN-QR 5-SEED ABLATION + FULL REF AUDIT
 // ============================================================================
 
 #[test]
+#[ignore = "5-seed release ablation benchmark"]
 #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
 fn wave1b_ablation_thin_qr_correlated_regression_5_seeds() {
     let src = r#"
@@ -210,6 +474,7 @@ model corr_linreg[N, P](X: real[N, P], y: real[N]) {
 // ============================================================================
 
 #[test]
+#[ignore = "5-seed release ablation benchmark"]
 #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
 fn wave1b_ablation_helmert_and_partial_centering_5_seeds() {
     // 2A. Weakly-identified hierarchical intercept (`mu + u[g]`) -> Helmert Collapse!
@@ -557,6 +822,7 @@ model sparse_hier[G, N](group: index[G][N], y: int[N]) {
 // ============================================================================
 
 #[test]
+#[ignore = "5-seed release ablation benchmark"]
 #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
 fn wave1b_ablation_kronecker_2d_gp_5_seeds() {
     let src = r#"
@@ -684,6 +950,7 @@ model spatio_temporal_gp[N1, N2](x1: real[N1], x2: real[N2], y: real[N1, N2]) {
 // ============================================================================
 
 #[test]
+#[ignore = "5-seed release ablation benchmark"]
 #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
 fn wave1c_ablation_thin_qr_potential_normal_lpdf_5_seeds() {
     let cases: [(&str, &str); 2] = [

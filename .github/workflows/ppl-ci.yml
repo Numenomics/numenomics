@@ -1,7 +1,8 @@
 name: PPL CI
 
-# All PR and push-to-main PPL checks (`lint`, `test-ppl`, `test-workspace-runtime`,
-# `wasm`, and `bindings`) are already covered by `.github/workflows/ci.yml`.
+# All PR and push-to-main PPL checks (`lint`, `test-ppl`, `test-runtime-engines`,
+# `test-bindings-native`, `wasm`, and `bindings`) are already covered by
+# `.github/workflows/ci.yml`.
 # Keep this workflow manual-only (`workflow_dispatch`) to avoid duplicating 3
 # runner slots on every PR and push.
 on:

@@ -35,12 +35,38 @@ fn mean_and_sd(vals: &[f64]) -> (f64, f64) {
     (mean, var.sqrt())
 }
 
-#[test]
-#[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
-fn gp_rbf_centered_collapses_audits_and_recovers_posterior_with_zero_divergences() {
+fn gp_rbf_centered_fixture() -> (numenomics_model::Model, BoundData, Vec<f64>) {
     let reg = ModuleRegistry::new();
     let model =
         compile_source(FIXTURE_GP_RBF_CENTERED, &reg, Some("gp_rbf_centered")).expect("compile");
+
+    // Deterministic synthetic 1D GP regression dataset (N = 24 => 27 -> 3 dims!).
+    let n = 24usize;
+    #[allow(clippy::cast_precision_loss)]
+    let x: Vec<f64> = (0..n).map(|i| -11.5 + (i as f64)).collect();
+    let f_true: Vec<f64> = x.iter().map(|&xi| 1.4 * (0.45 * xi).sin()).collect();
+    let noise = [
+        0.31, -0.42, 0.18, 0.55, -0.27, -0.14, 0.48, -0.36, 0.22, -0.51, 0.15, 0.39, -0.29, 0.44,
+        -0.19, 0.26, -0.33, 0.41, -0.12, 0.29, -0.47, 0.35, -0.21, 0.17,
+    ];
+    let y: Vec<f64> = f_true
+        .iter()
+        .zip(&noise)
+        .map(|(&fi, &ei)| fi + ei)
+        .collect();
+
+    let bound = BoundData::new()
+        .with_dim("N", n)
+        .with_reals("x", x)
+        .with_reals("y", y);
+    (model, bound, f_true)
+}
+
+#[test]
+#[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+fn gp_rbf_centered_collapses_audits_and_recovers_posterior_with_zero_divergences() {
+    let (model, bound, f_true) = gp_rbf_centered_fixture();
+    let n = f_true.len();
 
     // 1. Default compilation certifies & eliminates `f` (`N + 3 -> 3`) with Tono receipt!
     let plan = compile_plan(&model, CompileOptions::default()).expect("compile_plan");
@@ -53,19 +79,6 @@ fn gp_rbf_centered_collapses_audits_and_recovers_posterior_with_zero_divergences
     plan.replay_certificates()
         .expect("certificate + Tono positivity replay");
 
-    // Deterministic synthetic 1D GP regression dataset (N = 24 => 27 -> 3 dims!).
-    let n = 24usize;
-    let x: Vec<f64> = (0..n).map(|i| -11.5 + (i as f64)).collect();
-    let noise = [
-        0.31, -0.42, 0.18, 0.55, -0.27, -0.14, 0.48, -0.36, 0.22, -0.51, 0.15, 0.39, -0.29, 0.44,
-        -0.19, 0.26, -0.33, 0.41, -0.12, 0.29, -0.47, 0.35, -0.21, 0.17,
-    ];
-    let y: Vec<f64> = x
-        .iter()
-        .zip(&noise)
-        .map(|(&xi, &ei)| 1.4 * (0.45 * xi).sin() + ei)
-        .collect();
-
     let mut dim_sizes = BTreeMap::new();
     dim_sizes.insert("N".to_owned(), n);
     let explain = plan.explain(&dim_sizes);
@@ -77,11 +90,6 @@ fn gp_rbf_centered_collapses_audits_and_recovers_posterior_with_zero_divergences
         explain.contains(RULE_DENSE_GP_MARGINAL),
         "expected rule in explain, got:\n{explain}"
     );
-
-    let bound = BoundData::new()
-        .with_dim("N", n)
-        .with_reals("x", x)
-        .with_reals("y", y);
 
     let collapsed_post = ReducedPosterior::bind(plan.clone(), &bound).expect("bind collapsed");
     assert_eq!(collapsed_post.layout().total_dim, 3);
@@ -100,8 +108,70 @@ fn gp_rbf_centered_collapses_audits_and_recovers_posterior_with_zero_divergences
     );
     assert!(report.certificates_verified >= 1);
 
-    // 3. End-to-end Cascade NUTS sampling: collapsed (3D + Matheron reconstruction)
-    //    vs uncollapsed baseline (15D, `enable_dense_gp: false`).
+    // 3. Fast collapsed Cascade NUTS posterior recovery + Matheron reconstruction (3D).
+    let cfg = SampleConfig {
+        n_chains: 2,
+        n_warmup: 200,
+        n_draws: 250,
+        seed: 20_261_229,
+    };
+    let collapsed_out =
+        sample_posterior(&collapsed_post, &cfg, "gp_rbf_centered").expect("sample collapsed GP");
+    assert_eq!(collapsed_out.reduced_dim, 3);
+    assert_eq!(collapsed_out.full_dim, n + 3);
+    assert_eq!(
+        collapsed_out.divergences, 0,
+        "collapsed dense GP must have zero divergences, got {}",
+        collapsed_out.divergences
+    );
+    assert_eq!(collapsed_out.reconstructed_draws.len(), 500);
+
+    for param in ["alpha", "ell", "sigma"] {
+        let vals: Vec<f64> = collapsed_out
+            .reconstructed_draws
+            .iter()
+            .map(|d| d.values[param][0])
+            .collect();
+        let (mean, sd) = mean_and_sd(&vals);
+        assert!(
+            mean.is_finite() && mean > 0.0 && sd.is_finite() && sd > 0.0,
+            "collapsed dense GP hyperparameter `{param}` invalid: mean={mean}, sd={sd}"
+        );
+    }
+
+    let mut sq_err = 0.0_f64;
+    for (i, &fi_true) in f_true.iter().enumerate() {
+        let vals: Vec<f64> = collapsed_out
+            .reconstructed_draws
+            .iter()
+            .map(|d| d.values["f"][i])
+            .collect();
+        assert!(vals.iter().all(|v| v.is_finite()));
+        let (mean, sd) = mean_and_sd(&vals);
+        assert!(sd.is_finite() && sd > 0.0);
+        sq_err += (mean - fi_true).powi(2);
+    }
+    let rmse = (sq_err / (n as f64)).sqrt();
+    assert!(
+        rmse < 0.45,
+        "collapsed dense GP posterior mean failed to track latent curve: rmse={rmse:.4}"
+    );
+}
+
+#[test]
+#[ignore = "slow uncollapsed dense-GP comparison"]
+#[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+fn gp_rbf_centered_collapsed_vs_uncollapsed_posterior_parity() {
+    let (model, bound, f_true) = gp_rbf_centered_fixture();
+    let n = f_true.len();
+
+    let plan = compile_plan(&model, CompileOptions::default()).expect("compile_plan");
+    assert_eq!(plan.dense_gp_eliminations.len(), 1);
+    let collapsed_post = ReducedPosterior::bind(plan.clone(), &bound).expect("bind collapsed");
+    assert_eq!(collapsed_post.layout().total_dim, 3);
+
+    // End-to-end Cascade NUTS sampling: collapsed (3D + Matheron reconstruction)
+    // vs uncollapsed baseline (27D, `enable_dense_gp: false`).
     let cfg = SampleConfig {
         n_chains: 2,
         n_warmup: 400,
@@ -172,12 +242,8 @@ fn gp_rbf_centered_collapses_audits_and_recovers_posterior_with_zero_divergences
     }
 
     eprintln!(
-        "gp_rbf_centered E2E OK: {} -> {} dims, audit max_diff={:.3e}, grad_max_diff={:.3e}, collapsed_divs={}, max_f_mean_diff={max_f_mean_diff:.4}, max_f_sd_diff={max_f_sd_diff:.4}",
-        collapsed_out.full_dim,
-        collapsed_out.reduced_dim,
-        report.max_diff,
-        report.grad_max_diff,
-        collapsed_out.divergences,
+        "gp_rbf_centered parity OK: {} -> {} dims, collapsed_divs={}, max_f_mean_diff={max_f_mean_diff:.4}, max_f_sd_diff={max_f_sd_diff:.4}",
+        collapsed_out.full_dim, collapsed_out.reduced_dim, collapsed_out.divergences,
     );
 }
 
