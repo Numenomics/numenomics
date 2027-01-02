@@ -4,7 +4,7 @@
 use super::expr_walk::{
     collect_expr_vars, dynamic_expr_is_scalar_in_plate, dynamic_expr_plate_indices_subset,
     expr_refs_var, factor_refs_var, is_const_real_val, is_direct_var_ref, is_plate_gather,
-    matches_indexed_ref, support_bounds_ref_var,
+    is_strictly_data_mask_opt, matches_indexed_ref, support_bounds_ref_var,
 };
 use super::frame::{
     CertError, ExpectedDynamicCallArg, FrameDetVars, ensure_frame_preserved,
@@ -342,9 +342,14 @@ pub(super) fn verify_non_gaussian_conjugate(
             (Some(mask_expr), Some(DistModifier::Mi { is_missing }))
                 if *is_missing == mask_expr =>
             {
-                if !is_strictly_data_expr_in_plate(pre, mask_expr, obs_plate) {
+                if expr_refs_var(pre, mask_expr, w.eliminated_var) {
+                    return Err(CertError::LeakedVariableReference(w.eliminated_var));
+                }
+                if !is_strictly_data_mask_opt(pre, mask_expr, obs_plate)
+                    || !dynamic_expr_is_scalar_in_plate(pre, mask_expr, obs_plate, 0)
+                {
                     return Err(CertError::InvalidObsFactor(
-                        "conjugate missing_mask must be Stage::Data/Static scalar in obs plate"
+                        "conjugate missing_mask must be a scalar Stage::Data Bool/Int expression (no state_vars, no foreign plate indices)"
                             .into(),
                     ));
                 }

@@ -54,7 +54,9 @@ pub use cert::{
     THEOREM_PRIOR_WARP_BETA_HALF, THEOREM_SV_PRECISION_POS_DEF, THEOREM_THIN_QR,
     THEOREM_TRANSPORT_SPARSE_GAUSSIAN, ThinQrWitness,
 };
-pub use checker::{CertError, ObsScaleSpec, classify_obs_scale, verify_certificate};
+pub use checker::{
+    CertError, ObsScaleSpec, classify_obs_scale, is_strictly_data_mask_opt, verify_certificate,
+};
 pub use diffref::{
     CertCheckBatch, CertCheckCase, CertDistFamily, CertFactor, CertModifier, CertSupportKind,
     ConjugateCollapseInput, ConjugateCollapseVerdict, ConjugatePair,

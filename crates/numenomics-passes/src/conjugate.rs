@@ -649,7 +649,9 @@ fn match_conjugate_obs(
     let missing_mask = match &factor.modifier {
         None => None,
         Some(DistModifier::Mi { is_missing }) => {
-            if !is_strictly_data_expr_in_plate(d, *is_missing, obs_plate) {
+            if expr_uses_var(d, *is_missing, var_id)
+                || !numenomics_cert::is_strictly_data_mask_opt(d, *is_missing, obs_plate)
+            {
                 return None;
             }
             Some(*is_missing)

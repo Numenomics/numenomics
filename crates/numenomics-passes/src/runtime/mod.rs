@@ -1182,7 +1182,11 @@ impl ReducedPosterior {
         Ok(q)
     }
 
-    /// Computes the Pass 5 non-centering Jacobian term `∑ G_k * ln(scale_k)` at `q`.
+    /// Computes the total Pass 5 reparameterization log-Jacobian at `q`:
+    /// - full non-centering: `+∑ G_k * ln(scale_k)`
+    /// - centered partial centering (`from_non_centered == false`): `+∑ alpha_g * ln(scale_g)`
+    /// - non-centered partial centering (`from_non_centered == true`): `-∑ (1 - alpha_g) * ln(scale_g)`
+    /// - thin-QR orthogonalization: `-∑ ln |R_ast[i, i]|`.
     ///
     /// # Errors
     /// Returns an error string if `q` has wrong length or any scale is non-positive.

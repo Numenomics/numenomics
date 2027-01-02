@@ -775,18 +775,41 @@ pub(super) fn var_has_nonneg_lower_support(d: &Density<Constrained>, vid: VarId)
     }
 }
 
+/// Checks that `expr` is strictly `Stage::Data` (`Bool`/`Int` typed, scalar in `obs_plate`,
+/// referencing no `state_vars`, no opaque calls, and no plate index outside `obs_plate`).
+///
+/// When `obs_plate` is `None`, rejects any `PlateIndex` (requires a plate-free scalar `Bool`/`Int`
+/// data expression).
+#[must_use]
+pub fn is_strictly_data_mask_opt(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    obs_plate: Option<DimId>,
+) -> bool {
+    is_strictly_data_mask_inner(d, expr, obs_plate)
+        && dynamic_expr_is_scalar_in_plate(d, expr, obs_plate, 0)
+}
+
 /// Checks that `expr` is strictly `Stage::Data` (`Bool`/`Int` typed, referencing no `state_vars`,
 /// no opaque calls, and no plate index outside `obs_plate`).
-#[allow(clippy::too_many_lines)]
 pub(super) fn is_strictly_data_mask(
     d: &Density<Constrained>,
     expr: ExprId,
     obs_plate: DimId,
 ) -> bool {
+    is_strictly_data_mask_inner(d, expr, Some(obs_plate))
+}
+
+#[allow(clippy::too_many_lines)]
+fn is_strictly_data_mask_inner(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    obs_plate: Option<DimId>,
+) -> bool {
     fn is_data_only(
         d: &Density<Constrained>,
         expr: ExprId,
-        obs_plate: DimId,
+        obs_plate: Option<DimId>,
         visited_vars: &mut Vec<VarId>,
     ) -> bool {
         let Some(node) = d.exprs.get(expr) else {
@@ -800,7 +823,7 @@ pub(super) fn is_strictly_data_mask(
             ExprKind::Atom {
                 atom: Atom::PlateIndex(p),
                 ..
-            } => *p == obs_plate,
+            } => obs_plate == Some(*p),
             ExprKind::Atom {
                 atom: Atom::Ref(vid),
                 ..

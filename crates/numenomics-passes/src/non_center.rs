@@ -433,8 +433,12 @@ pub const fn check_partial_centering_production_gate(
         && !input.support_bounds_ref_var
 }
 
-/// Exact partial-centering log-Jacobian `sum_g alpha_g * ln(sigma)` matching
+/// Exact centered partial-centering log-Jacobian `+sum_g alpha_g * ln(sigma)` matching
 /// `NumenomicsPPL.partialCenter_log_abs_jac` (`V010StructuralPasses.lean` Section 3.2).
+///
+/// Note: for non-centered `brms` blocks (`from_non_centered == true`, where
+/// `z[g] = sigma^{-(1 - alpha_g)} * zeta[g]`), the corresponding log-Jacobian is
+/// `-sum_g (1 - alpha_g) * ln(sigma)`.
 #[must_use]
 #[allow(clippy::cast_precision_loss)]
 pub fn partial_center_log_abs_jac(sigma: f64, alphas: &[f64], group_count: usize) -> f64 {

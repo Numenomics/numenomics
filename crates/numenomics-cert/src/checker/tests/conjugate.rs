@@ -1078,7 +1078,7 @@ fn verify_conjugate_unit_design_col_and_mi_mask_accepts_valid_and_rejects_mutant
     // Mutant 3: pruning unrelated deterministic var `mu` -> REJECTED!
     let mut post_bad_prune = post.clone();
     post_bad_prune.deterministic_vars.clear();
-    let mut w_bad_prune = valid_w;
+    let mut w_bad_prune = valid_w.clone();
     w_bad_prune.pruned_det_vars = vec![mu_var, mu2_var];
     assert!(
         verify_certificate(
@@ -1088,5 +1088,123 @@ fn verify_conjugate_unit_design_col_and_mi_mask_accepts_valid_and_rejects_mutant
         )
         .is_err(),
         "UnitDesignCol MUST reject pruning unrelated deterministic vars"
+    );
+
+    // Mutant 4: `Dtype::Real` scalar data mask -> REJECTED!
+    let mut pre_real_mask = pre.clone();
+    let real_mask_var = VarId(
+        pre_real_mask
+            .data_vars
+            .iter()
+            .chain(&pre_real_mask.state_vars)
+            .chain(&pre_real_mask.deterministic_vars)
+            .map(|v| v.id.0)
+            .max()
+            .unwrap_or(0)
+            + 1,
+    );
+    pre_real_mask.data_vars.push(numenomics_model::VarDecl {
+        id: real_mask_var,
+        name: "real_mask".to_owned(),
+        kind: VarKind::Data,
+        ty: Ty {
+            dtype: Dtype::Real,
+            dims: vec![],
+            support: Support::Real,
+            stage: Stage::Data,
+        },
+        init: None,
+        span: sp,
+    });
+    let real_mask_expr = pre_real_mask.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(real_mask_var),
+            dims: vec![],
+        },
+        sp,
+    );
+    pre_real_mask.factors[1].modifier = Some(DistModifier::Mi {
+        is_missing: real_mask_expr,
+    });
+    let mut post_real_mask = pre_real_mask.clone();
+    post_real_mask.state_vars.retain(|v| v.id != b_var);
+    post_real_mask
+        .deterministic_vars
+        .retain(|v| v.id != mu2_var);
+    post_real_mask.factors.clear();
+    let y_arg_rm = post_real_mask.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(y_var),
+            dims: vec![],
+        },
+        sp,
+    );
+    let x_arg_rm = post_real_mask.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(x_var),
+            dims: vec![],
+        },
+        sp,
+    );
+    let args_rm = vec![one, one, y_arg_rm, t_i, x_arg_rm, real_mask_expr];
+    let marg_rm = post_real_mask.exprs.push(
+        ExprKind::Call {
+            kernel: KernelId::new(KERNEL_CONJUGATE_BETA_BINOMIAL_MARGINAL),
+            args: args_rm.clone(),
+        },
+        sp,
+    );
+    let recon_rm = post_real_mask.exprs.push(
+        ExprKind::Call {
+            kernel: KernelId::new(KERNEL_CONJUGATE_BETA_BINOMIAL_RECONSTRUCT),
+            args: args_rm,
+        },
+        sp,
+    );
+    let mut scope_rm = vec![trials_var, real_mask_var];
+    scope_rm.sort_unstable();
+    post_real_mask.factors.push(Factor {
+        id: FactorId(2),
+        plates: vec![],
+        kind: FactorKind::Potential {
+            expr: marg_rm,
+            scope: scope_rm,
+            role: PotentialRole::Raw,
+        },
+        modifier: None,
+        span: sp,
+    });
+    let mut w_real_mask = valid_w.clone();
+    w_real_mask.obs_factors[0].missing_mask = Some(real_mask_expr);
+    w_real_mask.reconstruct_expr = recon_rm;
+    assert!(
+        verify_certificate(
+            &pre_real_mask,
+            &post_real_mask,
+            &seal(&pre_real_mask, &post_real_mask, w_real_mask)
+        )
+        .is_err(),
+        "verify_non_gaussian_conjugate MUST reject Dtype::Real scalar missing_mask"
+    );
+
+    // Mutant 5: listed `pruned_det_vars` entry (`mu2_var`) still referenced by a surviving factor -> REJECTED!
+    let mut pre_leak = pre;
+    let leak_factor = Factor {
+        id: FactorId(9),
+        plates: vec![n_dim],
+        kind: FactorKind::Potential {
+            expr: mu2_i,
+            scope: vec![mu2_var],
+            role: PotentialRole::Raw,
+        },
+        modifier: None,
+        span: sp,
+    };
+    pre_leak.factors.push(leak_factor.clone());
+    let mut post_leak = post;
+    post_leak.factors.push(leak_factor);
+    assert!(
+        verify_certificate(&pre_leak, &post_leak, &seal(&pre_leak, &post_leak, valid_w)).is_err(),
+        "verify_non_gaussian_conjugate MUST reject pruned_det_vars entry leaked into surviving factor"
     );
 }

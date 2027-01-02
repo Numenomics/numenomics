@@ -16,8 +16,8 @@
 
 use super::common::{fd_grad_value_only as central_fd_grad, parse_model};
 use numenomics_cert::{
-    CertWitness, RULE_CONJUGATE_BETA_BINOMIAL, RULE_CONJUGATE_GAMMA_POISSON, RULE_PARTIAL_CENTER,
-    RewriteCertificate, THEOREM_PARTIAL_CENTER, verify_certificate,
+    CertWitness, ConjugateObsAccess, RULE_CONJUGATE_BETA_BINOMIAL, RULE_CONJUGATE_GAMMA_POISSON,
+    RULE_PARTIAL_CENTER, RewriteCertificate, THEOREM_PARTIAL_CENTER, verify_certificate,
 };
 use numenomics_core::special::lgamma;
 use numenomics_model::{Outcome, Posterior};
@@ -69,6 +69,25 @@ model m_brms_row_dot[N, K](Y: int[N], trials: int[N], X: real[N, K], prior_only:
     }
     plate i in N {
         observe Y[i] ~ binomial(trials[i], X[i] @ b) | mi(prior_only != 0)
+    }
+}
+"#;
+
+/// Transposed `X: real[K, N]` row-dot `b @ X[i]` Beta-Binomial with per-row missingness mask.
+const BRMS_TRANSPOSED_ROW_DOT_MASKED_SRC: &str = r#"
+module test.issue_426_transposed_masked
+
+model m_brms_transposed_masked[N, K](
+    Y: int[N],
+    trials: int[N],
+    X: real[K, N],
+    is_missing: int[N]
+) {
+    plate i in K {
+        b[i]: unit ~ beta(2, 3)
+    }
+    plate i in N {
+        observe Y[i] ~ binomial(trials[i], b @ X[i]) | mi(is_missing[i] != 0)
     }
 }
 "#;
@@ -440,6 +459,74 @@ fn issue_426_brms_gamma_poisson_and_row_dot_collapse_dim_1_to_0() {
     let (lp_marg, _) = eval_val_grad(&rd_post, &[]);
     let expected = analytical_beta_binomial_log_pmf(2.0, 3.0, &[4, 8, 5], &[10, 12, 8]);
     assert!((lp_marg - expected).abs() < 1e-12);
+
+    // 3. Transposed `X: real[K, N]` row-dot `b @ X[i]` with mixed per-row missingness mask
+    //    `is_missing = [0, 1, 0, 1, 0]` (masked rows carry out-of-range counts to verify NaN/mask safety).
+    let tr_model = parse_model(
+        BRMS_TRANSPOSED_ROW_DOT_MASKED_SRC,
+        "m_brms_transposed_masked",
+    );
+    let mut tr_data = BoundData::new();
+    tr_data.dim_sizes.insert("N".into(), 5);
+    tr_data.dim_sizes.insert("K".into(), 1);
+    tr_data.ints.insert("Y".into(), vec![3, 999, 7, 999, 2]);
+    tr_data.ints.insert("trials".into(), vec![10, 5, 12, 5, 8]);
+    tr_data
+        .reals
+        .insert("X".into(), vec![1.0, 1.0, 1.0, 1.0, 1.0]);
+    tr_data
+        .ints
+        .insert("is_missing".into(), vec![0, 1, 0, 1, 0]);
+
+    let tr_plan = compile_plan_with_data(&tr_model, CompileOptions::default(), &tr_data)
+        .expect("compile transposed masked");
+    assert_eq!(tr_plan.conjugate_eliminations.len(), 1);
+    let tr_conj = &tr_plan.conjugate_eliminations[0];
+    assert!(
+        matches!(
+            tr_conj.obs_factors[0].access,
+            ConjugateObsAccess::UnitDesignCol {
+                transposed: true,
+                ..
+            }
+        ),
+        "expected UnitDesignCol with transposed=true, got {:?}",
+        tr_conj.obs_factors[0].access
+    );
+    verify_certificate(
+        &tr_plan.pre_density,
+        &tr_plan.post_constrained,
+        &tr_conj.certificate,
+    )
+    .expect("TCB verify_certificate must pass for transposed masked UnitDesignCol");
+
+    let tr_post = ReducedPosterior::bind(tr_plan, &tr_data).expect("bind transposed masked");
+    assert_eq!(tr_post.layout().total_dim, 0);
+    let (tr_lp_marg, _) = eval_val_grad(&tr_post, &[]);
+    // Only unmasked rows [0, 2, 4] contribute: Y = [3, 7, 2], trials = [10, 12, 8].
+    let tr_expected = analytical_beta_binomial_log_pmf(2.0, 3.0, &[3, 7, 2], &[10, 12, 8]);
+    assert!(
+        (tr_lp_marg - tr_expected).abs() < 1e-12,
+        "transposed masked marginal {tr_lp_marg} != {tr_expected}"
+    );
+
+    let ref_data = bound_to_ref_data(&tr_data);
+    let ref_interp = RefInterpreter::new(&tr_model);
+    let (name, b_vals, log_cond) = tr_post
+        .conditional_conjugate_draw_log_density(&[], 0, 123)
+        .expect("transposed masked cond draw");
+    assert_eq!(name, "b");
+    assert_eq!(b_vals.len(), 1);
+    let mut params = ParamEnv::new();
+    params.reals.insert("b".into(), b_vals);
+    let Outcome::Finite(lp_ref) = ref_interp.eval_log_density(&ref_data, &params) else {
+        panic!("RefInterpreter expected Finite");
+    };
+    assert!(
+        ((tr_lp_marg + log_cond) - lp_ref).abs() < 1e-10,
+        "transposed masked Bayes factorization mismatch: {} != {lp_ref}",
+        tr_lp_marg + log_cond
+    );
 }
 
 #[test]
