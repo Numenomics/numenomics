@@ -1408,15 +1408,25 @@ impl SkewCubicTilt {
         if self.gamma == 0.0 {
             let scale = dlog_dg * u_max * u_max;
             for go in grad_u_out.iter_mut() {
-                *go *= scale;
+                *go = if *go == 0.0 { 0.0 } else { *go * scale };
             }
         } else {
             let inv_denom_hat = 1.0 / denom_hat;
-            let g_hat = c3_hat * inv_denom_hat;
+            let g_hat = if c3_hat == 0.0 {
+                0.0
+            } else {
+                c3_hat * inv_denom_hat
+            };
             let scale = dlog_dg * inv_denom_hat;
             let damp_coeff = 2.0 * self.gamma * g_hat;
             for (go, &uh) in grad_u_out.iter_mut().zip(u_hat.iter()) {
-                *go = scale * (*go - damp_coeff * uh);
+                let damp = if damp_coeff == 0.0 || uh == 0.0 {
+                    0.0
+                } else {
+                    damp_coeff * uh
+                };
+                let diff = *go - damp;
+                *go = if diff == 0.0 { 0.0 } else { scale * diff };
             }
         }
         log_skew_tilt(self.delta, g)
@@ -4951,6 +4961,25 @@ mod tests {
         assert!((g_zero[0] - 6.0).abs() < 1e-12);
         assert!((g_zero[1] - 6.0).abs() < 1e-12);
         assert_eq!(g_zero[2], 0.0);
+
+        // 5. Undamped (`gamma = 0.0`) zero-contour at `u = [1e200, -1e200, 0.0]` where
+        //    `u_max^2` overflows to `+inf`: zero component MUST remain `0.0` (never `0 * inf = NaN`).
+        let ztilt_undamped =
+            SkewCubicTilt::from_packed_tensor(d, &zero_packed, DEFAULT_SKEW_TILT_DELTA, 0.0)
+                .unwrap();
+        let u_undamped = [1e200, -1e200, 0.0];
+        let mut g_undamped = vec![f64::NAN; d];
+        let lt_undamped = ztilt_undamped.log_tilt_and_grad_u(
+            &u_undamped,
+            dot(&u_undamped, &u_undamped),
+            &mut g_undamped,
+        );
+        assert_eq!(lt_undamped, 0.0);
+        assert_eq!(g_undamped[2], 0.0);
+        assert!(
+            !g_undamped.iter().any(|x| x.is_nan()),
+            "undamped zero-contour grad contained NaN: {g_undamped:?}"
+        );
     }
 
     #[test]
