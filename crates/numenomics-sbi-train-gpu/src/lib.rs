@@ -55,6 +55,7 @@ pub mod set_transformer;
 pub mod spectral_seq;
 pub mod stage0_transport;
 pub mod trainer;
+pub(crate) mod trainer_structured;
 pub mod uhfm;
 
 pub use ar_simformer::{ArSimformerConfig, ArSimformerTokenAttn};
@@ -101,16 +102,21 @@ pub use parity::{
 pub use robust_dense::{TrainNonlinearRankGate, TrainRobustScaler, proximal_group_soft_threshold};
 pub use rqs::{rqs_forward_1d_f32, rqs_forward_burn, rqs_inverse_burn, rqs_params_per_dim};
 pub use set_transformer::{
-    BucketedSetBatch, SET_BUCKETS, SetTransformerConfig, SetTransformerEncoder, bucket_set_len,
+    BucketedSetBatch, CpuFullSabSnapshot, CpuSetLinear, CpuSetTransformerSnapshot, SET_BUCKETS,
+    SetTransformerConfig, SetTransformerEncoder, bucket_set_len,
 };
-pub use spectral_seq::{SpectralSequenceConfig, SpectralSequenceEncoder};
+pub use spectral_seq::{
+    CpuSeqConv1d, CpuSeqLinear, CpuSpectralSequenceSnapshot, SpectralSequenceConfig,
+    SpectralSequenceEncoder,
+};
 pub use stage0_transport::{
-    SchurConditionalBurnExt, SchurConditionalTransform, Stage0RidgeTransport, Stage0SchurTransport,
-    Stage0TransportConfig,
+    SchurConditionalBurnExt, SchurConditionalTransform, Stage0MarginalTransport,
+    Stage0RidgeTransport, Stage0SchurTransport, Stage0TransportConfig,
 };
 pub use trainer::{
     CpuRqsEnsembleF32Ext, CpuRqsEnsembleSnapshot, ExportedDensePosterior,
-    ExportedDensePosteriorExt, ExportedFlowCore, ExportedStage0, FitExportOutput, FitExportReport,
+    ExportedDensePosteriorExt, ExportedFlowCore, ExportedPosterior, ExportedStage0,
+    ExportedStructuredEncoder, ExportedStructuredPosterior, FitExportOutput, FitExportReport,
     HeldoutEvalMetrics, SupportBoundSpec, TrainDataset, TrainOptions, default_driver_build_id,
     default_gpu_arch, default_train_backend, fit_and_export,
 };

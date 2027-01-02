@@ -27,6 +27,8 @@ use burn::nn::conv::{Conv1d, Conv1dConfig};
 use burn::nn::{Linear, LinearConfig, PaddingConfig1d};
 use burn::prelude::*;
 use burn::tensor::activation::{silu, softmax};
+use numenomics_sbi::SbiError;
+use numenomics_sbi::prism::artifact_v1::NamedTensorBlob;
 use serde::{Deserialize, Serialize};
 
 /// Configuration for [`SpectralSequenceEncoder`].
@@ -456,6 +458,736 @@ impl SpectralSequenceEncoder {
         );
         self.rho1.forward(silu(self.rho0.forward(pooled)))
     }
+
+    /// Extract exact Burn autodiff gradient of `rho1.bias` for end-to-end encoder VJP parity.
+    #[must_use]
+    pub fn rho1_bias_grad_f64(&self, grads: &burn::tensor::Gradients) -> Option<Vec<f64>> {
+        let g = self.rho1.bias.as_ref()?.grad(grads)?;
+        let vals: Vec<f32> = g.into_data().try_to_vec().ok()?;
+        Some(vals.into_iter().map(f64::from).collect())
+    }
+
+    /// Export backend-free CPU `f64` snapshot for portable `.numsbi/v1` deployment & parity checks.
+    #[must_use]
+    pub fn export_cpu_snapshot(&self) -> CpuSpectralSequenceSnapshot {
+        let extract_lin = |l: &Linear| -> CpuSeqLinear {
+            let [in_dim, out_dim] = l.weight.dims();
+            let w: Vec<f32> = l.weight.val().into_data().try_to_vec().unwrap();
+            let b: Vec<f32> = match &l.bias {
+                Some(b) => b.val().into_data().try_to_vec().unwrap(),
+                None => vec![0.0_f32; out_dim],
+            };
+            CpuSeqLinear {
+                in_dim,
+                out_dim,
+                weight: w.into_iter().map(f64::from).collect(),
+                bias: b.into_iter().map(f64::from).collect(),
+            }
+        };
+        let extract_conv = |c: &Conv1d| -> CpuSeqConv1d {
+            let [out_ch, in_ch, kernel_size] = c.weight.dims();
+            let w: Vec<f32> = c.weight.val().into_data().try_to_vec().unwrap();
+            let b: Vec<f32> = match &c.bias {
+                Some(b) => b.val().into_data().try_to_vec().unwrap(),
+                None => vec![0.0_f32; out_ch],
+            };
+            CpuSeqConv1d {
+                in_ch,
+                out_ch,
+                kernel_size,
+                weight: w.into_iter().map(f64::from).collect(),
+                bias: b.into_iter().map(f64::from).collect(),
+            }
+        };
+        let sink_tokens: Vec<f64> = self
+            .sink_tokens
+            .val()
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap()
+            .into_iter()
+            .map(f64::from)
+            .collect();
+        CpuSpectralSequenceSnapshot {
+            input_channels: self.input_channels,
+            d_model: self.d_model,
+            n_heads: self.n_heads,
+            window_half: self.window_half,
+            n_sinks: self.n_sinks,
+            n_freq_bins: self.n_freq_bins,
+            embed_dim: self.rho1.weight.dims()[1],
+            use_fnse_lags: self.use_fnse_lags,
+            conv0: extract_conv(&self.conv0),
+            conv1: extract_conv(&self.conv1),
+            sink_tokens,
+            q_proj: extract_lin(&self.q_proj),
+            k_proj: extract_lin(&self.k_proj),
+            v_proj: extract_lin(&self.v_proj),
+            out_proj: extract_lin(&self.out_proj),
+            rho0: extract_lin(&self.rho0),
+            rho1: extract_lin(&self.rho1),
+        }
+    }
+}
+
+/// Plain backend-free linear layer snapshot (`y = x W + b`, row-major `[in_dim, out_dim]`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CpuSeqLinear {
+    pub in_dim: usize,
+    pub out_dim: usize,
+    pub weight: Vec<f64>,
+    pub bias: Vec<f64>,
+}
+
+impl CpuSeqLinear {
+    fn validate_dims(&self, exp_in: usize, exp_out: usize, label: &str) -> Result<(), SbiError> {
+        if self.in_dim != exp_in || self.out_dim != exp_out {
+            return Err(SbiError::InvalidConfig {
+                detail: format!(
+                    "{label} dims ({}, {}) != expected ({exp_in}, {exp_out})",
+                    self.in_dim, self.out_dim
+                ),
+            });
+        }
+        if self.weight.len() != exp_in.saturating_mul(exp_out) || self.bias.len() != exp_out {
+            return Err(SbiError::InvalidConfig {
+                detail: format!(
+                    "{label} weight/bias lengths ({}, {}) do not match ({exp_in}, {exp_out})",
+                    self.weight.len(),
+                    self.bias.len()
+                ),
+            });
+        }
+        if !self.weight.iter().all(|v| v.is_finite()) || !self.bias.iter().all(|v| v.is_finite()) {
+            return Err(SbiError::NumericalFailure {
+                detail: format!("non-finite weight or bias in {label}"),
+            });
+        }
+        Ok(())
+    }
+
+    fn forward_f64(&self, x: &[f64]) -> Vec<f64> {
+        let mut out = self.bias.clone();
+        for (i, &xi) in x.iter().enumerate() {
+            let row = &self.weight[i * self.out_dim..(i + 1) * self.out_dim];
+            for (o, &w) in row.iter().enumerate() {
+                out[o] += xi * w;
+            }
+        }
+        out
+    }
+
+    fn forward_f32(&self, x: &[f32]) -> Vec<f32> {
+        let mut out: Vec<f32> = self.bias.iter().map(|&v| v as f32).collect();
+        for (i, &xi) in x.iter().enumerate() {
+            let row = &self.weight[i * self.out_dim..(i + 1) * self.out_dim];
+            for (o, &w) in row.iter().enumerate() {
+                out[o] += xi * (w as f32);
+            }
+        }
+        out
+    }
+
+    fn push_blobs(&self, prefix: &str, out: &mut Vec<NamedTensorBlob>) {
+        out.push(NamedTensorBlob {
+            name: format!("{prefix}.weight"),
+            shape: vec![self.in_dim, self.out_dim],
+            data: self.weight.clone(),
+        });
+        out.push(NamedTensorBlob {
+            name: format!("{prefix}.bias"),
+            shape: vec![self.out_dim],
+            data: self.bias.clone(),
+        });
+    }
+}
+
+/// Plain backend-free 1D convolution snapshot (`weight: [out_ch, in_ch, kernel_size]`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CpuSeqConv1d {
+    pub in_ch: usize,
+    pub out_ch: usize,
+    pub kernel_size: usize,
+    pub weight: Vec<f64>,
+    pub bias: Vec<f64>,
+}
+
+impl CpuSeqConv1d {
+    fn validate_dims(&self, exp_in: usize, exp_out: usize, label: &str) -> Result<(), SbiError> {
+        if self.in_ch != exp_in || self.out_ch != exp_out || self.kernel_size == 0 {
+            return Err(SbiError::InvalidConfig {
+                detail: format!(
+                    "{label} conv dims (in={}, out={}, k={}) != expected ({exp_in}, {exp_out})",
+                    self.in_ch, self.out_ch, self.kernel_size
+                ),
+            });
+        }
+        let exp_w = exp_out
+            .saturating_mul(exp_in)
+            .saturating_mul(self.kernel_size);
+        if self.weight.len() != exp_w || self.bias.len() != exp_out {
+            return Err(SbiError::InvalidConfig {
+                detail: format!(
+                    "{label} conv weight/bias lengths ({}, {}) != ({exp_w}, {exp_out})",
+                    self.weight.len(),
+                    self.bias.len()
+                ),
+            });
+        }
+        if !self.weight.iter().all(|v| v.is_finite()) || !self.bias.iter().all(|v| v.is_finite()) {
+            return Err(SbiError::NumericalFailure {
+                detail: format!("non-finite conv weight or bias in {label}"),
+            });
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::needless_range_loop)]
+    fn forward_masked_silu_f64(&self, seq: &[Vec<f64>], valid: &[bool]) -> Vec<Vec<f64>> {
+        let len = seq.len();
+        let pad = self.kernel_size / 2;
+        let mut out = vec![vec![0.0_f64; self.out_ch]; len];
+        for t in 0..len {
+            if !valid[t] {
+                continue;
+            }
+            for oc in 0..self.out_ch {
+                let mut acc = self.bias[oc];
+                let w_oc = oc * self.in_ch * self.kernel_size;
+                for ic in 0..self.in_ch {
+                    let w_ic = w_oc + ic * self.kernel_size;
+                    for k in 0..self.kernel_size {
+                        let s_idx = (t as isize) + (k as isize) - (pad as isize);
+                        if s_idx >= 0 && (s_idx as usize) < len {
+                            acc += seq[s_idx as usize][ic] * self.weight[w_ic + k];
+                        }
+                    }
+                }
+                out[t][oc] = acc / (1.0 + (-acc).exp());
+            }
+        }
+        out
+    }
+
+    #[allow(clippy::needless_range_loop)]
+    fn forward_masked_silu_f32(&self, seq: &[Vec<f32>], valid: &[bool]) -> Vec<Vec<f32>> {
+        let len = seq.len();
+        let pad = self.kernel_size / 2;
+        let mut out = vec![vec![0.0_f32; self.out_ch]; len];
+        for t in 0..len {
+            if !valid[t] {
+                continue;
+            }
+            for oc in 0..self.out_ch {
+                let mut acc = self.bias[oc] as f32;
+                let w_oc = oc * self.in_ch * self.kernel_size;
+                for ic in 0..self.in_ch {
+                    let w_ic = w_oc + ic * self.kernel_size;
+                    for k in 0..self.kernel_size {
+                        let s_idx = (t as isize) + (k as isize) - (pad as isize);
+                        if s_idx >= 0 && (s_idx as usize) < len {
+                            acc += seq[s_idx as usize][ic] * (self.weight[w_ic + k] as f32);
+                        }
+                    }
+                }
+                out[t][oc] = acc / (1.0_f32 + (-acc).exp());
+            }
+        }
+        out
+    }
+
+    fn push_blobs(&self, prefix: &str, out: &mut Vec<NamedTensorBlob>) {
+        out.push(NamedTensorBlob {
+            name: format!("{prefix}.weight"),
+            shape: vec![self.out_ch, self.in_ch, self.kernel_size],
+            data: self.weight.clone(),
+        });
+        out.push(NamedTensorBlob {
+            name: format!("{prefix}.bias"),
+            shape: vec![self.out_ch],
+            data: self.bias.clone(),
+        });
+    }
+}
+
+/// Complete backend-free CPU `f64`/`f32` snapshot of [`SpectralSequenceEncoder`] for `.numsbi/v1`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CpuSpectralSequenceSnapshot {
+    pub input_channels: usize,
+    pub d_model: usize,
+    pub n_heads: usize,
+    pub window_half: usize,
+    pub n_sinks: usize,
+    pub n_freq_bins: usize,
+    pub embed_dim: usize,
+    pub use_fnse_lags: bool,
+    pub conv0: CpuSeqConv1d,
+    pub conv1: CpuSeqConv1d,
+    pub sink_tokens: Vec<f64>,
+    pub q_proj: CpuSeqLinear,
+    pub k_proj: CpuSeqLinear,
+    pub v_proj: CpuSeqLinear,
+    pub out_proj: CpuSeqLinear,
+    pub rho0: CpuSeqLinear,
+    pub rho1: CpuSeqLinear,
+}
+
+impl CpuSpectralSequenceSnapshot {
+    /// Fail-closed structural and finiteness validation for untrusted serialized snapshots.
+    ///
+    /// # Errors
+    /// Returns [`SbiError`] if any dimension, head count, buffer length, or parameter is invalid.
+    pub fn validate(&self, expected_channels: usize) -> Result<(), SbiError> {
+        if self.input_channels == 0
+            || self.input_channels != expected_channels
+            || self.d_model == 0
+            || self.n_heads == 0
+            || !self.d_model.is_multiple_of(self.n_heads)
+            || self.n_freq_bins == 0
+            || self.embed_dim == 0
+        {
+            return Err(SbiError::InvalidConfig {
+                detail: format!(
+                    "CpuSpectralSequenceSnapshot invalid dims: input_channels={} (expected {expected_channels}), d_model={}, n_heads={}, n_freq_bins={}, embed_dim={}",
+                    self.input_channels,
+                    self.d_model,
+                    self.n_heads,
+                    self.n_freq_bins,
+                    self.embed_dim
+                ),
+            });
+        }
+        let d = self.d_model;
+        let conv_in_ch = if self.use_fnse_lags {
+            3 * self.input_channels
+        } else {
+            self.input_channels
+        };
+        self.conv0.validate_dims(conv_in_ch, d, "seq.conv0")?;
+        self.conv1.validate_dims(d, d, "seq.conv1")?;
+        if self.sink_tokens.len() != self.n_sinks.saturating_mul(d)
+            || !self.sink_tokens.iter().all(|v| v.is_finite())
+        {
+            return Err(SbiError::InvalidConfig {
+                detail: format!(
+                    "seq.sink_tokens length {} != {} * {d} or non-finite",
+                    self.sink_tokens.len(),
+                    self.n_sinks
+                ),
+            });
+        }
+        self.q_proj.validate_dims(d, d, "seq.q_proj")?;
+        self.k_proj.validate_dims(d, d, "seq.k_proj")?;
+        self.v_proj.validate_dims(d, d, "seq.v_proj")?;
+        self.out_proj.validate_dims(d, d, "seq.out_proj")?;
+        let spectral_dim = 3 * self.input_channels * self.n_freq_bins;
+        let pooled_dim = 3 * d + spectral_dim + 2;
+        self.rho0.validate_dims(pooled_dim, d, "seq.rho0")?;
+        self.rho1.validate_dims(d, self.embed_dim, "seq.rho1")?;
+        Ok(())
+    }
+
+    /// Pure-Rust CPU `f64` encoding of a variable-length sequence (`&[Vec<f64>]`).
+    #[allow(clippy::needless_range_loop)]
+    #[must_use]
+    pub fn forward_f64(&self, seq: &[Vec<f64>]) -> Vec<f64> {
+        let len = seq.len();
+        let c = self.input_channels;
+        let d = self.d_model;
+        let k_bins = self.n_freq_bins;
+        let spectral_dim = 3 * c * k_bins;
+        let mut pooled = vec![0.0_f64; 3 * d + spectral_dim + 2];
+
+        let mut valid = vec![false; len];
+        let mut clean = vec![vec![0.0_f64; c]; len];
+        let mut n_valid = 0_usize;
+        for t in 0..len {
+            if seq[t].len() == c && seq[t].iter().all(|v| v.is_finite()) {
+                valid[t] = true;
+                clean[t].copy_from_slice(&seq[t]);
+                n_valid += 1;
+            }
+        }
+
+        if n_valid > 0 {
+            let conv_in: Vec<Vec<f64>> = if self.use_fnse_lags {
+                (0..len)
+                    .map(|t| {
+                        let mut row = vec![0.0_f64; 3 * c];
+                        row[..c].copy_from_slice(&clean[t]);
+                        if t > 0 && valid[t] && valid[t - 1] {
+                            for ch in 0..c {
+                                row[c + ch] = clean[t][ch] - clean[t - 1][ch];
+                                row[2 * c + ch] = clean[t][ch] * clean[t - 1][ch];
+                            }
+                        }
+                        row
+                    })
+                    .collect()
+            } else {
+                clean.clone()
+            };
+
+            let h0 = self.conv0.forward_masked_silu_f64(&conv_in, &valid);
+            let h = self.conv1.forward_masked_silu_f64(&h0, &valid);
+
+            // SWA(w, n_sinks)
+            let total_k = self.n_sinks + len;
+            let nh = self.n_heads;
+            let dh = d / nh;
+            let scale = 1.0 / (dh as f64).sqrt();
+
+            let mut kv_in = Vec::with_capacity(total_k);
+            for s in 0..self.n_sinks {
+                kv_in.push(self.sink_tokens[s * d..(s + 1) * d].to_vec());
+            }
+            for ht in &h {
+                kv_in.push(ht.clone());
+            }
+            let ks: Vec<Vec<f64>> = kv_in.iter().map(|r| self.k_proj.forward_f64(r)).collect();
+            let vs: Vec<Vec<f64>> = kv_in.iter().map(|r| self.v_proj.forward_f64(r)).collect();
+
+            let mut tokens = vec![vec![0.0_f64; d]; len];
+            for t in 0..len {
+                if !valid[t] {
+                    continue;
+                }
+                let q = self.q_proj.forward_f64(&h[t]);
+                let mut ctx = vec![0.0_f64; d];
+                for hd in 0..nh {
+                    let s_off = hd * dh;
+                    let mut allowed_idx =
+                        Vec::with_capacity(self.n_sinks + 2 * self.window_half + 1);
+                    for s in 0..self.n_sinks {
+                        allowed_idx.push(s);
+                    }
+                    let lo = t.saturating_sub(self.window_half);
+                    let hi = (t + self.window_half + 1).min(len);
+                    for s in lo..hi {
+                        if valid[s] {
+                            allowed_idx.push(self.n_sinks + s);
+                        }
+                    }
+                    let mut lmax = f64::NEG_INFINITY;
+                    let mut logits = Vec::with_capacity(allowed_idx.len());
+                    for &ki in &allowed_idx {
+                        let mut dot = 0.0_f64;
+                        for j in 0..dh {
+                            dot += q[s_off + j] * ks[ki][s_off + j];
+                        }
+                        let sc = dot * scale;
+                        if sc > lmax {
+                            lmax = sc;
+                        }
+                        logits.push(sc);
+                    }
+                    let mut wsum = 0.0_f64;
+                    for sc in &mut logits {
+                        *sc = (*sc - lmax).exp();
+                        wsum += *sc;
+                    }
+                    for (&ki, &w) in allowed_idx.iter().zip(logits.iter()) {
+                        let wn = w / wsum;
+                        for j in 0..dh {
+                            ctx[s_off + j] += wn * vs[ki][s_off + j];
+                        }
+                    }
+                }
+                let proj = self.out_proj.forward_f64(&ctx);
+                for j in 0..d {
+                    tokens[t][j] = h[t][j] + proj[j];
+                }
+            }
+
+            let nf = n_valid as f64;
+            let mut mean = vec![0.0_f64; d];
+            let mut max_p = vec![f64::NEG_INFINITY; d];
+            for t in 0..len {
+                if !valid[t] {
+                    continue;
+                }
+                for j in 0..d {
+                    mean[j] += tokens[t][j] / nf;
+                    if tokens[t][j] > max_p[j] {
+                        max_p[j] = tokens[t][j];
+                    }
+                }
+            }
+            let mut std_safe = vec![0.0_f64; d];
+            for t in 0..len {
+                if !valid[t] {
+                    continue;
+                }
+                for j in 0..d {
+                    let diff = tokens[t][j] - mean[j];
+                    std_safe[j] += (diff * diff) / nf;
+                }
+            }
+            for s in &mut std_safe {
+                *s = (*s + 1e-6_f64).sqrt();
+            }
+
+            // Real DFT spectral features
+            let inv_sqrt_l = 1.0 / nf.sqrt();
+            let n_feat = c * k_bins;
+            let mut log_power = vec![0.0_f64; n_feat];
+            let mut unit_cos = vec![0.0_f64; n_feat];
+            let mut unit_sin = vec![0.0_f64; n_feat];
+            for ch in 0..c {
+                for k in 0..k_bins {
+                    let omega = std::f64::consts::PI * ((k + 1) as f64) / (k_bins as f64);
+                    let mut ck = 0.0_f64;
+                    let mut sk = 0.0_f64;
+                    for t in 0..len {
+                        if !valid[t] {
+                            continue;
+                        }
+                        let angle = omega * (t as f64);
+                        ck += clean[t][ch] * angle.cos();
+                        sk += clean[t][ch] * angle.sin();
+                    }
+                    ck *= inv_sqrt_l;
+                    sk *= inv_sqrt_l;
+                    let pwr = ck * ck + sk * sk;
+                    let amp = (pwr + 1e-6_f64).sqrt();
+                    let idx = ch * k_bins + k;
+                    log_power[idx] = (1.0 + pwr).ln();
+                    unit_cos[idx] = ck / amp;
+                    unit_sin[idx] = sk / amp;
+                }
+            }
+
+            pooled[0..d].copy_from_slice(&mean);
+            pooled[d..2 * d].copy_from_slice(&std_safe);
+            pooled[2 * d..3 * d].copy_from_slice(&max_p);
+            pooled[3 * d..3 * d + n_feat].copy_from_slice(&log_power);
+            pooled[3 * d + n_feat..3 * d + 2 * n_feat].copy_from_slice(&unit_cos);
+            pooled[3 * d + 2 * n_feat..3 * d + 3 * n_feat].copy_from_slice(&unit_sin);
+            pooled[3 * d + spectral_dim] = nf.ln();
+            pooled[3 * d + spectral_dim + 1] = inv_sqrt_l;
+        }
+        let r0: Vec<f64> = self
+            .rho0
+            .forward_f64(&pooled)
+            .into_iter()
+            .map(|x| x / (1.0 + (-x).exp()))
+            .collect();
+        self.rho1.forward_f64(&r0)
+    }
+
+    /// Intrinsic CPU `f32` encoding of a variable-length sequence for `ParityEvidence` calibration.
+    #[allow(clippy::needless_range_loop)]
+    #[must_use]
+    pub fn forward_cpu_f32(&self, seq: &[Vec<f32>]) -> Vec<f32> {
+        let len = seq.len();
+        let c = self.input_channels;
+        let d = self.d_model;
+        let k_bins = self.n_freq_bins;
+        let spectral_dim = 3 * c * k_bins;
+        let mut pooled = vec![0.0_f32; 3 * d + spectral_dim + 2];
+
+        let mut valid = vec![false; len];
+        let mut clean = vec![vec![0.0_f32; c]; len];
+        let mut n_valid = 0_usize;
+        for t in 0..len {
+            if seq[t].len() == c && seq[t].iter().all(|v| v.is_finite()) {
+                valid[t] = true;
+                clean[t].copy_from_slice(&seq[t]);
+                n_valid += 1;
+            }
+        }
+
+        if n_valid > 0 {
+            let conv_in: Vec<Vec<f32>> = if self.use_fnse_lags {
+                (0..len)
+                    .map(|t| {
+                        let mut row = vec![0.0_f32; 3 * c];
+                        row[..c].copy_from_slice(&clean[t]);
+                        if t > 0 && valid[t] && valid[t - 1] {
+                            for ch in 0..c {
+                                row[c + ch] = clean[t][ch] - clean[t - 1][ch];
+                                row[2 * c + ch] = clean[t][ch] * clean[t - 1][ch];
+                            }
+                        }
+                        row
+                    })
+                    .collect()
+            } else {
+                clean.clone()
+            };
+
+            let h0 = self.conv0.forward_masked_silu_f32(&conv_in, &valid);
+            let h = self.conv1.forward_masked_silu_f32(&h0, &valid);
+
+            let total_k = self.n_sinks + len;
+            let nh = self.n_heads;
+            let dh = d / nh;
+            let scale = 1.0_f32 / (dh as f32).sqrt();
+
+            let mut kv_in = Vec::with_capacity(total_k);
+            for s in 0..self.n_sinks {
+                kv_in.push(
+                    self.sink_tokens[s * d..(s + 1) * d]
+                        .iter()
+                        .map(|&v| v as f32)
+                        .collect(),
+                );
+            }
+            for ht in &h {
+                kv_in.push(ht.clone());
+            }
+            let ks: Vec<Vec<f32>> = kv_in.iter().map(|r| self.k_proj.forward_f32(r)).collect();
+            let vs: Vec<Vec<f32>> = kv_in.iter().map(|r| self.v_proj.forward_f32(r)).collect();
+
+            let mut tokens = vec![vec![0.0_f32; d]; len];
+            for t in 0..len {
+                if !valid[t] {
+                    continue;
+                }
+                let q = self.q_proj.forward_f32(&h[t]);
+                let mut ctx = vec![0.0_f32; d];
+                for hd in 0..nh {
+                    let s_off = hd * dh;
+                    let mut allowed_idx =
+                        Vec::with_capacity(self.n_sinks + 2 * self.window_half + 1);
+                    for s in 0..self.n_sinks {
+                        allowed_idx.push(s);
+                    }
+                    let lo = t.saturating_sub(self.window_half);
+                    let hi = (t + self.window_half + 1).min(len);
+                    for s in lo..hi {
+                        if valid[s] {
+                            allowed_idx.push(self.n_sinks + s);
+                        }
+                    }
+                    let mut lmax = f32::NEG_INFINITY;
+                    let mut logits = Vec::with_capacity(allowed_idx.len());
+                    for &ki in &allowed_idx {
+                        let mut dot = 0.0_f32;
+                        for j in 0..dh {
+                            dot += q[s_off + j] * ks[ki][s_off + j];
+                        }
+                        let sc = dot * scale;
+                        if sc > lmax {
+                            lmax = sc;
+                        }
+                        logits.push(sc);
+                    }
+                    let mut wsum = 0.0_f32;
+                    for sc in &mut logits {
+                        *sc = (*sc - lmax).exp();
+                        wsum += *sc;
+                    }
+                    for (&ki, &w) in allowed_idx.iter().zip(logits.iter()) {
+                        let wn = w / wsum;
+                        for j in 0..dh {
+                            ctx[s_off + j] += wn * vs[ki][s_off + j];
+                        }
+                    }
+                }
+                let proj = self.out_proj.forward_f32(&ctx);
+                for j in 0..d {
+                    tokens[t][j] = h[t][j] + proj[j];
+                }
+            }
+
+            let nf = n_valid as f32;
+            let mut mean = vec![0.0_f32; d];
+            let mut max_p = vec![f32::NEG_INFINITY; d];
+            for t in 0..len {
+                if !valid[t] {
+                    continue;
+                }
+                for j in 0..d {
+                    mean[j] += tokens[t][j];
+                    if tokens[t][j] > max_p[j] {
+                        max_p[j] = tokens[t][j];
+                    }
+                }
+            }
+            for m in &mut mean {
+                *m /= nf;
+            }
+            let mut std_safe = vec![0.0_f32; d];
+            for t in 0..len {
+                if !valid[t] {
+                    continue;
+                }
+                for j in 0..d {
+                    let diff = tokens[t][j] - mean[j];
+                    std_safe[j] += diff * diff;
+                }
+            }
+            for s in &mut std_safe {
+                *s = (*s / nf + 1e-6_f32).sqrt();
+            }
+
+            let inv_sqrt_l = 1.0_f32 / nf.sqrt();
+            let n_feat = c * k_bins;
+            let mut log_power = vec![0.0_f32; n_feat];
+            let mut unit_cos = vec![0.0_f32; n_feat];
+            let mut unit_sin = vec![0.0_f32; n_feat];
+            for ch in 0..c {
+                for k in 0..k_bins {
+                    let omega = std::f64::consts::PI * ((k + 1) as f64) / (k_bins as f64);
+                    let mut ck = 0.0_f32;
+                    let mut sk = 0.0_f32;
+                    for t in 0..len {
+                        if !valid[t] {
+                            continue;
+                        }
+                        let angle = omega * (t as f64);
+                        ck += clean[t][ch] * (angle.cos() as f32);
+                        sk += clean[t][ch] * (angle.sin() as f32);
+                    }
+                    ck *= inv_sqrt_l;
+                    sk *= inv_sqrt_l;
+                    let pwr = ck * ck + sk * sk;
+                    let amp = (pwr + 1e-6_f32).sqrt();
+                    let idx = ch * k_bins + k;
+                    log_power[idx] = (1.0_f32 + pwr).ln();
+                    unit_cos[idx] = ck / amp;
+                    unit_sin[idx] = sk / amp;
+                }
+            }
+
+            pooled[0..d].copy_from_slice(&mean);
+            pooled[d..2 * d].copy_from_slice(&std_safe);
+            pooled[2 * d..3 * d].copy_from_slice(&max_p);
+            pooled[3 * d..3 * d + n_feat].copy_from_slice(&log_power);
+            pooled[3 * d + n_feat..3 * d + 2 * n_feat].copy_from_slice(&unit_cos);
+            pooled[3 * d + 2 * n_feat..3 * d + 3 * n_feat].copy_from_slice(&unit_sin);
+            pooled[3 * d + spectral_dim] = nf.ln();
+            pooled[3 * d + spectral_dim + 1] = inv_sqrt_l;
+        }
+        let r0: Vec<f32> = self
+            .rho0
+            .forward_f32(&pooled)
+            .into_iter()
+            .map(|x| x / (1.0_f32 + (-x).exp()))
+            .collect();
+        self.rho1.forward_f32(&r0)
+    }
+
+    /// Serialize encoder weights into backend-free `f64` [`NamedTensorBlob`]s for `.numsbi/v1`.
+    #[must_use]
+    pub fn to_named_tensor_blobs(&self) -> Vec<NamedTensorBlob> {
+        let mut blobs = Vec::new();
+        self.conv0.push_blobs("encoder.seq.conv0", &mut blobs);
+        self.conv1.push_blobs("encoder.seq.conv1", &mut blobs);
+        blobs.push(NamedTensorBlob {
+            name: "encoder.seq.sink_tokens".to_owned(),
+            shape: vec![self.n_sinks, self.d_model],
+            data: self.sink_tokens.clone(),
+        });
+        self.q_proj.push_blobs("encoder.seq.q_proj", &mut blobs);
+        self.k_proj.push_blobs("encoder.seq.k_proj", &mut blobs);
+        self.v_proj.push_blobs("encoder.seq.v_proj", &mut blobs);
+        self.out_proj.push_blobs("encoder.seq.out_proj", &mut blobs);
+        self.rho0.push_blobs("encoder.seq.rho0", &mut blobs);
+        self.rho1.push_blobs("encoder.seq.rho1", &mut blobs);
+        blobs
+    }
 }
 
 #[cfg(test)]
@@ -607,5 +1339,94 @@ mod tests {
             classify_param_group("q_proj.weight", 2),
             ParamGroupKind::Matrix2dHidden
         );
+    }
+
+    #[test]
+    fn spectral_sequence_cpu_snapshot_matches_burn_f64_and_f32() {
+        let cfg = SpectralSequenceConfig {
+            input_channels: 2,
+            d_model: 16,
+            n_heads: 4,
+            kernel_size: 5,
+            window_size: 8,
+            n_sinks: 4,
+            n_freq_bins: 8,
+            embed_dim: 12,
+            use_fnse_lags: true,
+        };
+        let dev = Device::default();
+        let enc = SpectralSequenceEncoder::new(&cfg, &dev);
+        let snap = enc.export_cpu_snapshot();
+
+        let len = 36_usize;
+        let seq_f64: Vec<Vec<f64>> = (0..len)
+            .map(|t| {
+                let tf = t as f64;
+                vec![
+                    (-0.04 * tf).exp() * (0.45 * tf).sin(),
+                    (0.2 * tf).cos() + 0.1 * (0.7 * tf).sin(),
+                ]
+            })
+            .collect();
+        let seq_f32: Vec<Vec<f32>> = seq_f64
+            .iter()
+            .map(|r| r.iter().map(|&v| v as f32).collect())
+            .collect();
+        let mut x64 = vec![0.0_f32; 64 * 2];
+        let mut m64 = vec![0.0_f32; 64];
+        for t in 0..len {
+            x64[t * 2] = seq_f32[t][0];
+            x64[t * 2 + 1] = seq_f32[t][1];
+            m64[t] = 1.0;
+        }
+        let burn_out: Vec<f32> = enc
+            .forward(
+                Tensor::<1>::from_floats(x64.as_slice(), &dev).reshape([1, 64, 2]),
+                Tensor::<1>::from_floats(m64.as_slice(), &dev).reshape([1, 64]),
+            )
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+        let cpu64_out = snap.forward_f64(&seq_f64);
+        let cpu32_out = snap.forward_cpu_f32(&seq_f32);
+        // Burn 0.22.1 CUDA silently promotes matmul/conv to TF32 (~5e-4 drift, burn#6140);
+        // exact IEEE f32 backends (`ndarray`/`wgpu`) hold < 1e-4.
+        let tol_f64 = if cfg!(feature = "cuda") { 2e-3 } else { 1e-4 };
+        let tol_f32 = if cfg!(feature = "cuda") {
+            2e-3_f32
+        } else {
+            1e-4_f32
+        };
+        for i in 0..12 {
+            assert!(
+                (f64::from(burn_out[i]) - cpu64_out[i]).abs() < tol_f64,
+                "SpectralSeq Burn vs CPU f64 mismatch at {i}: {} vs {}",
+                burn_out[i],
+                cpu64_out[i]
+            );
+            assert!(
+                (burn_out[i] - cpu32_out[i]).abs() < tol_f32,
+                "SpectralSeq Burn vs CPU f32 mismatch at {i}: {} vs {}",
+                burn_out[i],
+                cpu32_out[i]
+            );
+        }
+
+        // Empty sequence parity
+        let burn_empty: Vec<f32> = enc
+            .forward(
+                Tensor::<3>::zeros([1, 16, 2], &dev),
+                Tensor::<2>::zeros([1, 16], &dev),
+            )
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+        let cpu_empty = snap.forward_f64(&[]);
+        for i in 0..12 {
+            assert!(
+                (f64::from(burn_empty[i]) - cpu_empty[i]).abs() < 1e-5,
+                "Empty sequence Burn vs CPU mismatch at {i}"
+            );
+        }
     }
 }
