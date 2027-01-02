@@ -16,6 +16,10 @@
 //!   collapse-guarded curriculum warmup).
 //! - [`orthogonal_basis`]: Fixed real orthonormal DCT-II / IDCT-II basis (`Q^T Q = I`, `log|det Q| = 0`).
 //! - [`ortho_affine`]: High-D ActNorm + Householder Orthogonal-Mixed Affine Coupling flow (`NormalizedPosterior`).
+//! - [`stage0_transport`]: Train-only Ridge-Cholesky Stage-0 transport & Schur-complement arbitrary-mask conditioning (`NormalizedPosterior`).
+//! - [`low_rank_base`]: Low-rank + diagonal precision Gaussian base (`Lambda = D + U U^T`, Woodbury exact `log_prob` & sampling).
+//! - [`huginn_loop`]: Weight-tied Huginn Prelude-Core-Coda recurrent coupling flow & `Sequence1D`-gated Gilbert-damped RoPE.
+//! - [`mask_encoder`]: Mask-invariant coordinate-token encoder strictly invariant to unobserved `NaN`/`±inf` entries.
 //! - [`ema`]: Post-hoc `EDM2` power-law EMA (`gamma_1 = 16.9721986`, `gamma_2 = 5.2537650`).
 //! - [`optimizers`]: Parameter-group-routed GPU optimizer building blocks (single & shape-batched
 //!   `Muon`, `C-AdamW`, `SODA`, guarded `Val_inner` L-BFGS).
@@ -25,7 +29,10 @@
 pub mod ema;
 pub mod gmm_coupling;
 pub mod hierarchical;
+pub mod huginn_loop;
 pub mod jet_vit;
+pub mod low_rank_base;
+pub mod mask_encoder;
 pub mod optimizers;
 pub mod ortho_affine;
 pub mod orthogonal_basis;
@@ -34,6 +41,7 @@ pub mod robust_dense;
 pub mod rqs;
 pub mod set_transformer;
 pub mod spectral_seq;
+pub mod stage0_transport;
 pub mod uhfm;
 
 pub use ema::{EDM2_GAMMA_SHARP, EDM2_GAMMA_SMOOTH, PowerLawEma, edm2_beta};
@@ -42,7 +50,15 @@ pub use gmm_coupling::{
     fit_gmm_coupling_flow,
 };
 pub use hierarchical::{HierarchicalFactorizedFlow, HierarchicalFlowConfig};
+pub use huginn_loop::{
+    GilbertDampedRope, GilbertDampedRopeConfig, HuginnFlowConfig, HuginnRecurrentFlow,
+};
 pub use jet_vit::{ConditioningRep, JetCouplingConfig, JetCouplingFlow};
+pub use low_rank_base::{
+    LowRankBaseConfig, LowRankDiagGaussianBase, low_rank_diag_log_prob_f64,
+    low_rank_diag_sample_f64,
+};
+pub use mask_encoder::{MaskEncoderConfig, MaskInvariantTokenEncoder};
 pub use optimizers::{
     GuardedLbfgsConfig, GuardedLbfgsOutcome, ParamGroupKind, PsgdKronConfig,
     PsgdKronPreconditioner, batched_polar_express_muon_update, cautious_update_mask,
@@ -60,4 +76,7 @@ pub use set_transformer::{
     BucketedSetBatch, SET_BUCKETS, SetTransformerConfig, SetTransformerEncoder, bucket_set_len,
 };
 pub use spectral_seq::{SpectralSequenceConfig, SpectralSequenceEncoder};
+pub use stage0_transport::{
+    SchurConditionalTransform, Stage0SchurTransport, Stage0TransportConfig,
+};
 pub use uhfm::{UhfmConfig, UhfmFlowMap, UhfmPredictionKind, semigroup_warmup_weight};
