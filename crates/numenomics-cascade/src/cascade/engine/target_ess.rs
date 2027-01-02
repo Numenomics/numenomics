@@ -32,7 +32,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use numenomics_algo::mams::{MamsChainOutput, MamsConfig};
 use numenomics_algo::mams_lockstep4::{
     Batch4GradEvaluator, MamsLockstep4WarmupState, max_lockstep_evals_per_draw,
-    run_mams_lockstep4_frozen_with_abort, run_mams_lockstep4_warmup_with_abort,
+    max_lockstep_init_evals, run_mams_lockstep4_frozen_with_abort,
+    run_mams_lockstep4_warmup_with_abort,
 };
 use numenomics_core::oracle::{DensityEvaluator, EvalOutcome, GradEvaluator, OracleError};
 use numenomics_core::result::RhatStatus;
@@ -584,15 +585,15 @@ fn certify_compiled_for_lockstep<'a>(
     target: &'a dyn Target,
     model_graph: Option<&ModelGraph>,
     cfg: &CascadeConfig,
-) -> (Option<CompiledTarget<'a>>, u64) {
+) -> (Option<CompiledTarget<'a>>, u64, u64) {
     if !cfg.enable_compiled_density {
-        return (None, 0);
+        return (None, 0, 0);
     }
     let Some(mg) = model_graph else {
-        return (None, 0);
+        return (None, 0, 0);
     };
     if mg.dim != target.dim() {
-        return (None, 0);
+        return (None, 0, 0);
     }
     let cap = if cfg.max_evals == 0 {
         u64::MAX
@@ -601,10 +602,11 @@ fn certify_compiled_for_lockstep<'a>(
     };
     let reserve = (CompiledTarget::max_checks(cfg.n_chains.max(8)) as u64).saturating_mul(2);
     if v06_gate_affordable(cap, reserve) != 1 {
-        return (None, 0);
+        return (None, 0, 0);
     }
 
     let mut spent = 0_u64;
+    let mut spent_oracle = 0_u64;
     if cfg.enable_whitebox_peel
         && let Some(peel) = mg
             .affine_peel
@@ -615,9 +617,10 @@ fn certify_compiled_for_lockstep<'a>(
     {
         let mut compiled = CompiledTarget::new_peeled(target, peeled_density, peel.clone());
         if compiled.certify(cfg.seed).is_ok() {
-            return (Some(compiled), spent);
+            return (Some(compiled), spent, spent_oracle);
         }
         spent += compiled.check_evals();
+        spent_oracle += compiled.checks() + compiled.hvp_evals();
     }
 
     if let Ok(density) = mg.compile_density()
@@ -625,16 +628,21 @@ fn certify_compiled_for_lockstep<'a>(
     {
         let mut compiled = CompiledTarget::new(target, density);
         if compiled.certify(cfg.seed).is_ok() {
-            return (Some(compiled), spent);
+            return (Some(compiled), spent, spent_oracle);
         }
         spent += compiled.check_evals();
+        spent_oracle += compiled.checks() + compiled.hvp_evals();
     }
-    (None, spent)
+    (None, spent, spent_oracle)
 }
 
 enum LockstepAttempt {
     Completed(Box<CascadeOutput>),
-    Declined { reason: String, spent_evals: u64 },
+    Declined {
+        reason: String,
+        spent_evals: u64,
+        spent_oracle_evals: u64,
+    },
 }
 
 /// Shared remaining evaluation & wall-clock budget tracker across warmup, pilot, and every
@@ -675,12 +683,13 @@ impl SharedBudget {
     }
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
     target: &T,
     density: &CompiledDensity,
     mut certified: Option<CompiledTarget<'_>>,
     prior_failed_cert_evals: u64,
+    prior_failed_cert_oracle_evals: u64,
     cascade_cfg: &CascadeConfig,
     te_cfg: &TargetEssConfig,
     explicit_request: bool,
@@ -690,6 +699,9 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
     let budget = SharedBudget::from_cascade_cfg(cascade_cfg);
     let prior_check_evals =
         prior_failed_cert_evals + certified.as_ref().map_or(0, CompiledTarget::check_evals);
+    let prior_oracle_evals = prior_failed_cert_oracle_evals
+        + certified.as_ref().map_or(0, |c| c.checks() + c.hvp_evals());
+    let has_certified = certified.is_some();
     let k_superchains = te_cfg
         .n_superchains
         .unwrap_or_else(|| cascade_cfg.n_chains.div_ceil(4).max(2))
@@ -699,14 +711,15 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
     let mut pilot_n = te_cfg.pilot_draws_per_chain.max(32);
 
     // Exact per-draw upper bounds accounting for `jitter_even_steps`, MN2 macro-steps,
-    // end-of-trajectory density eval, warmup initialization probes, and final `CompiledTarget` audit.
+    // end-of-trajectory density eval, warmup initialization + 33 step-size probes, and final
+    // `CompiledTarget` audit (`max_checks * 2` evals per comparison, matching `mod.rs`).
     let nom_l = MamsConfig::default().effective_n_leapfrog(dim);
     let warmup_l_even = 2 * nom_l.max(2).div_ceil(2);
     let warmup_step_evals = (total_chains as u64).saturating_mul((warmup_l_even as u64) + 1);
     let nom_prod_upper_per_draw = max_lockstep_evals_per_draw(total_chains, nom_l);
-    let init_reserve = (total_chains as u64).saturating_mul(20);
-    let audit_reserve = if certified.is_some() {
-        CompiledTarget::max_checks(total_chains) as u64
+    let init_reserve = max_lockstep_init_evals(total_chains, nom_l);
+    let audit_reserve = if has_certified {
+        (CompiledTarget::max_checks(total_chains) as u64).saturating_mul(2)
     } else {
         0
     };
@@ -717,6 +730,7 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
             reason: "evaluation or wall-clock budget exhausted before LockstepW4Mams warmup"
                 .to_owned(),
             spent_evals: prior_check_evals,
+            spent_oracle_evals: prior_oracle_evals,
         };
     }
     if let Some(rem) = budget.remaining_evals(prior_check_evals) {
@@ -735,6 +749,7 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
                     te_cfg.n_min
                 ),
                 spent_evals: prior_check_evals,
+                spent_oracle_evals: prior_oracle_evals,
             };
         }
         let max_warm_draws = (max_warm_and_pilot_draws as usize)
@@ -749,6 +764,13 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
 
     let eval_counter = AtomicU64::new(0);
     let current_used_evals = || eval_counter.load(Ordering::Relaxed) + prior_check_evals;
+    let current_oracle_evals = || {
+        if has_certified {
+            prior_oracle_evals
+        } else {
+            eval_counter.load(Ordering::Relaxed) + prior_oracle_evals
+        }
+    };
 
     let mams_cfg = MamsConfig {
         n_warmup: warmup_n,
@@ -806,6 +828,7 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
                             st.div_rate, st.accept_rate
                         ),
                         spent_evals: current_used_evals(),
+                        spent_oracle_evals: current_oracle_evals(),
                     };
                 }
                 warm_states.push(st);
@@ -816,6 +839,7 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
                         "LockstepW4Mams warmup failed on superchain {k}: {e}; fell back to SingleChainPerCore"
                     ),
                     spent_evals: current_used_evals(),
+                    spent_oracle_evals: current_oracle_evals(),
                 };
             }
         }
@@ -846,6 +870,7 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
             reason: "evaluation or wall-clock budget exhausted after LockstepW4Mams warmup"
                 .to_owned(),
             spent_evals: current_used_evals(),
+            spent_oracle_evals: current_oracle_evals(),
         };
     }
 
@@ -889,6 +914,7 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
                     "LockstepW4Mams pilot failed or hit budget on superchain {k}; fell back to SingleChainPerCore"
                 ),
                 spent_evals: current_used_evals(),
+                spent_oracle_evals: current_oracle_evals(),
             };
         };
         for out_w in &outs {
@@ -921,6 +947,7 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
                     "Auto-topology declined LockstepW4Mams in pilot: divergence rate {pilot_div_rate:.3} > 0.02"
                 ),
                 spent_evals: current_used_evals(),
+                spent_oracle_evals: current_oracle_evals(),
             };
         }
         let worst_pilot_rhat = pilot_diag.max_rhat.max(pilot_split_rhat);
@@ -930,6 +957,7 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
                     "Auto-topology declined LockstepW4Mams in pilot: rhat {worst_pilot_rhat:.3} > 1.15 (possible multimodality or funnel)"
                 ),
                 spent_evals: current_used_evals(),
+                spent_oracle_evals: current_oracle_evals(),
             };
         }
         if pilot_ess_per_draw < 0.05 {
@@ -938,6 +966,7 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
                     "Auto-topology declined LockstepW4Mams in pilot: low pilot_ess_per_draw {pilot_ess_per_draw:.4} < 0.05"
                 ),
                 spent_evals: current_used_evals(),
+                spent_oracle_evals: current_oracle_evals(),
             };
         }
     }
@@ -1002,9 +1031,15 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
         } else {
             0
         };
+        let round_init_evals = if te_cfg.extension_mode == TargetEssExtensionMode::IndependentPilot
+        {
+            (total_chains as u64).saturating_mul(2)
+        } else {
+            total_chains as u64
+        };
         let upper_needed_evals = (chunk_draws as u64 + burn_in_draws)
             .saturating_mul(upper_evals_per_draw)
-            .saturating_add(total_chains as u64)
+            .saturating_add(round_init_evals)
             .saturating_add(audit_reserve);
         if !budget.can_afford_evals(current_used_evals(), upper_needed_evals, clock.elapsed()) {
             if ext == 0 {
@@ -1013,6 +1048,7 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
                         "evaluation or wall-clock budget exhausted before LockstepW4Mams Phase-2 round 0 (needed up to {upper_needed_evals} evals)"
                     ),
                     spent_evals: current_used_evals(),
+                    spent_oracle_evals: current_oracle_evals(),
                 };
             }
             budget_stopped = true;
@@ -1086,6 +1122,7 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
                         "LockstepW4Mams independent burn-in failed or hit budget on superchain {k}; fell back to SingleChainPerCore"
                     ),
                     spent_evals: current_used_evals(),
+                    spent_oracle_evals: current_oracle_evals(),
                 };
             }
             post_burn
@@ -1162,6 +1199,7 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
                     "LockstepW4Mams production chunk failed or hit budget on superchain {k}; fell back to SingleChainPerCore"
                 ),
                 spent_evals: current_used_evals(),
+                spent_oracle_evals: current_oracle_evals(),
             };
         }
 
@@ -1215,7 +1253,7 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
         };
         let next_upper_needed = (next_chunk_draws + burn_in_draws)
             .saturating_mul(upper_evals_per_draw)
-            .saturating_add(total_chains as u64)
+            .saturating_add(round_init_evals)
             .saturating_add(audit_reserve);
         if next_chunk_draws == 0
             || !budget.can_afford_evals(current_used_evals(), next_upper_needed, clock.elapsed())
@@ -1237,6 +1275,9 @@ fn try_run_lockstep_w4_target_ess<T: Target + Sync>(
                 spent_evals: eval_counter.load(Ordering::Relaxed)
                     + prior_failed_cert_evals
                     + comp.check_evals(),
+                spent_oracle_evals: prior_failed_cert_oracle_evals
+                    + comp.checks()
+                    + comp.hvp_evals(),
             };
         }
         (comp.checks() + comp.hvp_evals(), comp.check_evals())
@@ -1439,14 +1480,17 @@ pub fn run_cascade_target_ess<T: Target + Sync>(
     };
 
     let mut prior_spent_evals: u64 = 0;
+    let mut prior_spent_oracle_evals: u64 = 0;
 
     if try_lockstep {
         let explicit = te_cfg.topology == TargetEssTopologyPreference::LockstepW4Mams;
         // Prefer certified `CompiledTarget` from `ModelGraph`; fall back to direct
         // `target.compiled_density()` (e.g., `GraphTarget` in direct Rust tests).
-        let (certified_opt, failed_cert_evals) =
+        let (certified_opt, failed_cert_evals, failed_cert_oracle_evals) =
             certify_compiled_for_lockstep(target, model_graph, cfg);
         prior_spent_evals = prior_spent_evals.saturating_add(failed_cert_evals);
+        prior_spent_oracle_evals =
+            prior_spent_oracle_evals.saturating_add(failed_cert_oracle_evals);
         if let Some(certified) = certified_opt {
             let density_clone = certified.compiled_density().clone();
             match try_run_lockstep_w4_target_ess(
@@ -1454,6 +1498,7 @@ pub fn run_cascade_target_ess<T: Target + Sync>(
                 &density_clone,
                 Some(certified),
                 failed_cert_evals,
+                failed_cert_oracle_evals,
                 cfg,
                 te_cfg,
                 explicit,
@@ -1463,8 +1508,10 @@ pub fn run_cascade_target_ess<T: Target + Sync>(
                 LockstepAttempt::Declined {
                     reason,
                     spent_evals,
+                    spent_oracle_evals,
                 } => {
                     prior_spent_evals = spent_evals;
+                    prior_spent_oracle_evals = spent_oracle_evals;
                     fallback_reason = Some(reason);
                 }
             }
@@ -1478,6 +1525,7 @@ pub fn run_cascade_target_ess<T: Target + Sync>(
                 cd,
                 None,
                 failed_cert_evals,
+                failed_cert_oracle_evals,
                 cfg,
                 te_cfg,
                 explicit,
@@ -1487,8 +1535,10 @@ pub fn run_cascade_target_ess<T: Target + Sync>(
                 LockstepAttempt::Declined {
                     reason,
                     spent_evals,
+                    spent_oracle_evals,
                 } => {
                     prior_spent_evals = spent_evals;
+                    prior_spent_oracle_evals = spent_oracle_evals;
                     fallback_reason = Some(reason);
                 }
             }
@@ -1535,6 +1585,7 @@ pub fn run_cascade_target_ess<T: Target + Sync>(
                 dim: target.dim(),
                 output_contract: cfg.output_contract,
                 total_evals: prior_spent_evals,
+                oracle_evals: prior_spent_oracle_evals,
                 warmup_evals: prior_spent_evals,
                 max_evals: cfg.max_evals as u64,
                 total_seconds: clock.elapsed(),
@@ -1559,6 +1610,10 @@ pub fn run_cascade_target_ess<T: Target + Sync>(
             .diagnostics
             .total_evals
             .saturating_add(prior_spent_evals);
+        pilot_out.diagnostics.oracle_evals = pilot_out
+            .diagnostics
+            .oracle_evals
+            .saturating_add(prior_spent_oracle_evals);
         pilot_out.diagnostics.warmup_evals = pilot_out
             .diagnostics
             .warmup_evals
@@ -1591,7 +1646,7 @@ pub fn run_cascade_target_ess<T: Target + Sync>(
     let mut retained_chains: Vec<Vec<Vec<f64>>> = Vec::new();
     let mut last_out: Option<CascadeOutput> = None;
     let mut cum_evals = prior_spent_evals.saturating_add(pilot_evals);
-    let mut cum_oracle_evals = pilot_oracle_evals;
+    let mut cum_oracle_evals = prior_spent_oracle_evals.saturating_add(pilot_oracle_evals);
     let mut cum_divergent = 0_u64;
     let mut discarded_production_draws = 0_u64;
     let mut final_horizon = initial_horizon;
@@ -2321,8 +2376,9 @@ mod tests {
             out_single.diagnostics.total_evals
         );
 
-        // LockstepW4Mams: strict `<= lock_cap` with ZERO overshoot slack AND non-empty retention
-        // when extension round 1 stops on budget (P1-2b/c/d).
+        // LockstepW4Mams: strict `<= lock_cap` with ZERO overshoot slack, verifying round 0
+        // ACTUALLY runs in `LockstepW4Mams`, is retained when extension round 1 stops on budget
+        // (`target_reached == false`, P1-2b/c/d), and `total_evals <= lock_cap`.
         let gt = build_gaussian_4wide_graph(4);
         let lock_cap = 15_000_usize;
         let cfg_lock = CascadeConfig {
@@ -2330,12 +2386,14 @@ mod tests {
             seed: 31,
             max_evals: lock_cap,
             target_ess: Some(TargetEssConfig {
-                target_ess: 10_000,
+                target_ess: 150,
                 topology: TargetEssTopologyPreference::LockstepW4Mams,
                 extension_mode: TargetEssExtensionMode::DiscardAndDouble,
                 n_min: 50,
-                n_max: 2000,
+                n_max: 400,
                 max_extensions: 4,
+                safety_x1000: 1000,
+                rhat_threshold_x1000: 1001,
                 n_superchains: Some(2),
                 force_avx2_eligible: true,
                 ..TargetEssConfig::default()
@@ -2347,6 +2405,28 @@ mod tests {
             !out_lock.abstained && !out_lock.chains.is_empty(),
             "P1-2d: budget stop on extension must preserve completed round-0 draws"
         );
+        let r_lock = out_lock
+            .diagnostics
+            .target_ess_receipt
+            .as_ref()
+            .expect("LockstepW4Mams receipt present");
+        assert_eq!(
+            r_lock.chosen_topology,
+            TargetEssTopology::LockstepW4Mams,
+            "LockstepW4Mams must execute round 0 rather than falling back (reason={})",
+            r_lock.topology_reason
+        );
+        assert!(
+            !r_lock.target_reached,
+            "tight max_evals must stop extension round 1 before reaching rhat<=1.001"
+        );
+        assert!(
+            r_lock
+                .topology_reason
+                .contains("stopped early on shared max_evals/max_seconds budget"),
+            "expected budget-stop annotation in receipt, got: {}",
+            r_lock.topology_reason
+        );
         assert!(
             out_lock.diagnostics.total_evals <= lock_cap as u64,
             "LockstepW4Mams must strictly respect max_evals={lock_cap} with zero overshoot (got {})",
@@ -2354,7 +2434,7 @@ mod tests {
         );
 
         // P1-2a: Lockstep -> SingleChainPerCore fallback on bimodal 4-wide target must account
-        // for declined Lockstep evals in `diagnostics.total_evals` and seed SingleChain's budget.
+        // for declined Lockstep evals in BOTH `total_evals` and `oracle_evals` and seed SingleChain's budget.
         let bimodal = CountingTarget::new(build_bimodal_4wide_graph(4));
         let fallback_cap = 18_000_usize;
         let cfg_fallback = CascadeConfig {
@@ -2380,13 +2460,19 @@ mod tests {
             bimodal.count()
         );
         assert!(
+            out_fb.diagnostics.oracle_evals > bimodal.count(),
+            "P1-2a: fallback oracle_evals ({}) must include declined Lockstep evals beyond SingleChain oracle evals ({})",
+            out_fb.diagnostics.oracle_evals,
+            bimodal.count()
+        );
+        assert!(
             out_fb.diagnostics.total_evals <= (fallback_cap as u64) + 500,
             "P1-2a: fallback total_evals ({}) must stay within shared max_evals={fallback_cap}",
             out_fb.diagnostics.total_evals
         );
 
-        // P1-2c: `max_seconds = Some(0.001)` must abort mid-phase instead of running 200 full
-        // warmup steps and `n_max = 8000` production draws past a 1ms deadline.
+        // P1-2c: `max_seconds = Some(0.001)` must abort Lockstep mid-phase with strictly fewer
+        // evals than an un-aborted 800-step warmup (`8 * 800 * 5 = 32_000` warmup evals alone).
         let gt_big = build_gaussian_4wide_graph(16);
         let cfg_deadline = CascadeConfig {
             n_chains: 8,
@@ -2416,6 +2502,11 @@ mod tests {
                     .as_ref()
                     .is_some_and(|r| r.target_reached),
             "1ms deadline must abort before reaching target_ess=4000"
+        );
+        assert!(
+            out_deadline.diagnostics.total_evals < 32_000,
+            "1ms deadline must abort mid-warmup with strictly fewer evals than a full 800-step warmup (got {})",
+            out_deadline.diagnostics.total_evals
         );
         assert!(
             elapsed < 0.5,

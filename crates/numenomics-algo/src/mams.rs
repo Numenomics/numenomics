@@ -1293,6 +1293,23 @@ pub(crate) fn find_reasonable_step_size<E: GradEvaluator>(
     ws: &mut MamsWorkspace,
     eval_count: &mut u64,
 ) -> Result<f64, OracleError> {
+    find_reasonable_step_size_with_abort(
+        eval, lp_cur, metric, n_leapfrog, rng, ws, eval_count, None,
+    )
+}
+
+/// Step-size heuristic with an optional mid-probe abort predicate (`should_abort`).
+#[allow(clippy::too_many_arguments, clippy::cast_precision_loss)]
+pub(crate) fn find_reasonable_step_size_with_abort<E: GradEvaluator>(
+    eval: &mut E,
+    lp_cur: f64,
+    metric: &LowRankDiagMetric,
+    n_leapfrog: usize,
+    rng: &mut Substream,
+    ws: &mut MamsWorkspace,
+    eval_count: &mut u64,
+    should_abort: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Result<f64, OracleError> {
     let dim = metric.dim();
     let d_f = dim.max(1) as f64;
     let mut eps = 0.5 * d_f.powf(0.25);
@@ -1332,11 +1349,21 @@ pub(crate) fn find_reasonable_step_size<E: GradEvaluator>(
         }
     };
 
+    if should_abort.is_some_and(|f| f()) {
+        return Err(OracleError::DomainError {
+            message: "budget exceeded during MAMS step-size probe".to_owned(),
+        });
+    }
     let log_target = 0.5_f64.ln();
     let initial_la = probe_log_alpha(eps, eval, ws, eval_count)?;
     let dir: f64 = if initial_la > log_target { 1.0 } else { -1.0 };
 
     for _ in 0..32 {
+        if should_abort.is_some_and(|f| f()) {
+            return Err(OracleError::DomainError {
+                message: "budget exceeded during MAMS step-size probe".to_owned(),
+            });
+        }
         let next_eps = if dir > 0.0 { eps * 2.0 } else { eps * 0.5 };
         if !(1e-6..=50.0).contains(&next_eps) {
             break;

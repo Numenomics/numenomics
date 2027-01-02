@@ -23,8 +23,9 @@ use crate::mams::{
     DualAveraging, LAMBDA_MN2, MAX_DELTA_E, MAX_KICK_RAPIDITY, MID_MN2, MamsChainOutput,
     MamsConfig, MamsWorkspace, POLE_HALF_TOL, POLE_PERP_TOL, SlowWindowAction, adapt_n_leapfrog,
     adapt_refresh_rate, build_warmup_schedule, compute_whitened_rms_radius, draw_unit_sphere,
-    find_reasonable_step_size, initialize_state, is_ulp_pole, isokinetic_kick_from_stats,
-    jitter_even_steps, mn2_macro_steps, partial_spherical_refresh_signed, refresh_trig,
+    find_reasonable_step_size_with_abort, initialize_state, is_ulp_pole,
+    isokinetic_kick_from_stats, jitter_even_steps, mn2_macro_steps,
+    partial_spherical_refresh_signed, refresh_trig,
 };
 use crate::nuts::{LowRankDiagMetric, PairedMetricAdapter, all_finite, metric_scale_ratio};
 
@@ -32,6 +33,15 @@ use crate::nuts::{LowRankDiagMetric, PairedMetricAdapter, all_finite, metric_sca
 /// hyperbolic rapidity guard so `|eta_start| <= MAX_KICK_RAPIDITY` and
 /// `|eta_prime| <= MAX_KICK_RAPIDITY` are always enforced symmetrically.
 const NEAR_POLE_COS_THRESHOLD: f64 = 0.999_999_999_999;
+
+/// Exact upper bound on initialization + `find_reasonable_step_size` probe evaluations across
+/// `total_chains` lockstep lanes for nominal `n_leapfrog` (`1` initial evaluation plus up to
+/// `1 + 32 = 33` probes costing `2 * mn2_macro_steps(n_leapfrog) + 1` evaluations each).
+#[must_use]
+pub const fn max_lockstep_init_evals(total_chains: usize, n_leapfrog: usize) -> u64 {
+    let probe_evals = (2 * (mn2_macro_steps(n_leapfrog) as u64)) + 1;
+    (total_chains as u64).saturating_mul(1 + 33 * probe_evals)
+}
 
 /// Exact upper bound on per-draw gradient/density evaluations across `total_chains` lockstep
 /// lanes for a nominal `n_leapfrog` step count, accounting for `jitter_even_steps`, `MN2`
@@ -1137,7 +1147,7 @@ fn run_mams_lockstep4_warmup_internal<E: Batch4GradEvaluator>(
             &mut eval_counts[w],
         )?;
         metrics[w].apply_sqrt_mass_transpose(&scalar_ws.theta_cur, &mut scalar_ws.x_cur);
-        eps[w] = find_reasonable_step_size(
+        eps[w] = find_reasonable_step_size_with_abort(
             eval,
             lp_cur[w],
             &metrics[w],
@@ -1145,6 +1155,7 @@ fn run_mams_lockstep4_warmup_internal<E: Batch4GradEvaluator>(
             &mut init_rng,
             &mut scalar_ws,
             &mut eval_counts[w],
+            should_abort,
         )?;
         draw_unit_sphere(&mut scalar_ws.u_cur, &mut init_rng);
 
@@ -1310,7 +1321,7 @@ fn run_mams_lockstep4_warmup_internal<E: Batch4GradEvaluator>(
                                 } else {
                                     scalar_ws.theta_cur.copy_from_slice(&ws4.s_theta);
                                     scalar_ws.x_cur.copy_from_slice(&ws4.s_x);
-                                    let refreshed_eps = find_reasonable_step_size(
+                                    let refreshed_eps = find_reasonable_step_size_with_abort(
                                         eval,
                                         lp_cur[w],
                                         &metrics[w],
@@ -1318,6 +1329,7 @@ fn run_mams_lockstep4_warmup_internal<E: Batch4GradEvaluator>(
                                         &mut step_rngs[w],
                                         &mut scalar_ws,
                                         &mut eval_counts[w],
+                                        should_abort,
                                     )?;
                                     da[w].reset(refreshed_eps);
                                     eps[w] = refreshed_eps;
@@ -1476,7 +1488,7 @@ fn run_mams_lockstep4_warmup_internal<E: Batch4GradEvaluator>(
                                 MamsWorkspace4::unpack_lane(&ws4.x_cur, 0, &mut ws4.s_x);
                                 scalar_ws.theta_cur.copy_from_slice(&ws4.s_theta);
                                 scalar_ws.x_cur.copy_from_slice(&ws4.s_x);
-                                let refreshed_eps = find_reasonable_step_size(
+                                let refreshed_eps = find_reasonable_step_size_with_abort(
                                     eval,
                                     lp_cur[0],
                                     &metrics[0],
@@ -1484,6 +1496,7 @@ fn run_mams_lockstep4_warmup_internal<E: Batch4GradEvaluator>(
                                     &mut step_rngs[0],
                                     &mut scalar_ws,
                                     &mut eval_counts[0],
+                                    should_abort,
                                 )?;
                                 da_shared.reset(refreshed_eps);
                                 eps = [refreshed_eps; 4];
@@ -2907,48 +2920,185 @@ mod tests {
             assert!((u_neg[0] + 0.6).abs() < 1e-12 && (u_neg[1] + 0.8).abs() < 1e-12);
         }
 
-        // Vectorized `dim >= 16` branch (`dim = 20`, `delta = 2.0`).
+        // Vectorized `dim >= 16` branch (`dim = 20`, both `delta = 0.1` and `delta = 2.0`).
         let mut force20 = vec![0.0_f64; 20];
         force20[0] = 3.0;
         force20[1] = 4.0;
         let mut unit20 = vec![0.0_f64; 20];
-        let delta20 = 2.0_f64;
-        let eps20 = (delta20 * 19.0) / 5.0;
+        for delta20 in [0.1_f64, 2.0_f64] {
+            let eps20 = (delta20 * 19.0) / 5.0;
 
-        let mut u20_pos = vec![0.0_f64; 20];
-        u20_pos[0] = 0.6;
-        u20_pos[1] = 0.8;
-        let lj20_pos = isokinetic_kick_guarded(
-            &mut u20_pos,
-            &force20,
-            &mut unit20,
-            force_sq,
-            5.0,
-            eps20,
-            delta20,
+            let mut u20_pos = vec![0.0_f64; 20];
+            u20_pos[0] = 0.6;
+            u20_pos[1] = 0.8;
+            let lj20_pos = isokinetic_kick_guarded(
+                &mut u20_pos,
+                &force20,
+                &mut unit20,
+                force_sq,
+                5.0,
+                eps20,
+                delta20,
+            );
+            assert!(
+                (lj20_pos - (-19.0 * delta20)).abs() < 1e-11,
+                "dim=20 delta={delta20} pos pole: expected {}, got {lj20_pos}",
+                -19.0 * delta20
+            );
+
+            let mut u20_neg = vec![0.0_f64; 20];
+            u20_neg[0] = -0.6;
+            u20_neg[1] = -0.8;
+            let lj20_neg = isokinetic_kick_guarded(
+                &mut u20_neg,
+                &force20,
+                &mut unit20,
+                force_sq,
+                -5.0,
+                eps20,
+                delta20,
+            );
+            assert!(
+                (lj20_neg - (19.0 * delta20)).abs() < 1e-11,
+                "dim=20 delta={delta20} neg pole: expected {}, got {lj20_neg}",
+                19.0 * delta20
+            );
+        }
+
+        // Small-`delta` non-collinear near-pole velocity `u = (-1, 5e-16, 0, 0)` on
+        // `force = (2, 0, 0, 0)` MUST NOT snap to the pole; it must hit the rapidity guard
+        // and return `NaN` (matching `delta > 1.0` scalar MAMS).
+        let axis_force = [2.0_f64, 0.0, 0.0, 0.0];
+        let mut unit4 = [0.0_f64; 4];
+        let mut u_near = [-1.0_f64, 5e-16, 0.0, 0.0];
+        let delta_small = 0.1_f64;
+        let eps_small = (delta_small * 3.0) / 2.0;
+        let lj_near = isokinetic_kick_guarded(
+            &mut u_near,
+            &axis_force,
+            &mut unit4,
+            4.0,
+            -2.0,
+            eps_small,
+            delta_small,
         );
         assert!(
-            (lj20_pos - (-19.0 * delta20)).abs() < 1e-11,
-            "dim=20 pos pole: expected {}, got {lj20_pos}",
-            -19.0 * delta20
+            lj_near.is_nan(),
+            "small-delta non-collinear near-pole velocity must return NaN, got {lj_near}"
+        );
+    }
+
+    #[test]
+    fn warmup_and_frozen_abort_mid_phase_with_strictly_fewer_evals() {
+        use core::sync::atomic::{AtomicU64, Ordering};
+
+        struct CountingBatch4Eval {
+            inner: CorrelatedGaussianEval,
+            calls: AtomicU64,
+        }
+
+        impl DensityEvaluator for CountingBatch4Eval {
+            fn dim(&self) -> usize {
+                self.inner.dim()
+            }
+            fn log_density(&mut self, theta: &[f64]) -> Result<EvalOutcome<f64>, OracleError> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.log_density(theta)
+            }
+        }
+
+        impl GradEvaluator for CountingBatch4Eval {
+            fn log_density_grad(
+                &mut self,
+                theta: &[f64],
+                grad_out: &mut [f64],
+            ) -> Result<EvalOutcome<f64>, OracleError> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.log_density_grad(theta, grad_out)
+            }
+        }
+
+        impl Batch4GradEvaluator for CountingBatch4Eval {
+            fn log_density_4wide(&mut self, theta4: &[[f64; 4]]) -> [f64; 4] {
+                self.calls.fetch_add(4, Ordering::Relaxed);
+                self.inner.log_density_4wide(theta4)
+            }
+            fn log_density_grad_4wide(
+                &mut self,
+                theta4: &[[f64; 4]],
+                grad4: &mut [[f64; 4]],
+            ) -> [f64; 4] {
+                self.calls.fetch_add(4, Ordering::Relaxed);
+                self.inner.log_density_grad_4wide(theta4, grad4)
+            }
+        }
+
+        let dim = 4;
+        let stds = vec![1.0; dim];
+        let means = vec![0.0; dim];
+        let init = vec![0.1; dim];
+        let refs: [&[f64]; 4] = [&init, &init, &init, &init];
+        let cfg = MamsConfig {
+            n_warmup: 120,
+            n_draws: 50,
+            ..MamsConfig::default()
+        };
+
+        // Full un-aborted warmup eval count.
+        let mut full_eval = CountingBatch4Eval {
+            inner: CorrelatedGaussianEval::ar1(dim, 0.2, &stds, &means),
+            calls: AtomicU64::new(0),
+        };
+        let warm_state =
+            run_mams_lockstep4_warmup(&mut full_eval, refs, &cfg, 42, [0, 1, 2, 3]).unwrap();
+        let full_warm_calls = full_eval.calls.load(Ordering::Relaxed);
+
+        // Mid-probe / mid-warmup abort after 25 calls must stop immediately.
+        let cap = AtomicU64::new(0);
+        let mut abort_eval = CountingBatch4Eval {
+            inner: CorrelatedGaussianEval::ar1(dim, 0.2, &stds, &means),
+            calls: AtomicU64::new(0),
+        };
+        let abort_pred = || cap.fetch_add(1, Ordering::Relaxed) >= 4;
+        let res_warm = run_mams_lockstep4_warmup_with_abort(
+            &mut abort_eval,
+            refs,
+            &cfg,
+            42,
+            [0, 1, 2, 3],
+            Some(&abort_pred),
+        );
+        assert!(res_warm.is_err(), "expected mid-warmup/probe abort error");
+        let aborted_warm_calls = abort_eval.calls.load(Ordering::Relaxed);
+        assert!(
+            aborted_warm_calls < full_warm_calls / 4,
+            "aborted warmup ({aborted_warm_calls}) must spend strictly fewer evals than full warmup ({full_warm_calls})"
         );
 
-        let mut u20_neg = vec![0.0_f64; 20];
-        u20_neg[0] = -0.6;
-        u20_neg[1] = -0.8;
-        let lj20_neg = isokinetic_kick_guarded(
-            &mut u20_neg,
-            &force20,
-            &mut unit20,
-            force_sq,
-            -5.0,
-            eps20,
-            delta20,
+        // Mid-production abort after 3 draws must stop immediately with far fewer evals than 50 draws.
+        let prod_ticks = AtomicU64::new(0);
+        let mut prod_abort_eval = CountingBatch4Eval {
+            inner: CorrelatedGaussianEval::ar1(dim, 0.2, &stds, &means),
+            calls: AtomicU64::new(0),
+        };
+        let prod_pred = || prod_ticks.fetch_add(1, Ordering::Relaxed) >= 7; // 4 lane inits + 3 draws
+        let res_prod = run_mams_lockstep4_frozen_with_abort(
+            &mut prod_abort_eval,
+            refs,
+            &warm_state.metric,
+            warm_state.step_size,
+            warm_state.n_leapfrog,
+            warm_state.refresh_rate,
+            50,
+            42,
+            [0, 1, 2, 3],
+            Some(&prod_pred),
         );
+        assert!(res_prod.is_err(), "expected mid-production abort error");
         assert!(
-            (lj20_neg - (19.0 * delta20)).abs() < 1e-11,
-            "dim=20 neg pole: expected {}, got {lj20_neg}",
-            19.0 * delta20
+            prod_abort_eval.calls.load(Ordering::Relaxed) < 200,
+            "aborted 50-draw production spent too many evals: {}",
+            prod_abort_eval.calls.load(Ordering::Relaxed)
         );
     }
 }
