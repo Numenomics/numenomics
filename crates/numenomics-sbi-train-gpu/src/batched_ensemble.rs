@@ -638,7 +638,13 @@ impl BatchedDualCouplingEnsemble {
         let lp_m = self.log_prob_members(z_m, ctx_m); // [M, B]
         let log_w: Vec<f32> = weights
             .iter()
-            .map(|&w| (w / w_sum).max(1e-12).ln())
+            .map(|&w| {
+                if w == 0.0 {
+                    f32::NEG_INFINITY
+                } else {
+                    (w / w_sum).ln()
+                }
+            })
             .collect();
         let log_w_t = Tensor::<1>::from_floats(log_w.as_slice(), &device)
             .reshape([self.num_members, 1])
@@ -859,8 +865,33 @@ mod tests {
         let z2 =
             Tensor::<1>::from_floats(&z_vals[..batch * cfg.dim], &dev).reshape([batch, cfg.dim]);
         let c2 = Tensor::<2>::ones([batch, cfg.cond_dim], &dev);
-        let lp = ens.log_prob_stacked(z2, c2, &[0.25, 0.25, 0.25, 0.25]);
+        let lp = ens.log_prob_stacked(z2.clone(), c2.clone(), &[0.25, 0.25, 0.25, 0.25]);
         let lp_vals: Vec<f32> = lp.into_data().try_to_vec().unwrap();
         assert!(lp_vals.iter().all(|v| v.is_finite()));
+
+        // P2 regression check: exact zero-weight members contribute strictly 0.0 (via -inf in log space)
+        let lp_m0_stacked: Vec<f32> = ens
+            .log_prob_stacked(z2.clone(), c2.clone(), &[1.0, 0.0, 0.0, 0.0])
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+        let lp_all_m = ens.log_prob_members(
+            z2.unsqueeze_dim::<3>(0)
+                .expand([cfg.num_members, batch, cfg.dim]),
+            c2.unsqueeze_dim::<3>(0)
+                .expand([cfg.num_members, batch, cfg.cond_dim]),
+        );
+        let lp_m0_direct: Vec<f32> = lp_all_m
+            .slice([0..1, 0..batch])
+            .reshape([batch])
+            .into_data()
+            .try_to_vec()
+            .unwrap();
+        for (a, b) in lp_m0_stacked.iter().zip(lp_m0_direct.iter()) {
+            assert!(
+                (a - b).abs() < 1e-4,
+                "zero-weight member leaked: stacked={a}, direct={b}"
+            );
+        }
     }
 }

@@ -471,6 +471,14 @@ mod tests {
             .into_data()
             .try_to_vec()
             .unwrap();
+        // P2 regression check: verify mixture component log-probabilities actually specialize (non-uniform)!
+        let lp_min = log_pi_v.iter().copied().fold(f32::INFINITY, f32::min);
+        let lp_max = log_pi_v.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            lp_max - lp_min > 1e-4,
+            "AR-Simformer mixture probabilities remained uniform: {:?}",
+            log_pi_v
+        );
         let mu_v: Vec<f32> = mu_a
             .slice([0..1, 2..3, 0..4])
             .into_data()
