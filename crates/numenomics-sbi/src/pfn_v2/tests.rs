@@ -719,11 +719,11 @@ fn regression_student_t_marginal_and_gaussian_tiny_scale_consistency() {
 fn regression_conformal_exact_rank_without_dyadic_distortion_and_arbitrary_alpha() {
     // Regression for P1 #5:
     // M=9, alpha=0.1 -> exact rank = ceil(10 * 0.9) = 9 (sorted[8] = 9.0), NOT InsufficientData!
-    let s9: Vec<f64> = (1..=9).map(|k| k as f64).collect();
+    let s9: Vec<f64> = (1..=9).map(f64::from).collect();
     assert_eq!(exact_conformal_radius(&s9, 0.1).expect("M=9"), 9.0);
 
     // M=99, alpha=0.1 -> exact rank = ceil(100 * 0.9) = 90 (sorted[89] = 90.0), NOT 91!
-    let s99: Vec<f64> = (1..=99).map(|k| k as f64).collect();
+    let s99: Vec<f64> = (1..=99).map(f64::from).collect();
     assert_eq!(exact_conformal_radius(&s99, 0.1).expect("M=99"), 90.0);
 
     // M=3, alpha=0.1 -> rank = 4 > 3 -> Err(InsufficientData)
@@ -996,7 +996,7 @@ fn regression_round3_all_six_numerical_and_api_counterexamples() {
     }
 
     // 4. Exact 128-bit IEEE-754 conformal rank: M=99, alpha=0.44 -> exact rank 56 (NOT 57!)
-    let s99: Vec<f64> = (1..=99).map(|k| k as f64).collect();
+    let s99: Vec<f64> = (1..=99).map(f64::from).collect();
     assert_eq!(
         exact_conformal_radius(&s99, 0.44).expect("M=99 a=0.44"),
         56.0
