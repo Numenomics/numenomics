@@ -1469,3 +1469,358 @@ fn regression_round6_all_four_counterexamples() {
         "centroid + subsequent landmark broke permutation invariance"
     );
 }
+
+#[test]
+fn regression_astra_round7_all_five_counterexamples() {
+    // 1. P0: BinaryLaplaceLaw exact joint/marginal/sampler consistency on m=2 (`mu=[1,0], cov=diag(100,1)`)
+    let bin2 = BinaryLaplaceLaw {
+        m: 2,
+        mu_q: vec![1.0, 0.0],
+        cov_q: vec![100.0, 0.0, 0.0, 1.0],
+        sqrt_cov: vec![10.0, 0.0, 0.0, 1.0],
+        lp_seed: 17,
+    };
+    let p00 = bin2.joint_log_prob(&[0.0, 0.0]).expect("p00").exp();
+    let p01 = bin2.joint_log_prob(&[0.0, 1.0]).expect("p01").exp();
+    let p10 = bin2.joint_log_prob(&[1.0, 0.0]).expect("p10").exp();
+    let p11 = bin2.joint_log_prob(&[1.0, 1.0]).expect("p11").exp();
+    assert!(((p00 + p01 + p10 + p11) - 1.0).abs() < 1e-12);
+    let m10 = bin2.marginal_log_prob_all(&[1.0, 0.0]).expect("m10");
+    let m01 = bin2.marginal_log_prob_all(&[0.0, 1.0]).expect("m01");
+    let p_y0_from_joint = p10 + p11;
+    let p_y1_from_joint = p01 + p11;
+    assert!(
+        (m10[0].exp() - p_y0_from_joint).abs() < 1e-13,
+        "binary marginal y0 mismatch: {} vs {}",
+        m10[0].exp(),
+        p_y0_from_joint
+    );
+    assert!(
+        (m01[1].exp() - p_y1_from_joint).abs() < 1e-13,
+        "binary marginal y1 mismatch: {} vs {}",
+        m01[1].exp(),
+        p_y1_from_joint
+    );
+    let mut rng_b = Substream::new(2027, PhaseDomain::Pilot, 0, 0);
+    let n_s = 16_384usize;
+    let draws = bin2.sample(n_s, &mut rng_b);
+    let emp_y0: f64 = (0..n_s).map(|s| draws[2 * s]).sum::<f64>() / (n_s as f64);
+    let emp_y1: f64 = (0..n_s).map(|s| draws[2 * s + 1]).sum::<f64>() / (n_s as f64);
+    assert!(
+        (emp_y0 - p_y0_from_joint).abs() < 0.02,
+        "binary sample y0 {emp_y0} vs joint marginal {p_y0_from_joint}"
+    );
+    assert!(
+        (emp_y1 - p_y1_from_joint).abs() < 0.02,
+        "binary sample y1 {emp_y1} vs joint marginal {p_y1_from_joint}"
+    );
+
+    // 2. P1: VFE non-transitive tolerance counterexample must stay strictly row-order invariant!
+    let cfg_vfe = RawPfnConfig {
+        enable_bimodal_ftt_gate: false,
+        vfe_threshold: 1,
+        vfe_landmarks: 1,
+        ..RawPfnConfig::default()
+    };
+    let pfn_vfe = RawPredictivePfn::new(cfg_vfe);
+    let x_orig = [
+        1.0,
+        -1.000_000_000_000_6,
+        -1.000_000_000_001_2,
+        0.5,
+        0.500_000_000_001_8,
+    ];
+    let y_orig = [1.0, -1.0, -1.0, 0.0, 1.0];
+    let perms: [[usize; 5]; 3] = [[0, 1, 2, 3, 4], [1, 2, 0, 3, 4], [4, 3, 2, 1, 0]];
+    let mut lps = Vec::new();
+    for perm in perms {
+        let xp: Vec<f64> = perm.iter().map(|&i| x_orig[i]).collect();
+        let yp: Vec<f64> = perm.iter().map(|&i| y_orig[i]).collect();
+        let req = VisiblePredictiveRequest {
+            n_context: 5,
+            m_queries: 1,
+            p_dim: 1,
+            x_ctx: &xp,
+            y_ctx: &yp,
+            x_query: &[1.0],
+            binary: false,
+            x_ctx_mask: None,
+            x_query_mask: None,
+        };
+        let law = pfn_vfe.fit_law(&req, 42).expect("vfe fit");
+        lps.push(law.joint_log_prob(&[1.0]).expect("vfe lp"));
+    }
+    assert!(
+        (lps[0] - lps[1]).abs() < 1e-12 && (lps[0] - lps[2]).abs() < 1e-12,
+        "VFE non-transitive permutation drift: {lps:?}"
+    );
+
+    // 3. P1: Tiny correlated covariance (`diag=1e-28, cov=5e-29`) preserves exact correlation `0.5`!
+    let tiny_law = SchurStudentTLaw::new(
+        vec![0.0, 0.0],
+        vec![1e-28, 5e-29, 5e-29, 1e-28],
+        vec![1e-20, 1e-20],
+        80.0,
+        1e-14,
+        128,
+        42,
+    )
+    .expect("tiny corr law");
+    let lp_same = tiny_law.joint_log_prob(&[1e-14, 1e-14]).expect("lp++");
+    let lp_opp = tiny_law.joint_log_prob(&[1e-14, -1e-14]).expect("lp+-");
+    // For corr=0.5, sigma=1e-14: log p(+,+) - log p(+,-) = 2*rho/(1-rho^2) = 4/3 = 1.3333333...
+    assert!(
+        ((lp_same - lp_opp) - 4.0 / 3.0).abs() < 1e-6,
+        "tiny covariance correlation distorted: diff = {}",
+        lp_same - lp_opp
+    );
+
+    // 4. P1: Binary training labels must be strictly `{0.0, 1.0}`!
+    let pfn_raw = RawPredictivePfn::default();
+    let req_bad_bin = VisiblePredictiveRequest {
+        n_context: 4,
+        m_queries: 1,
+        p_dim: 2,
+        x_ctx: &[0.0, 1.0, 1.0, 0.0, -1.0, 0.5, 0.5, -1.0],
+        y_ctx: &[0.0, 0.3, 1.0, 0.0],
+        x_query: &[0.2, 0.2],
+        binary: true,
+        x_ctx_mask: None,
+        x_query_mask: None,
+    };
+    assert!(
+        pfn_raw.fit_law(&req_bad_bin, 42).is_err(),
+        "non-binary training label 0.3 must be rejected"
+    );
+
+    // 5. P1: Tiny accepted `base_tau = 1e-200` must produce finite exact density at `u = 0` (no 0/0 NaN)!
+    let mut rng_m = Substream::new(777, PhaseDomain::Pilot, 0, 0);
+    let mut model = make_random_frozen_pfn(4, &mut rng_m);
+    // Zero out coupling shifts/scales so `u = 0` maps identically to `theta = mu_fiber`!
+    for layer in &mut model.flow.layers {
+        layer.fc2.weight.fill(0.0);
+        layer.fc2.bias.fill(0.0);
+    }
+    model.base_tau = 1e-200;
+    model.validate().expect("base_tau=1e-200 valid");
+    let x_ctx = [
+        0.5, -0.3, 0.1, 0.2, -0.4, 0.8, -0.2, 0.3, 0.2, 0.1, 0.4, -0.5, -0.6, -0.2, 0.3, 0.1,
+    ];
+    let y_ctx = [0.2, -0.1, 0.05, -0.3];
+    let ctx = VisiblePosteriorContext {
+        n_context: 4,
+        x_dim: 4,
+        y_dim: 1,
+        theta_dim: 4,
+        context_x: &x_ctx,
+        context_y: &y_ctx,
+        context_mask: None,
+        group_ids: None,
+    };
+    let cond = model.condition(&ctx, None).expect("cond tiny tau");
+    let lp0 = cond.log_prob(&cond.mu_fiber).expect("lp tiny tau at u=0");
+    let expected_lp0 =
+        -0.5 * 4.0 * (2.0 * std::f64::consts::PI).ln() - 4.0 * (1e-200_f64).ln() - cond.log_det_l;
+    assert!(
+        lp0.is_finite() && (lp0 - expected_lp0).abs() < 1e-9,
+        "tiny base_tau=1e-200 at u=0: got {lp0}, expected {expected_lp0}"
+    );
+    let mut rng_t = Substream::new(99, PhaseDomain::Pilot, 0, 0);
+    let est_t = cond.sample(4, &mut rng_t).expect("sample tiny tau");
+    for s in 0..4 {
+        let lps = cond
+            .log_prob(&est_t.draws[s * 4..(s + 1) * 4])
+            .expect("lp draw");
+        assert!(
+            !lps.is_nan(),
+            "tiny base_tau=1e-200 draw returned NaN log_prob"
+        );
+    }
+
+    // 6. Round 8 P1 #1: Numerically collinear tied class with enough remaining slots (`vfe_landmarks=3`):
+    // `[[1, 1.000005], [1.000005, 1], [-1, -1]]` must collapse symmetrically to the same centroid
+    // regardless of row order!
+    let cfg_vfe3 = RawPfnConfig {
+        enable_bimodal_ftt_gate: false,
+        vfe_threshold: 1,
+        vfe_landmarks: 3,
+        ..RawPfnConfig::default()
+    };
+    let pfn_vfe3 = RawPredictivePfn::new(cfg_vfe3);
+    let req_dep_a = VisiblePredictiveRequest {
+        n_context: 3,
+        m_queries: 1,
+        p_dim: 2,
+        x_ctx: &[1.0, 1.000_005, 1.000_005, 1.0, -1.0, -1.0],
+        y_ctx: &[1.0, 1.0, 0.0],
+        x_query: &[1.0, 0.0],
+        binary: false,
+        x_ctx_mask: None,
+        x_query_mask: None,
+    };
+    let req_dep_b = VisiblePredictiveRequest {
+        n_context: 3,
+        m_queries: 1,
+        p_dim: 2,
+        x_ctx: &[1.000_005, 1.0, 1.0, 1.000_005, -1.0, -1.0],
+        y_ctx: &[1.0, 1.0, 0.0],
+        x_query: &[1.0, 0.0],
+        binary: false,
+        x_ctx_mask: None,
+        x_query_mask: None,
+    };
+    let ld_a = pfn_vfe3
+        .fit_law(&req_dep_a, 42)
+        .expect("dep a")
+        .joint_log_prob(&[1.0])
+        .expect("lp a");
+    let ld_b = pfn_vfe3
+        .fit_law(&req_dep_b, 42)
+        .expect("dep b")
+        .joint_log_prob(&[1.0])
+        .expect("lp b");
+    assert!(
+        (ld_a - ld_b).abs() < 1e-12,
+        "collinear tied class VFE drift: {ld_a} vs {ld_b}"
+    );
+
+    // 7. Round 8 P1 #2: Extreme finite continuous responses `[1e308, -1e308, 1e308, -1e308]` must
+    // terminate cleanly (never hang in VFE loop!) and `[1e150, -1e150, ...]` must standardize
+    // without overflow and produce finite log-density!
+    let req_huge_y = VisiblePredictiveRequest {
+        n_context: 4,
+        m_queries: 1,
+        p_dim: 1,
+        x_ctx: &[-1.0, 1.0, -1.0, 1.0],
+        y_ctx: &[1e308, -1e308, 1e308, -1e308],
+        x_query: &[0.0],
+        binary: false,
+        x_ctx_mask: None,
+        x_query_mask: None,
+    };
+    assert!(
+        pfn_vfe.fit_law(&req_huge_y, 42).is_err(),
+        "f64-variance-overflowing y=[+-1e308] must fail cleanly without hanging"
+    );
+    let req_large_y = VisiblePredictiveRequest {
+        n_context: 4,
+        m_queries: 1,
+        p_dim: 1,
+        x_ctx: &[-1.0, 1.0, -1.0, 1.0],
+        y_ctx: &[1e150, -1e150, 1e150, -1e150],
+        x_query: &[0.0],
+        binary: false,
+        x_ctx_mask: None,
+        x_query_mask: None,
+    };
+    let law_large = pfn_vfe.fit_law(&req_large_y, 42).expect("large y fit");
+    assert!(
+        law_large
+            .joint_log_prob(&[0.0])
+            .expect("large y lp")
+            .is_finite(),
+        "large finite y=[+-1e150] produced non-finite log_prob"
+    );
+
+    // 8. Round 8 P1 #3: Extreme finite flow query `theta = [1e308, 0]` causing whitening overflow
+    // must return `-inf`, NEVER `NaN`!
+    let lp_extreme = cond
+        .log_prob(&[1e308, 0.0, 0.0, 0.0])
+        .expect("lp extreme finite theta");
+    assert!(
+        lp_extreme == f64::NEG_INFINITY,
+        "extreme finite theta overflow should return -inf, got {lp_extreme}"
+    );
+
+    // 9. Round 9 P1 #1: Feature permutation boundary (`n=4, p=256, eps=6.123787e-6`, block vs
+    // alternating sign vector) must select identical landmarks and give identical predictions!
+    let p_big = 256usize;
+    let eps = 6.123_787e-6_f64;
+    let mut x_block = vec![0.0; 4 * p_big];
+    let mut x_alt = vec![0.0; 4 * p_big];
+    for c in 0..p_big {
+        let sb = if c < 128 { 1.0 } else { -1.0 };
+        let sa = if c % 2 == 0 { 1.0 } else { -1.0 };
+        x_block[c] = 1.0 + eps * sb;
+        x_block[p_big + c] = 1.0 - eps * sb;
+        x_block[2 * p_big + c] = -1.0;
+        x_block[3 * p_big + c] = -1.0;
+
+        x_alt[c] = 1.0 + eps * sa;
+        x_alt[p_big + c] = 1.0 - eps * sa;
+        x_alt[2 * p_big + c] = -1.0;
+        x_alt[3 * p_big + c] = -1.0;
+    }
+    let y_p256 = [1.0, 1.0, -1.0, -1.0];
+    let x_q256 = vec![-1.0; p_big];
+    let cfg_vfe_p256 = RawPfnConfig {
+        enable_bimodal_ftt_gate: false,
+        vfe_threshold: 1,
+        vfe_landmarks: 2,
+        ..RawPfnConfig::default()
+    };
+    let pfn_p256 = RawPredictivePfn::new(cfg_vfe_p256);
+    let req_b = VisiblePredictiveRequest {
+        n_context: 4,
+        m_queries: 1,
+        p_dim: p_big,
+        x_ctx: &x_block,
+        y_ctx: &y_p256,
+        x_query: &x_q256,
+        binary: false,
+        x_ctx_mask: None,
+        x_query_mask: None,
+    };
+    let req_a = VisiblePredictiveRequest {
+        n_context: 4,
+        m_queries: 1,
+        p_dim: p_big,
+        x_ctx: &x_alt,
+        y_ctx: &y_p256,
+        x_query: &x_q256,
+        binary: false,
+        x_ctx_mask: None,
+        x_query_mask: None,
+    };
+    let lb = pfn_p256.fit_law(&req_b, 42).expect("p256 block");
+    let la = pfn_p256.fit_law(&req_a, 42).expect("p256 alt");
+    assert!(
+        (lb.joint_log_prob(&[-1.0]).unwrap() - la.joint_log_prob(&[-1.0]).unwrap()).abs() < 1e-12,
+        "p=256 feature-permutation boundary drift"
+    );
+
+    // 10. Round 9 P1 #2: Tiny subnormal context inputs (`x=[-1e-310, 1e-310], xq=[1.0]` and
+    // `y=[-1e-315, 1e-315]`) must NOT overflow during standardization!
+    let req_tiny_x = VisiblePredictiveRequest {
+        n_context: 2,
+        m_queries: 1,
+        p_dim: 1,
+        x_ctx: &[-1e-310, 1e-310],
+        y_ctx: &[0.0, 1.0],
+        x_query: &[1.0],
+        binary: false,
+        x_ctx_mask: None,
+        x_query_mask: None,
+    };
+    let ltx = pfn_vfe.fit_law(&req_tiny_x, 42).expect("tiny x fit");
+    assert!(
+        ltx.joint_log_prob(&[0.5]).expect("tiny x lp").is_finite(),
+        "tiny x_ctx=[-1e-310, 1e-310] overflowed"
+    );
+    let req_tiny_y = VisiblePredictiveRequest {
+        n_context: 2,
+        m_queries: 1,
+        p_dim: 1,
+        x_ctx: &[-1.0, 1.0],
+        y_ctx: &[-1e-315, 1e-315],
+        x_query: &[0.0],
+        binary: false,
+        x_ctx_mask: None,
+        x_query_mask: None,
+    };
+    let lty = pfn_vfe.fit_law(&req_tiny_y, 42).expect("tiny y fit");
+    assert!(
+        lty.joint_log_prob(&[0.0]).expect("tiny y lp").is_finite(),
+        "tiny y_ctx=[-1e-315, 1e-315] overflowed"
+    );
+}
