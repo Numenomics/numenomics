@@ -1,0 +1,793 @@
+//! Pass 4 non-Gaussian conjugate marginalization (`NonGaussianConjugate`) verifier
+//! covering Beta-Binomial, Gamma-Poisson, and Dirichlet-Multinomial families.
+
+use super::expr_walk::{
+    collect_expr_vars, dynamic_expr_is_scalar_in_plate, dynamic_expr_plate_indices_subset,
+    expr_refs_var, factor_refs_var, is_const_real_val, is_direct_var_ref, is_plate_gather,
+    matches_indexed_ref, support_bounds_ref_var,
+};
+use super::frame::{
+    CertError, ExpectedDynamicCallArg, FrameDetVars, ensure_frame_preserved,
+    ensure_fresh_factor_id, extract_raw_marginal_potential, find_factor,
+};
+use crate::cert::{ConjugateFamily, ConjugateObsAccess, NonGaussianConjugateWitness, ObsIndexSpec};
+use numenomics_model::{
+    Atom, Constrained, Density, DimId, DistFamily, Dtype, ExprId, ExprKind, FactorId, FactorKind,
+    FactorRole, Literal, MapOp, Stage, Support, VarId,
+};
+use std::collections::BTreeSet;
+
+#[allow(clippy::too_many_lines)]
+pub(super) fn verify_non_gaussian_conjugate(
+    pre: &Density<Constrained>,
+    post: &Density<Constrained>,
+    w: &NonGaussianConjugateWitness,
+) -> Result<(), CertError> {
+    let invalid = |msg: String| CertError::InvalidConjugate(msg);
+    ensure_frame_preserved(pre, post, FrameDetVars::Unchanged, invalid)?;
+    if w.obs_factors.is_empty() {
+        return Err(invalid(
+            "non-Gaussian conjugate witness requires at least one observation factor".into(),
+        ));
+    }
+
+    // 1. Validate eliminated latent variable shape and exact natural support.
+    let var = pre
+        .state_vars
+        .iter()
+        .find(|v| v.id == w.eliminated_var)
+        .ok_or_else(|| {
+            CertError::InvalidEliminatedVar(w.eliminated_var, "not found in pre.state_vars".into())
+        })?;
+    if var.ty.dtype != Dtype::Real {
+        return Err(CertError::InvalidEliminatedVar(
+            w.eliminated_var,
+            "conjugate latent variable must have Dtype::Real".into(),
+        ));
+    }
+    if let Some(pdim) = w.plate_dim
+        && !pre.dims.iter().any(|d| d.id == pdim)
+    {
+        return Err(invalid("plate_dim not found in pre.dims".into()));
+    }
+    match w.family {
+        ConjugateFamily::BetaBinomial => {
+            if w.event_dim.is_some() {
+                return Err(invalid("BetaBinomial must have event_dim = None".into()));
+            }
+            let expected_dims: Vec<DimId> = w.plate_dim.into_iter().collect();
+            if var.ty.dims != expected_dims {
+                return Err(CertError::InvalidEliminatedVar(
+                    w.eliminated_var,
+                    "Beta latent dims do not match plate_dim".into(),
+                ));
+            }
+            let valid_unit = matches!(
+                var.ty.support,
+                Support::Interval(lo, hi)
+                    if is_const_real_val(pre, lo, 0.0) && is_const_real_val(pre, hi, 1.0)
+            );
+            if !valid_unit {
+                return Err(CertError::InvalidEliminatedVar(
+                    w.eliminated_var,
+                    "Beta latent must have exact natural support Interval(0, 1)".into(),
+                ));
+            }
+        }
+        ConjugateFamily::GammaPoisson => {
+            if w.event_dim.is_some() {
+                return Err(invalid("GammaPoisson must have event_dim = None".into()));
+            }
+            let expected_dims: Vec<DimId> = w.plate_dim.into_iter().collect();
+            if var.ty.dims != expected_dims {
+                return Err(CertError::InvalidEliminatedVar(
+                    w.eliminated_var,
+                    "Gamma latent dims do not match plate_dim".into(),
+                ));
+            }
+            let valid_pos =
+                matches!(var.ty.support, Support::Lower(lo) if is_const_real_val(pre, lo, 0.0));
+            if !valid_pos {
+                return Err(CertError::InvalidEliminatedVar(
+                    w.eliminated_var,
+                    "Gamma latent must have exact natural support Lower(0)".into(),
+                ));
+            }
+        }
+        ConjugateFamily::DirichletMultinomial => {
+            let Some(k_dim) = w.event_dim else {
+                return Err(invalid(
+                    "DirichletMultinomial requires event_dim = Some(K)".into(),
+                ));
+            };
+            if !pre
+                .dims
+                .iter()
+                .any(|d| d.id == k_dim && !matches!(d.size, numenomics_model::Size::Static(0)))
+            {
+                return Err(invalid(
+                    "DirichletMultinomial event_dim missing or zero-sized".into(),
+                ));
+            }
+            let mut expected_dims: Vec<DimId> = w.plate_dim.into_iter().collect();
+            expected_dims.push(k_dim);
+            if var.ty.dims != expected_dims {
+                return Err(CertError::InvalidEliminatedVar(
+                    w.eliminated_var,
+                    "Dirichlet latent dims do not match [plate_dim..., event_dim]".into(),
+                ));
+            }
+            if var.ty.support != Support::Simplex(k_dim) {
+                return Err(CertError::InvalidEliminatedVar(
+                    w.eliminated_var,
+                    "Dirichlet latent must have exact natural support Simplex(K)".into(),
+                ));
+            }
+        }
+    }
+
+    // 2. Verify no support bounds or deterministic initializers leak `eliminated_var`.
+    if support_bounds_ref_var(pre, w.eliminated_var) {
+        return Err(CertError::LeakedVariableReference(w.eliminated_var));
+    }
+    for dv in &pre.deterministic_vars {
+        if let Some(init) = dv.init
+            && expr_refs_var(pre, init, w.eliminated_var)
+        {
+            return Err(CertError::LeakedVariableReference(w.eliminated_var));
+        }
+    }
+
+    // 3. Validate conjugate prior factor and strict positivity of hyperparameters.
+    let prior = find_factor(&pre.factors, w.prior_factor_id)
+        .ok_or_else(|| CertError::InvalidPriorFactor("conjugate prior factor not found".into()))?;
+    let expected_prior_plates: Vec<DimId> = w.plate_dim.into_iter().collect();
+    if prior.modifier.is_some() || prior.plates != expected_prior_plates {
+        return Err(CertError::InvalidPriorFactor(
+            "conjugate prior must be unmodified and match plate_dim".into(),
+        ));
+    }
+    let matches_latent_access = |expr: ExprId| match w.plate_dim {
+        None => is_direct_var_ref(pre, expr, w.eliminated_var),
+        Some(pdim) => is_plate_gather(pre, expr, w.eliminated_var, pdim),
+    };
+    match (w.family, &prior.kind) {
+        (
+            ConjugateFamily::BetaBinomial,
+            FactorKind::Dist {
+                family: DistFamily::Beta,
+                value,
+                args,
+                role: FactorRole::Latent,
+            },
+        ) if args.len() == 2
+            && matches_latent_access(*value)
+            && args[0] == w.prior_param1
+            && w.prior_param2 == Some(args[1]) => {}
+        (
+            ConjugateFamily::GammaPoisson,
+            FactorKind::Dist {
+                family: DistFamily::Gamma,
+                value,
+                args,
+                role: FactorRole::Latent,
+            },
+        ) if args.len() == 2
+            && matches_latent_access(*value)
+            && args[0] == w.prior_param1
+            && w.prior_param2 == Some(args[1]) => {}
+        (
+            ConjugateFamily::DirichletMultinomial,
+            FactorKind::Dist {
+                family: DistFamily::Dirichlet,
+                value,
+                args,
+                role: FactorRole::Latent,
+            },
+        ) if args.len() == 1
+            && matches_latent_access(*value)
+            && args[0] == w.prior_param1
+            && w.prior_param2.is_none() => {}
+        _ => {
+            return Err(CertError::InvalidPriorFactor(
+                "prior factor does not match conjugate family and witness params".into(),
+            ));
+        }
+    }
+    if expr_refs_var(pre, w.prior_param1, w.eliminated_var) {
+        return Err(CertError::LeakedVariableReference(w.eliminated_var));
+    }
+    if !is_strictly_positive_conjugate(pre, w.prior_param1, 0) {
+        return Err(CertError::UnprovedPositiveDefiniteness(w.prior_param1));
+    }
+    if !dynamic_expr_plate_indices_subset(pre, w.prior_param1, w.plate_dim, 0) {
+        return Err(CertError::InvalidPriorFactor(
+            "conjugate prior_param1 references foreign plate index".into(),
+        ));
+    }
+    if let Some(p2) = w.prior_param2 {
+        if expr_refs_var(pre, p2, w.eliminated_var) {
+            return Err(CertError::LeakedVariableReference(w.eliminated_var));
+        }
+        if !is_strictly_positive_conjugate(pre, p2, 0) {
+            return Err(CertError::UnprovedPositiveDefiniteness(p2));
+        }
+        if !dynamic_expr_plate_indices_subset(pre, p2, w.plate_dim, 0) {
+            return Err(CertError::InvalidPriorFactor(
+                "conjugate prior_param2 references foreign plate index".into(),
+            ));
+        }
+    }
+
+    // 4. Validate every absorbed conjugate observation factor.
+    let mut elim_factor_set: BTreeSet<FactorId> = BTreeSet::new();
+    elim_factor_set.insert(w.prior_factor_id);
+
+    for obs in &w.obs_factors {
+        if !elim_factor_set.insert(obs.factor_id) {
+            return Err(invalid(
+                "duplicate or colliding obs factor_id in NonGaussianConjugateWitness".into(),
+            ));
+        }
+        let factor = find_factor(&pre.factors, obs.factor_id).ok_or_else(|| {
+            CertError::InvalidObsFactor("conjugate observation factor not found".into())
+        })?;
+        if factor.modifier.is_some() {
+            return Err(CertError::InvalidObsFactor(
+                "conjugate observation factor must be unmodified".into(),
+            ));
+        }
+        let obs_plate: Option<DimId> = match obs.access {
+            ConjugateObsAccess::Shared { obs_dim } => {
+                if w.plate_dim.is_some() {
+                    return Err(CertError::InvalidObsFactor(
+                        "Shared access requires unplated conjugate latent".into(),
+                    ));
+                }
+                if let Some(od) = obs_dim
+                    && !pre.dims.iter().any(|d| d.id == od)
+                {
+                    return Err(CertError::InvalidObsFactor(
+                        "obs_dim not found in pre.dims".into(),
+                    ));
+                }
+                obs_dim
+            }
+            ConjugateObsAccess::DirectPlate => {
+                let Some(pdim) = w.plate_dim else {
+                    return Err(CertError::InvalidObsFactor(
+                        "DirectPlate access requires plated conjugate latent".into(),
+                    ));
+                };
+                Some(pdim)
+            }
+            ConjugateObsAccess::IndexedMap {
+                obs_dim,
+                index_map_var,
+            } => {
+                let Some(pdim) = w.plate_dim else {
+                    return Err(CertError::InvalidObsFactor(
+                        "IndexedMap access requires plated conjugate latent".into(),
+                    ));
+                };
+                if !pre.data_vars.iter().any(|v| {
+                    v.id == index_map_var
+                        && v.ty.dtype == Dtype::Index(pdim)
+                        && v.ty.dims.as_slice() == [obs_dim]
+                        && matches!(v.ty.stage, Stage::Static | Stage::Data)
+                }) {
+                    return Err(CertError::InvalidObsFactor(
+                        "conjugate IndexedMap requires validated Stage::Data Index(plate_dim)[obs_dim]"
+                            .into(),
+                    ));
+                }
+                Some(obs_dim)
+            }
+        };
+        let expected_obs_plates: Vec<DimId> = obs_plate.into_iter().collect();
+        if factor.plates != expected_obs_plates {
+            return Err(CertError::InvalidObsFactor(
+                "conjugate observation factor plates do not match access".into(),
+            ));
+        }
+
+        let mut expected_obs_dims = expected_obs_plates.clone();
+        if let Some(k_dim) = w.event_dim {
+            expected_obs_dims.push(k_dim);
+        }
+        if !pre.data_vars.iter().any(|v| {
+            v.id == obs.obs_var
+                && matches!(v.ty.dtype, Dtype::Int | Dtype::Real)
+                && v.ty.dims == expected_obs_dims
+                && matches!(v.ty.stage, Stage::Static | Stage::Data)
+        }) {
+            return Err(CertError::InvalidObsFactor(
+                "conjugate obs_var must be Stage::Data count array matching observation dims"
+                    .into(),
+            ));
+        }
+
+        let matches_obs_value = |expr: ExprId| match obs_plate {
+            None => is_direct_var_ref(pre, expr, obs.obs_var),
+            Some(od) => is_plate_gather(pre, expr, obs.obs_var, od),
+        };
+        let matches_latent_obs = |expr: ExprId| match obs.access {
+            ConjugateObsAccess::Shared { .. } => is_direct_var_ref(pre, expr, w.eliminated_var),
+            ConjugateObsAccess::DirectPlate => w
+                .plate_dim
+                .is_some_and(|pdim| is_plate_gather(pre, expr, w.eliminated_var, pdim)),
+            ConjugateObsAccess::IndexedMap {
+                obs_dim,
+                index_map_var,
+            } => w.plate_dim.is_some_and(|pdim| {
+                matches_indexed_ref(
+                    pre,
+                    expr,
+                    w.eliminated_var,
+                    pdim,
+                    &ObsIndexSpec::IndexedMap {
+                        obs_dim,
+                        index_map_var,
+                    },
+                )
+            }),
+        };
+
+        match (w.family, &factor.kind) {
+            (
+                ConjugateFamily::BetaBinomial,
+                FactorKind::Dist {
+                    family: DistFamily::Binomial,
+                    value,
+                    args,
+                    role: FactorRole::Observed,
+                },
+            ) if args.len() == 2 && matches_obs_value(*value) => {
+                let Some(n_expr) = obs.aux_expr else {
+                    return Err(CertError::InvalidObsFactor(
+                        "BetaBinomial observation requires aux_expr = Some(n)".into(),
+                    ));
+                };
+                if args[0] != n_expr || !matches_latent_obs(args[1]) {
+                    return Err(CertError::InvalidObsFactor(
+                        "BetaBinomial observation must be binomial(n, p)".into(),
+                    ));
+                }
+                if !is_strictly_data_expr_in_plate(pre, n_expr, obs_plate) {
+                    return Err(CertError::InvalidObsFactor(
+                        "BetaBinomial trial count n must be Stage::Data/Static scalar in obs plate"
+                            .into(),
+                    ));
+                }
+            }
+            (
+                ConjugateFamily::GammaPoisson,
+                FactorKind::Dist {
+                    family: DistFamily::Poisson,
+                    value,
+                    args,
+                    role: FactorRole::Observed,
+                },
+            ) if args.len() == 1 && matches_obs_value(*value) => {
+                let rate_expr = args[0];
+                match obs.aux_expr {
+                    None => {
+                        if !matches_latent_obs(rate_expr) {
+                            return Err(CertError::InvalidObsFactor(
+                                "GammaPoisson observation without exposure must be poisson(lam)"
+                                    .into(),
+                            ));
+                        }
+                    }
+                    Some(exp_expr) => {
+                        let mul_ok = matches!(
+                            pre.exprs.get(rate_expr).map(|n| &n.kind),
+                            Some(ExprKind::Map {
+                                op: MapOp::Mul,
+                                args: margs,
+                            }) if margs.len() == 2
+                                && ((margs[0] == exp_expr && matches_latent_obs(margs[1]))
+                                    || (margs[1] == exp_expr && matches_latent_obs(margs[0])))
+                        );
+                        if !mul_ok {
+                            return Err(CertError::InvalidObsFactor(
+                                "GammaPoisson observation with exposure must be poisson(e * lam)"
+                                    .into(),
+                            ));
+                        }
+                        if !is_strictly_data_expr_in_plate(pre, exp_expr, obs_plate)
+                            || expr_is_negative_const(pre, exp_expr)
+                        {
+                            return Err(CertError::InvalidObsFactor(
+                                "GammaPoisson exposure must be non-negative Stage::Data/Static scalar"
+                                    .into(),
+                            ));
+                        }
+                    }
+                }
+            }
+            (
+                ConjugateFamily::DirichletMultinomial,
+                FactorKind::Dist {
+                    family: DistFamily::Multinomial,
+                    value,
+                    args,
+                    role: FactorRole::Observed,
+                },
+            ) if args.len() == 1
+                && obs.aux_expr.is_none()
+                && matches_obs_value(*value)
+                && matches_latent_obs(args[0]) => {}
+            _ => {
+                return Err(CertError::InvalidObsFactor(
+                    "observation factor does not match conjugate family and witness".into(),
+                ));
+            }
+        }
+    }
+
+    // 5. Verify no other factor in `pre.factors` references `eliminated_var`.
+    for factor in &pre.factors {
+        if !elim_factor_set.contains(&factor.id) && factor_refs_var(pre, factor, w.eliminated_var) {
+            return Err(CertError::LeakedVariableReference(w.eliminated_var));
+        }
+    }
+
+    // 6. Verify `post.state_vars` and `post.factors` + marginal & reconstruct calls.
+    let expected_post_state: Vec<_> = pre
+        .state_vars
+        .iter()
+        .filter(|v| v.id != w.eliminated_var)
+        .cloned()
+        .collect();
+    if post.state_vars != expected_post_state {
+        return Err(CertError::SurvivingStateMismatch);
+    }
+
+    ensure_fresh_factor_id(pre, w.marginal_factor_id, "marginal_factor_id")?;
+    let surviving_pre: Vec<_> = pre
+        .factors
+        .iter()
+        .filter(|f| !elim_factor_set.contains(&f.id))
+        .collect();
+    if post.factors.len() != surviving_pre.len() + 1 {
+        return Err(CertError::InvalidPostFactors(
+            "post.factors count mismatch for non-Gaussian conjugate elimination".into(),
+        ));
+    }
+    for f in surviving_pre {
+        if !post.factors.iter().any(|pf| pf == f) {
+            return Err(CertError::InvalidPostFactors(format!(
+                "surviving factor {:?} missing or altered in post",
+                f.id
+            )));
+        }
+    }
+    let marginal = find_factor(&post.factors, w.marginal_factor_id).ok_or_else(|| {
+        CertError::InvalidPostFactors("marginal_factor_id not found in post.factors".into())
+    })?;
+
+    let mut expected_scope = Vec::new();
+    let mut expected_args = Vec::new();
+    collect_expr_vars(pre, w.prior_param1, &mut expected_scope);
+    expected_args.push(ExpectedDynamicCallArg::ExactExpr(w.prior_param1));
+    if let Some(p2) = w.prior_param2 {
+        collect_expr_vars(pre, p2, &mut expected_scope);
+        expected_args.push(ExpectedDynamicCallArg::ExactExpr(p2));
+    }
+    for obs in &w.obs_factors {
+        expected_args.push(ExpectedDynamicCallArg::ObsVarRef(obs.obs_var));
+        if let Some(aux) = obs.aux_expr {
+            collect_expr_vars(pre, aux, &mut expected_scope);
+            expected_args.push(ExpectedDynamicCallArg::ExactExpr(aux));
+        }
+        if let ConjugateObsAccess::IndexedMap { index_map_var, .. } = obs.access {
+            expected_args.push(ExpectedDynamicCallArg::ObsVarRef(index_map_var));
+        }
+    }
+    expected_scope.retain(|&vid| vid != w.eliminated_var);
+    let marg_expr = extract_raw_marginal_potential(marginal, expected_scope, "conjugate")?;
+
+    let check_call = |expr_id: ExprId, expected_kernel: &str| {
+        post.exprs.get(expr_id).is_some_and(|node| {
+            let ExprKind::Call { kernel, args } = &node.kind else {
+                return false;
+            };
+            if kernel.0 != expected_kernel || args.len() != expected_args.len() {
+                return false;
+            }
+            args.iter()
+                .zip(&expected_args)
+                .all(|(&arg, exp)| match *exp {
+                    ExpectedDynamicCallArg::ExactExpr(eid) => arg == eid,
+                    ExpectedDynamicCallArg::ObsVarRef(vid) => is_direct_var_ref(post, arg, vid),
+                })
+        })
+    };
+    if !check_call(marg_expr, w.family.marginal_kernel()) {
+        return Err(CertError::InvalidPostFactors(format!(
+            "marginal potential must call `{}` with canonical witness args",
+            w.family.marginal_kernel()
+        )));
+    }
+    if !check_call(w.reconstruct_expr, w.family.reconstruct_kernel()) {
+        return Err(CertError::InvalidPostFactors(format!(
+            "reconstruct_expr must call `{}` with canonical witness args",
+            w.family.reconstruct_kernel()
+        )));
+    }
+    if factor_refs_var(post, marginal, w.eliminated_var)
+        || expr_refs_var(post, w.reconstruct_expr, w.eliminated_var)
+    {
+        return Err(CertError::LeakedVariableReference(w.eliminated_var));
+    }
+    Ok(())
+}
+
+fn expr_const_f64_cert(d: &Density<Constrained>, expr: ExprId) -> Option<f64> {
+    match d.exprs.get(expr).map(|n| &n.kind)? {
+        ExprKind::Atom {
+            atom:
+                Atom::Const(Literal::Real(v))
+                | Atom::Fill {
+                    value: Literal::Real(v),
+                },
+            ..
+        } if v.is_finite() => Some(*v),
+        #[allow(clippy::cast_precision_loss)]
+        ExprKind::Atom {
+            atom:
+                Atom::Const(Literal::Int(v))
+                | Atom::Fill {
+                    value: Literal::Int(v),
+                },
+            ..
+        } => Some(*v as f64),
+        ExprKind::Map {
+            op: MapOp::Neg,
+            args,
+        } if args.len() == 1 => expr_const_f64_cert(d, args[0]).map(|v| -v),
+        _ => None,
+    }
+}
+
+fn expr_is_negative_const(d: &Density<Constrained>, expr: ExprId) -> bool {
+    expr_const_f64_cert(d, expr).is_some_and(|v| v < 0.0)
+}
+
+fn expr_support_bounds_cert(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    depth: usize,
+) -> (Option<f64>, Option<f64>) {
+    if depth > 16 {
+        return (None, None);
+    }
+    if let Some(c) = expr_const_f64_cert(d, expr) {
+        return (Some(c), Some(c));
+    }
+    match d.exprs.get(expr).map(|n| &n.kind) {
+        Some(ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            ..
+        }) => {
+            if let Some(v) = d
+                .state_vars
+                .iter()
+                .chain(&d.data_vars)
+                .find(|v| v.id == *vid)
+            {
+                return match v.ty.support {
+                    Support::Lower(lo) => (expr_const_f64_cert(d, lo), None),
+                    Support::Upper(hi) => (None, expr_const_f64_cert(d, hi)),
+                    Support::Interval(lo, hi) => {
+                        (expr_const_f64_cert(d, lo), expr_const_f64_cert(d, hi))
+                    }
+                    Support::Simplex(_) => (Some(0.0), Some(1.0)),
+                    _ => (None, None),
+                };
+            }
+            if let Some(init) = d
+                .deterministic_vars
+                .iter()
+                .find(|v| v.id == *vid)
+                .and_then(|v| v.init)
+            {
+                return expr_support_bounds_cert(d, init, depth + 1);
+            }
+            (None, None)
+        }
+        Some(ExprKind::Gather { source, .. }) => expr_support_bounds_cert(d, *source, depth + 1),
+        _ => (None, None),
+    }
+}
+
+/// Conservative algebraic strict-positivity checker for conjugate hyperparameters (`α > 0`, `β > 0`).
+///
+/// Extends `is_strictly_positive_dynamic` with bounded-interval difference rules such as
+/// `1.0 - m > 0` for `m: unit` (`Interval(0, 1)`), `Simplex` support, and `Fill`/`vec_like`.
+#[allow(clippy::too_many_lines)]
+fn is_strictly_positive_conjugate(d: &Density<Constrained>, expr: ExprId, depth: usize) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    let Some(node) = d.exprs.get(expr) else {
+        return false;
+    };
+    match &node.kind {
+        ExprKind::Atom {
+            atom:
+                Atom::Const(Literal::Real(v))
+                | Atom::Fill {
+                    value: Literal::Real(v),
+                },
+            ..
+        } => *v > 0.0 && v.is_finite(),
+        ExprKind::Atom {
+            atom:
+                Atom::Const(Literal::Int(v))
+                | Atom::Fill {
+                    value: Literal::Int(v),
+                },
+            ..
+        } => *v > 0,
+        ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            ..
+        } => {
+            if let Some(v) = d
+                .state_vars
+                .iter()
+                .chain(&d.data_vars)
+                .find(|v| v.id == *vid)
+            {
+                return match v.ty.support {
+                    Support::Lower(lo) => expr_const_f64_cert(d, lo).is_some_and(|c| c >= 0.0),
+                    Support::Interval(lo, hi) => matches!(
+                        (expr_const_f64_cert(d, lo), expr_const_f64_cert(d, hi)),
+                        (Some(a), Some(b)) if a >= 0.0 && b > a
+                    ),
+                    Support::Simplex(_) => true,
+                    _ => false,
+                };
+            }
+            if let Some(init) = d
+                .deterministic_vars
+                .iter()
+                .find(|v| v.id == *vid)
+                .and_then(|v| v.init)
+            {
+                return is_strictly_positive_conjugate(d, init, depth + 1);
+            }
+            false
+        }
+        ExprKind::Gather { source, .. } => is_strictly_positive_conjugate(d, *source, depth + 1),
+        ExprKind::Map {
+            op: MapOp::Exp | MapOp::Softplus | MapOp::Log1pExp | MapOp::Sigmoid,
+            args,
+        } => args.len() == 1,
+        ExprKind::Map {
+            op: MapOp::Sqrt | MapOp::Inv | MapOp::Expand(_),
+            args,
+        } => args.len() == 1 && is_strictly_positive_conjugate(d, args[0], depth + 1),
+        ExprKind::Map {
+            op: MapOp::Mul | MapOp::Div | MapOp::Add,
+            args,
+        } => {
+            args.len() == 2
+                && is_strictly_positive_conjugate(d, args[0], depth + 1)
+                && is_strictly_positive_conjugate(d, args[1], depth + 1)
+        }
+        ExprKind::Map {
+            op: MapOp::Sub,
+            args,
+        } if args.len() == 2 => {
+            if let Some(a_const) = expr_const_f64_cert(d, args[0])
+                && let (_, Some(b_hi)) = expr_support_bounds_cert(d, args[1], depth + 1)
+                && expr_const_f64_cert(d, args[1]).is_none()
+                && a_const >= b_hi
+            {
+                return true;
+            }
+            if let Some(b_const) = expr_const_f64_cert(d, args[1])
+                && let (Some(a_lo), _) = expr_support_bounds_cert(d, args[0], depth + 1)
+                && expr_const_f64_cert(d, args[0]).is_none()
+                && a_lo >= b_const
+            {
+                return true;
+            }
+            if let (Some(a_c), Some(b_c)) = (
+                expr_const_f64_cert(d, args[0]),
+                expr_const_f64_cert(d, args[1]),
+            ) {
+                return a_c > b_c;
+            }
+            false
+        }
+        ExprKind::Map {
+            op: MapOp::Pow,
+            args,
+        } => args.len() == 2 && is_strictly_positive_conjugate(d, args[0], depth + 1),
+        ExprKind::Map {
+            op: MapOp::Select,
+            args,
+        } => {
+            args.len() == 3
+                && is_strictly_positive_conjugate(d, args[1], depth + 1)
+                && is_strictly_positive_conjugate(d, args[2], depth + 1)
+        }
+        ExprKind::Call { kernel, args }
+            if kernel.0 == numenomics_model::VEC_LIKE_KERNEL && args.len() >= 2 =>
+        {
+            args[1..]
+                .iter()
+                .all(|&a| is_strictly_positive_conjugate(d, a, depth + 1))
+        }
+        _ => false,
+    }
+}
+
+fn is_strictly_data_expr_in_plate(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    obs_plate: Option<DimId>,
+) -> bool {
+    fn walk(
+        d: &Density<Constrained>,
+        expr: ExprId,
+        obs_plate: Option<DimId>,
+        visited: &mut Vec<VarId>,
+    ) -> bool {
+        let Some(node) = d.exprs.get(expr) else {
+            return false;
+        };
+        match &node.kind {
+            ExprKind::Atom {
+                atom: Atom::Const(_) | Atom::Fill { .. },
+                ..
+            } => true,
+            ExprKind::Atom {
+                atom: Atom::PlateIndex(p),
+                ..
+            } => obs_plate == Some(*p),
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            } => {
+                if d.state_vars.iter().any(|v| v.id == *vid) {
+                    return false;
+                }
+                if d.data_vars
+                    .iter()
+                    .any(|v| v.id == *vid && matches!(v.ty.stage, Stage::Static | Stage::Data))
+                {
+                    return true;
+                }
+                if visited.contains(vid) {
+                    return false;
+                }
+                visited.push(*vid);
+                let ok = d
+                    .deterministic_vars
+                    .iter()
+                    .find(|v| v.id == *vid && matches!(v.ty.stage, Stage::Static | Stage::Data))
+                    .and_then(|v| v.init)
+                    .is_some_and(|init| walk(d, init, obs_plate, visited));
+                visited.pop();
+                ok
+            }
+            ExprKind::Gather { source, index, .. } => {
+                *source < expr
+                    && *index < expr
+                    && walk(d, *source, obs_plate, visited)
+                    && walk(d, *index, obs_plate, visited)
+            }
+            ExprKind::Map { args, .. } => args
+                .iter()
+                .all(|&a| a < expr && walk(d, a, obs_plate, visited)),
+            _ => false,
+        }
+    }
+    let mut visited = Vec::new();
+    walk(d, expr, obs_plate, &mut visited) && dynamic_expr_is_scalar_in_plate(d, expr, obs_plate, 0)
+}
