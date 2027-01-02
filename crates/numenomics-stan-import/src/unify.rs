@@ -420,7 +420,7 @@ impl Unifier<'_> {
                     }
                 }
             }
-            StanStmt::Unsupported { .. } => Ok(()),
+            StanStmt::Return { .. } | StanStmt::Unsupported { .. } => Ok(()),
         }
     }
 
