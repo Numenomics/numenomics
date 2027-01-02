@@ -56,7 +56,7 @@ pub mod stan_mir;
 pub mod wiener;
 
 pub use compiled_density::{
-    CompiledDensity, CompiledDensityStats, CondBranchSummary, DensityScratch,
+    CompiledDensity, CompiledDensityStats, CondBranchSummary, DensityScratch, DensityScratch4Wide,
 };
 pub use density_builder::{
     BranchCmp, CompiledAlgSystem, CompiledOdeRhs, CompiledVectorMap, NativeDensityBuilder,

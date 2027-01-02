@@ -36,6 +36,10 @@ use crate::program::{
 use crate::schema::{SupportConstraint, VarType};
 use numenomics_core::special::{self, HALF_LN_2PI};
 
+#[path = "compiled_density_4wide.rs"]
+mod lockstep4;
+pub use lockstep4::DensityScratch4Wide;
+
 /// Largest number of atoms for which rows are reduced by a dense QR decomposition.
 const MAX_QR_ATOMS: usize = 512;
 /// Largest number of atoms per row for which rows of equal width run side by side.
